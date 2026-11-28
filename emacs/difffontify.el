@@ -6,10 +6,13 @@
 
 ;; `difffontify-pdf' writes the diff in the current `diff-mode' buffer to a PDF
 ;; file, and `difffontify-print' prints it.  Each line of a hunk is fontified
-;; as it would be in a buffer visiting its file.  The output is legible in
-;; black and white:  the font (bold, oblique) distinguishes syntactic
-;; categories, and deleted lines are shaded.  A prefix argument to either
-;; command inverts `difffontify-color' for that call.  Before fontifying,
+;; as it would be in a buffer visiting its file.  In a "git diff", where a
+;; file's old and new names, such as "a/foo.c" and "b/foo.c", name the same
+;; file on disk, the deleted lines are fontified in the context of that
+;; file, as the added lines are.  The output is legible in black and white:
+;; the font (bold, oblique) distinguishes syntactic categories, and deleted
+;; lines are shaded.  A prefix argument to either command inverts
+;; `difffontify-color' for that call.  Before fontifying,
 ;; `difffontify-simplify-command' simplifies the diff for reading.
 ;;
 ;; Each page's header shows the diff's name and the page number.  The first
@@ -135,6 +138,11 @@ a contrast ratio of at least 7:1 against white.")
 
 (defvar difffontify--header-title nil
   "The diff's name, which starts each page header.")
+
+(defvar difffontify--new-side nil
+  "The new side of the hunk whose old side is being fontified, or nil.
+It is non-nil if the old side is fontified using the new file.  It is a cons
+\(TEXT . LINE), as returned by `difffontify--new-side-of-hunk'.")
 
 
 ;;; Commands
@@ -265,19 +273,30 @@ kill the buffer."
       (let ((diff-font-lock-syntax 'hunk-also)
             (diff-refine nil)
             (diff-font-lock-prettify nil)
+            (orig-fontify-hunk (symbol-function 'diff-syntax-fontify-hunk))
             (orig-fontify-props (symbol-function 'diff-syntax-fontify-props))
             (orig-file-names (symbol-function 'diff-hunk-file-names)))
         (delay-mode-hooks (diff-mode))
         (setq-local diff-default-directory dir)
         (setq tab-width 8)
-        (cl-letf (((symbol-function 'diff-syntax-fontify-props)
+        (cl-letf (((symbol-function 'diff-syntax-fontify-hunk)
+                   (lambda (beg end old)
+                     (let ((difffontify--new-side
+                            (and old (difffontify--new-side-of-hunk
+                                      orig-file-names beg end))))
+                       (funcall orig-fontify-hunk beg end old))))
+                  ((symbol-function 'diff-syntax-fontify-props)
                    (lambda (file text line-nb &optional hunk-only)
                      (difffontify--fontify-props
                       orig-fontify-props file text line-nb hunk-only)))
                   ((symbol-function 'diff-hunk-file-names)
+                   ;; When fontifying the old side using the new file, the
+                   ;; old side's file names are the new side's.
                    (lambda (&optional old)
                      (mapcar #'difffontify--strip-git-prefix
-                             (funcall orig-file-names old)))))
+                             (funcall orig-file-names
+                                      (and old
+                                           (not difffontify--new-side)))))))
           ;; Major modes for the compared files print messages, such as
           ;; Python's "Can't guess python-indent-offset".
           (let ((inhibit-message t))
@@ -324,14 +343,20 @@ Run `difffontify-simplify-command' on the buffer, if it is non-nil."
 
 (defun difffontify--fontify-props (orig file text line-nb hunk-only)
   "Call ORIG, which is `diff-syntax-fontify-props'.
-Pass it FILE, TEXT, LINE-NB, and HUNK-ONLY.  When `diff-mode' highlights a
-hunk using a real file but cannot find the hunk text in the file, it does
-not highlight the hunk at all.  That happens if `difffontify--simplify'
-blanked out a prefix of a line in the hunk; then use the file's text for
-that line (see `difffontify--unblanked-props').  It also happens if the
-file was changed after the diff was made, or if the diff ignored whitespace
-\(diff -b); then highlight the hunk text alone."
-  (or (funcall orig file text line-nb hunk-only)
+Pass it FILE, TEXT, LINE-NB, and HUNK-ONLY.  If `difffontify--new-side' is
+non-nil, TEXT is the old side of a hunk, and the current buffer holds the
+new file; then first try fontifying TEXT in place of the new side (see
+`difffontify--old-side-props').  When `diff-mode' highlights a hunk using a
+real file but cannot find the hunk text in the file, it does not highlight
+the hunk at all.  That happens if `difffontify--simplify' blanked out a
+prefix of a line in the hunk; then use the file's text for that line (see
+`difffontify--unblanked-props').  It also happens if the file was changed
+after the diff was made, or if the diff ignored whitespace \(diff -b); then
+highlight the hunk text alone."
+  (or (and difffontify--new-side
+           (not hunk-only)
+           (difffontify--old-side-props orig file text line-nb))
+      (funcall orig file text line-nb hunk-only)
       (and (not hunk-only)
            (difffontify--unblanked-props orig text line-nb))
       (and (not hunk-only)
@@ -341,6 +366,57 @@ file was changed after the diff was made, or if the diff ignored whitespace
              (insert text)
              (with-demoted-errors "%S"
                (funcall orig file text line-nb t))))))
+
+(defun difffontify--new-side-of-hunk (file-names beg end)
+  "Return the new side of the hunk from BEG to END, for fontifying its old side.
+The result is a cons (TEXT . LINE), where TEXT is the text of the new side
+and LINE is the line of the new file where it starts, as in (\"int x;\" .
+42).  Return nil unless the hunk is a unified hunk and the diff's old and
+new file names are the same file name prefixed by \"a/\" and \"b/\", as
+in \"git diff\" for a file that was not renamed.  FILE-NAMES is the
+original `diff-hunk-file-names'.
+
+`difffontify--strip-git-prefix' maps both of those names to the same file,
+which holds one version, usually the new one.  The old side, which is not
+in that file, would be fontified without the file's context; for example,
+deleted lines in a block comment would not be shown as a comment.  So the
+old side is fontified using the new file (see
+`difffontify--old-side-props'), and both sides get the same context."
+  (save-excursion
+    (goto-char beg)
+    (and (let ((old (car (funcall file-names t)))
+               (new (car (funcall file-names nil))))
+           (and old new
+                (string-prefix-p "a/" old)
+                (string-prefix-p "b/" new)
+                (equal (substring old 2) (substring new 2))))
+         (looking-at "@@ -[0-9]+\\(?:,[0-9]+\\)? \\+\\([0-9]+\\)")
+         (let ((line (string-to-number (match-string 1)))
+               (text (ignore-errors
+                       (diff-hunk-text (buffer-substring-no-properties beg end)
+                                       t nil))))
+           ;; As in `diff-syntax-fontify-hunk'.
+           (and text (cons (string-trim-right text) line))))))
+
+(defun difffontify--old-side-props (orig file text line-nb)
+  "Return the properties of TEXT, the old side of a hunk, from the new file.
+The current buffer holds the new file, and `difffontify--new-side' holds
+the new side of the hunk.  Replace the new side in the buffer by TEXT, and
+return the result of calling ORIG, which is `diff-syntax-fontify-props', on
+FILE, TEXT, and LINE-NB with the line where TEXT now starts.  The new side
+can have blanked prefixes (see `difffontify--unblanked-props'), but TEXT has
+none.  Return nil if the buffer does not contain the new side."
+  (let ((found (difffontify--join-blanked-near
+                (split-string (car difffontify--new-side) "\n")
+                (cdr difffontify--new-side) t)))
+    (and found
+         (let ((start (car found)))
+           (goto-char start)
+           (delete-region start
+                          (+ start (length (string-join (cadr found) "\n"))))
+           (insert text)
+           (funcall orig file text
+                    (cons (line-number-at-pos start) (cdr line-nb)))))))
 
 (defun difffontify--unblanked-props (orig text line-nb)
   "Return the properties of TEXT, a hunk with blanked prefixes, or nil.
@@ -359,17 +435,8 @@ give each line of the pair the properties of its part of the file's line.  Look
 for the result at line (car LINE-NB) of the file, and then anywhere in the
 file, as ORIG does.  Return nil if TEXT contains no such pair, or if the
 result is not in the file."
-  (let* ((lines (split-string text "\n"))
-         (joined
-          (save-excursion
-            (goto-char (point-min))
-            (forward-line (1- (car line-nb)))
-            (or (difffontify--join-blanked lines)
-                (progn
-                  (goto-char (point-min))
-                  (cl-loop until (eobp)
-                           thereis (difffontify--join-blanked lines)
-                           do (forward-line 1))))))
+  (let* ((joined (cdr (difffontify--join-blanked-near
+                       (split-string text "\n") (car line-nb))))
          (props (and joined
                      (funcall orig nil (string-join (car joined) "\n")
                               line-nb))))
@@ -386,7 +453,26 @@ result is not in the file."
                        (- prefix-length blanked-length))))))
           props (cdr joined)))))
 
-(defun difffontify--join-blanked (lines)
+(defun difffontify--join-blanked-near (lines line &optional unsplit)
+  "Return LINES, a hunk's lines, as lines of the file in the current buffer.
+Look for them at line LINE of the file, and then at the start of each line,
+as `diff-syntax-fontify-props' does.  The result is a cons (START . JOINED),
+where START is the position of the first of the file's lines and JOINED is
+the result of `difffontify--join-blanked', which is passed UNSPLIT.  Return
+nil if the file does not contain the lines."
+  (save-excursion
+    (goto-char (point-min))
+    (forward-line (1- line))
+    (let ((joined (difffontify--join-blanked lines unsplit)))
+      (unless joined
+        (goto-char (point-min))
+        (while (not (or (eobp)
+                        (setq joined
+                              (difffontify--join-blanked lines unsplit))))
+          (forward-line 1)))
+      (and joined (cons (line-beginning-position) joined)))))
+
+(defun difffontify--join-blanked (lines &optional unsplit)
   "Return LINES, a hunk's lines, as the lines of the file at point, or nil.
 In LINES, a line of the file can be split into two lines, as described in
 `difffontify--unblanked-props'.  The result is a cons (FILE-LINES . SPLITS).
@@ -397,7 +483,7 @@ BLANKED-LENGTH) if LINES show the line as a line of length LINE-LENGTH
 that starts with a prefix of the file's line, of length PREFIX-LENGTH,
 followed by a line that starts with the prefix's replacement, of length
 BLANKED-LENGTH (see `difffontify--split').  Return nil if LINES do not show
-the file's lines at point, or if they split no line."
+the file's lines at point, or if they split no line and UNSPLIT is nil."
   (save-excursion
     (forward-line 0)
     (let (file-lines splits)
@@ -419,7 +505,7 @@ the file's lines at point, or if they split no line."
                   (t (throw 'mismatch nil)))
             (push file-line file-lines)
             (forward-line 1)))
-        (and (cl-some #'identity splits)
+        (and (or unsplit (cl-some #'identity splits))
              (cons (nreverse file-lines) (nreverse splits)))))))
 
 (defconst difffontify--replaceable-punctuation '(?. ?, ?\; ?: ?? ?!)
