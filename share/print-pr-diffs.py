@@ -10,7 +10,9 @@ has not failed.  A PR whose CI is still running, or whose CI results GitHub did
 not report, counts as ready.
 
 The user is the GitHub login LOGIN that --user gives, such as "mernst", or else
-the value of `git config github.user`.
+the value of `git config github.user` in the DIR.  Logins are compared without
+regard to case.  If the user is unknown, every PR that is assigned to anyone is
+skipped.
 
 For each ready PR, this program creates ~/tmp/REPO-USERNAME-N.diff.pdf, where
 REPO is the repository's key in pr-status's config, such as "checker-framework",
@@ -190,20 +192,51 @@ def unblocked_prs(directory: Path) -> list[PullRequest] | str:
         return f"{command}: unexpected output: {error!r}"
 
 
-def configured_user() -> str | None:
-    """Return the user's GitHub login that git's configuration records.
+def configured_user(directory: Path) -> str | None:
+    """Return the user's GitHub login that git's configuration records for the given directory.
+
+    If git cannot be run, this prints a message.
+
+    Args:
+        directory: a directory, such as ~/research/types.
 
     Returns:
-        The value of `git config github.user`, such as "mernst", or None if git's
-        configuration does not set it.
+        The value of `git config github.user` in the directory, such as "mernst",
+        or None if git's configuration does not set it or git cannot be run.
     """
+    cmd = ["git", "-C", str(directory), "config", "--get", "github.user"]
     try:
-        result = subprocess.run(
-            ["git", "config", "--get", "github.user"], capture_output=True, text=True, check=False
-        )
-    except OSError:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as error:
+        print(f"print-pr-diffs: {shlex.join(cmd)}: {error}", file=sys.stderr)
         return None
     return result.stdout.strip() or None
+
+
+def skip_reason(pr: PullRequest, user: str | None) -> str | None:
+    """Return the reason that the given PR is not ready.
+
+    Args:
+        pr: an unblocked PR.
+        user: the user's GitHub login, such as "mernst", or None if it is unknown.
+
+    Returns:
+        The reason that the PR is not ready, such as "CI failed", or None if it is ready.
+    """
+    if pr.assignees:
+        assignees = ", ".join(pr.assignees)
+        if user is None:
+            return (
+                f"assigned to {assignees}, and the user is unknown"
+                " (give --user LOGIN, or set `git config github.user`)"
+            )
+        if user.casefold() not in {assignee.casefold() for assignee in pr.assignees}:
+            return f"assigned to {assignees}"
+    if pr.ci_failed:
+        return "CI failed"
+    if pr.directory is None:
+        return "no working copy directory"
+    return None
 
 
 def run(cmd: list[str], directory: Path, **kwargs) -> bool:
@@ -299,7 +332,8 @@ def main() -> None:
     parser.add_argument(
         "--user",
         metavar="LOGIN",
-        help="the GitHub login whose assigned PRs are ready (default: `git config github.user`)",
+        help="the GitHub login of the user; a PR that is assigned to someone else is skipped"
+        " (default: `git config github.user` in the DIR)",
     )
     parser.add_argument(
         "directories",
@@ -310,9 +344,8 @@ def main() -> None:
         help="a directory in which `pr-status` runs (default: the current directory)",
     )
     args = parser.parse_args()
-    user = args.user or configured_user()
-    if user is None:
-        parser.error("give --user LOGIN, or set `git config github.user`")
+    if args.user is not None and not args.user.strip():
+        parser.error("--user LOGIN: LOGIN must not be empty")
 
     # A list of (PR, reason it was skipped), and the ready PRs.
     skipped: list[tuple[PullRequest, str]] = []
@@ -338,15 +371,13 @@ def main() -> None:
             print(f"print-pr-diffs: {prs}", file=sys.stderr)
             failed_directories.setdefault(directory, []).append(prs)
             continue
+        user = args.user if args.user is not None else configured_user(directory)
         for pr in prs:
-            if pr.assignees and user not in pr.assignees:
-                skipped.append((pr, f"assigned to {', '.join(pr.assignees)}"))
-            elif pr.ci_failed:
-                skipped.append((pr, "CI failed"))
-            elif pr.directory is None:
-                skipped.append((pr, "no working copy directory"))
-            else:
+            reason = skip_reason(pr, user)
+            if reason is None:
                 ready.append(pr)
+            else:
+                skipped.append((pr, reason))
 
     if not args.dry_run:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
