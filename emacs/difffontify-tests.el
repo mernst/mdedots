@@ -207,6 +207,63 @@ new version, so the old side is fontified using the new file."
               (kill-buffer prepared))))
       (kill-buffer buffer))))
 
+(defun difffontify-tests--git-diff-faces (contents diff search)
+  "Return the faces of the last character of SEARCH in the printed DIFF.
+DIFF is a \"git diff\" of a/Foo.java and b/Foo.java, and CONTENTS is the
+text of the new version of Foo.java.  Write them to a temporary directory,
+and search the buffer that `difffontify--prepare' returns for SEARCH."
+  (let ((dir (make-temp-file "difffontify-tests" t)))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "Foo.java" dir)
+            (insert contents))
+          (with-temp-file (expand-file-name "git.diff" dir)
+            (insert diff))
+          (let ((buffer (find-file-noselect (expand-file-name "git.diff" dir))))
+            (unwind-protect
+                (with-current-buffer buffer
+                  (let ((prepared (difffontify--prepare nil)))
+                    (unwind-protect
+                        (with-current-buffer prepared
+                          (goto-char (point-min))
+                          (search-forward search)
+                          (get-text-property (1- (point)) 'face))
+                      (kill-buffer prepared))))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(defconst difffontify-tests--comment-java
+  "/*\n * One.\n * Three.  \n */\nclass Foo {}\n"
+  "A Java file whose block comment has a line with trailing spaces.")
+
+(ert-deftest difffontify-tests-git-diff-old-side-no-context ()
+  "In a \"git diff -U0\" hunk that only deletes a line inside a Java block
+comment, the deleted line is a comment."
+  (should (memq 'font-lock-comment-face
+                (difffontify-tests--git-diff-faces
+                 difffontify-tests--comment-java
+                 (concat "diff --git a/Foo.java b/Foo.java\n"
+                         "--- a/Foo.java\n"
+                         "+++ b/Foo.java\n"
+                         "@@ -3 +2,0 @@\n"
+                         "- * Deleted.\n")
+                 "- * Deleted."))))
+
+(ert-deftest difffontify-tests-git-diff-old-side-trailing-whitespace ()
+  "In a \"git diff\" hunk whose last line ends with spaces, a deleted line
+inside a Java block comment is a comment."
+  (should (memq 'font-lock-comment-face
+                (difffontify-tests--git-diff-faces
+                 difffontify-tests--comment-java
+                 (concat "diff --git a/Foo.java b/Foo.java\n"
+                         "--- a/Foo.java\n"
+                         "+++ b/Foo.java\n"
+                         "@@ -2,3 +2,2 @@\n"
+                         "  * One.\n"
+                         "- * Deleted.\n"
+                         "  * Three.  \n")
+                 "- * Deleted."))))
+
 (ert-deftest difffontify-tests-new-side-of-hunk ()
   "The old side is fontified using the new file only if the old and new file
 names are the same file name with \"a/\" and \"b/\" prefixes."

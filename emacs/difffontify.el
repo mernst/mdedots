@@ -368,13 +368,18 @@ highlight the hunk text alone."
                (funcall orig file text line-nb t))))))
 
 (defun difffontify--new-side-of-hunk (file-names beg end)
-  "Return the new side of the hunk from BEG to END, for fontifying its old side.
+  "Return the new side of the given hunk, for fontifying its old side.
+BEG and END delimit a hunk in the current buffer, which is in `diff-mode'.
+FILE-NAMES is the original `diff-hunk-file-names', which returns the hunk's
+file names as they appear in the diff, such as (\"a/src/Foo.java\").
+
 The result is a cons (TEXT . LINE), where TEXT is the text of the new side
-and LINE is the line of the new file where it starts, as in (\"int x;\" .
-42).  Return nil unless the hunk is a unified hunk and the diff's old and
-new file names are the same file name prefixed by \"a/\" and \"b/\", as
-in \"git diff\" for a file that was not renamed.  FILE-NAMES is the
-original `diff-hunk-file-names'.
+without its final newline, and LINE is the line of the new file where it
+starts, as in (\"int x;\" . 42).  If the hunk only deletes lines, then TEXT
+is \"\" and the deleted lines follow line LINE, as in (\"\" . 41) for the
+header \"@@ -42 +41,0 @@\".  Return nil unless the hunk is a unified hunk
+and the diff's old and new file names are the same file name prefixed by
+\"a/\" and \"b/\", as in \"git diff\" for a file that was not renamed.
 
 `difffontify--strip-git-prefix' maps both of those names to the same file,
 which holds one version, usually the new one.  The old side, which is not
@@ -395,25 +400,48 @@ old side is fontified using the new file (see
                (text (ignore-errors
                        (diff-hunk-text (buffer-substring-no-properties beg end)
                                        t nil))))
-           ;; As in `diff-syntax-fontify-hunk'.
-           (and text (cons (string-trim-right text) line))))))
+           ;; Trim only newlines, unlike `diff-syntax-fontify-hunk':  the
+           ;; last line's trailing whitespace is needed to match the whole
+           ;; line in the file (see `difffontify--join-blanked').
+           (and text (cons (string-trim-right text "\n+") line))))))
 
 (defun difffontify--old-side-props (orig file text line-nb)
   "Return the properties of TEXT, the old side of a hunk, from the new file.
-The current buffer holds the new file, and `difffontify--new-side' holds
-the new side of the hunk.  Replace the new side in the buffer by TEXT, and
-return the result of calling ORIG, which is `diff-syntax-fontify-props', on
-FILE, TEXT, and LINE-NB with the line where TEXT now starts.  The new side
-can have blanked prefixes (see `difffontify--unblanked-props'), but TEXT has
-none.  Return nil if the buffer does not contain the new side."
-  (let ((found (difffontify--join-blanked-near
-                (split-string (car difffontify--new-side) "\n")
-                (cdr difffontify--new-side) t)))
-    (and found
-         (let ((start (car found)))
+ORIG is `diff-syntax-fontify-props'.  FILE is the name of the new file,
+which selects the major mode, as in \"src/Foo.java\".  LINE-NB is the old
+side's (START-LINE COUNT) from the hunk header, as in (42 7) for
+\"@@ -42,7 +41,6 @@\".  The current buffer holds the new file, and
+`difffontify--new-side' holds the new side of the hunk.
+
+Replace the new side in the buffer by TEXT, or insert TEXT after the new
+side's line if the new side is empty, and return the result of calling
+ORIG on FILE, TEXT, and LINE-NB with the line where TEXT now starts.  The
+new side can have blanked prefixes (see `difffontify--unblanked-props'), but
+TEXT has none.  Return nil if the buffer does not contain the new side."
+  (let* ((new-text (car difffontify--new-side))
+         (line (cdr difffontify--new-side))
+         (start
+          (if (string-empty-p new-text)
+              ;; The hunk only deletes lines, which follow line LINE.
+              (progn
+                (goto-char (point-min))
+                (and (zerop (forward-line line))
+                     (progn
+                       (unless (bolp)
+                         (insert "\n"))
+                       (save-excursion (insert "\n"))
+                       (point))))
+            (let ((found (difffontify--join-blanked-near
+                          (split-string new-text "\n") line t)))
+              (and found
+                   (let ((start (car found)))
+                     (delete-region
+                      start
+                      (+ start (length (string-join (cadr found) "\n"))))
+                     start))))))
+    (and start
+         (progn
            (goto-char start)
-           (delete-region start
-                          (+ start (length (string-join (cadr found) "\n"))))
            (insert text)
            (funcall orig file text
                     (cons (line-number-at-pos start) (cdr line-nb)))))))
