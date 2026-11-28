@@ -2,11 +2,15 @@
 
 """Make a printable PDF of the diff of each ready pull request that `pr-status` reports.
 
-Usage: print-pr-diffs.py [--dry-run] [--no-pr-status] [DIR ...]
+Usage: print-pr-diffs.py [--dry-run] [--no-pr-status] [--user LOGIN] [DIR ...]
 
-A PR is ready if it is unblocked (it depends on no other open PR), it has a
-working copy directory under a DIR, and its CI has not failed.  A PR whose CI is
-still running, or whose CI results GitHub did not report, counts as ready.
+A PR is ready if it is unblocked (it depends on no other open PR), it is assigned
+to the user or to no one, it has a working copy directory under a DIR, and its CI
+has not failed.  A PR whose CI is still running, or whose CI results GitHub did
+not report, counts as ready.
+
+The user is the GitHub login LOGIN that --user gives, such as "mernst", or else
+the value of `git config github.user`.
 
 For each ready PR, this program creates ~/tmp/REPO-USERNAME-N.diff.pdf, where
 REPO is the repository's key in pr-status's config, such as "checker-framework",
@@ -18,8 +22,8 @@ With --no-pr-status, this program does not run `pr-status` other than as
 `pr-status` recorded.
 
 With --dry-run, this program prints the ready PRs and the skipped PRs, and it runs
-no command other than `pr-status --print-unblocked-prs`.  That is, --dry-run
-implies --no-pr-status.
+no command other than `git config --get github.user` and `pr-status
+--print-unblocked-prs`.  That is, --dry-run implies --no-pr-status.
 
 If `pr-status` does not report the PRs of a DIR, this program prints a message and
 goes on to the next DIR.
@@ -75,6 +79,9 @@ class PullRequest(NamedTuple):
     # The GitHub username of the person who opened the PR, such as "mernst" or
     # "app/dependabot".
     author: str
+    # The GitHub logins of the PR's assignees, such as ["mernst"], or [] if no one is
+    # assigned to it.
+    assignees: list[str]
     # The PR's first working copy directory, or None if the PR has none.
     directory: Path | None
     # True if the PR's CI failed.
@@ -87,7 +94,7 @@ class PullRequest(NamedTuple):
         Args:
             pr: a PR, as a dict parsed from the JSON that `pr-status
                 --print-unblocked-prs` prints, with keys such as "repo", "number",
-                "url", "author", "directories", and "ci".
+                "url", "author", "assignees", "directories", and "ci".
 
         Returns:
             The PullRequest.
@@ -98,6 +105,7 @@ class PullRequest(NamedTuple):
             number=pr["number"],
             url=pr["url"],
             author=pr["author"],
+            assignees=pr["assignees"],
             directory=Path(directories[0]) if directories else None,
             ci_failed=pr["ci"] == "failed",
         )
@@ -180,6 +188,22 @@ def unblocked_prs(directory: Path) -> list[PullRequest] | str:
         )
     except (ValueError, TypeError) as error:
         return f"{command}: unexpected output: {error!r}"
+
+
+def configured_user() -> str | None:
+    """Return the user's GitHub login that git's configuration records.
+
+    Returns:
+        The value of `git config github.user`, such as "mernst", or None if git's
+        configuration does not set it.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "config", "--get", "github.user"], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return None
+    return result.stdout.strip() or None
 
 
 def run(cmd: list[str], directory: Path, **kwargs) -> bool:
@@ -273,6 +297,11 @@ def main() -> None:
         help="use the PRs that the most recent run of pr-status recorded, rather than running it",
     )
     parser.add_argument(
+        "--user",
+        metavar="LOGIN",
+        help="the GitHub login whose assigned PRs are ready (default: `git config github.user`)",
+    )
+    parser.add_argument(
         "directories",
         metavar="DIR",
         nargs="*",
@@ -281,6 +310,9 @@ def main() -> None:
         help="a directory in which `pr-status` runs (default: the current directory)",
     )
     args = parser.parse_args()
+    user = args.user or configured_user()
+    if user is None:
+        parser.error("give --user LOGIN, or set `git config github.user`")
 
     # A list of (PR, reason it was skipped), and the ready PRs.
     skipped: list[tuple[PullRequest, str]] = []
@@ -307,7 +339,9 @@ def main() -> None:
             failed_directories.setdefault(directory, []).append(prs)
             continue
         for pr in prs:
-            if pr.ci_failed:
+            if pr.assignees and user not in pr.assignees:
+                skipped.append((pr, f"assigned to {', '.join(pr.assignees)}"))
+            elif pr.ci_failed:
                 skipped.append((pr, "CI failed"))
             elif pr.directory is None:
                 skipped.append((pr, "no working copy directory"))
