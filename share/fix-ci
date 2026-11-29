@@ -4,11 +4,13 @@
 # Usage:  fix-ci [CLAUDE-OPTION]...
 #
 # If no CI check of the pull request has failed, because every check passed or some
-# are still running, this exits.  Otherwise, this runs `rerun-failed-ci`, which reruns
-# each CI job that failed for a transient reason, such as a network error or a CI
-# runner that was lost or never started.  If that reran some job, this exits, because
-# the CI is running again.  Otherwise, this runs Claude Code to fix the failure,
-# commit, and push, and gives it the output of `rerun-failed-ci`.  Each CLAUDE-OPTION
+# are still running, this exits.  Otherwise, if every failed CI job failed for a
+# transient reason, such as a network error or a CI runner that was lost or never
+# started, this runs `rerun-failed-ci`, which reruns those jobs.  If that reran some
+# job, this exits, because the CI is running again.  Otherwise, this runs Claude Code to
+# fix the failure, commit, and push, and gives it the output of `rerun-failed-ci`.  If
+# some job failed for a non-transient reason, this reruns no job, not even one that
+# failed transiently, because pushing the fix starts a new CI run.  Each CLAUDE-OPTION
 # is passed to `claude`.  If the checks cannot be read, as when the current branch has
 # no pull request, this runs `rerun-failed-ci` and Claude Code anyway.
 #
@@ -44,21 +46,33 @@ if [ -n "$checks" ] && ! grep -q -x fail <<< "$checks"; then
 fi
 
 if command -v rerun-failed-ci > /dev/null; then
-  # Show the output as it is printed, and also keep it for Claude.
   output_file=$(mktemp)
   trap 'rm -f "$output_file"' EXIT
-  rerun-failed-ci --exit-3-if-reran 2>&1 | tee "$output_file"
-  status=${PIPESTATUS[0]}
+  # A job that failed for a non-transient reason needs a fix, and pushing the fix starts
+  # a new CI run, so rerunning the jobs that failed transiently would waste CI time.
+  # Therefore, first find out whether every failure is transient.  The dry run's output
+  # is shown only if no job is rerun, because otherwise the real run repeats it.
+  rerun-failed-ci --dry-run > "$output_file" 2>&1
+  if grep -q -E ': (timed out, )?not transient$' "$output_file"; then
+    cat "$output_file"
+    echo "$PROGRAM: some CI job did not fail transiently, so no job is rerun; running Claude." >&2
+    what_ran="\`rerun-failed-ci --dry-run\` ran.  No CI job was rerun, because some job \
+did not fail transiently and pushing your fix will start a new CI run"
+  else
+    # Show the output as it is printed, and also keep it for Claude.
+    rerun-failed-ci --exit-3-if-reran 2>&1 | tee "$output_file"
+    status=${PIPESTATUS[0]}
+    if [ "$status" -eq 3 ]; then
+      echo "$PROGRAM: reran transiently failed CI jobs." >&2
+      exit 0
+    fi
+    echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status); running Claude." >&2
+    what_ran="\`rerun-failed-ci\` ran; it reran no CI job"
+  fi
   rerun_output=$(< "$output_file")
   # The EXIT trap does not run after `exec`.
   rm -f "$output_file"
-  if [ "$status" -eq 3 ]; then
-    echo "$PROGRAM: reran transiently failed CI jobs." >&2
-    exit 0
-  fi
-  echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status); running Claude." >&2
-  checked="Before you started, \`rerun-failed-ci\` ran; it reran no CI job.  Its output \
-was:
+  checked="Before you started, $what_ran.  Its output was:
 
 $rerun_output
 
@@ -87,4 +101,5 @@ fi
 exec claude "$@" "Fix the CI failure, commit, and push.  ${checked}If a failure is \
 transient, such as a network error or a CI runner that was lost or never started, then \
 rerun the job rather than changing the code, and tell me the log line that shows that the \
-failure is transient, so that \`rerun-failed-ci\` can learn to recognize it."
+failure is transient, so that \`rerun-failed-ci\` can learn to recognize it.  If you \
+push a commit, do not rerun any job, because the push starts a new CI run."
