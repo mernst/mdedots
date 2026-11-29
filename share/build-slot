@@ -23,24 +23,26 @@ SIGSTOP stops delays other admissions until it continues.
 If build-slot receives SIGHUP, SIGINT, SIGQUIT, or SIGTERM, it sends that signal to COMMAND and
 keeps the slot until COMMAND exits.  If COMMAND then dies from one of the signals that build-slot
 received, or exits with status 128 plus its number (as a JVM does), build-slot dies from that
-signal too, so that a shell loop that calls build-slot stops.  While build-slot is in its
-terminal's foreground process group, it does not send SIGINT or SIGQUIT, because the terminal
-sends them (on Ctrl-C and Ctrl-\) to every process in that group, including COMMAND.  If
-build-slot receives one of these signals before COMMAND starts, it dies from that signal without
-running COMMAND.  A signal that was ignored when build-slot started, as SIGHUP is under `nohup`,
-stays ignored by build-slot and by COMMAND.  The exceptions are SIGPIPE and SIGXFSZ:  Python
-ignores them when it starts, so build-slot cannot tell whether its caller ignored them, and
-COMMAND gets their default actions.
+signal too, so that a shell loop that calls build-slot stops.  While COMMAND is in its
+terminal's foreground process group, build-slot does not send it SIGINT or SIGQUIT, because the
+terminal sends them (on Ctrl-C and Ctrl-\) to every process in that group, including COMMAND.
+build-slot does send them to a COMMAND that has moved itself to a new process group, as GNU
+`timeout` does.  If build-slot receives one of these signals before COMMAND starts, it dies from
+that signal without running COMMAND.  A signal that was ignored when build-slot started, as
+SIGHUP is under `nohup`, stays ignored by build-slot and by COMMAND.  The exceptions are SIGPIPE
+and SIGXFSZ:  Python ignores them when it starts, so build-slot cannot tell whether its caller
+ignored them, and COMMAND gets their default actions.
 
-COMMAND stays in build-slot's process group, so that a signal to that group, even SIGKILL,
-reaches every process of the build.  build-slot sends a signal to COMMAND's process only, which
-has two consequences.  First, a signal that is sent to the whole process group, as by bash's
-`kill %1` or by bash when its terminal closes, reaches COMMAND twice:  once from its sender and
-once from build-slot.  Second, a signal that build-slot sends does not reach the processes that
-COMMAND starts unless COMMAND passes it on.  GNU make, for example, passes SIGTERM on but not
-SIGINT or SIGHUP, so a `build-slot make` that is not in its terminal's foreground keeps running
-its current recipes after build-slot receives SIGINT or SIGHUP.  To stop every process of the
-build, send the signal to the process group, as `kill -INT -- -PGID` does.
+build-slot does not move COMMAND to a new process group, so that a signal to build-slot's process
+group, even SIGKILL, reaches every process of the build (unless COMMAND moves itself to a new
+group).  build-slot sends a signal to COMMAND's process only, which has two consequences.
+First, a signal that is sent to the whole process group, as by bash's `kill %1` or by bash when
+its terminal closes, reaches COMMAND twice:  once from its sender and once from build-slot.
+Second, a signal that build-slot sends does not reach the processes that COMMAND starts unless
+COMMAND passes it on.  GNU make, for example, passes SIGTERM on but not SIGINT or SIGHUP, so a
+`build-slot make` that is not in its terminal's foreground keeps running its current recipes
+after build-slot receives SIGINT or SIGHUP.  To stop every process of the build, send the signal
+to the process group, as `kill -INT -- -PGID` does.
 
 A process that COMMAND starts and that outlives COMMAND, such as a Gradle daemon, does not hold
 the slot.  It still holds memory, though; if build-slot waits a long time, run `free-memory` to
@@ -59,7 +61,8 @@ When systemd-run is not installed, there is no user D-Bus session (no $XDG_RUNTI
 under cron, or systemd-run cannot create a scope, as under `su`, build-slot runs COMMAND directly.
 
 The lock files are in $BUILD_SLOT_LOCK_DIR (default /tmp/build-slots-UID, where UID is the
-current user's numeric id, such as 1000).
+current user's numeric id, such as 1000).  It must be an absolute path, and the directory must
+hold nothing but files of the current user.  build-slot makes the directory private (mode 700).
 """
 
 import contextlib
@@ -196,7 +199,9 @@ def prepare_lock_dir(lock_dir: Path) -> None:
 
     Only the current user can write the lock directory, so that no other user can replace a lock
     file by a symbolic link to a file that opening the lock would modify.  Its entries are checked
-    after the chmod, because before it, another user might have been able to add one.
+    before the chmod, so that a directory that holds other things, such as a subdirectory, keeps
+    its permissions.  They are checked again after the chmod, because before it, another user
+    might have been able to add one.
 
     Args:
         lock_dir: a directory for lock files, such as /tmp/build-slots-1000
@@ -211,7 +216,20 @@ def prepare_lock_dir(lock_dir: Path) -> None:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
         message = f"{lock_dir} is not a directory that belongs to the current user"
         raise LockDirError(message)
+    check_lock_dir_entries(lock_dir)
     lock_dir.chmod(0o700)
+    check_lock_dir_entries(lock_dir)
+
+
+def check_lock_dir_entries(lock_dir: Path) -> None:
+    """Check that every entry of the given lock directory is a file of the current user.
+
+    Args:
+        lock_dir: a directory for lock files, such as /tmp/build-slots-1000
+
+    Raises:
+        LockDirError: if one of the entries is not a file that belongs to the current user
+    """
     for entry in lock_dir.iterdir():
         info = entry.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
@@ -301,7 +319,8 @@ def mem_available_mb(meminfo: str) -> int | None:
     """Return the memory that is available for new processes, in MB.
 
     Args:
-        meminfo: the contents of /proc/meminfo, with lines such as "MemAvailable:  123456 kB"
+        meminfo: a string with the contents of /proc/meminfo, which has lines such as
+            "MemAvailable:  123456 kB"
 
     Returns:
         the value of MemAvailable, in MB, or None if meminfo does not contain it
@@ -317,7 +336,7 @@ def memory_pressure_percent(pressure: str) -> int:
     """Return the percentage of the last 10 seconds in which some task stalled on memory.
 
     Args:
-        pressure: the contents of /proc/pressure/memory, with lines such as
+        pressure: a string with the contents of /proc/pressure/memory, which has lines such as
             "some avg10=1.25 avg60=0.50 avg300=0.10 total=12345"
 
     Returns:
@@ -470,15 +489,19 @@ def try_admit(
     return Admission(free_slot, admit_fd, free_slot_fd)
 
 
-def in_foreground() -> bool:
-    """Return True if this process is in the foreground process group of its terminal.
+def in_foreground(pid: int) -> bool:
+    """Return True if the given process is in the foreground process group of the terminal.
+
+    Args:
+        pid: a process id, such as 12345, of a process in build-slot's session, whose terminal
+            is build-slot's terminal
 
     Returns:
-        True if this process is in its terminal's foreground process group, or False if it is
-        not or it has no terminal
+        True if the process is in the foreground process group of build-slot's terminal, or False
+        if it is not or build-slot has no terminal
     """
-    fields = process_stat_fields("self")
-    return fields[2] == fields[5]
+    foreground_group = process_stat_fields("self")[5]
+    return process_stat_fields(pid)[2] == foreground_group
 
 
 class Forwarder:
@@ -507,7 +530,9 @@ class Forwarder:
             _frame: the stack frame that the signal interrupted
         """
         self.received.add(signum)
-        if self.pid is None or (signum in {signal.SIGINT, signal.SIGQUIT} and in_foreground()):
+        if self.pid is None or (
+            signum in {signal.SIGINT, signal.SIGQUIT} and in_foreground(self.pid)
+        ):
             return
         try:
             os.kill(self.pid, signum)
@@ -647,8 +672,11 @@ def spawn(argv: Sequence[str], sigmask: set[signal.Signals]) -> int:
         sigmask: the signals that the command starts with blocked
 
     Returns:
-        the command's process id; if the command cannot be run, posix_spawnp raises OSError
-    """
+        the command's process id
+
+    Raises:
+        OSError: if the command cannot be run
+    """  # ruff: ignore[docstring-extraneous-exception]
     return os.posix_spawnp(
         argv[0],
         argv,
@@ -732,7 +760,7 @@ def main(argv: Sequence[str]) -> NoReturn:
     """Run build-slot with the given command-line arguments.
 
     Args:
-        argv: the command-line arguments, starting with the program name
+        argv: a list of command-line arguments, starting with the program name
     """
     command = argv[1:]
     if not command:

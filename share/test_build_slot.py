@@ -52,7 +52,7 @@ def signal_setup(ignored: Sequence[signal.Signals] = ()) -> Callable[[], None]:
     the test runs in the background, where SIGINT is ignored.
 
     Args:
-        ignored: the signals that the child process ignores
+        ignored: a sequence of signals that the child process ignores
 
     Returns:
         a function for the preexec_fn argument of subprocess.Popen
@@ -166,6 +166,15 @@ class LockDirTest(unittest.TestCase):
         self.lock_dir.chmod(0o777)
         build_slot.prepare_lock_dir(self.lock_dir)
         self.assertEqual(self.lock_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_rejects_directory_of_other_things_without_changing_it(self):
+        """A lock directory that holds a subdirectory is rejected and keeps its permissions."""
+        self.lock_dir.mkdir(mode=0o755)
+        self.lock_dir.chmod(0o755)
+        (self.lock_dir / "subdirectory").mkdir()
+        with self.assertRaises(build_slot.LockDirError):
+            build_slot.prepare_lock_dir(self.lock_dir)
+        self.assertEqual(self.lock_dir.stat().st_mode & 0o777, 0o755)
 
     def test_admits_into_first_free_slot(self):
         """A command is admitted into the first free slot."""
@@ -294,6 +303,7 @@ class CommandTest(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.env = os.environ | {
             "BUILD_SLOT_LOCK_DIR": str(self.directory / "locks"),
+            "BUILD_SLOTS": "6",
             "BUILD_MIN_FREE_MB": "0",
             "BUILD_RAMP_SECONDS": "30",
         }
@@ -317,6 +327,9 @@ class CommandTest(unittest.TestCase):
             timeout=30,
             check=False,
             preexec_fn=signal_setup(),
+            # Outside the terminal's foreground process group, as when the tests run from a
+            # terminal, build-slot forwards SIGINT and SIGQUIT.
+            process_group=0,
         )
 
     def start(self, *command: str, ignored: Sequence[signal.Signals] = ()) -> subprocess.Popen[str]:
@@ -336,6 +349,7 @@ class CommandTest(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
             preexec_fn=signal_setup(ignored),  # ruff: ignore[subprocess-popen-preexec-fn]
+            process_group=0,
         )
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
@@ -520,16 +534,24 @@ class CommandTest(unittest.TestCase):
         process.send_signal(signal.SIGHUP)
         self.assertEqual(process.wait(timeout=5), 0)
 
-    def test_terminal_interrupt_reaches_command_once(self):
-        """A Ctrl-C in the terminal reaches the command once, not twice."""
-        result_file = self.directory / "count"
+    def interrupt_in_terminal(self, *command: str) -> int:
+        """Run build-slot with the given command in a new terminal, and type Ctrl-C there.
+
+        Ctrl-C is typed after the command prints "ready".
+
+        Args:
+            *command: a command, which prints "ready" when it is ready, and its arguments
+
+        Returns:
+            build-slot's exit status, or the negated number of the signal that killed it
+        """
         pid, master = pty.fork()
         if pid == 0:
             # If execve fails, the child exits instead of running the rest of the tests.
             try:
                 signal_setup()()
-                command = [str(SCRIPT), sys.executable, "-c", COUNT_SIGINTS, str(result_file)]
-                os.execve(command[0], command, self.env)
+                argv = [str(SCRIPT), *command]
+                os.execve(argv[0], argv, self.env)
             finally:
                 os._exit(127)
         self.addCleanup(os.close, master)
@@ -550,8 +572,23 @@ class CommandTest(unittest.TestCase):
                 os.waitpid(pid, 0)
                 self.fail("build-slot did not exit")
             time.sleep(0.05)
-        self.assertEqual(os.waitstatus_to_exitcode(wait_result[1]), 0)
+        return os.waitstatus_to_exitcode(wait_result[1])
+
+    def test_terminal_interrupt_reaches_command_once(self):
+        """A Ctrl-C in the terminal reaches the command once, not twice."""
+        result_file = self.directory / "count"
+        status = self.interrupt_in_terminal(sys.executable, "-c", COUNT_SIGINTS, str(result_file))
+        self.assertEqual(status, 0)
         self.assertEqual(result_file.read_text(encoding="utf-8"), "1")
+
+    def test_terminal_interrupt_reaches_command_in_new_process_group(self):
+        """A Ctrl-C in the terminal reaches a command, such as timeout, in a new process group."""
+        start = time.monotonic()
+        status = self.interrupt_in_terminal(
+            "timeout", "30", "sh", "-c", "echo ready; exec sleep 30"
+        )
+        self.assertEqual(status, -signal.SIGINT)
+        self.assertLess(time.monotonic() - start, 10)
 
 
 class DirectCommandTest(CommandTest):
@@ -593,6 +630,7 @@ class ScopeTest(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.env = os.environ | {
             "BUILD_SLOT_LOCK_DIR": str(self.directory / "locks"),
+            "BUILD_SLOTS": "6",
             "BUILD_MIN_FREE_MB": "0",
             "BUILD_RAMP_SECONDS": "0",
         }
