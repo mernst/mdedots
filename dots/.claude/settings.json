@@ -92,7 +92,21 @@
     ],
     "deny": [
       "Bash(git switch)",
-      "Bash(git switch:*)"
+      "Bash(git switch:*)",
+      "Read(~/private/**)",
+      "Bash(*~/priv*)",
+      "Bash(*~/\"priv*)",
+      "Bash(*~/'priv*)",
+      "Bash(*~mernst/priv*)",
+      "Bash(*/mernst/priv*)",
+      "Bash(*$HOME/priv*)",
+      "Bash(*$HOME\"/priv*)",
+      "Bash(*${HOME}/priv*)",
+      "Bash(*${HOME}\"/priv*)",
+      "Bash(* private/*)",
+      "Bash(*./priv*)",
+      "Bash(*secret-tool lookup*)",
+      "Bash(*secret-tool search*)"
     ],
     "ask": []
   },
