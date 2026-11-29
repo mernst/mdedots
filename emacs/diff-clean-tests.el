@@ -99,6 +99,56 @@ the start of the two blocks into a context line."
                          "-/**\n-}\n-}\n\\ No newline at end of file\n"
                          "+/**\n+a\n+}\n+}\n"))))
 
+(ert-deftest diff-clean-tests-regroup-closing-braces ()
+  "Regrouping takes in the \"}\" context lines that follow the last change.
+It stops at the blank context line, which is not a \"}\" line."
+  (should (equal (diff-clean-tests--apply-to-string
+                  #'diff-clean-regroup-interleaved
+                  (concat "@@ -1,7 +1,7 @@\n"
+                          " /**\n-x\n }\n+y\n   }\n }\n \n z\n"))
+                 (concat "@@ -1,7 +1,7 @@\n"
+                         "-/**\n-x\n-}\n-  }\n-}\n"
+                         "+/**\n+}\n+y\n+  }\n+}\n"
+                         " \n z\n"))))
+
+(ert-deftest diff-clean-tests-regroup-closing-braces-with-punctuation ()
+  "Regrouping takes in \"});\" and \"};\" context lines that follow the last change."
+  (should (equal (diff-clean-tests--apply-to-string
+                  #'diff-clean-regroup-interleaved
+                  (concat "@@ -1,6 +1,6 @@\n"
+                          " /**\n-x\n }\n+y\n   });\n };\n z\n"))
+                 (concat "@@ -1,6 +1,6 @@\n"
+                         "-/**\n-x\n-}\n-  });\n-};\n"
+                         "+/**\n+}\n+y\n+  });\n+};\n"
+                         " z\n"))))
+
+(ert-deftest diff-clean-tests-regroup-closing-brace-no-newline-marker ()
+  "A \"\\ No newline at end of file\" line after a \"}\" context line goes to both."
+  (should (equal (diff-clean-tests--apply-to-string
+                  #'diff-clean-regroup-interleaved
+                  (concat "@@ -1,4 +1,4 @@\n"
+                          " /**\n-x\n }\n+y\n }\n"
+                          "\\ No newline at end of file\n"))
+                 (concat "@@ -1,4 +1,4 @@\n"
+                         "-/**\n-x\n-}\n-}\n"
+                         "\\ No newline at end of file\n"
+                         "+/**\n+}\n+y\n+}\n"
+                         "\\ No newline at end of file\n"))))
+
+(ert-deftest diff-clean-tests-meaning-preserving-closing-braces ()
+  "Running `diff-clean-meaning-preserving' twice is the same as running it once.
+The regrouped old text and new text end with the same \"}\" lines, which
+`diff-clean-prefix-suffix' leaves alone."
+  (let* ((text "@@ -1,5 +1,5 @@\n /**\n-x\n }\n+y\n   }\n }\n")
+         (once (diff-clean-tests--apply-to-string
+                #'diff-clean-meaning-preserving text)))
+    (should (equal once (concat "@@ -1,5 +1,5 @@\n"
+                                "-/**\n-x\n-}\n-  }\n-}\n"
+                                "+/**\n+}\n+y\n+  }\n+}\n")))
+    (should (equal (diff-clean-tests--apply-to-string
+                    #'diff-clean-meaning-preserving text 2)
+                   once))))
+
 (ert-deftest diff-clean-tests-meaning-preserving-same-last-line ()
   "Running `diff-clean-meaning-preserving' twice is the same as running it once.
 The regrouped old text and new text end with the same line, which

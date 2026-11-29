@@ -633,6 +633,11 @@ unified diff; an example is a hunk of a combined diff, whose header starts with
 Examples are \"    */\", \"   }\", and a blank line.  A blank context line can be
 empty, because editing a diff can strip the leading space from it.")
 
+(defconst diff-clean-regroup-closing-brace-regexp
+  " [ \t]*})?;?[ \t\r]*$"
+  "Matches, at the start of a line, a context line that is a closing brace.
+The closing brace is \"}\", \"})\", \"});\", or \"};\", as in \"   });\".")
+
 (defun diff-clean-regroup-interleaved ()
   "Regroup the changes that follow each context line that starts a Javadoc comment.
 A region starts at a context line that consists of \"/**\" and that is followed
@@ -646,10 +651,16 @@ If a context line separates two of the region's changes, then the changes are
 likely to be unrelated, and they share only short lines such as \"    */\";
 showing them interleaved is confusing.  So, replace the region by all of its
 old text as removed lines, followed by all of its new text as added lines.
+The region then also takes in the context lines that consist of a closing
+brace, such as \"   }\" or \"   });\", that immediately follow its last
+removed or added line, so that the old text and the new text each end with
+the braces that close them; `diff-clean-regroup-closing-brace-regexp' matches
+those lines.
 Each context line of the region, including the \"/**\" line, appears in both.
 A \"\\ No newline at end of file\" line just after the region stays with the
-line that precedes it.  The first removed line and the first added line, which
-are the \"/**\" lines, get the text property `diff-clean-regrouped', so that
+line that precedes it, and it appears in both if that line is a context line.
+The first removed line and the first added line, which are the \"/**\" lines,
+get the text property `diff-clean-regrouped', so that
 `diff-clean-prefix-suffix' leaves the regrouped lines alone.
 Operates on the current buffer."
   (interactive)
@@ -665,6 +676,10 @@ Operates on the current buffer."
             (let ((region-begin (point))
                   ;; The end of the region's last removed or added line.
                   (region-end nil)
+                  ;; The end of the run of context lines that consist of a
+                  ;; closing brace and that immediately follows `region-end',
+                  ;; or nil if there is no such line.
+                  (closing-braces-end nil)
                   ;; The numbers of old and new lines of the hunk after the
                   ;; current line.
                   (old-remaining (1- (car counts)))
@@ -680,19 +695,27 @@ Operates on the current buffer."
                                  (when context-after-change
                                    (setq interleaved t))
                                  (setq region-end (line-beginning-position 2))
+                                 (setq closing-braces-end nil)
                                  t)
                                 ((and (looking-at "\\+") (> new-remaining 0))
                                  (setq new-remaining (1- new-remaining))
                                  (when context-after-change
                                    (setq interleaved t))
                                  (setq region-end (line-beginning-position 2))
+                                 (setq closing-braces-end nil)
                                  t)
                                 ((and (> old-remaining 0) (> new-remaining 0)
                                       (looking-at diff-clean-regroup-filler-regexp))
                                  (setq old-remaining (1- old-remaining))
                                  (setq new-remaining (1- new-remaining))
                                  (when region-end
-                                   (setq context-after-change t))
+                                   (setq context-after-change t)
+                                   (when (and (eql (point) (or closing-braces-end
+                                                               region-end))
+                                              (looking-at
+                                               diff-clean-regroup-closing-brace-regexp))
+                                     (setq closing-braces-end
+                                           (line-beginning-position 2))))
                                  t)))
                 (forward-line 1))
               (if (not interleaved)
@@ -703,6 +726,8 @@ Operates on the current buffer."
                       (new-lines '())
                       ;; The indicator character of the previous line.
                       (previous-indicator nil))
+                  (when closing-braces-end
+                    (setq region-end closing-braces-end))
                   ;; A "\ No newline at end of file" line belongs to the line
                   ;; before it, so it moves along with that line.
                   (when (save-excursion
@@ -718,9 +743,11 @@ Operates on the current buffer."
                     (let ((indicator (if (string-empty-p line) ?\s (aref line 0)))
                           (text (if (string-empty-p line) "" (substring line 1))))
                       (if (eq indicator ?\\)
-                          (if (eq previous-indicator ?-)
-                              (push line old-lines)
-                            (push line new-lines))
+                          (progn
+                            (when (memq previous-indicator '(?\s ?-))
+                              (push line old-lines))
+                            (when (memq previous-indicator '(?\s ?+))
+                              (push line new-lines)))
                         (when (memq indicator '(?\s ?-))
                           (push (concat "-" text) old-lines))
                         (when (memq indicator '(?\s ?+))
