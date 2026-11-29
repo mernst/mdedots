@@ -23,6 +23,11 @@
 # analyze the code.  Each "Prompt for AI Agents" section is reduced to its
 # instruction, without the boilerplate that every such section repeats.
 #
+# The script refuses to run an agent for a dependent PR, one whose
+# description has a line such as "Land after #123.", if the PR's base is the
+# default branch and a prerequisite is still open:  see the comment where it
+# checks.
+#
 # With --print-comments, the script pulls, prints the comments, and runs no
 # agent; the crreview-resolve skill
 # (dots/.agents/skills/crreview-resolve/SKILL.md) uses it.  It refuses if an
@@ -90,6 +95,9 @@
 # With --quiet, the script prints nothing when there are no comments to
 # address, rather than saying so.  A script that runs crreview-resolve in many
 # directories can use it to omit the directories where there is nothing to do.
+#
+# The exit status is 0 on success, 2 for a usage error, 3 if the script
+# refused to run an agent for a dependent PR, and 1 otherwise.
 
 usage() {
   echo "Usage: ${0##*/} [--quiet] [--agent claude|codex | --print-comments | --resolve-printed]"
@@ -232,15 +240,26 @@ for repo in $repos; do
   # have several repositories in a fork network, so also compare the head's
   # GitHub slug.  GitHub slugs are case-insensitive.  Prefer an open PR to a
   # closed one.  Each PR becomes a dict with the keys "id" (a GraphQL node ID
-  # such as "PR_kwDOABCD1234"), "baseRefName", "url", and "state" ("OPEN",
-  # "MERGED", or "CLOSED").
+  # such as "PR_kwDOABCD1234"), "baseRefName", "defaultBranch" (the default
+  # branch of the base repository, such as "main"), "url", "state" ("OPEN",
+  # "MERGED", or "CLOSED"), and "prerequisites".  The prerequisites are the
+  # PRs that the description's "Land after" lines name, such as
+  # "Land after #123.", "land after ORG/REPO#123.", or
+  # "Land after https://github.com/ORG/REPO/pull/123.", each as a string such
+  # as "ORG/REPO#123".
   prs=$(retry gh api -X GET "repos/$repo/pulls" -f head="${push_repo%%/*}:$push_branch" \
     -f state=all -F per_page=100) || exit 1
   pr=$(printf '%s\n' "$prs" | jq -c --arg head "$push_repo" '
         map(select((.head.repo.full_name | ascii_downcase) == ($head | ascii_downcase))
-            | {id: .node_id, baseRefName: .base.ref, url: .html_url,
+            | .base.repo.full_name as $base_repo
+            | {id: .node_id, baseRefName: .base.ref, defaultBranch: .base.repo.default_branch,
+               url: .html_url,
                state: (if .state == "open" then "OPEN"
-                       elif .merged_at then "MERGED" else "CLOSED" end)})
+                       elif .merged_at then "MERGED" else "CLOSED" end),
+               prerequisites: [.body // ""
+                 | scan("(?im)^[ \\t]*land[ \\t]+after\\b([^\\n]*)") | .[0]
+                 | scan("https://github\\.com/([\\w.-]+/[\\w.-]+)/(?:pull|issues)/([0-9]+)|(?:([\\w.-]+/[\\w.-]+))?#([0-9]+)")
+                 | if .[0] then "\(.[0])#\(.[1])" else "\(.[2] // $base_repo)#\(.[3])" end]})
         | (map(select(.state == "OPEN")) + .) | .[0] // empty') || exit 1
   if [ -n "$pr" ]; then
     break
@@ -502,6 +521,34 @@ if [ -z "$comments" ]; then
     echo "${0##*/}: there are no CodeRabbit comments to address"
   fi
   exit 0
+fi
+
+# CodeRabbit reviews a PR's whole diff against its base branch.  When a
+# dependent PR (one that lands after another PR) targets the default branch
+# and a prerequisite is still open, the diff and CodeRabbit's comments also
+# cover code that the prerequisite owns.  (A dependent PR whose base is the
+# prerequisite's branch has a diff of only its own code.)  The session can
+# edit only this working copy, and it cannot tell which PR owns the code, so
+# it would put the prerequisite's fixes into this PR, and the script would
+# then resolve the threads.  The crreview-resolve skill, run in an
+# interactive session, addresses each comment in the PR that owns the code.
+# A prerequisite whose state cannot be read counts as open.
+if [ "$mode" = run ] && [ "$(printf '%s\n' "$pr" | jq -r '.baseRefName == .defaultBranch')" = true ]; then
+  # The open prerequisites, each followed by a space.
+  open_prerequisites=""
+  for prerequisite in $(printf '%s\n' "$pr" | jq -r '.prerequisites | unique | .[]'); do
+    # The issues API reports the state of both PRs and issues:  "open" or "closed".
+    state=$(retry gh api "repos/${prerequisite%#*}/issues/${prerequisite##*#}" --jq .state) || state=unknown
+    if [ "$state" != closed ]; then
+      open_prerequisites="$open_prerequisites$prerequisite "
+    fi
+  done
+  if [ -n "$open_prerequisites" ]; then
+    echo "${0##*/}: $(printf '%s\n' "$pr" | jq -r .url) lands after the open pull" \
+      "request(s) ${open_prerequisites% }, so some comments might belong to a prerequisite;" \
+      "address them with the crreview-resolve skill in an interactive session" >&2
+    exit 3
+  fi
 fi
 
 # The session commits its changes, which must not include unrelated ones.
