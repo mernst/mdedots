@@ -852,7 +852,10 @@ Deletes every added or removed line that is a Java or Python import
 statement or a Java package statement, along with the added or removed
 blank lines that immediately follow it and have the same indicator
 character, then runs `diff-clean'.  Only hunks of a unified diff are
-cleaned.  A \"\\ No newline at end of file\" line that follows a deleted
+cleaned, and a hunk whose old side is empty and precedes the file's first
+line, as in \"@@ -0,0 +1,239 @@\", is left alone:  that is how a diff shows
+a file that it creates, and a new file's imports are part of its content.
+A \"\\ No newline at end of file\" line that follows a deleted
 line is deleted too.  Hunks are split and their headers are adjusted so
 that every remaining line has its line number from the file.  Before
 deleting, collapses each removed line and added line that are identical
@@ -880,7 +883,9 @@ package statements, or of blank lines, is deleted instead."
       (goto-char (point-min))
       (while (re-search-forward "^@@" nil t)
         (goto-char (match-beginning 0))
-        (if (looking-at diff-clean-unified-hunk-header-regexp)
+        ;; The old side of a hunk can start at line 0 only if it is empty.
+        (if (and (looking-at diff-clean-unified-hunk-header-regexp)
+                 (not (equal (match-string 3) "0")))
             (diff-clean-imports-in-hunk)
           (forward-line 1))))
     ;; The deletions make the line counts in the hunk headers wrong, and the

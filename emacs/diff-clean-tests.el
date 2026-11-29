@@ -313,6 +313,20 @@ no hunk remains."
                          " c\n"
                          "-d\n+e\n"))))
 
+(ert-deftest diff-clean-tests-imports-new-file ()
+  "`diff-clean-imports' keeps the imports of a file that the diff creates.
+Deleting them would split the hunk into two hunks whose old sides are both
+\"-0,0\"."
+  (let ((diff (concat "diff --git a/foo.py b/foo.py\n"
+                      "new file mode 100644\n"
+                      "--- /dev/null\n+++ b/foo.py\n"
+                      "@@ -0,0 +1,5 @@\n"
+                      "+\"\"\"Doc.\"\"\"\n+\n"
+                      "+import os\n+\n"
+                      "+x = os.sep\n")))
+    (should (equal (diff-clean-tests--apply-to-string #'diff-clean-imports diff)
+                   diff))))
+
 (ert-deftest diff-clean-tests-imports-in-hunk-unmodified ()
   "`diff-clean-imports-in-hunk' does not modify a hunk that has no import."
   (with-temp-buffer
