@@ -94,11 +94,16 @@
       "Bash(git switch)",
       "Bash(git switch:*)",
       "Read(~/private/**)",
-      "Bash(*~/private/*)",
-      "Bash(*/home/mernst/private/*)",
-      "Bash(*$HOME/private/*)",
-      "Bash(*${HOME}/private/*)",
-      "Bash(*secret-tool lookup*)"
+      "Bash(*~/private*)",
+      "Bash(*~mernst/private*)",
+      "Bash(*/mernst/private*)",
+      "Bash(*$HOME/private*)",
+      "Bash(*${HOME}/private*)",
+      "Bash(* private/*)",
+      "Bash(*secret-tool lookup*)",
+      "Bash(*secret-tool search*)",
+      "Bash(*with-gradle-secrets*env*)",
+      "Bash(*with-gradle-secrets*properties*)"
     ],
     "ask": []
   },
