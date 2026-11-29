@@ -65,13 +65,22 @@ current user's numeric id, such as 1000).  It must be an absolute path, and the 
 hold nothing but files of the current user.  build-slot makes the directory private (mode 700).
 """
 
+import signal
+
+# Python's SIGINT handler raises KeyboardInterrupt, which Python discards when it is raised in, for
+# example, a weakref callback during an import.  With the default action, a SIGINT that arrives
+# while build-slot is importing modules kills it.  A SIGINT can still be lost while Python itself
+# starts, before this line runs, as when it interrupts Python's check of whether build-slot is a
+# zip file ("Failed checking if argv[0] is an import path entry").
+if __name__ == "__main__" and signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
 import contextlib
 import errno
 import fcntl
 import os
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys

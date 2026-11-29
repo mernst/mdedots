@@ -486,9 +486,19 @@ class CommandTest(unittest.TestCase):
             time.sleep(attempt * 0.002)
             process.send_signal(signal.SIGINT)
             with self.subTest(delay=attempt * 0.002):
-                # CPython exits with status 1 if a SIGINT interrupts its initialization, before
-                # it runs build-slot.  A lost SIGINT would make the wait time out.
-                self.assertIn(process.wait(timeout=5), {-signal.SIGINT, 1})
+                try:
+                    status = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    _, stderr = process.communicate()
+                    # CPython discards a SIGINT that interrupts its check of whether build-slot
+                    # is a zip file, which comes before it runs build-slot.
+                    if "Failed checking if argv[0] is an import path entry" in stderr:
+                        continue
+                    raise
+                # CPython exits with status 1 if a SIGINT interrupts other parts of its
+                # initialization, before it runs build-slot.
+                self.assertIn(status, {-signal.SIGINT, 1})
 
     def test_dies_from_earlier_of_two_signals(self):
         """build-slot dies from the signal that killed the command, even if another came later."""
