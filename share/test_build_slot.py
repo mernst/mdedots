@@ -5,7 +5,6 @@ import fcntl
 import os
 import pty
 import select
-import shutil
 import signal
 import subprocess
 import sys
@@ -176,13 +175,48 @@ class LockDirTest(unittest.TestCase):
         self.hold("slot2.lock")
         self.assertEqual(self.admit(), build_slot.Reason("slots", "all 2 slots are in use"))
 
-    def test_ramp(self):
+    def hold_admission(self, pid: int) -> None:
+        """Lock the admission lock file until the test ends, as the given process would.
+
+        Args:
+            pid: a process id, such as 12345, to write into the admission lock file
+        """
+        self.hold("admit.lock")
+        (self.lock_dir / "admit.lock").write_text(f"{pid}\n", encoding="utf-8")
+
+    def test_admission_lock_held(self):
         """No command is admitted while another process holds the admission lock."""
         build_slot.prepare_lock_dir(self.lock_dir)
-        self.hold("admit.lock")
-        result = self.admit()
-        assert isinstance(result, build_slot.Reason)
-        self.assertEqual(result.kind, "ramp")
+        self.hold_admission(os.getpid())
+        self.assertEqual(
+            self.admit(),
+            build_slot.Reason(
+                "admission", f"build-slot process {os.getpid()} started a build recently"
+            ),
+        )
+
+    def test_admission_lock_held_by_stopped_process(self):
+        """The reason says that the process that holds the admission lock is stopped."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        holder.send_signal(signal.SIGSTOP)
+        deadline = time.monotonic() + 5
+        while build_slot.process_stat_fields(holder.pid)[0] != "T":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.hold_admission(holder.pid)
+        message = f"build-slot process {holder.pid}, which holds the admission lock, is stopped"
+        self.assertEqual(self.admit(), build_slot.Reason("admission", message))
+
+    def test_records_process_id(self):
+        """Taking a slot writes this process's id into the admission lock file."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        (self.lock_dir / "admit.lock").write_text("999999999\n", encoding="utf-8")
+        self.assertIsInstance(self.admit(), build_slot.Admission)
+        admit_lock = (self.lock_dir / "admit.lock").read_text(encoding="utf-8")
+        self.assertEqual(admit_lock, f"{os.getpid()}\n")
 
     def test_memory_checked_only_while_a_slot_is_busy(self):
         """Memory is checked while another slot is busy, but not while no slot is busy."""
@@ -371,6 +405,28 @@ class CommandTest(unittest.TestCase):
                 # it runs build-slot.  A lost SIGINT would make the wait time out.
                 self.assertIn(process.wait(timeout=5), {-signal.SIGINT, 1})
 
+    def test_dies_from_earlier_of_two_signals(self):
+        """build-slot dies from the signal that killed the command, even if another came later."""
+        process = self.start_ready(
+            "sh",
+            "-c",
+            "trap '' HUP; trap 'kill $!; sleep 0.5; exit 143' TERM; echo ready; sleep 10 & wait",
+        )
+        process.send_signal(signal.SIGTERM)
+        time.sleep(0.1)
+        process.send_signal(signal.SIGHUP)
+        self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
+
+    def test_stopped_build_slot_releases_admission_lock(self):
+        """While the ramp lasts, stopping build-slot lets the next command be admitted."""
+        first = self.start_ready("sh", "-c", "echo ready; sleep 3")
+        first.send_signal(signal.SIGTSTP)
+        start = time.monotonic()
+        self.assertEqual(self.run_build_slot("true").returncode, 0)
+        self.assertLess(time.monotonic() - start, 2)
+        first.send_signal(signal.SIGCONT)
+        self.assertEqual(first.wait(timeout=10), 0)
+
     def test_exit_status_128_plus_signal(self):
         """A command that exits with 128 plus the signal's number, as a JVM does, counts."""
         process = self.start_ready("sh", "-c", "trap 'exit 130' INT; echo ready; sleep 10 & wait")
@@ -398,9 +454,13 @@ class CommandTest(unittest.TestCase):
         result_file = self.directory / "count"
         pid, master = pty.fork()
         if pid == 0:
-            signal_setup()()
-            command = [str(SCRIPT), sys.executable, "-c", COUNT_SIGINTS, str(result_file)]
-            os.execve(command[0], command, self.env)
+            # If execve fails, the child exits instead of running the rest of the tests.
+            try:
+                signal_setup()()
+                command = [str(SCRIPT), sys.executable, "-c", COUNT_SIGINTS, str(result_file)]
+                os.execve(command[0], command, self.env)
+            finally:
+                os._exit(127)
         self.addCleanup(os.close, master)
         output = b""
         deadline = time.monotonic() + 10
@@ -412,8 +472,14 @@ class CommandTest(unittest.TestCase):
         with contextlib.suppress(OSError):
             while select.select([master], [], [], 5)[0] and os.read(master, 1024):
                 pass
-        _, wait_status = os.waitpid(pid, 0)
-        self.assertEqual(os.waitstatus_to_exitcode(wait_status), 0)
+        deadline = time.monotonic() + 10
+        while (wait_result := os.waitpid(pid, os.WNOHANG)) == (0, 0):
+            if time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                self.fail("build-slot did not exit")
+            time.sleep(0.05)
+        self.assertEqual(os.waitstatus_to_exitcode(wait_result[1]), 0)
         self.assertEqual(result_file.read_text(encoding="utf-8"), "1")
 
 
@@ -480,21 +546,38 @@ class ScopeTest(unittest.TestCase):
         return command_cgroup.removeprefix("0::"), daemon_cgroup
 
     def test_user_scope_available(self):
-        """A user scope is available only if XDG_RUNTIME_DIR holds a D-Bus socket."""
+        """A user scope is available only if systemd-run can use the user's D-Bus socket."""
         self.assertFalse(build_slot.user_scope_available({}))
         environ = {"XDG_RUNTIME_DIR": str(self.directory)}
         self.assertFalse(build_slot.user_scope_available(environ))
+        # A file that is not a socket.
         (self.directory / "bus").touch()
-        self.assertEqual(
-            build_slot.user_scope_available(environ), shutil.which("systemd-run") is not None
-        )
+        self.assertFalse(build_slot.user_scope_available(environ))
+
+    def test_user_scope_unavailable_in_unreadable_directory(self):
+        """A user scope is unavailable if XDG_RUNTIME_DIR cannot be searched."""
+        if os.geteuid() == 0:
+            self.skipTest("root can search every directory")
+        runtime_dir = self.directory / "runtime"
+        runtime_dir.mkdir(mode=0)
+        self.addCleanup(runtime_dir.chmod, 0o700)
+        self.assertFalse(build_slot.user_scope_available({"XDG_RUNTIME_DIR": str(runtime_dir)}))
+
+    def test_command_runs_directly_when_systemd_run_fails(self):
+        """If systemd-run cannot create a scope, the command runs in build-slot's cgroup."""
+        (self.directory / "bus").touch()
+        self.env["XDG_RUNTIME_DIR"] = str(self.directory)
+        self.env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        command_cgroup, daemon_cgroup = self.show_cgroups()
+        self.assertEqual(command_cgroup, cgroup("self"))
+        self.assertEqual(daemon_cgroup, command_cgroup)
 
     def test_command_and_daemon_run_in_new_scope(self):
         """The command, and a daemon that it starts, run in a new scope."""
         if not build_slot.user_scope_available(os.environ):
             self.skipTest("no user systemd scope is available")
         command_cgroup, daemon_cgroup = self.show_cgroups()
-        self.assertRegex(command_cgroup, r"/app\.slice/run-[^/]+\.scope$")
+        self.assertRegex(command_cgroup, r"/run-[^/]+\.scope$")
         self.assertNotEqual(command_cgroup, cgroup("self"))
         self.assertEqual(daemon_cgroup, command_cgroup)
 

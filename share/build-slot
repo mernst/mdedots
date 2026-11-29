@@ -15,17 +15,30 @@ $BUILD_MIN_FREE_MB (default 10000) and the 10-second memory pressure ("some avg1
 of memory, so that build-slot never waits forever on a machine that has less memory than that.
 Admissions are serialized, and after admitting a command, the next admission waits until
 $BUILD_RAMP_SECONDS (default 60) have passed or the command has exited, so that the memory that
-the admitted command uses is visible to the next check.
+the admitted command uses is visible to the next check.  If build-slot receives SIGTSTP (as on
+Ctrl-Z), SIGTTIN, or SIGTTOU, it ends that wait before it stops, so that a stopped build-slot does
+not keep other commands from being admitted.  SIGSTOP cannot be caught, so a build-slot that
+SIGSTOP stops delays other admissions until it continues.
 
 If build-slot receives SIGHUP, SIGINT, SIGQUIT, or SIGTERM, it sends that signal to COMMAND and
-keeps the slot until COMMAND exits.  If COMMAND then dies from that signal, or exits with status
-128 plus the signal's number (as a JVM does), build-slot dies from the signal too, so that a
-shell loop that calls build-slot stops.  While build-slot is in its terminal's foreground
-process group, it does not send SIGINT or SIGQUIT, because the terminal sends them (on Ctrl-C
-and Ctrl-\) to every process in that group, including COMMAND.  If build-slot receives one of
-these signals before COMMAND starts, it dies from that signal without running COMMAND.  A signal
-that was ignored when build-slot started, as SIGHUP is under `nohup`, stays ignored by
-build-slot and by COMMAND.
+keeps the slot until COMMAND exits.  If COMMAND then dies from one of the signals that build-slot
+received, or exits with status 128 plus its number (as a JVM does), build-slot dies from that
+signal too, so that a shell loop that calls build-slot stops.  While build-slot is in its
+terminal's foreground process group, it does not send SIGINT or SIGQUIT, because the terminal
+sends them (on Ctrl-C and Ctrl-\) to every process in that group, including COMMAND.  If
+build-slot receives one of these signals before COMMAND starts, it dies from that signal without
+running COMMAND.  A signal that was ignored when build-slot started, as SIGHUP is under `nohup`,
+stays ignored by build-slot and by COMMAND.
+
+COMMAND stays in build-slot's process group, so that a signal to that group, even SIGKILL,
+reaches every process of the build.  build-slot sends a signal to COMMAND's process only, which
+has two consequences.  First, a signal that is sent to the whole process group, as by bash's
+`kill %1` or by bash when its terminal closes, reaches COMMAND twice:  once from its sender and
+once from build-slot.  Second, a signal that build-slot sends does not reach the processes that
+COMMAND starts unless COMMAND passes it on.  GNU make, for example, passes SIGTERM on but not
+SIGINT or SIGHUP, so a `build-slot make` that is not in its terminal's foreground keeps running
+its current recipes after build-slot receives SIGINT or SIGHUP.  To stop every process of the
+build, send the signal to the process group, as `kill -INT -- -PGID` does.
 
 A process that COMMAND starts and that outlives COMMAND, such as a Gradle daemon, does not hold
 the slot.  It still holds memory, though; if build-slot waits a long time, run `free-memory` to
@@ -39,8 +52,8 @@ kills the cgroup with the most memory reclaim activity, which then is most likel
 scope rather than the terminal tab's.  The scope has no memory limits, because later builds,
 including other sessions' builds, reuse a Gradle daemon that stays in the scope of the build that
 started it.  COMMAND keeps build-slot's environment, standard streams, and working directory.
-When systemd-run is not installed or there is no user D-Bus session (no $XDG_RUNTIME_DIR/bus), as
-under cron, build-slot runs COMMAND directly.
+When systemd-run is not installed, there is no user D-Bus session (no $XDG_RUNTIME_DIR/bus), as
+under cron, or systemd-run cannot create a scope, as under `su`, build-slot runs COMMAND directly.
 
 The lock files are in $BUILD_SLOT_LOCK_DIR (default /tmp/build-slots-UID, where UID is the
 current user's numeric id, such as 1000).
@@ -54,6 +67,7 @@ import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import time
 import types
@@ -64,6 +78,9 @@ from typing import NamedTuple, NoReturn
 FORWARDED_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
 """The signals that build-slot sends to COMMAND."""
 
+STOP_SIGNALS = (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
+"""The signals that stop build-slot, and that make it release the admission lock first."""
+
 PYTHON_IGNORED_SIGNALS = (signal.SIGPIPE, signal.SIGXFSZ)
 """The signals that Python ignores at startup, which COMMAND gets with their default actions."""
 
@@ -71,11 +88,14 @@ ADMIT_TIMEOUT_SECONDS = 15
 """How long to wait for the admission lock.
 
 A process that is checking for a slot holds the admission lock for well under a second, so
-waiting this long for it means that another build started recently.
+waiting this long for it means that another build started recently or its build-slot is stopped.
 """
 
 SCOPE_COMMAND = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--")
 """The prefix that runs a command in a new transient scope of the user's systemd instance."""
+
+SCOPE_CHECK_TIMEOUT_SECONDS = 10
+"""How long to wait for systemd-run to run a trivial command in a new transient scope."""
 
 RETRY_SECONDS = 15
 """How long to wait, after finding no free slot or too little memory, before checking again."""
@@ -176,7 +196,7 @@ def prepare_lock_dir(lock_dir: Path) -> None:
 
 
 def open_lock(path: Path) -> int:
-    """Open the given lock file, creating it if it does not exist.
+    """Return a file descriptor for the given lock file, creating the file if it does not exist.
 
     The file descriptor is not inherited by COMMAND, so that a process that outlives COMMAND,
     such as a Gradle daemon, does not hold the lock.
@@ -191,7 +211,7 @@ def open_lock(path: Path) -> int:
 
 
 def try_lock(fd: int) -> bool:
-    """Lock the given file without waiting.
+    """Try to lock the given file without waiting, and return True if this call locked it.
 
     Args:
         fd: a file descriptor for a lock file
@@ -207,7 +227,9 @@ def try_lock(fd: int) -> bool:
 
 
 def lock_with_timeout(path: Path, timeout: float) -> int | None:
-    """Lock the given lock file, waiting at most the given number of seconds.
+    """Return a file descriptor that holds the lock on the given lock file.
+
+    Waits at most the given number of seconds for the lock.
 
     Args:
         path: a lock file
@@ -266,7 +288,10 @@ class Reason(NamedTuple):
     """Why build-slot cannot admit a command now."""
 
     kind: str
-    """The kind of reason:  "ramp", "slots", "memory", or "pressure"."""
+    """The kind of reason:  "admission", "slots", "memory", or "pressure".
+
+    "admission" means that another process has held the admission lock for a long time.
+    """
     message: str
     """A description, such as "all 6 slots are in use"."""
 
@@ -286,7 +311,7 @@ def memory_shortage(min_free_mb: int) -> Reason | None:
     """Return why memory does not permit starting another command.
 
     Args:
-        min_free_mb: the memory, in MB, that must be available
+        min_free_mb: an amount of memory, in MB, such as 10000, that must be available
 
     Returns:
         the reason, or None if memory permits starting another command
@@ -310,24 +335,61 @@ def memory_shortage(min_free_mb: int) -> Reason | None:
     return None
 
 
+def process_stat_fields(pid: int | str) -> list[str]:
+    """Return the fields of /proc/PID/stat that follow the given process's command name.
+
+    Args:
+        pid: a process id, such as 12345, or "self"
+
+    Returns:
+        the fields, which are state (such as "S" or "T"), ppid, pgrp, session, tty_nr, tpgid, ...
+    """
+    process_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    return process_stat.rpartition(")")[2].split()
+
+
+def admission_reason(path: Path) -> Reason:
+    """Return why another process has held the given admission lock file for a long time.
+
+    Args:
+        path: an admission lock file, which contains the process id of the build-slot process
+            that last took a slot, such as "12345" followed by a newline
+
+    Returns:
+        the reason, which names the build-slot process that holds the lock if it is known
+    """
+    try:
+        pid = int(path.read_text(encoding="utf-8"))
+        state = process_stat_fields(pid)[0]
+    except (OSError, ValueError, IndexError):
+        return Reason("admission", "another build-slot process started a build recently")
+    if state in {"T", "t"}:
+        message = f"build-slot process {pid}, which holds the admission lock, is stopped"
+        return Reason("admission", message)
+    return Reason("admission", f"build-slot process {pid} started a build recently")
+
+
 def try_admit(
     settings: Settings, admit_timeout: float = ADMIT_TIMEOUT_SECONDS
 ) -> Admission | Reason:
-    """Take a free slot, if memory permits and no other command was admitted recently.
+    """Return the locks of a free slot, or the reason that no command can be admitted now.
 
-    A process takes a slot only while it holds the admission lock, so while this process holds
-    the admission lock, no other process takes a slot.
+    A command is admitted if memory permits and no other command was admitted recently.  A
+    process takes a slot only while it holds the admission lock, so while this process holds the
+    admission lock, no other process takes a slot.
 
     Args:
-        settings: the settings
-        admit_timeout: how long to wait for the admission lock, in seconds
+        settings: a Settings, which gives the lock directory, the number of slots, and the memory
+            that must be available
+        admit_timeout: a time, in seconds, such as 15, to wait for the admission lock
 
     Returns:
         the locks that admit a command, or the reason that no command can be admitted now
     """
-    admit_fd = lock_with_timeout(settings.lock_dir / "admit.lock", admit_timeout)
+    admit_lock = settings.lock_dir / "admit.lock"
+    admit_fd = lock_with_timeout(admit_lock, admit_timeout)
     if admit_fd is None:
-        return Reason("ramp", f"another build started less than {settings.ramp_seconds}s ago")
+        return admission_reason(admit_lock)
     free_slot = 0
     free_slot_fd = -1
     busy_slots = 0
@@ -351,9 +413,11 @@ def try_admit(
             os.close(free_slot_fd)
         os.close(admit_fd)
         return reason
-    # systemd-tmpfiles deletes a file in /tmp that has not been used for some days (10, in
-    # /usr/lib/tmpfiles.d/tmp.conf), even while the file is locked.
-    os.utime(admit_fd)
+    # Writing the process id also updates the file's modification time.  systemd-tmpfiles deletes
+    # a file in /tmp that has not been used for some days (10, in /usr/lib/tmpfiles.d/tmp.conf),
+    # even while the file is locked.
+    os.ftruncate(admit_fd, 0)
+    os.write(admit_fd, f"{os.getpid()}\n".encode())
     os.utime(free_slot_fd)
     return Admission(free_slot, admit_fd, free_slot_fd)
 
@@ -365,9 +429,7 @@ def in_foreground() -> bool:
         True if this process is in its terminal's foreground process group, or False if it is
         not or it has no terminal
     """
-    process_stat = Path("/proc/self/stat").read_text(encoding="utf-8")
-    # The fields after the command name are state, ppid, pgrp, session, tty_nr, tpgid, ....
-    fields = process_stat.rpartition(")")[2].split()
+    fields = process_stat_fields("self")
     return fields[2] == fields[5]
 
 
@@ -378,7 +440,7 @@ class Forwarder:
         """Create a signal handler that sends signals to the given process.
 
         Args:
-            pid: COMMAND's process id
+            pid: a process id, such as 12345, of COMMAND
         """
         self.pid: int | None = pid
         """COMMAND's process id, or None after COMMAND has exited.
@@ -386,8 +448,8 @@ class Forwarder:
         It becomes None after COMMAND exits but before build-slot reaps COMMAND, so the handler
         never sends a signal to another process that reuses the process id.
         """
-        self.received: int | None = None
-        """The most recent signal that build-slot received, such as signal.SIGINT, or None."""
+        self.received: set[int] = set()
+        """The signals that build-slot has received, such as {signal.SIGINT}."""
 
     def handle(self, signum: int, _frame: types.FrameType | None) -> None:
         """Send the given signal to COMMAND, unless the terminal already sent it.
@@ -396,10 +458,45 @@ class Forwarder:
             signum: a signal that build-slot received, such as signal.SIGINT
             _frame: the stack frame that the signal interrupted
         """
-        self.received = signum
+        self.received.add(signum)
         if self.pid is None or (signum in {signal.SIGINT, signal.SIGQUIT} and in_foreground()):
             return
         os.kill(self.pid, signum)
+
+
+class AdmissionLock:
+    """The admission lock, which build-slot holds after admitting COMMAND, while the ramp lasts."""
+
+    def __init__(self, fd: int) -> None:
+        """Create an AdmissionLock for the given file descriptor.
+
+        Args:
+            fd: a file descriptor that holds the admission lock
+        """
+        self.fd = fd
+        """The file descriptor of the admission lock file."""
+        self.held = True
+        """True if this process still holds the admission lock."""
+
+    def release(self) -> None:
+        """Release the admission lock, if this process holds it."""
+        self.held = False
+        # Unlike closing the file descriptor, unlocking it a second time is harmless, so a signal
+        # handler that interrupts this method can call it too.
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+    def handle_stop(self, signum: int, _frame: types.FrameType | None) -> None:
+        """Release the admission lock, and then stop as the given signal does by default.
+
+        Args:
+            signum: a signal that stops a process by default, such as signal.SIGTSTP
+            _frame: the stack frame that the signal interrupted
+        """
+        self.release()
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+        # This process has continued.
+        signal.signal(signum, self.handle_stop)
 
 
 def exited(pid: int) -> bool:
@@ -418,20 +515,34 @@ def user_scope_available(environ: Mapping[str, str]) -> bool:
     """Return True if systemd-run can run a command in a transient scope of the user's systemd.
 
     systemd-run exits with the same status, 1, whether it fails or the command fails, so this
-    test comes before running the command.
+    test runs a trivial command via systemd-run before build-slot runs COMMAND.
 
     Args:
         environ: a mapping from environment variable names to values, such as os.environ
 
     Returns:
-        True if systemd-run is installed and the user's D-Bus session bus exists
+        True if the user's D-Bus session bus exists and systemd-run runs a trivial command in a
+        new transient scope
     """
+    systemd_run = shutil.which(SCOPE_COMMAND[0])
     runtime_dir = environ.get("XDG_RUNTIME_DIR")
-    return (
-        shutil.which(SCOPE_COMMAND[0]) is not None
-        and runtime_dir is not None
-        and Path(runtime_dir, "bus").exists()
-    )
+    if systemd_run is None or runtime_dir is None:
+        return False
+    try:
+        if not Path(runtime_dir, "bus").exists():
+            return False
+        check = subprocess.run(
+            [systemd_run, *SCOPE_COMMAND[1:], "true"],
+            env=environ,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=SCOPE_CHECK_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return check.returncode == 0
 
 
 def exit_unless_executable(program: str) -> None:
@@ -466,21 +577,28 @@ def run_command(
     admission: Admission,
     settings: Settings,
     handled: Sequence[signal.Signals],
+    use_scope: bool,
 ) -> NoReturn:
     """Run the given command, and exit as it did.
 
-    Hold the admission lock until settings.ramp_seconds have passed or the command exits.
+    Hold the admission lock until settings.ramp_seconds have passed, the command exits, or
+    build-slot is stopped.
 
     Args:
         command: a command and its arguments, such as ["./gradlew", "build"]
         admission: the locks that admit the command
         settings: the settings
         handled: the signals to forward to the command
+        use_scope: True if the command runs in a new transient scope of the user's systemd
     """
+    admit_lock = AdmissionLock(admission.admit_fd)
+    stoppers = [s for s in STOP_SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
+    for signum in stoppers:
+        signal.signal(signum, admit_lock.handle_stop)
     exit_unless_executable(command[0])
     # systemd-run, with --scope, moves itself into the new scope and then executes the command,
     # so the process id is the command's.
-    argv = [*SCOPE_COMMAND, *command] if user_scope_available(os.environ) else list(command)
+    argv = [*SCOPE_COMMAND, *command] if use_scope else list(command)
     # The signals are blocked from before the command starts until the handlers can forward them
     # to the command, so that none is lost.  The command starts with them unblocked.
     original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, handled)
@@ -502,8 +620,11 @@ def run_command(
 
     # WNOWAIT leaves the command unreaped, so its process id stays reserved.
     ramp_end = time.monotonic() + settings.ramp_seconds
-    while time.monotonic() < ramp_end and not exited(pid):
+    while admit_lock.held and time.monotonic() < ramp_end and not exited(pid):
         time.sleep(RAMP_POLL_SECONDS)
+    # Setting a signal's action first runs the handler of a signal that has already arrived.
+    for signum in stoppers:
+        signal.signal(signum, signal.SIG_DFL)
     os.close(admission.admit_fd)
     os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
     forwarder.pid = None
@@ -511,8 +632,8 @@ def run_command(
     status = os.waitstatus_to_exitcode(wait_status)
     if status < 0:
         status = 128 - status
-    if forwarder.received is not None and status == 128 + forwarder.received:
-        die_from(forwarder.received)
+    if status - 128 in forwarder.received:
+        die_from(status - 128)
     sys.exit(status)
 
 
@@ -543,6 +664,9 @@ def main(argv: Sequence[str]) -> NoReturn:
         print(f"build-slot: {e}", file=sys.stderr)
         sys.exit(2)
 
+    # The check runs systemd-run, so it comes before build-slot takes the admission lock, so that it
+    # does not delay other admissions.
+    use_scope = user_scope_available(os.environ)
     reported: Reason | None = None
     while True:
         result = try_admit(settings)
@@ -553,7 +677,7 @@ def main(argv: Sequence[str]) -> NoReturn:
                 file=sys.stderr,
                 flush=True,
             )
-            run_command(command, result, settings, handled)
+            run_command(command, result, settings, handled, use_scope)
         # Report the reason when its kind changes, not when only its numbers change.
         if reported is None or result.kind != reported.kind:
             now = time.strftime("%H:%M:%S")
@@ -564,7 +688,7 @@ def main(argv: Sequence[str]) -> NoReturn:
             )
             reported = result
         # Waiting for the admission lock has already waited for the ramp.
-        if result.kind != "ramp":
+        if result.kind != "admission":
             time.sleep(RETRY_SECONDS)
 
 
