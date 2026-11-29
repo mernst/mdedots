@@ -1,0 +1,510 @@
+"""Tests for build-slot."""
+
+import contextlib
+import fcntl
+import os
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIRECTORY = Path(__file__).parent
+if str(SCRIPT_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIRECTORY))
+
+from script_loader import load_script  # ruff: ignore[module-import-not-at-top-of-file]
+
+build_slot = load_script("build-slot")
+
+SCRIPT = SCRIPT_DIRECTORY / "build-slot"
+
+COUNT_SIGINTS = textwrap.dedent("""\
+    import signal, sys, time
+    count = 0
+    def handle(signum, frame):
+        global count
+        count += 1
+    signal.signal(signal.SIGINT, handle)
+    print("ready", flush=True)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+    with open(sys.argv[1], "w") as f:
+        f.write(str(count))
+""")
+"""A Python program that writes, to the file that its argument names, how many SIGINTs it got."""
+
+
+def signal_setup(ignored: Sequence[signal.Signals] = ()) -> Callable[[], None]:
+    """Return a function that sets the signal actions of a child process.
+
+    The child process gets the default action for each signal that build-slot forwards, even if
+    the test runs in the background, where SIGINT is ignored.
+
+    Args:
+        ignored: the signals that the child process ignores
+
+    Returns:
+        a function for the preexec_fn argument of subprocess.Popen
+    """
+
+    def setup() -> None:
+        for signum in build_slot.FORWARDED_SIGNALS:
+            signal.signal(signum, signal.SIG_IGN if signum in ignored else signal.SIG_DFL)
+
+    return setup
+
+
+class SettingsTest(unittest.TestCase):
+    """Tests of reading the settings."""
+
+    def test_defaults(self):
+        """Unset and empty variables give the defaults."""
+        settings = build_slot.Settings.from_environment({"BUILD_SLOTS": ""})
+        self.assertEqual(settings.slots, 6)
+        self.assertEqual(settings.min_free_mb, 10000)
+        self.assertEqual(settings.ramp_seconds, 60)
+        self.assertEqual(settings.lock_dir, Path(f"/tmp/build-slots-{os.geteuid()}"))
+
+    def test_invalid_values(self):
+        """A value that is not a canonical integer, or that is too small, is rejected."""
+        for name, value in [
+            ("BUILD_SLOTS", "0"),
+            ("BUILD_SLOTS", "08"),
+            ("BUILD_MIN_FREE_MB", "10G"),
+            ("BUILD_RAMP_SECONDS", "-1"),
+            ("BUILD_RAMP_SECONDS", "1" * 20),
+        ]:
+            with self.subTest(name=name, value=value), self.assertRaises(build_slot.SettingsError):
+                build_slot.Settings.from_environment({name: value})
+
+
+class MemoryTest(unittest.TestCase):
+    """Tests of parsing the memory statistics."""
+
+    def test_mem_available_mb(self):
+        """MemAvailable is converted from kB to MB."""
+        meminfo = "MemTotal:       65536000 kB\nMemAvailable:   20480000 kB\n"
+        self.assertEqual(build_slot.mem_available_mb(meminfo), 20000)
+        self.assertIsNone(build_slot.mem_available_mb("MemTotal:  1 kB\n"))
+
+    def test_memory_pressure_percent(self):
+        """The "some avg10" value is rounded down."""
+        pressure = (
+            "some avg10=7.89 avg60=1.00 avg300=0.50 total=1234\n"
+            "full avg10=3.00 avg60=0.00 avg300=0.00 total=99\n"
+        )
+        self.assertEqual(build_slot.memory_pressure_percent(pressure), 7)
+        self.assertEqual(build_slot.memory_pressure_percent(""), 0)
+
+
+class LockDirTest(unittest.TestCase):
+    """Tests of the lock directory checks and of admission."""
+
+    def setUp(self):
+        """Create a temporary lock directory."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.lock_dir = Path(temporary.name) / "locks"
+        self.settings = build_slot.Settings(
+            slots=2, min_free_mb=0, ramp_seconds=60, lock_dir=self.lock_dir
+        )
+
+    def hold(self, name: str) -> None:
+        """Lock the given file in the lock directory until the test ends.
+
+        Args:
+            name: a lock file's name, such as "slot1.lock"
+        """
+        fd = os.open(self.lock_dir / name, os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def admit(self) -> Any:
+        """Return the result of try_admit, closing the file descriptors of an admission.
+
+        Returns:
+            the result of try_admit
+        """
+        result = build_slot.try_admit(self.settings, admit_timeout=0.3)
+        if isinstance(result, build_slot.Admission):
+            os.close(result.admit_fd)
+            os.close(result.slot_fd)
+        return result
+
+    def test_rejects_symbolic_link(self):
+        """A symbolic link in the lock directory is rejected."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        (self.lock_dir / "slot1.lock").symlink_to("/etc/passwd")
+        with self.assertRaises(build_slot.LockDirError):
+            build_slot.prepare_lock_dir(self.lock_dir)
+
+    def test_rejects_lock_dir_symbolic_link(self):
+        """A lock directory that is a symbolic link is rejected."""
+        self.lock_dir.symlink_to(self.lock_dir.parent)
+        with self.assertRaises(build_slot.LockDirError):
+            build_slot.prepare_lock_dir(self.lock_dir)
+
+    def test_makes_lock_dir_private(self):
+        """The lock directory is accessible only to its owner."""
+        self.lock_dir.mkdir(mode=0o777)
+        self.lock_dir.chmod(0o777)
+        build_slot.prepare_lock_dir(self.lock_dir)
+        self.assertEqual(self.lock_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_admits_into_first_free_slot(self):
+        """A command is admitted into the first free slot."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        self.hold("slot1.lock")
+        result = self.admit()
+        assert isinstance(result, build_slot.Admission)
+        self.assertEqual(result.slot, 2)
+
+    def test_all_slots_in_use(self):
+        """No command is admitted while every slot is in use."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        self.hold("slot1.lock")
+        self.hold("slot2.lock")
+        self.assertEqual(self.admit(), build_slot.Reason("slots", "all 2 slots are in use"))
+
+    def test_ramp(self):
+        """No command is admitted while another process holds the admission lock."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        self.hold("admit.lock")
+        result = self.admit()
+        assert isinstance(result, build_slot.Reason)
+        self.assertEqual(result.kind, "ramp")
+
+    def test_memory_checked_only_while_a_slot_is_busy(self):
+        """Memory is checked while another slot is busy, but not while no slot is busy."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        self.settings = self.settings._replace(min_free_mb=10**9)
+        self.assertIsInstance(self.admit(), build_slot.Admission)
+        self.hold("slot1.lock")
+        result = self.admit()
+        assert isinstance(result, build_slot.Reason)
+        self.assertEqual(result.kind, "memory")
+
+    def test_touches_lock_files(self):
+        """Taking a slot marks its lock file and the admission lock file as modified."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        old = time.time() - 20 * 24 * 60 * 60
+        for name in ["admit.lock", "slot1.lock"]:
+            (self.lock_dir / name).touch()
+            os.utime(self.lock_dir / name, (old, old))
+        self.assertIsInstance(self.admit(), build_slot.Admission)
+        for name in ["admit.lock", "slot1.lock"]:
+            self.assertGreater((self.lock_dir / name).stat().st_mtime, time.time() - 60)
+
+
+class CommandTest(unittest.TestCase):
+    """Tests that run build-slot."""
+
+    def setUp(self):
+        """Create a temporary lock directory, and set build-slot's environment."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.env = os.environ | {
+            "BUILD_SLOT_LOCK_DIR": str(self.directory / "locks"),
+            "BUILD_MIN_FREE_MB": "0",
+            "BUILD_RAMP_SECONDS": "30",
+        }
+
+    def run_build_slot(self, *command: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        """Run build-slot with the given command, and wait for it to exit.
+
+        Args:
+            *command: a command and its arguments
+            stdin: the standard input
+
+        Returns:
+            the completed process
+        """
+        return subprocess.run(
+            [str(SCRIPT), *command],
+            env=self.env,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            preexec_fn=signal_setup(),
+        )
+
+    def start(self, *command: str, ignored: Sequence[signal.Signals] = ()) -> subprocess.Popen[str]:
+        """Start build-slot with the given command.
+
+        Args:
+            *command: a command and its arguments
+            ignored: the signals that build-slot ignores when it starts
+
+        Returns:
+            the build-slot process
+        """
+        process = subprocess.Popen(
+            [str(SCRIPT), *command],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=signal_setup(ignored),  # ruff: ignore[subprocess-popen-preexec-fn]
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.addCleanup(lambda: process.stdout and process.stdout.close())
+        self.addCleanup(lambda: process.stderr and process.stderr.close())
+        return process
+
+    def start_ready(
+        self, *command: str, ignored: Sequence[signal.Signals] = ()
+    ) -> subprocess.Popen[str]:
+        """Start build-slot with the given command, and wait until it prints "ready".
+
+        Args:
+            *command: a command, which prints "ready" when it is ready, and its arguments
+            ignored: the signals that build-slot ignores when it starts
+
+        Returns:
+            the build-slot process
+        """
+        process = self.start(*command, ignored=ignored)
+        assert process.stdout is not None
+        self.assertEqual(process.stdout.readline(), "ready\n")
+        return process
+
+    def test_exit_status(self):
+        """build-slot exits with the command's exit status."""
+        result = self.run_build_slot("sh", "-c", "exit 3")
+        self.assertEqual(result.returncode, 3)
+        self.assertRegex(result.stderr, r"^build-slot: got slot 1 of 6 at ")
+
+    def test_stdin_and_arguments(self):
+        """The command gets build-slot's standard input and its arguments, even "-n"."""
+        result = self.run_build_slot(
+            "sh", "-c", 'cat; printf "%s\\n" "$*"', "sh", "-n", "a b", stdin="hi\n"
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "hi\n-n a b\n")
+
+    def test_command_not_found(self):
+        """A command that does not exist gives status 127."""
+        result = self.run_build_slot("no-such-command-for-build-slot")
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("No such file or directory", result.stderr)
+
+    def test_command_not_executable(self):
+        """A command that is not executable gives status 126."""
+        script = self.directory / "not-executable"
+        script.write_text("echo hi\n", encoding="utf-8")
+        result = self.run_build_slot(str(script))
+        self.assertEqual(result.returncode, 126)
+
+    def test_usage(self):
+        """With no command, build-slot prints its usage and exits with status 2."""
+        result = self.run_build_slot()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage:  build-slot COMMAND", result.stderr)
+
+    def test_invalid_setting(self):
+        """An invalid setting gives status 2."""
+        self.env["BUILD_SLOTS"] = "0"
+        result = self.run_build_slot("true")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("BUILD_SLOTS", result.stderr)
+
+    def test_ramp_ends_when_command_exits(self):
+        """The next command is admitted as soon as the previous command exits."""
+        self.run_build_slot("true")
+        start = time.monotonic()
+        self.assertEqual(self.run_build_slot("true").returncode, 0)
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_ramp_delays_next_admission(self):
+        """While the ramp lasts, the next command waits for the admission lock."""
+        first = self.start_ready("sh", "-c", "echo ready; sleep 2")
+        start = time.monotonic()
+        self.assertEqual(self.run_build_slot("true").returncode, 0)
+        self.assertGreater(time.monotonic() - start, 1)
+        self.assertEqual(first.wait(timeout=10), 0)
+
+    def test_waiting_signal_kills(self):
+        """A signal that arrives while build-slot waits for a slot kills it promptly."""
+        self.env["BUILD_SLOTS"] = "1"
+        self.env["BUILD_RAMP_SECONDS"] = "0"
+        lock_dir = self.directory / "locks"
+        build_slot.prepare_lock_dir(lock_dir)
+        fd = os.open(lock_dir / "slot1.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        process = self.start("true")
+        assert process.stderr is not None
+        self.assertIn("all 1 slots are in use", process.stderr.readline())
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
+
+    def test_signals_are_forwarded(self):
+        """build-slot sends SIGHUP, SIGINT, and SIGTERM to the command and dies from them."""
+        for signum in [signal.SIGHUP, signal.SIGINT, signal.SIGTERM]:
+            with self.subTest(signal=signum.name):
+                process = self.start_ready("sh", "-c", "echo ready; exec sleep 10")
+                process.send_signal(signum)
+                self.assertEqual(process.wait(timeout=5), -signum)
+
+    def test_sigint_is_never_lost(self):
+        """A SIGINT at any moment stops build-slot promptly, even as the command starts."""
+        for attempt in range(40):
+            process = self.start("sleep", "10")
+            time.sleep(attempt * 0.002)
+            process.send_signal(signal.SIGINT)
+            with self.subTest(delay=attempt * 0.002):
+                # CPython exits with status 1 if a SIGINT interrupts its initialization, before
+                # it runs build-slot.  A lost SIGINT would make the wait time out.
+                self.assertIn(process.wait(timeout=5), {-signal.SIGINT, 1})
+
+    def test_exit_status_128_plus_signal(self):
+        """A command that exits with 128 plus the signal's number, as a JVM does, counts."""
+        process = self.start_ready("sh", "-c", "trap 'exit 130' INT; echo ready; sleep 10 & wait")
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=5), -signal.SIGINT)
+
+    def test_sigquit_is_forwarded_but_not_fatal(self):
+        """A command that handles SIGQUIT keeps running, and so does build-slot."""
+        process = self.start_ready(
+            "sh", "-c", "trap 'echo got QUIT' QUIT; echo ready; sleep 1 & wait; wait"
+        )
+        process.send_signal(signal.SIGQUIT)
+        stdout, _ = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(stdout, "got QUIT\n")
+
+    def test_ignored_signal_stays_ignored(self):
+        """A signal that build-slot ignores when it starts, as under nohup, stays ignored."""
+        process = self.start_ready("sh", "-c", "echo ready; sleep 1", ignored=[signal.SIGHUP])
+        process.send_signal(signal.SIGHUP)
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_terminal_interrupt_reaches_command_once(self):
+        """A Ctrl-C in the terminal reaches the command once, not twice."""
+        result_file = self.directory / "count"
+        pid, master = pty.fork()
+        if pid == 0:
+            signal_setup()()
+            command = [str(SCRIPT), sys.executable, "-c", COUNT_SIGINTS, str(result_file)]
+            os.execve(command[0], command, self.env)
+        self.addCleanup(os.close, master)
+        output = b""
+        deadline = time.monotonic() + 10
+        while b"ready" not in output and time.monotonic() < deadline:
+            if select.select([master], [], [], 1)[0]:
+                output += os.read(master, 1024)
+        self.assertIn(b"ready", output)
+        os.write(master, b"\x03")
+        with contextlib.suppress(OSError):
+            while select.select([master], [], [], 5)[0] and os.read(master, 1024):
+                pass
+        _, wait_status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(wait_status), 0)
+        self.assertEqual(result_file.read_text(encoding="utf-8"), "1")
+
+
+class DirectCommandTest(CommandTest):
+    """The tests of CommandTest, without a user D-Bus session, so without a systemd scope."""
+
+    def setUp(self):
+        """Do what CommandTest.setUp does, and remove XDG_RUNTIME_DIR from the environment."""
+        super().setUp()
+        self.env.pop("XDG_RUNTIME_DIR", None)
+
+
+def cgroup(pid: int | str) -> str:
+    """Return the cgroup of the given process.
+
+    Args:
+        pid: a process id, or "self"
+
+    Returns:
+        the cgroup, such as "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p1.scope"
+    """
+    return Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").strip().removeprefix("0::")
+
+
+SHOW_CGROUPS = textwrap.dedent("""\
+    setsid sleep 30 </dev/null >/dev/null 2>&1 &
+    echo "$!"
+    cat /proc/self/cgroup
+""")
+"""A shell program that starts a daemon, then prints the daemon's process id and its own cgroup."""
+
+
+class ScopeTest(unittest.TestCase):
+    """Tests of running the command in a transient systemd scope."""
+
+    def setUp(self):
+        """Create a temporary lock directory, and set build-slot's environment."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.env = os.environ | {
+            "BUILD_SLOT_LOCK_DIR": str(self.directory / "locks"),
+            "BUILD_MIN_FREE_MB": "0",
+            "BUILD_RAMP_SECONDS": "0",
+        }
+
+    def show_cgroups(self) -> tuple[str, str]:
+        """Run SHOW_CGROUPS via build-slot.
+
+        Returns:
+            the cgroup of the command, and the cgroup of the daemon that it started
+        """
+        result = subprocess.run(
+            [str(SCRIPT), "sh", "-c", SHOW_CGROUPS],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        daemon, command_cgroup = result.stdout.splitlines()
+        daemon_cgroup = cgroup(daemon)
+        os.kill(int(daemon), signal.SIGTERM)
+        return command_cgroup.removeprefix("0::"), daemon_cgroup
+
+    def test_user_scope_available(self):
+        """A user scope is available only if XDG_RUNTIME_DIR holds a D-Bus socket."""
+        self.assertFalse(build_slot.user_scope_available({}))
+        environ = {"XDG_RUNTIME_DIR": str(self.directory)}
+        self.assertFalse(build_slot.user_scope_available(environ))
+        (self.directory / "bus").touch()
+        self.assertEqual(
+            build_slot.user_scope_available(environ), shutil.which("systemd-run") is not None
+        )
+
+    def test_command_and_daemon_run_in_new_scope(self):
+        """The command, and a daemon that it starts, run in a new scope."""
+        if not build_slot.user_scope_available(os.environ):
+            self.skipTest("no user systemd scope is available")
+        command_cgroup, daemon_cgroup = self.show_cgroups()
+        self.assertRegex(command_cgroup, r"/app\.slice/run-[^/]+\.scope$")
+        self.assertNotEqual(command_cgroup, cgroup("self"))
+        self.assertEqual(daemon_cgroup, command_cgroup)
+
+    def test_command_runs_directly_without_user_bus(self):
+        """Without a user D-Bus session, the command runs in build-slot's cgroup."""
+        self.env.pop("XDG_RUNTIME_DIR", None)
+        command_cgroup, daemon_cgroup = self.show_cgroups()
+        self.assertEqual(command_cgroup, cgroup("self"))
+        self.assertEqual(daemon_cgroup, command_cgroup)
+
+
+if __name__ == "__main__":
+    unittest.main()
