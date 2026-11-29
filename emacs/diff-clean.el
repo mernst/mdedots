@@ -846,13 +846,39 @@ An example is \"-import java.util.List;\".  The statement is a Java or Python
 import statement or a Java package statement.  Group 1 is the indicator
 character, \"-\" or \"+\".")
 
+(defun diff-clean-whole-file-hunk-p ()
+  "Return non-nil if the hunk whose header is at point creates or deletes a file.
+The header is that of a hunk of a unified diff, and the hunk creates or
+deletes a file if one side of the hunk is empty and the file header that
+immediately precedes the hunk names \"/dev/null\" on that side, as in
+\"--- /dev/null\", \"+++ b/foo.py\", \"@@ -0,0 +1,5 @@\".  Checking the file
+header distinguishes such a hunk from one with the same hunk header that
+inserts lines before the first line of an existing file, as in a diff with
+no context lines, or that changes an empty file.  Does not move point."
+  (save-excursion
+    (save-match-data
+      (and (looking-at diff-clean-unified-hunk-header-regexp)
+           (let ((old-empty (equal (match-string 1) "0"))
+                 (new-empty (equal (match-string 2) "0")))
+             (and (zerop (forward-line -2))
+                  (looking-at "--- \\(.*\\)\n\\+\\+\\+ \\(.*\\)\n")
+                  (let ((null-file-regexp "\\`/dev/null\\(?:[\t\r]\\|\\'\\)"))
+                    (or (and old-empty
+                             (string-match-p null-file-regexp (match-string 1)))
+                        (and new-empty
+                             (string-match-p null-file-regexp
+                                             (match-string 2)))))))))))
+
 (defun diff-clean-imports ()
   "Clean up the current buffer's diff to remove import and package statements.
 Deletes every added or removed line that is a Java or Python import
 statement or a Java package statement, along with the added or removed
 blank lines that immediately follow it and have the same indicator
 character, then runs `diff-clean'.  Only hunks of a unified diff are
-cleaned.  A \"\\ No newline at end of file\" line that follows a deleted
+cleaned, and the hunk of a file that the diff creates or deletes is left
+alone, because that file's imports are part of its content; see
+`diff-clean-whole-file-hunk-p'.
+A \"\\ No newline at end of file\" line that follows a deleted
 line is deleted too.  Hunks are split and their headers are adjusted so
 that every remaining line has its line number from the file.  Before
 deleting, collapses each removed line and added line that are identical
@@ -880,7 +906,8 @@ package statements, or of blank lines, is deleted instead."
       (goto-char (point-min))
       (while (re-search-forward "^@@" nil t)
         (goto-char (match-beginning 0))
-        (if (looking-at diff-clean-unified-hunk-header-regexp)
+        (if (and (looking-at diff-clean-unified-hunk-header-regexp)
+                 (not (diff-clean-whole-file-hunk-p)))
             (diff-clean-imports-in-hunk)
           (forward-line 1))))
     ;; The deletions make the line counts in the hunk headers wrong, and the

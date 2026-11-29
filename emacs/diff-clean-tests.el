@@ -313,6 +313,51 @@ no hunk remains."
                          " c\n"
                          "-d\n+e\n"))))
 
+(ert-deftest diff-clean-tests-imports-new-file ()
+  "`diff-clean-imports' keeps the imports of a file that the diff creates.
+Deleting them would split the hunk into two hunks whose old sides are both
+\"-0,0\"."
+  (let ((diff (concat "diff --git a/foo.py b/foo.py\n"
+                      "new file mode 100644\n"
+                      "--- /dev/null\n+++ b/foo.py\n"
+                      "@@ -0,0 +1,5 @@\n"
+                      "+\"\"\"Doc.\"\"\"\n+\n"
+                      "+import os\n+\n"
+                      "+x = os.sep\n")))
+    (should (equal (diff-clean-tests--apply-to-string #'diff-clean-imports diff)
+                   diff))))
+
+(ert-deftest diff-clean-tests-imports-deleted-file ()
+  "`diff-clean-imports' keeps the imports of a file that the diff deletes.
+Deleting them would split the hunk into two hunks whose new sides are both
+\"+0,0\"."
+  (let ((diff (concat "diff --git a/foo.py b/foo.py\n"
+                      "deleted file mode 100644\n"
+                      "--- a/foo.py\n+++ /dev/null\n"
+                      "@@ -1,5 +0,0 @@\n"
+                      "-\"\"\"Doc.\"\"\"\n-\n"
+                      "-import os\n-\n"
+                      "-x = os.sep\n")))
+    (should (equal (diff-clean-tests--apply-to-string #'diff-clean-imports diff)
+                   diff))))
+
+(ert-deftest diff-clean-tests-imports-before-first-line ()
+  "`diff-clean-imports' deletes imports inserted before an existing file's first line.
+In a diff with no context lines, the hunk header of such an insertion,
+\"@@ -0,0 +1,2 @@\", is the same as that of a file that the diff creates."
+  (should (equal (diff-clean-tests--apply-to-string
+                  #'diff-clean-imports
+                  (concat "diff --git a/Foo.java b/Foo.java\n"
+                          "--- a/Foo.java\n+++ b/Foo.java\n"
+                          "@@ -0,0 +1,2 @@\n"
+                          "+import java.util.List;\n+\n"
+                          "@@ -5 +7 @@ class Foo {\n"
+                          "-  int x;\n+  List x;\n"))
+                 (concat "diff --git a/Foo.java b/Foo.java\n"
+                         "--- a/Foo.java\n+++ b/Foo.java\n"
+                         "@@ -5,1 +7,1 @@ class Foo {\n"
+                         "-  int x;\n+  List x;\n"))))
+
 (ert-deftest diff-clean-tests-imports-in-hunk-unmodified ()
   "`diff-clean-imports-in-hunk' does not modify a hunk that has no import."
   (with-temp-buffer
