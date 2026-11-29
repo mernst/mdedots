@@ -8,11 +8,16 @@
 # Its purpose is to keep concurrent builds, each of which starts its own JVMs, from
 # exhausting memory.
 #
-# A command is admitted only if MemAvailable is at least $BUILD_MIN_FREE_MB (default
-# 10000) and the 10-second memory pressure ("some avg10" in /proc/pressure/memory) is
-# below 5%.  Admissions are serialized, and after admitting a command, the next
-# admission waits $BUILD_RAMP_SECONDS (default 60), so that the memory that the
-# admitted command uses is visible to the next check.
+# While another slot is in use, a command is admitted only if MemAvailable is at least
+# $BUILD_MIN_FREE_MB (default 10000) and the 10-second memory pressure ("some avg10" in
+# /proc/pressure/memory) is below 5%.  While no slot is in use, a command is admitted
+# regardless of memory, so that build-slot never waits forever on a machine that has
+# less memory than that.  Admissions are serialized, and after admitting a command,
+# the next admission waits $BUILD_RAMP_SECONDS (default 60), so that the memory that
+# the admitted command uses is visible to the next check.
+#
+# If build-slot receives SIGHUP, SIGINT, or SIGTERM, it sends that signal to COMMAND
+# and keeps the slot until COMMAND exits.
 #
 # A process that COMMAND starts and that outlives COMMAND, such as a Gradle daemon,
 # does not hold the slot.  It still holds memory, though; if build-slot waits a long
@@ -36,8 +41,15 @@ esac
 slots=${BUILD_SLOTS:-6}
 min_free_mb=${BUILD_MIN_FREE_MB:-10000}
 ramp_seconds=${BUILD_RAMP_SECONDS:-60}
+
+# The lock directory must belong to the current user, so that no other user can
+# replace a lock file by a symbolic link to a file that opening the lock would modify.
 lock_dir=/tmp/build-slots-$(id -u)
-mkdir -p "$lock_dir"
+mkdir -m 700 "$lock_dir" 2> /dev/null
+if [ -L "$lock_dir" ] || [ ! -d "$lock_dir" ] || [ ! -O "$lock_dir" ]; then
+  echo "build-slot: $lock_dir is not a directory that belongs to $(id -un)" >&2
+  exit 2
+fi
 
 # Print the memory that is available for new processes, in MB.
 mem_available_mb() { awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo; }
@@ -47,37 +59,86 @@ mem_pressure_percent() {
   awk '/^some/ {sub("avg10=", "", $2); print int($2)}' /proc/pressure/memory 2> /dev/null
 }
 
-# Return true if memory permits starting another command.
-memory_ok() {
-  local pressure
+# Print why memory does not permit starting another command, or nothing if it does.
+memory_shortage() {
+  local available pressure
+  available=$(mem_available_mb)
   pressure=$(mem_pressure_percent)
-  [ "$(mem_available_mb)" -ge "$min_free_mb" ] && [ "${pressure:-0}" -lt 5 ]
+  if [ "$available" -lt "$min_free_mb" ]; then
+    echo "memory: $available MB of memory is available, and $min_free_mb MB is needed"
+  elif [ "${pressure:-0}" -ge 5 ]; then
+    echo "pressure: memory pressure is $pressure%, and it must be below 5%"
+  fi
 }
 
-waiting=false
+# Run COMMAND, and exit with its exit status.  Do not let a process that outlives
+# COMMAND inherit the slot's lock (file descriptor 9).
+run_command() {
+  # A background process gets its standard input from /dev/null and ignores SIGINT and
+  # SIGQUIT unless told otherwise.
+  (
+    trap - INT QUIT
+    exec "$@" 9>&-
+  ) <&0 &
+  child=$!
+  for signal in HUP INT TERM; do
+    # shellcheck disable=SC2064 # Expand $signal now.
+    trap "kill -s $signal \$child 2> /dev/null" "$signal"
+  done
+  # A trapped signal interrupts `wait`, so wait again until COMMAND has exited.
+  while kill -0 "$child" 2> /dev/null; do
+    wait "$child"
+  done
+  wait "$child"
+  exit
+}
+
+# The reason for the most recent "waiting" message, such as "slots: all 6 slots are in use".
+reported=""
 while true; do
-  exec 8> "$lock_dir/admit.lock"
-  if flock -n 8 && memory_ok; then
+  # A process takes a slot only while it holds admit.lock, so while this process holds
+  # admit.lock, no other process takes a slot.
+  exec 8>> "$lock_dir/admit.lock"
+  if ! flock -n 8; then
+    reason="ramp: another build started less than $ramp_seconds seconds ago"
+  else
+    free_slot=0
+    busy_slots=0
     for ((i = 1; i <= slots; i++)); do
-      exec 9> "$lock_dir/slot$i.lock"
+      exec 9>> "$lock_dir/slot$i.lock"
+      if ! flock -n 9; then
+        busy_slots=$((busy_slots + 1))
+      elif [ "$free_slot" -eq 0 ]; then
+        free_slot=$i
+      fi
+      exec 9>&-
+    done
+    reason=""
+    if [ "$free_slot" -eq 0 ]; then
+      reason="slots: all $slots slots are in use"
+    elif [ "$busy_slots" -gt 0 ]; then
+      reason=$(memory_shortage)
+    fi
+    if [ -z "$reason" ]; then
+      exec 9>> "$lock_dir/slot$free_slot.lock"
       if flock -n 9; then
-        echo "build-slot: got slot $i of $slots at $(date +%H:%M:%S)" >&2
+        echo "build-slot: got slot $free_slot of $slots at $(date +%H:%M:%S)" >&2
         # Hold the admission lock for $ramp_seconds in a background process.  Its
         # standard streams are closed so that it does not hold open a pipe that
         # the caller reads, which would delay the caller by $ramp_seconds.
         (sleep "$ramp_seconds") 9>&- < /dev/null > /dev/null 2>&1 &
         exec 8>&-
-        # Do not let a process that outlives COMMAND inherit the slot's lock.
-        "$@" 9>&-
-        exit
+        run_command "$@"
       fi
       exec 9>&-
-    done
+      reason="slots: slot $free_slot was taken"
+    fi
   fi
   exec 8>&-
-  if ! $waiting; then
-    echo "build-slot: waiting for a free slot and for memory ($(mem_available_mb) MB available, $min_free_mb MB needed)" >&2
-    waiting=true
+  # Report the reason when its kind changes, not when only its numbers change.
+  if [ "${reason%%:*}" != "${reported%%:*}" ]; then
+    echo "build-slot: waiting at $(date +%H:%M:%S) because ${reason#*: }" >&2
+    reported=$reason
   fi
   sleep 15
 done
