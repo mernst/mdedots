@@ -23,6 +23,7 @@ When such a file has no entries left (only its header), delete the file.
 * Avoid writing or running commands that require my approval; write an equivalent that does not.  For example:
   * Instead of `rm`, write to a fresh scratch directory or overwrite the file.
   * Instead of `cd dir && cmd`, use absolute paths or the tool's own directory option (`make -C`, `git -C`).
+* Run each Gradle or Maven build, such as `./gradlew build`, `mvn verify`, or a `make` target that runs Gradle, as `build-slot COMMAND [ARGUMENT ...]`.  `build-slot` waits until this machine has memory for another build, which can take minutes, so run the command in the background.  Do not write your own wrapper or lock to limit concurrent builds.
 
 ## Secrets
 

@@ -1,0 +1,83 @@
+#!/bin/bash
+# build-slot:  run a command, such as a Gradle build, when the machine has memory for it.
+#
+# Usage:  build-slot COMMAND [ARGUMENT ...]
+# Waits until one of $BUILD_SLOTS (default 6) build slots is free and memory permits,
+# then runs COMMAND while holding the slot.  Exits with COMMAND's exit status.  The
+# slots are shared by every build-slot process of the current user on this machine.
+# Its purpose is to keep concurrent builds, each of which starts its own JVMs, from
+# exhausting memory.
+#
+# A command is admitted only if MemAvailable is at least $BUILD_MIN_FREE_MB (default
+# 10000) and the 10-second memory pressure ("some avg10" in /proc/pressure/memory) is
+# below 5%.  Admissions are serialized, and after admitting a command, the next
+# admission waits $BUILD_RAMP_SECONDS (default 60), so that the memory that the
+# admitted command uses is visible to the next check.
+#
+# A process that COMMAND starts and that outlives COMMAND, such as a Gradle daemon,
+# does not hold the slot.  It still holds memory, though; if build-slot waits a long
+# time, run `free-memory` to stop idle Gradle daemons.
+
+set -u
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+
+case "${1:-}" in
+  "")
+    usage >&2
+    exit 2
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+esac
+
+slots=${BUILD_SLOTS:-6}
+min_free_mb=${BUILD_MIN_FREE_MB:-10000}
+ramp_seconds=${BUILD_RAMP_SECONDS:-60}
+lock_dir=/tmp/build-slots-$(id -u)
+mkdir -p "$lock_dir"
+
+# Print the memory that is available for new processes, in MB.
+mem_available_mb() { awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo; }
+
+# Print the percentage of the last 10 seconds in which some task stalled on memory.
+mem_pressure_percent() {
+  awk '/^some/ {sub("avg10=", "", $2); print int($2)}' /proc/pressure/memory 2> /dev/null
+}
+
+# Return true if memory permits starting another command.
+memory_ok() {
+  local pressure
+  pressure=$(mem_pressure_percent)
+  [ "$(mem_available_mb)" -ge "$min_free_mb" ] && [ "${pressure:-0}" -lt 5 ]
+}
+
+waiting=false
+while true; do
+  exec 8> "$lock_dir/admit.lock"
+  if flock -n 8 && memory_ok; then
+    for ((i = 1; i <= slots; i++)); do
+      exec 9> "$lock_dir/slot$i.lock"
+      if flock -n 9; then
+        echo "build-slot: got slot $i of $slots at $(date +%H:%M:%S)" >&2
+        # Hold the admission lock for $ramp_seconds in a background process.  Its
+        # standard streams are closed so that it does not hold open a pipe that
+        # the caller reads, which would delay the caller by $ramp_seconds.
+        (sleep "$ramp_seconds") 9>&- < /dev/null > /dev/null 2>&1 &
+        exec 8>&-
+        # Do not let a process that outlives COMMAND inherit the slot's lock.
+        "$@" 9>&-
+        exit
+      fi
+      exec 9>&-
+    done
+  fi
+  exec 8>&-
+  if ! $waiting; then
+    echo "build-slot: waiting for a free slot and for memory ($(mem_available_mb) MB available, $min_free_mb MB needed)" >&2
+    waiting=true
+  fi
+  sleep 15
+done
