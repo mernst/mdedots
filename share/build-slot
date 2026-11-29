@@ -13,11 +13,13 @@
 # /proc/pressure/memory) is below 5%.  While no slot is in use, a command is admitted
 # regardless of memory, so that build-slot never waits forever on a machine that has
 # less memory than that.  Admissions are serialized, and after admitting a command,
-# the next admission waits $BUILD_RAMP_SECONDS (default 60), so that the memory that
-# the admitted command uses is visible to the next check.
+# the next admission waits until $BUILD_RAMP_SECONDS (default 60) have passed or the
+# command has exited, so that the memory that the admitted command uses is visible to
+# the next check.
 #
 # If build-slot receives SIGHUP, SIGINT, or SIGTERM, it sends that signal to COMMAND
-# and keeps the slot until COMMAND exits.
+# and keeps the slot until COMMAND exits.  If COMMAND then dies from that signal,
+# build-slot dies from it too, so that a shell loop that calls build-slot stops.
 #
 # A process that COMMAND starts and that outlives COMMAND, such as a Gradle daemon,
 # does not hold the slot.  It still holds memory, though; if build-slot waits a long
@@ -42,12 +44,20 @@ slots=${BUILD_SLOTS:-6}
 min_free_mb=${BUILD_MIN_FREE_MB:-10000}
 ramp_seconds=${BUILD_RAMP_SECONDS:-60}
 
-# The lock directory must belong to the current user, so that no other user can
+# Only the current user can write the lock directory, so that no other user can
 # replace a lock file by a symbolic link to a file that opening the lock would modify.
+# Its entries are checked after the chmod, because before it, another user might have
+# been able to add one.
 lock_dir=/tmp/build-slots-$(id -u)
 mkdir -m 700 "$lock_dir" 2> /dev/null
 if [ -L "$lock_dir" ] || [ ! -d "$lock_dir" ] || [ ! -O "$lock_dir" ]; then
   echo "build-slot: $lock_dir is not a directory that belongs to $(id -un)" >&2
+  exit 2
+fi
+chmod 700 "$lock_dir"
+bad_entry=$(find "$lock_dir" -mindepth 1 \( ! -type f -o ! -user "$(id -u)" \) -print -quit)
+if [ -n "$bad_entry" ]; then
+  echo "build-slot: $bad_entry is not a file that belongs to $(id -un)" >&2
   exit 2
 fi
 
@@ -71,9 +81,33 @@ memory_shortage() {
   fi
 }
 
-# Run COMMAND, and exit with its exit status.  Do not let a process that outlives
-# COMMAND inherit the slot's lock (file descriptor 9).
+# The process id of COMMAND, or "" before COMMAND starts.
+child=""
+# The most recent signal that build-slot received, such as "INT", or "".
+received=""
+# True if build-slot received a signal before it could send the signal to COMMAND.
+pending=false
+
+# Send the given signal, such as "INT", to COMMAND, or do so once COMMAND starts.
+on_signal() {
+  received=$1
+  if [ -n "$child" ]; then
+    kill -s "$1" "$child" 2> /dev/null
+  else
+    pending=true
+  fi
+}
+
+# Run COMMAND, and exit as it did.  Do not let a process that outlives COMMAND inherit
+# the slot's lock (file descriptor 9).  When COMMAND exits, stop the given process,
+# which holds the admission lock.
 run_command() {
+  local ramp_pid=$1 signal status
+  shift
+  for signal in HUP INT TERM; do
+    # shellcheck disable=SC2064 # Expand $signal now.
+    trap "on_signal $signal" "$signal"
+  done
   # A background process gets its standard input from /dev/null and ignores SIGINT and
   # SIGQUIT unless told otherwise.
   (
@@ -81,16 +115,21 @@ run_command() {
     exec "$@" 9>&-
   ) <&0 &
   child=$!
-  for signal in HUP INT TERM; do
-    # shellcheck disable=SC2064 # Expand $signal now.
-    trap "kill -s $signal \$child 2> /dev/null" "$signal"
-  done
+  if $pending; then
+    kill -s "$received" "$child" 2> /dev/null
+  fi
   # A trapped signal interrupts `wait`, so wait again until COMMAND has exited.
   while kill -0 "$child" 2> /dev/null; do
     wait "$child"
   done
   wait "$child"
-  exit
+  status=$?
+  kill "$ramp_pid" 2> /dev/null
+  if [ -n "$received" ] && [ "$status" -eq $((128 + $(kill -l "$received"))) ]; then
+    trap - "$received"
+    kill -s "$received" $$
+  fi
+  exit "$status"
 }
 
 # The reason for the most recent "waiting" message, such as "slots: all 6 slots are in use".
@@ -99,8 +138,10 @@ while true; do
   # A process takes a slot only while it holds admit.lock, so while this process holds
   # admit.lock, no other process takes a slot.
   exec 8>> "$lock_dir/admit.lock"
-  if ! flock -n 8; then
-    reason="ramp: another build started less than $ramp_seconds seconds ago"
+  # A process that is checking for a slot holds admit.lock for well under a second, so
+  # waiting this long for it means that another build started recently.
+  if ! flock -w 15 8; then
+    reason="ramp: another build started less than ${ramp_seconds}s ago"
   else
     free_slot=0
     busy_slots=0
@@ -124,11 +165,11 @@ while true; do
       if flock -n 9; then
         echo "build-slot: got slot $free_slot of $slots at $(date +%H:%M:%S)" >&2
         # Hold the admission lock for $ramp_seconds in a background process.  Its
-        # standard streams are closed so that it does not hold open a pipe that
+        # output streams are redirected so that it does not hold open a pipe that
         # the caller reads, which would delay the caller by $ramp_seconds.
-        (sleep "$ramp_seconds") 9>&- < /dev/null > /dev/null 2>&1 &
+        sleep "$ramp_seconds" 9>&- > /dev/null 2>&1 &
         exec 8>&-
-        run_command "$@"
+        run_command $! "$@"
       fi
       exec 9>&-
       reason="slots: slot $free_slot was taken"
@@ -140,5 +181,8 @@ while true; do
     echo "build-slot: waiting at $(date +%H:%M:%S) because ${reason#*: }" >&2
     reported=$reason
   fi
-  sleep 15
+  # `flock -w 15` has already waited for the ramp.
+  if [ "${reason%%:*}" != ramp ]; then
+    sleep 15
+  fi
 done
