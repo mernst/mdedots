@@ -634,9 +634,10 @@ Examples are \"    */\", \"   }\", and a blank line.  A blank context line can b
 empty, because editing a diff can strip the leading space from it.")
 
 (defconst diff-clean-regroup-closing-brace-regexp
-  " [ \t]*})?;?[ \t\r]*$"
+  " [ \t]*}[]),;]*[ \t\r]*$"
   "Matches, at the start of a line, a context line that is a closing brace.
-The closing brace is \"}\", \"})\", \"});\", or \"};\", as in \"   });\".")
+The closing brace \"}\" can be followed by closing parentheses, closing
+brackets, commas, and semicolons, as in \"   });\", \"   },\", or \"   }))\".")
 
 (defun diff-clean-regroup-interleaved ()
   "Regroup the changes that follow each context line that starts a Javadoc comment.
@@ -655,7 +656,9 @@ The region then also takes in the context lines that consist of a closing
 brace, such as \"   }\" or \"   });\", that immediately follow its last
 removed or added line, so that the old text and the new text each end with
 the braces that close them; `diff-clean-regroup-closing-brace-regexp' matches
-those lines.
+those lines.  The run of such lines stops before the first one that is
+indented less than the \"/**\" line, because that brace closes a scope that
+encloses the documented code, such as a class, and it belongs to neither text.
 Each context line of the region, including the \"/**\" line, appears in both.
 A \"\\ No newline at end of file\" line just after the region stays with the
 line that precedes it, and it appears in both if that line is a context line.
@@ -674,11 +677,14 @@ Operates on the current buffer."
           (if (not (and counts (> (car counts) 0) (> (cdr counts) 0)))
               (forward-line 1)
             (let ((region-begin (point))
+                  ;; The indentation of the "/**" line.
+                  (region-indentation (current-indentation))
                   ;; The end of the region's last removed or added line.
                   (region-end nil)
                   ;; The end of the run of context lines that consist of a
-                  ;; closing brace and that immediately follows `region-end',
-                  ;; or nil if there is no such line.
+                  ;; closing brace, that immediately follows `region-end', and
+                  ;; that is indented at least as much as the "/**" line, or
+                  ;; nil if there is no such line.
                   (closing-braces-end nil)
                   ;; The numbers of old and new lines of the hunk after the
                   ;; current line.
@@ -713,7 +719,9 @@ Operates on the current buffer."
                                    (when (and (eql (point) (or closing-braces-end
                                                                region-end))
                                               (looking-at
-                                               diff-clean-regroup-closing-brace-regexp))
+                                               diff-clean-regroup-closing-brace-regexp)
+                                              (>= (current-indentation)
+                                                  region-indentation))
                                      (setq closing-braces-end
                                            (line-beginning-position 2))))
                                  t)))

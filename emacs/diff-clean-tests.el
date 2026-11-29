@@ -112,15 +112,52 @@ It stops at the blank context line, which is not a \"}\" line."
                          " \n z\n"))))
 
 (ert-deftest diff-clean-tests-regroup-closing-braces-with-punctuation ()
-  "Regrouping takes in \"});\" and \"};\" context lines that follow the last change."
+  "Regrouping takes in closing-brace context lines that have punctuation.
+Examples are \"},\", \"}))\", \"});\", and \"};\"."
+  (should (equal (diff-clean-tests--apply-to-string
+                  #'diff-clean-regroup-interleaved
+                  (concat "@@ -1,8 +1,8 @@\n"
+                          " /**\n-x\n }\n+y\n     },\n    }))\n   });\n };\n z\n"))
+                 (concat "@@ -1,8 +1,8 @@\n"
+                         "-/**\n-x\n-}\n-    },\n-   }))\n-  });\n-};\n"
+                         "+/**\n+}\n+y\n+    },\n+   }))\n+  });\n+};\n"
+                         " z\n"))))
+
+(ert-deftest diff-clean-tests-regroup-closing-brace-after-filler ()
+  "Regrouping does not take in a \"}\" context line that follows a filler line.
+The \"*/\" context line separates the \"}\" line from the last change."
   (should (equal (diff-clean-tests--apply-to-string
                   #'diff-clean-regroup-interleaved
                   (concat "@@ -1,6 +1,6 @@\n"
-                          " /**\n-x\n }\n+y\n   });\n };\n z\n"))
+                          " /**\n-x\n }\n+y\n     */\n   }\n z\n"))
                  (concat "@@ -1,6 +1,6 @@\n"
-                         "-/**\n-x\n-}\n-  });\n-};\n"
-                         "+/**\n+}\n+y\n+  });\n+};\n"
+                         "-/**\n-x\n-}\n"
+                         "+/**\n+}\n+y\n"
+                         "     */\n   }\n z\n"))))
+
+(ert-deftest diff-clean-tests-regroup-closing-brace-before-change ()
+  "A \"}\" context line that a later change follows is part of the region.
+The region extends through the later change, not only through the \"}\" line."
+  (should (equal (diff-clean-tests--apply-to-string
+                  #'diff-clean-regroup-interleaved
+                  (concat "@@ -1,6 +1,5 @@\n"
+                          " /**\n-x\n }\n+y\n   }\n-w\n z\n"))
+                 (concat "@@ -1,6 +1,5 @@\n"
+                         "-/**\n-x\n-}\n-  }\n-w\n"
+                         "+/**\n+}\n+y\n+  }\n"
                          " z\n"))))
+
+(ert-deftest diff-clean-tests-regroup-closing-brace-of-enclosing-scope ()
+  "Regrouping does not take in a \"}\" line indented less than the \"/**\" line.
+That \"}\" closes a scope that encloses the documented code, such as a class."
+  (should (equal (diff-clean-tests--apply-to-string
+                  #'diff-clean-regroup-interleaved
+                  (concat "@@ -1,5 +1,5 @@\n"
+                          "   /**\n-  x\n   }\n+  y\n   }\n }\n"))
+                 (concat "@@ -1,5 +1,5 @@\n"
+                         "-  /**\n-  x\n-  }\n-  }\n"
+                         "+  /**\n+  }\n+  y\n+  }\n"
+                         " }\n"))))
 
 (ert-deftest diff-clean-tests-regroup-closing-brace-no-newline-marker ()
   "A \"\\ No newline at end of file\" line after a \"}\" context line goes to both."
