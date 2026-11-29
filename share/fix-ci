@@ -8,12 +8,14 @@
 # --only-if-all-transient`, which reruns the failed CI jobs if every one failed for a
 # transient reason, such as a network error or a CI runner that was lost or never
 # started.  If that reran some job, this exits, because the CI is running again.  If it
-# reran no job and some check is still running, this exits, so that Claude Code does not
-# act on incomplete CI results; run this command again after the CI finishes.
-# Otherwise, this runs Claude Code to fix the failure, commit, and push, and gives it the
-# output of `rerun-failed-ci`.  Each CLAUDE-OPTION is passed to `claude`.  If the checks
-# cannot be read, as when the current branch has no pull request, this runs
-# `rerun-failed-ci` and Claude Code anyway.
+# reran no job, some check is still running, and `rerun-failed-ci` reported no job as not
+# transient, this exits, so that Claude Code does not act on incomplete CI results; run
+# this command again after the CI finishes.  Otherwise, this runs Claude Code to fix the
+# failure, commit, and push, and gives it the output of `rerun-failed-ci`.  A job that
+# failed for a non-transient reason needs a fix whatever the running checks conclude, so
+# this runs Claude Code without waiting for them.  Each CLAUDE-OPTION is passed to
+# `claude`.  If the checks cannot be read, as when the current branch has no pull
+# request, this runs `rerun-failed-ci` and Claude Code anyway.
 #
 # `rerun-failed-ci --only-if-all-transient` reruns no job, not even one that failed
 # transiently, if some job did not fail transiently, because pushing the fix would start
@@ -70,10 +72,21 @@ if command -v rerun-failed-ci > /dev/null; then
     echo "$PROGRAM: reran transiently failed CI jobs." >&2
     exit 0
   fi
+  pending_context=""
   if grep -q -x pending <<< "$checks"; then
-    echo "$PROGRAM: rerun-failed-ci reran nothing, and some CI checks are still running." >&2
-    echo "Run $PROGRAM again after the CI finishes." >&2
-    exit 0
+    # `rerun-failed-ci` prints one line, such as "  build: not transient" or
+    # "  build: timed out, not transient", for each job that failed for a non-transient
+    # reason.
+    if ! grep -q -E '^  .*: (timed out, )?not transient$' "$output_file"; then
+      echo "$PROGRAM: rerun-failed-ci reran nothing, and some CI checks are still running." >&2
+      echo "Run $PROGRAM again after the CI finishes." >&2
+      exit 0
+    fi
+    echo "$PROGRAM: some CI checks are still running, but some job failed for a non-transient reason." >&2
+    pending_context="
+
+Some CI checks were still running when you started.  Fix the failures that have been \
+reported; do not wait for the running checks to finish."
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status); running Claude." >&2
   rerun_output=$(< "$output_file")
@@ -91,7 +104,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it."
+to recognize it.${pending_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH; running Claude." >&2
   rerun_context=""
