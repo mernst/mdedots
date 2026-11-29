@@ -2,6 +2,7 @@
 
 import contextlib
 import fcntl
+import io
 import os
 import pty
 import select
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from collections.abc import Callable, Sequence
@@ -85,6 +87,11 @@ class SettingsTest(unittest.TestCase):
         ]:
             with self.subTest(name=name, value=value), self.assertRaises(build_slot.SettingsError):
                 build_slot.Settings.from_environment({name: value})
+
+    def test_relative_lock_dir(self):
+        """A relative lock directory is rejected."""
+        with self.assertRaises(build_slot.SettingsError):
+            build_slot.Settings.from_environment({"BUILD_SLOT_LOCK_DIR": "locks"})
 
 
 class MemoryTest(unittest.TestCase):
@@ -239,6 +246,43 @@ class LockDirTest(unittest.TestCase):
         for name in ["admit.lock", "slot1.lock"]:
             self.assertGreater((self.lock_dir / name).stat().st_mtime, time.time() - 60)
 
+    def test_lock_of_deleted_file_is_not_taken(self):
+        """A lock file that is deleted and re-created while a process waits for it is relocked."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        path = self.lock_dir / "admit.lock"
+        old_fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        fcntl.flock(old_fd, fcntl.LOCK_EX)
+        results: list[int | None] = []
+        waiter = threading.Thread(
+            target=lambda: results.append(build_slot.lock_with_timeout(path, 2))
+        )
+        waiter.start()
+        time.sleep(0.3)
+        # The file is deleted, another process locks a new file that has the same name, and the
+        # process that held the old file's lock exits.
+        path.unlink()
+        self.hold("admit.lock")
+        os.close(old_fd)
+        waiter.join()
+        if results[0] is not None:
+            os.close(results[0])
+        self.assertIsNone(results[0])
+
+
+class ForwarderTest(unittest.TestCase):
+    """Tests of sending signals to COMMAND."""
+
+    def test_signal_that_cannot_be_sent(self):
+        """A signal that cannot be sent to COMMAND, which runs as another user, is reported."""
+        if Path("/proc/1").stat().st_uid == os.geteuid():
+            self.skipTest("this user owns process 1")
+        forwarder = build_slot.Forwarder(1)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            forwarder.handle(signal.SIGCONT, None)
+        self.assertEqual(forwarder.received, {signal.SIGCONT})
+        self.assertIn("build-slot: cannot send SIGCONT to COMMAND", stderr.getvalue())
+
 
 class CommandTest(unittest.TestCase):
     """Tests that run build-slot."""
@@ -329,6 +373,33 @@ class CommandTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "hi\n-n a b\n")
+
+    def test_dollar_signs_in_arguments(self):
+        """The command gets arguments that contain "$" unchanged."""
+        result = self.run_build_slot(
+            "printf", "%s|", "$$", "${HOME}/x", "$1", "$(CC)", "$NO_SUCH_VARIABLE"
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "$$|${HOME}/x|$1|$(CC)|$NO_SUCH_VARIABLE|")
+
+    def test_script_without_interpreter_line(self):
+        """An executable script that has no "#!" line runs as a shell script."""
+        script = self.directory / "no-interpreter-line"
+        script.write_text('echo "hi $1"\nexit 4\n', encoding="utf-8")
+        script.chmod(0o755)
+        result = self.run_build_slot(str(script), "there")
+        self.assertEqual(result.returncode, 4)
+        self.assertEqual(result.stdout, "hi there\n")
+
+    def test_command_in_path_not_executable(self):
+        """A command that is in $PATH but is not executable gives status 126."""
+        bin_dir = self.directory / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "not-executable-for-build-slot").write_text("echo hi\n", encoding="utf-8")
+        self.env["PATH"] = f"{bin_dir}:{self.env['PATH']}"
+        result = self.run_build_slot("not-executable-for-build-slot")
+        self.assertEqual(result.returncode, 126)
+        self.assertIn("Permission denied", result.stderr)
 
     def test_command_not_found(self):
         """A command that does not exist gives status 127."""
@@ -547,12 +618,12 @@ class ScopeTest(unittest.TestCase):
 
     def test_user_scope_available(self):
         """A user scope is available only if systemd-run can use the user's D-Bus socket."""
-        self.assertFalse(build_slot.user_scope_available({}))
+        self.assertFalse(build_slot.is_user_scope_available({}))
         environ = {"XDG_RUNTIME_DIR": str(self.directory)}
-        self.assertFalse(build_slot.user_scope_available(environ))
+        self.assertFalse(build_slot.is_user_scope_available(environ))
         # A file that is not a socket.
         (self.directory / "bus").touch()
-        self.assertFalse(build_slot.user_scope_available(environ))
+        self.assertFalse(build_slot.is_user_scope_available(environ))
 
     def test_user_scope_unavailable_in_unreadable_directory(self):
         """A user scope is unavailable if XDG_RUNTIME_DIR cannot be searched."""
@@ -561,7 +632,7 @@ class ScopeTest(unittest.TestCase):
         runtime_dir = self.directory / "runtime"
         runtime_dir.mkdir(mode=0)
         self.addCleanup(runtime_dir.chmod, 0o700)
-        self.assertFalse(build_slot.user_scope_available({"XDG_RUNTIME_DIR": str(runtime_dir)}))
+        self.assertFalse(build_slot.is_user_scope_available({"XDG_RUNTIME_DIR": str(runtime_dir)}))
 
     def test_command_runs_directly_when_systemd_run_fails(self):
         """If systemd-run cannot create a scope, the command runs in build-slot's cgroup."""
@@ -574,7 +645,7 @@ class ScopeTest(unittest.TestCase):
 
     def test_command_and_daemon_run_in_new_scope(self):
         """The command, and a daemon that it starts, run in a new scope."""
-        if not build_slot.user_scope_available(os.environ):
+        if not build_slot.is_user_scope_available(os.environ):
             self.skipTest("no user systemd scope is available")
         command_cgroup, daemon_cgroup = self.show_cgroups()
         self.assertRegex(command_cgroup, r"/run-[^/]+\.scope$")

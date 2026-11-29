@@ -28,7 +28,9 @@ terminal's foreground process group, it does not send SIGINT or SIGQUIT, because
 sends them (on Ctrl-C and Ctrl-\) to every process in that group, including COMMAND.  If
 build-slot receives one of these signals before COMMAND starts, it dies from that signal without
 running COMMAND.  A signal that was ignored when build-slot started, as SIGHUP is under `nohup`,
-stays ignored by build-slot and by COMMAND.
+stays ignored by build-slot and by COMMAND.  The exceptions are SIGPIPE and SIGXFSZ:  Python
+ignores them when it starts, so build-slot cannot tell whether its caller ignored them, and
+COMMAND gets their default actions.
 
 COMMAND stays in build-slot's process group, so that a signal to that group, even SIGKILL,
 reaches every process of the build.  build-slot sends a signal to COMMAND's process only, which
@@ -51,7 +53,8 @@ not in the scope of the terminal tab that ran build-slot.  Under memory pressure
 kills the cgroup with the most memory reclaim activity, which then is most likely the build's
 scope rather than the terminal tab's.  The scope has no memory limits, because later builds,
 including other sessions' builds, reuse a Gradle daemon that stays in the scope of the build that
-started it.  COMMAND keeps build-slot's environment, standard streams, and working directory.
+started it.  COMMAND keeps build-slot's environment, standard streams, working directory, and
+arguments (systemd-run does not expand "$" in them).
 When systemd-run is not installed, there is no user D-Bus session (no $XDG_RUNTIME_DIR/bus), as
 under cron, or systemd-run cannot create a scope, as under `su`, build-slot runs COMMAND directly.
 
@@ -91,8 +94,21 @@ A process that is checking for a slot holds the admission lock for well under a 
 waiting this long for it means that another build started recently or its build-slot is stopped.
 """
 
-SCOPE_COMMAND = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--")
-"""The prefix that runs a command in a new transient scope of the user's systemd instance."""
+SCOPE_COMMAND = (
+    "systemd-run",
+    "--user",
+    "--scope",
+    "--quiet",
+    "--collect",
+    "--expand-environment=no",
+    "--",
+)
+"""The prefix that runs a command, with its arguments unchanged, in a new transient scope.
+
+The scope belongs to the user's systemd instance.  Without --expand-environment=no, systemd 254
+and later replace "$NAME" and "${NAME}" in the arguments by the variables' values, and "$$" by
+"$".  An older systemd-run rejects the option, so build-slot runs COMMAND directly.
+"""
 
 SCOPE_CHECK_TIMEOUT_SECONDS = 10
 """How long to wait for systemd-run to run a trivial command in a new transient scope."""
@@ -136,12 +152,20 @@ class Settings(NamedTuple):
 
         Returns:
             the settings
+
+        Raises:
+            SettingsError: if a variable's value is not valid
         """
+        lock_dir = Path(environ.get("BUILD_SLOT_LOCK_DIR") or f"/tmp/build-slots-{os.geteuid()}")
+        # A relative directory would differ among builds that run in different directories.
+        if not lock_dir.is_absolute():
+            message = f'BUILD_SLOT_LOCK_DIR is "{lock_dir}", but it must be an absolute path'
+            raise SettingsError(message)
         return Settings(
             slots=integer_setting(environ, "BUILD_SLOTS", 6, 1),
             min_free_mb=integer_setting(environ, "BUILD_MIN_FREE_MB", 10000, 0),
             ramp_seconds=integer_setting(environ, "BUILD_RAMP_SECONDS", 60, 0),
-            lock_dir=Path(environ.get("BUILD_SLOT_LOCK_DIR") or f"/tmp/build-slots-{os.geteuid()}"),
+            lock_dir=lock_dir,
         )
 
 
@@ -241,12 +265,36 @@ def lock_with_timeout(path: Path, timeout: float) -> int | None:
     """
     fd = open_lock(path)
     deadline = time.monotonic() + timeout
-    while not try_lock(fd):
+    while True:
+        if try_lock(fd):
+            if names_file(path, fd):
+                return fd
+            # The file was deleted while this process waited, as systemd-tmpfiles might do, so
+            # another process can hold the lock of a new file that has the same name.
+            os.close(fd)
+            fd = open_lock(path)
+            continue
         if time.monotonic() >= deadline:
             os.close(fd)
             return None
         time.sleep(0.2)
-    return fd
+
+
+def names_file(path: Path, fd: int) -> bool:
+    """Return True if the given path names the file that the given file descriptor is open on.
+
+    Args:
+        path: a path, such as /tmp/build-slots-1000/admit.lock
+        fd: a file descriptor
+
+    Returns:
+        True if the path exists and names the same file as fd
+    """
+    try:
+        path_info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(os.fstat(fd), path_info)
 
 
 def mem_available_mb(meminfo: str) -> int | None:
@@ -461,7 +509,13 @@ class Forwarder:
         self.received.add(signum)
         if self.pid is None or (signum in {signal.SIGINT, signal.SIGQUIT} and in_foreground()):
             return
-        os.kill(self.pid, signum)
+        try:
+            os.kill(self.pid, signum)
+        except OSError as e:
+            # For example, COMMAND runs as another user, as under sudo.  An exception here would
+            # make build-slot exit and release the slot while COMMAND still runs.
+            name = signal.Signals(signum).name
+            print(f"build-slot: cannot send {name} to COMMAND: {e.strerror}", file=sys.stderr)
 
 
 class AdmissionLock:
@@ -511,7 +565,7 @@ def exited(pid: int) -> bool:
     return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
-def user_scope_available(environ: Mapping[str, str]) -> bool:
+def is_user_scope_available(environ: Mapping[str, str]) -> bool:
     """Return True if systemd-run can run a command in a transient scope of the user's systemd.
 
     systemd-run exits with the same status, 1, whether it fails or the command fails, so this
@@ -548,12 +602,22 @@ def user_scope_available(environ: Mapping[str, str]) -> bool:
 def exit_unless_executable(program: str) -> None:
     """Exit with status 127 or 126, as a shell does, if the given program cannot be run.
 
+    The status is 127 if the program does not exist, and 126 if it exists but is not executable.
+
     Args:
         program: a program's name, which is looked up in $PATH, or its path, such as "./gradlew"
     """
     if shutil.which(program) is not None:
         return
-    missing = "/" not in program or not Path(program).exists()
+    # Unlike the Path methods in Python 3.12 and 3.13, os.path.exists and os.path.isfile return
+    # False, rather than raising an exception, for a file in a directory that cannot be searched.
+    if "/" in program:
+        missing = not os.path.exists(program)  # ruff: ignore[os-path-exists]
+    else:
+        missing = not any(
+            os.path.isfile(Path(d, program))  # ruff: ignore[os-path-isfile]
+            for d in os.get_exec_path()
+        )
     print(
         f"build-slot: {program}: {os.strerror(errno.ENOENT if missing else errno.EACCES)}",
         file=sys.stderr,
@@ -572,12 +636,34 @@ def die_from(signum: int) -> NoReturn:
     sys.exit(128 + signum)
 
 
+def spawn(argv: Sequence[str], sigmask: set[signal.Signals]) -> int:
+    """Start the given command, and return its process id.
+
+    The command's signal mask is sigmask, and it gets the default actions for the signals that
+    Python ignores at startup.
+
+    Args:
+        argv: a command and its arguments, such as ["./gradlew", "build"]
+        sigmask: the signals that the command starts with blocked
+
+    Returns:
+        the command's process id; if the command cannot be run, posix_spawnp raises OSError
+    """
+    return os.posix_spawnp(
+        argv[0],
+        argv,
+        os.environ,
+        setsigmask=sigmask,
+        setsigdef=PYTHON_IGNORED_SIGNALS,
+    )
+
+
 def run_command(
     command: Sequence[str],
     admission: Admission,
     settings: Settings,
     handled: Sequence[signal.Signals],
-    use_scope: bool,
+    user_scope_available: bool,
 ) -> NoReturn:
     """Run the given command, and exit as it did.
 
@@ -589,7 +675,8 @@ def run_command(
         admission: the locks that admit the command
         settings: the settings
         handled: the signals to forward to the command
-        use_scope: True if the command runs in a new transient scope of the user's systemd
+        user_scope_available: True if the command runs in a new transient scope of the user's
+            systemd instance
     """
     admit_lock = AdmissionLock(admission.admit_fd)
     stoppers = [s for s in STOP_SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
@@ -598,18 +685,22 @@ def run_command(
     exit_unless_executable(command[0])
     # systemd-run, with --scope, moves itself into the new scope and then executes the command,
     # so the process id is the command's.
-    argv = [*SCOPE_COMMAND, *command] if use_scope else list(command)
+    argv = [*SCOPE_COMMAND, *command] if user_scope_available else list(command)
     # The signals are blocked from before the command starts until the handlers can forward them
     # to the command, so that none is lost.  The command starts with them unblocked.
     original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, handled)
     try:
-        pid = os.posix_spawnp(
-            argv[0],
-            argv,
-            os.environ,
-            setsigmask=original_mask,
-            setsigdef=PYTHON_IGNORED_SIGNALS,
-        )
+        try:
+            pid = spawn(argv, original_mask)
+        except OSError as e:
+            if e.errno != errno.ENOEXEC:
+                raise
+            # The command is not an executable binary and has no "#!" line.  Run it as a shell
+            # script, as execvp does, so that it runs the same way whether or not systemd-run
+            # (which uses execvp) runs it.
+            pid = spawn(
+                ["/bin/sh", shutil.which(command[0]) or command[0], *command[1:]], original_mask
+            )
     except OSError as e:
         print(f"build-slot: {command[0]}: {e.strerror}", file=sys.stderr)
         sys.exit(127 if e.errno == errno.ENOENT else 126)
@@ -666,7 +757,7 @@ def main(argv: Sequence[str]) -> NoReturn:
 
     # The check runs systemd-run, so it comes before build-slot takes the admission lock, so that it
     # does not delay other admissions.
-    use_scope = user_scope_available(os.environ)
+    user_scope_available = is_user_scope_available(os.environ)
     reported: Reason | None = None
     while True:
         result = try_admit(settings)
@@ -677,7 +768,7 @@ def main(argv: Sequence[str]) -> NoReturn:
                 file=sys.stderr,
                 flush=True,
             )
-            run_command(command, result, settings, handled, use_scope)
+            run_command(command, result, settings, handled, user_scope_available)
         # Report the reason when its kind changes, not when only its numbers change.
         if reported is None or result.kind != reported.kind:
             now = time.strftime("%H:%M:%S")
