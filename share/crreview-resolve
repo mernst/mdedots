@@ -23,6 +23,10 @@
 # analyze the code.  Each "Prompt for AI Agents" section is reduced to its
 # instruction, without the boilerplate that every such section repeats.
 #
+# The script refuses to run an agent for a dependent PR, one whose
+# description has a line such as "Land after #123.":  see the comment where
+# it checks.
+#
 # With --print-comments, the script pulls, prints the comments, and runs no
 # agent; the crreview-resolve skill
 # (dots/.agents/skills/crreview-resolve/SKILL.md) uses it.  It refuses if an
@@ -232,15 +236,17 @@ for repo in $repos; do
   # have several repositories in a fork network, so also compare the head's
   # GitHub slug.  GitHub slugs are case-insensitive.  Prefer an open PR to a
   # closed one.  Each PR becomes a dict with the keys "id" (a GraphQL node ID
-  # such as "PR_kwDOABCD1234"), "baseRefName", "url", and "state" ("OPEN",
-  # "MERGED", or "CLOSED").
+  # such as "PR_kwDOABCD1234"), "baseRefName", "url", "state" ("OPEN",
+  # "MERGED", or "CLOSED"), and "dependent" (true if the PR's description has
+  # a line such as "Land after #123.").
   prs=$(retry gh api -X GET "repos/$repo/pulls" -f head="${push_repo%%/*}:$push_branch" \
     -f state=all -F per_page=100) || exit 1
   pr=$(printf '%s\n' "$prs" | jq -c --arg head "$push_repo" '
         map(select((.head.repo.full_name | ascii_downcase) == ($head | ascii_downcase))
             | {id: .node_id, baseRefName: .base.ref, url: .html_url,
                state: (if .state == "open" then "OPEN"
-                       elif .merged_at then "MERGED" else "CLOSED" end)})
+                       elif .merged_at then "MERGED" else "CLOSED" end),
+               dependent: (.body // "" | test("(?m)^\\s*Land after #[0-9]+"))})
         | (map(select(.state == "OPEN")) + .) | .[0] // empty') || exit 1
   if [ -n "$pr" ]; then
     break
@@ -502,6 +508,20 @@ if [ -z "$comments" ]; then
     echo "${0##*/}: there are no CodeRabbit comments to address"
   fi
   exit 0
+fi
+
+# CodeRabbit reviews a PR's whole diff against its base branch.  A dependent
+# PR (one that lands after another PR) usually targets the default branch too,
+# so its comments also cover code that a prerequisite PR owns.  The session
+# can edit only this working copy, and it cannot tell which PR owns the code,
+# so it would put the prerequisite's fixes into this PR, and the script would
+# then resolve the threads.  The crreview-resolve skill, run in an
+# interactive session, addresses each comment in the PR that owns the code.
+if [ "$mode" = run ] && [ "$(printf '%s\n' "$pr" | jq -r .dependent)" = true ]; then
+  echo "${0##*/}: $(printf '%s\n' "$pr" | jq -r .url) lands after another pull request," \
+    "so some comments might belong to a prerequisite; address them with the" \
+    "crreview-resolve skill in an interactive session" >&2
+  exit 1
 fi
 
 # The session commits its changes, which must not include unrelated ones.
