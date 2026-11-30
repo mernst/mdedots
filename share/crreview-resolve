@@ -70,7 +70,8 @@
 #    have no network access.  Codex can run any command, though.  The sandbox
 #    makes `.git` read-only, so Codex cannot commit; instead, the script
 #    commits Codex's changes, with Codex's final message as the commit
-#    message.  The script
+#    message (with several working copies, each working copy's section of
+#    that message).  The script
 #    keeps its temporary files where the session cannot replace them with
 #    symbolic links:  in the git directory for Codex, and in the system's
 #    temporary directory for Claude.
@@ -674,13 +675,23 @@ if [ "$(printf '%s\n' "$pr" | jq -r '.baseRefName == .defaultBranch')" = true ];
   queue=$(printf '%s\n' "$pr" | jq -r '.prerequisites[]')
   # The open PRs whose heads are the branches of the --prerequisite-dir
   # directories, in the form of "$tmp/chain".  A directory whose PR cannot be
-  # found holds no prerequisite, so the diagnostics about it are discarded.
+  # found holds no prerequisite; the diagnostics about it go to
+  # "$tmp/unmatched", which the script prints only if it refuses to run an
+  # agent, because only then might they explain the refusal.
   : > "$tmp/candidates"
+  : > "$tmp/unmatched"
   if [ -n "$queue" ]; then
     printf '%s' "$prerequisite_dirs" | while IFS= read -r dir; do
-      (top=$(git -C "$dir" rev-parse --show-toplevel) && cd "$top" && find_pr && chain_line) 2> /dev/null \
-        | jq -c 'select(.state == "OPEN")'
-    done >> "$tmp/candidates"
+      if line=$( (top=$(git -C "$dir" rev-parse --show-toplevel) && cd "$top" && find_pr && chain_line) \
+        2> "$tmp/find-error"); then
+        printf '%s\n' "$line" | jq -c 'select(.state == "OPEN")' >> "$tmp/candidates"
+      else
+        {
+          echo "${0##*/}: no pull request was found for --prerequisite-dir $dir:"
+          sed 's/^/  /' "$tmp/find-error"
+        } >> "$tmp/unmatched"
+      fi
+    done
   fi
   # The keys of the PRs that the loop has looked for, and of this PR, each
   # followed by a space.
@@ -712,7 +723,8 @@ if [ "$(printf '%s\n' "$pr" | jq -r '.baseRefName == .defaultBranch')" = true ];
     fi
   done
   if [ -n "$open_prerequisites" ]; then
-    echo "${0##*/}: $(printf '%s\n' "$pr" | jq -r .url) lands after the open pull" \
+    cat "$tmp/unmatched" >&2
+    echo "${0##*/}: $(printf '%s\n' "$pr" | jq -r .url) lands, directly or indirectly, after the open pull" \
       "request(s) ${open_prerequisites% }, which no --prerequisite-dir holds, so some" \
       "comments might belong to a prerequisite that the session could not edit;" \
       "address them with the crreview-resolve skill in an interactive session" >&2
@@ -754,7 +766,6 @@ for i in $order; do
   dir=$(wc_field "$i" dir)
   if [ "$i" -ne 0 ]; then
     mkdir "$tmp/wc$i" || exit 1
-    record_untracked "$dir" "$tmp/wc$i/untracked" || exit 1
   fi
   # The session commits its changes, which must not include unrelated ones.
   if [ -n "$(tracked_changes "$dir")" ]; then
@@ -776,27 +787,42 @@ for i in $order; do
     exit 1
   fi
   merge_prerequisites "$i" || exit 1
+  # The merges can change a .gitignore file, so a file that was ignored
+  # before them would otherwise count as created by the session.  (For
+  # working copy 0, this replaces the list that the script recorded before
+  # fetching the comments.)
+  record_untracked "$dir" "$tmp/wc$i/untracked" || exit 1
 done
 
-# The pre-push checks examine the commits after the working copy's
-# $tmp/wcN/checked.  The script records that commit in the working copy's
-# crreview-resolve-unchecked file before the session, and removes the file
-# only after it pushes.  If a run stops in between, even without running its
-# EXIT trap, the next run's checks start at the earlier run's commit, or at
-# the last pushed commit if that is later, and so cover the earlier session's
-# commits.  If the earlier commit is no longer an ancestor of HEAD, because a
-# session or the user rewrote the commits, the checks start at the last
-# pushed commit.
+# The pre-push checks examine two ranges of commits in each working copy:
+# the session's commits, after $tmp/wcN/start, and the commits that an
+# earlier run left unchecked, from $tmp/wcN/checked to $tmp/wcN/initial.
+# The commits between $tmp/wcN/initial and $tmp/wcN/start, which the pull and
+# the merges before the session made, are not checked, because they bring in
+# commits that are already pushed.  Before the session, the script records
+# in the working copy's crreview-resolve-unchecked file the commit where the
+# next run's checks would start, and it removes the file only after it
+# pushes.  If a run stops in between, even without running its EXIT trap,
+# the next run's second range starts at the earlier run's commit, or at the
+# last pushed commit if that is later, and so covers the earlier session's
+# commits.  (If the earlier run's own second range was not empty, the
+# recorded commit is where that range started, so the next run's second
+# range also covers the earlier run's pull and merges.)  If the earlier
+# commit is no longer an ancestor of $tmp/wcN/initial, because a session or
+# the user rewrote the commits, the second range starts at the last pushed
+# commit.  Without an earlier commit, $tmp/wcN/checked is $tmp/wcN/initial,
+# so the second range is empty.
 for i in $order; do
   dir=$(wc_field "$i" dir)
   start=$(git -C "$dir" rev-parse HEAD) || exit 1
   printf '%s\n' "$start" > "$tmp/wc$i/start"
+  initial=$(cat "$tmp/wc$i/initial")
   unchecked=$(git -C "$dir" rev-parse --absolute-git-dir)/crreview-resolve-unchecked || exit 1
   printf '%s\n' "$unchecked" > "$tmp/wc$i/unchecked"
-  checked=$start
+  checked=$initial
   if earlier=$(cat "$unchecked" 2> /dev/null); then
-    pushed_base=$(git -C "$dir" merge-base '@{push}' HEAD) || exit 1
-    if git -C "$dir" merge-base --is-ancestor "$earlier" HEAD 2> /dev/null \
+    pushed_base=$(git -C "$dir" merge-base '@{push}' "$initial") || exit 1
+    if git -C "$dir" merge-base --is-ancestor "$earlier" "$initial" 2> /dev/null \
       && ! git -C "$dir" merge-base --is-ancestor "$earlier" "$pushed_base"; then
       checked=$earlier
     else
@@ -851,7 +877,11 @@ check_session() {
   fi
 }
 for i in $order; do
-  cp "$tmp/wc$i/checked" "$(cat "$tmp/wc$i/unchecked")" || exit 1
+  if [ "$(cat "$tmp/wc$i/checked")" != "$(cat "$tmp/wc$i/initial")" ]; then
+    cp "$tmp/wc$i/checked" "$(cat "$tmp/wc$i/unchecked")" || exit 1
+  else
+    cp "$tmp/wc$i/start" "$(cat "$tmp/wc$i/unchecked")" || exit 1
+  fi
 done
 if [ "$agent" = claude ]; then
   # The commands that Claude can run, and the other working copies, each
@@ -898,13 +928,24 @@ else
   # sandbox and approval settings, and ignore execpolicy rules files, which
   # can allow commands.  With approval policy "never", a command that the
   # sandbox blocks fails instead of waiting for approval.
-  prompt "Do not commit or push; your changes will be committed for you.  Your \
-final message becomes the commit message for your changes, verbatim, so make \
-it only a one-line summary, a blank line, and a description of the changes, \
-with no other text and no Markdown code fence around it.  Every new file that \
-you leave and that git does not ignore will be committed, so delete the files \
-that you create but that do not belong in the commit, such as build outputs, \
-logs, and scratch files." \
+  if [ -z "$chain_prompt" ]; then
+    message_prompt="Your final message becomes the commit message for your \
+changes, verbatim, so make it only a one-line summary, a blank line, and a \
+description of the changes, with no other text and no Markdown code fence \
+around it."
+  else
+    message_prompt="Your changes in each working copy will be committed there, \
+and your final message supplies the commit messages, verbatim.  For each \
+working copy where you change files, including this one, $PWD, make it a line \
+\"Directory: DIRECTORY\", with the working copy's absolute pathname, followed \
+by the commit message for the changes in that working copy:  a one-line \
+summary, a blank line, and a description of those changes.  Write no other \
+text and no Markdown code fence."
+  fi
+  prompt "Do not commit or push; your changes will be committed for you.  \
+$message_prompt  Every new file that you leave and that git does not ignore \
+will be committed, so delete the files that you create but that do not belong \
+in the commit, such as build outputs, logs, and scratch files." \
     | codex exec --ignore-user-config --ignore-rules \
       --ephemeral --sandbox workspace-write -c 'approval_policy="never"' "$@" \
       --json --output-last-message "$tmp/message" - > "$log"
@@ -921,6 +962,17 @@ logs, and scratch files." \
   fi
   for i in $order; do
     dir=$(wc_field "$i" dir)
+    # The message's section for this working copy, after its "Directory:"
+    # line, or the whole message if it has no such section.
+    if [ -n "$chain_prompt" ]; then
+      dir="$dir" awk '
+        { line = $0; gsub(/`/, "", line); sub(/[ \t\r]+$/, "", line) }
+        line ~ /^Directory: / { inside = (line == "Directory: " ENVIRON["dir"]); next }
+        inside' "$tmp/message" > "$tmp/wc$i/message" || exit 1
+    fi
+    if ! grep -q '[^[:space:]]' "$tmp/wc$i/message" 2> /dev/null; then
+      cp "$tmp/message" "$tmp/wc$i/message" || exit 1
+    fi
     # Commit the changes to tracked files and the untracked files that the
     # session created.  Unlike `git add --update`, `git diff-files
     # --ignore-submodules=all` does not run `git status` in submodules.
@@ -945,18 +997,63 @@ logs, and scratch files." \
         --pathspec-file-nul || exit 1
     fi
     if ! git -C "$dir" diff --cached --quiet \
-      && ! git -C "$dir" commit --quiet --cleanup=whitespace --file="$tmp/message"; then
+      && ! git -C "$dir" commit --quiet --cleanup=whitespace --file="$tmp/wc$i/message"; then
       echo "${0##*/}: could not commit the session's changes in $dir; see $log" >&2
       exit 1
     fi
   done
 fi
 
+# Check the commits from $2 to $3 in the working copy directory $1, with the
+# files of working copy $4, a line number of "$tmp/chain" counting from 0.
+# Write the files that the commits add to "$tmp/wc$4/added", each followed
+# by a NUL.  Exit, after printing a diagnostic, if a check fails.
+check_commits() {
+  # Pushing CI or hook configuration runs it, pushing agent configuration or
+  # instructions steers later agent sessions, .lfsconfig directs where the
+  # push sends large files, and editing a .gitignore file could un-ignore a
+  # file that the check below would otherwise catch.
+  if git -C "$1" diff -z --name-only --no-renames "$2" "$3" | tr '\0' '\n' \
+    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$' >&2; then
+    echo "${0##*/}: the session changed the configuration files listed above" \
+      "in $1; check them and push manually; see $log" >&2
+    exit 1
+  fi
+  # A submodule's commit is not checked, and Codex's sandbox does not protect
+  # a nested repository's `.git`.
+  if git -C "$1" diff --raw --no-renames "$2" "$3" \
+    | grep -E '^:(160000 [0-7]+|[0-7]+ 160000) ' >&2; then
+    echo "${0##*/}: the session added or changed the submodules listed above" \
+      "in $1; check them and push manually; see $log" >&2
+    exit 1
+  fi
+  # Without --no-renames, a file that is added alongside the deletion of a
+  # similar file is reported as a rename, not as an addition.
+  git -C "$1" diff -z --name-only --no-renames --diff-filter=A "$2" "$3" \
+    > "$tmp/wc$4/added" || exit 1
+  git -C "$1" check-ignore -z --no-index --stdin < "$tmp/wc$4/added" > "$tmp/wc$4/ignored"
+  case $? in
+    0)
+      tr '\0' '\n' < "$tmp/wc$4/ignored" >&2
+      echo "${0##*/}: the session committed the ignored files listed above" \
+        "in $1; see $log" >&2
+      exit 1
+      ;;
+    1) ;;
+    *)
+      echo "${0##*/}: could not check for committed ignored files in $1; see $log" >&2
+      exit 1
+      ;;
+  esac
+}
+
 # Check every working copy before pushing any, so that a failed check pushes
 # nothing.
 for i in $order; do
   dir=$(wc_field "$i" dir)
   untracked=$(cat "$tmp/wc$i/untracked")
+  start=$(cat "$tmp/wc$i/start")
+  initial=$(cat "$tmp/wc$i/initial")
   checked=$(cat "$tmp/wc$i/checked")
   created_files "$dir" "$untracked" > "$tmp/wc$i/created"
   if [ -n "$(tracked_changes "$dir")" ] || [ -s "$tmp/wc$i/created" ]; then
@@ -964,53 +1061,20 @@ for i in $order; do
     exit 1
   fi
 
-  if ! git -C "$dir" merge-base --is-ancestor "$(cat "$tmp/wc$i/start")" HEAD; then
+  if ! git -C "$dir" merge-base --is-ancestor "$start" HEAD; then
     echo "${0##*/}: the session rewrote commits in $dir that it did not make; see $log" >&2
     exit 1
   fi
-  if [ "$(git -C "$dir" rev-parse HEAD)" = "$checked" ]; then
-    continue
+  if [ "$checked" != "$initial" ]; then
+    check_commits "$dir" "$checked" "$initial" "$i"
   fi
-  # Pushing CI or hook configuration runs it, pushing agent configuration or
-  # instructions steers later agent sessions, .lfsconfig directs where the
-  # push sends large files, and editing a .gitignore file could un-ignore a
-  # file that the check below would otherwise catch.
-  if git -C "$dir" diff -z --name-only --no-renames "$checked" HEAD | tr '\0' '\n' \
-    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$' >&2; then
-    echo "${0##*/}: the session changed the configuration files listed above" \
-      "in $dir; check them and push manually; see $log" >&2
-    exit 1
-  fi
-  # A submodule's commit is not checked, and Codex's sandbox does not protect
-  # a nested repository's `.git`.
-  if git -C "$dir" diff --raw --no-renames "$checked" HEAD \
-    | grep -E '^:(160000 [0-7]+|[0-7]+ 160000) ' >&2; then
-    echo "${0##*/}: the session added or changed the submodules listed above" \
-      "in $dir; check them and push manually; see $log" >&2
-    exit 1
-  fi
-  # Without --no-renames, a file that is added alongside the deletion of a
-  # similar file is reported as a rename, not as an addition.
-  git -C "$dir" diff -z --name-only --no-renames --diff-filter=A "$checked" HEAD \
-    > "$tmp/wc$i/added" || exit 1
-  git -C "$dir" check-ignore -z --no-index --stdin < "$tmp/wc$i/added" > "$tmp/wc$i/ignored"
-  case $? in
-    0)
-      tr '\0' '\n' < "$tmp/wc$i/ignored" >&2
-      echo "${0##*/}: the session committed the ignored files listed above" \
-        "in $dir; see $log" >&2
+  if [ "$(git -C "$dir" rev-parse HEAD)" != "$start" ]; then
+    check_commits "$dir" "$start" HEAD "$i"
+    if [ -n "$untracked" ] && tr '\0' '\n' < "$tmp/wc$i/added" | grep -Fx -e "$untracked" >&2; then
+      echo "${0##*/}: the session committed the files listed above, which were" \
+        "untracked in $dir before it started; see $log" >&2
       exit 1
-      ;;
-    1) ;;
-    *)
-      echo "${0##*/}: could not check for committed ignored files in $dir; see $log" >&2
-      exit 1
-      ;;
-  esac
-  if [ -n "$untracked" ] && tr '\0' '\n' < "$tmp/wc$i/added" | grep -Fx -e "$untracked" >&2; then
-    echo "${0##*/}: the session committed the files listed above, which were" \
-      "untracked in $dir before it started; see $log" >&2
-    exit 1
+    fi
   fi
 done
 
@@ -1022,9 +1086,10 @@ for i in $order; do
   merge_prerequisites "$i" || exit 1
   head=$(git -C "$dir" rev-parse HEAD) || exit 1
   checked=$(cat "$tmp/wc$i/checked")
-  # Push the commits that the pulls, the merges, this session, or an earlier
-  # session made, but not just the user's own unpushed commits.
-  if { [ "$head" != "$(cat "$tmp/wc$i/initial")" ] || [ "$head" != "$checked" ]; } \
+  # Push if this session, an earlier session, or a merge after the session
+  # made commits, but not for just the pull and the merges before the
+  # session, nor for just the user's own unpushed commits.
+  if { [ "$head" != "$(cat "$tmp/wc$i/start")" ] || [ "$checked" != "$(cat "$tmp/wc$i/initial")" ]; } \
     && ! git -C "$dir" merge-base --is-ancestor "$head" '@{push}' 2> /dev/null; then
     # Hooks are disabled, so upload the Git LFS objects, as Git LFS's
     # pre-push hook would.  `git check-attr` consults every source of
