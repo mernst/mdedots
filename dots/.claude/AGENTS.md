@@ -35,6 +35,7 @@ When editing English text (files with extension .txt, .md, .tex, etc.), follow t
 
 * Never replace concrete nouns by pronouns.  (But you do not have to replace every pronoun by a noun.)
 * Prefer the singular to the plural, as in "each client of the class is responsible for calling `close()` on each instance", not "clients of the class are responsible ...".  The plural obscures whether a statement applies to each item or to the group.  Do not change singular to plural when editing, even to avoid a repeated word such as "each ... each".
+* Avoid the passive voice; make the actor clear.  For example, write "The constructor rewrites the expressions of the annotation in the same way, so that this class can compare them", not "The annotation's expressions are rewritten the same way, so the two can be compared."
 * Do not expand contractions, but do not introduce them either.
 * Retain the fences (three backticks) around fenced code blocks.
 * Use technical writing conventions; for example, punctuation is written inside quotation marks if it belongs to the quote, and punctuation is written outside quotation marks if it belongs to the larger sentence.
