@@ -34,6 +34,8 @@ When such a file has no entries left (only its header), delete the file.
 When editing English text (files with extension .txt, .md, .tex, etc.), follow these rules.
 
 * Never replace concrete nouns by pronouns.  (But you do not have to replace every pronoun by a noun.)
+* Prefer the singular to the plural, as in "each client of the class is responsible for calling `close()` on each instance", not "clients of the class are responsible ...".  The plural obscures whether a statement applies to each item or to the group.  Do not change singular to plural when editing, even to avoid a repeated word such as "each ... each".
+* Avoid the passive voice; make the actor clear.  For example, write "The constructor rewrites the expressions of the annotation in the same way, so that this class can compare them", not "The annotation's expressions are rewritten the same way, so the two can be compared."
 * Do not expand contractions, but do not introduce them either.
 * Retain the fences (three backticks) around fenced code blocks.
 * Use technical writing conventions; for example, punctuation is written inside quotation marks if it belongs to the quote, and punctuation is written outside quotation marks if it belongs to the larger sentence.
@@ -59,13 +61,16 @@ When editing English text (files with extension .txt, .md, .tex, etc.), follow t
 
 * As a general rule, the documentation for a procedure should focus on what the procedure does.  It usually should not give details about how a specific clients use the procedure; such documentation belongs in the client.  This rule is not absolute!  It can sometimes be violated.
 * A procedure's documentation should say what the procedure does with the thing that it computes.  For example, begin it with "Return ...", not "Find ...", which says only that the procedure computes the thing.
+* Say what a procedure observably does, not merely that it "validates" or "checks" something.  For example, say whether it issues a diagnostic (and which message key, such as "type.argument", at which tree), throws an exception, returns a value, or sets a field.
+* Do not write "the given X" when the procedure has more than one formal parameter of type X, as in "Return the distance from the given node to the given node."  Name the parameter instead, as in "Return the distance from {@code source} to {@code target}." in Javadoc or "Return the distance from `source` to `target`." in a Python docstring.  Naming the parameter is usually better even when "the given X" is unambiguous, so long as the parameter name is descriptive (and all parameter names should be descriptive).
 * Begin the description of a boolean (a result, a parameter, an attribute, or a variable) with "True if", not "Whether".
 * Describe a failure by its observable behavior, not by internal implementation details.  For example, write "or None if the CI service does not provide them", not "or None if finding them fails" or "or None if the state function raises an exception".
 * If a parameter is used only in diagnostic messages, end its description with "; used for diagnostics."
 * Define each term where you use it, and give an example.  For example, describe an id by its form, as in "a UUID such as ..." or "an integer such as 123 in ...", and distinguish it from similar values, such as a number that is also shown in a URL.
+  This rule does not apply to standard terms of art in programming languages and type systems, such as "fresh" in "a fresh `@Unique` expression" (a newly allocated, unaliased value).
 * Describe a value parsed from JSON concretely, as in "the run, as a dict parsed from the GitHub API's JSON, with keys such as "id" and "status"", not as "the run, as the GitHub API describes it".
 * Call a GitHub repository's "ORG/REPO" its "GitHub slug", not its "GitHub name", and give the example "ORG/REPO".
-* The summary description should usually not use the indefinite article "a" or "an", as in "Return the state of an Azure Pipelines build."  Rather, it should be specific about which one:  "Return the state of the given Azure Pipelines build."
+* The summary description should usually not use the indefinite article "a" or "an", as in "Return the state of an Azure Pipelines build."  Rather, it should be specific about which one:  "Return the state of `build`."
 * In the documentation of a procedure's formal parameters, at least one parameter should use an indefinite article, as in "a pipeline's id", not "the pipeline's id".  Each other parameter should use a definite article if another parameter constrains it, and an indefinite article if not.  For example, `build_state(subject, build)` documents "build: a Build." and "subject: what the build tests".  The parameter that uses an indefinite article can come after the parameters that refer to it.
 * The documentation of a regular expression should start with "Matches ...", not with just a description of what is matched.
 
@@ -136,6 +141,16 @@ If a branch can be pushed only to a URL, then its directory is the wrong one:  s
 * Before creating a pull request, check other PRs (via `gh pr list`), remote branches, and sibling `<reponame>-branch-*` and `<reponame>-fork-*-branch-*` directories.  I often run several sessions at once on related work.  Just before `gh pr create`, fetch again and check whether a newly landed commit already covers the change.
 * If I tell you to commit and/or push, do not delay just because tests are running; do it in parallel with the tests.
 * To rerun the CI jobs of a pull request that failed for a transient reason, such as a network error or a CI runner that was lost or never started, run `rerun-failed-ci` (with no argument, it examines the pull request of the current branch).  It supports Azure Pipelines, CircleCI, and GitHub Actions.  If it reruns nothing but you judge a failure to be transient anyway, rerun the job some other way (unless `rerun-failed-ci` says that the job has already been run the maximum number of times), and tell me the log line that shows that the failure is transient, so that `rerun-failed-ci` can learn to recognize it.
+  * To rerun the failed jobs of a CircleCI workflow by hand, take the workflow UUID from the check's details URL (`https://app.circleci.com/workflow/<UUID>`) and run:
+
+    ```sh
+    source ~/private/tokens.sh >/dev/null 2>&1
+    curl -sS -X POST -H "Circle-Token: $CIRCLECI_CLI_TOKEN" -H "Content-Type: application/json" \
+      -d '{"from_failed": true}' https://circleci.com/api/v2/workflow/<UUID>/rerun
+    ```
+
+    The response gives the new workflow's id; `GET https://circleci.com/api/v2/workflow/<new id>` shows its status.
+* `cancel-blocked-ci` deliberately cancels each unfinished CI job of a pull request that is blocked by an open prerequisite, such as one whose description says "Land after #N".  `gh pr checks` puts such a job in the "cancel" bucket with state "CANCELLED", and a summary job such as `all_green` fails because the jobs that it needs were cancelled.  Do not investigate these jobs as failures, and do not rerun them, not even with `rerun-failed-ci`.
 * Sometimes, the parent directory of the current working copy contains a file `pr-status.md` that describes other PRs that are open and may be related to the current one.
 * When describing dependences in a pull request, put them at the beginning of the description.  Use a regular, stylized format (in which any of the below groups may be absent):
 
