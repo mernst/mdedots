@@ -96,7 +96,6 @@ When editing English text (files with extension .txt, .md, .tex, etc.), follow t
 ### The Checker Framework
 
 * When running tests on the `checker-framework` repository or its forks (usually found in directories named `$t/checker-framework*`), ignore `slow.typechecking` warnings.
-* In `typetools/checker-framework`, the CI jobs (CircleCI and GitHub Actions) of a pull request that is blocked by an unlanded prerequisite, such as one whose description says "Land after #N", are cancelled deliberately.  `gh pr checks` reports them as "fail", but their conclusion is "cancelled".  Do not rerun them, and do not investigate them as failures.
 * In the release notes `docs/CHANGELOG.md`:
   * Ordinary bug fixes are not described, nor are ordinary improvements in precision.  Describing every single one would clutter the changelog and obscure the key changes that users should read about.
   * Pull requests should not modify the "### Closed issues" section; it is filled in at release time.
@@ -151,6 +150,7 @@ If a branch can be pushed only to a URL, then its directory is the wrong one:  s
     ```
 
     The response gives the new workflow's id; `GET https://circleci.com/api/v2/workflow/<new id>` shows its status.
+* `cancel-blocked-ci` deliberately cancels each unfinished CI job of a pull request that is blocked by an open prerequisite, such as one whose description says "Land after #N".  `gh pr checks` puts such a job in the "cancel" bucket with state "CANCELLED", and a summary job such as `all_green` fails because the jobs that it needs were cancelled.  Do not investigate these jobs as failures, and do not rerun them, not even with `rerun-failed-ci`.
 * Sometimes, the parent directory of the current working copy contains a file `pr-status.md` that describes other PRs that are open and may be related to the current one.
 * When describing dependences in a pull request, put them at the beginning of the description.  Use a regular, stylized format (in which any of the below groups may be absent):
 
