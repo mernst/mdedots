@@ -14,10 +14,12 @@ the value of `git config github.user` in the DIR.  Logins are compared without
 regard to case.  If the user is unknown, every PR that is assigned to anyone is
 skipped.
 
-For each ready PR, this program creates ~/tmp/REPO-USERNAME-N.diff.pdf, where
-REPO is the repository's key in pr-status's config, such as "checker-framework",
-and USERNAME is the GitHub username of the person who opened the PR, such as
-"mernst", with each "/" replaced by "-", as in "app-dependabot".
+For each ready PR, this program creates ~/tmp/REPO-USERNAME-N-BRANCH.diff.pdf,
+where REPO is the repository's key in pr-status's config, such as
+"checker-framework"; USERNAME is the GitHub username of the person who opened the
+PR, such as "mernst", with each "/" replaced by "-", as in "app-dependabot"; N is
+the PR's number; and BRANCH is the branch of the PR's working copy directory, with
+each "/" replaced by "-", as in "fix-foo" for branch "fix/foo".
 
 With --no-pr-status, this program does not run `pr-status` other than as
 `pr-status --print-unblocked-prs`, so it uses the PRs that the most recent run of
@@ -283,6 +285,29 @@ def clean_diff(diff_file: Path) -> bool:
     )
 
 
+def current_branch(directory: Path) -> str | None:
+    """Return the branch of the working copy in `directory`.
+
+    Args:
+        directory: a working copy directory.
+
+    Returns:
+        The branch, such as "fix/foo", or None if the working copy has a detached
+        HEAD or `directory` is not a git working copy directory.
+    """
+    result = subprocess.run(
+        ["git", "branch", "--show-current"],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    branch = result.stdout.strip()
+    if result.returncode != 0 or not branch:
+        return None
+    return branch
+
+
 def print_pr(pr: PullRequest) -> str | None:
     """Make the PDF of the given PR's diff and move it to OUTPUT_DIR.
 
@@ -297,7 +322,10 @@ def print_pr(pr: PullRequest) -> str | None:
     directory = pr.directory
     if not directory.is_dir():
         return f"no directory {directory}"
-    diff_file = directory / f"{pr.number}.diff"
+    branch = current_branch(directory)
+    if branch is None:
+        return f"no branch in {directory}"
+    diff_file = directory / f"{pr.number}-{branch.replace('/', '-')}.diff"
     with diff_file.open("w", encoding="utf-8") as out:
         if not run(["git-diff-upstream"], directory, stdout=out):
             return "git-diff-upstream failed"
