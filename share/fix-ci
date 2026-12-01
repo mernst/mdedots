@@ -7,7 +7,10 @@
 # are still running, this exits.  Otherwise, this runs `rerun-failed-ci
 # --only-if-all-transient`, which reruns the failed CI jobs if every one failed for a
 # transient reason, such as a network error or a CI runner that was lost or never
-# started.  If that reran some job, this exits, because the CI is running again.
+# started.  If that reran some job, this exits, because the CI is running again.  If the
+# pull request is blocked by an open prerequisite and no job failed for a non-transient
+# reason, this exits too:  `rerun-failed-ci` reruns no job of a blocked pull request,
+# because `cancel-blocked-ci` deliberately cancels its CI jobs.
 # Otherwise, this runs Claude Code to fix the failure, commit, and push, and gives it the
 # output of `rerun-failed-ci`.  However, if some check is still running, this runs Claude
 # Code only if `rerun-failed-ci` reported that some job did not fail transiently, because
@@ -29,7 +32,7 @@
 # one that depends on no other open pull request; for example, a pull request whose
 # branch is based on another pull request's branch is not unblocked.  `fix-ci-all --help`
 # gives the details.  This command requires a version of `rerun-failed-ci` that supports
-# `--exit-4-if-not-transient`.
+# `--exit-5-if-blocked`.
 
 PROGRAM=fix-ci
 
@@ -56,8 +59,8 @@ if [ -n "$checks" ] && ! grep -q -x fail <<< "$checks"; then
 fi
 
 if command -v rerun-failed-ci > /dev/null; then
-  if ! rerun-failed-ci --help 2> /dev/null | grep -q -e --exit-4-if-not-transient; then
-    echo "$PROGRAM: $(command -v rerun-failed-ci) does not support --exit-4-if-not-transient." >&2
+  if ! rerun-failed-ci --help 2> /dev/null | grep -q -e --exit-5-if-blocked; then
+    echo "$PROGRAM: $(command -v rerun-failed-ci) does not support --exit-5-if-blocked." >&2
     echo "Update it from https://github.com/plume-lib/manage-git-branches ." >&2
     exit 1
   fi
@@ -66,11 +69,16 @@ if command -v rerun-failed-ci > /dev/null; then
   # A job that failed for a non-transient reason needs a fix, and pushing the fix starts
   # a new CI run, so rerunning the jobs that failed transiently would waste CI time.
   # Show the output as it is printed, and also keep it for Claude.
-  rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient 2>&1 \
+  rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
+    --exit-5-if-blocked 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
     echo "$PROGRAM: reran transiently failed CI jobs." >&2
+    exit 0
+  fi
+  if [ "$status" -eq 5 ]; then
+    echo "$PROGRAM: the pull request is blocked by an open prerequisite, and no CI job failed for a non-transient reason." >&2
     exit 0
   fi
   pending_context=""
