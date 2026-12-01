@@ -12,6 +12,12 @@
 ;; git-same-file.diff is the same diff with the old file name changed to
 ;; "a/new/Foo.java", as in a "git diff" of a working tree, and with a deleted
 ;; line changed so that diff-simplify.py does not make it a context line.
+;; images.diff is in the format of "git diff", but its blob hashes are not
+;; in any repository.  It adds images/added.svg, which does not exist, and
+;; images/photo.jpg, and it changes images/new.svg, whose old version has
+;; the same contents as images/old.svg.  trees.diff is the output of
+;; "diff -u -r trees/old trees/new", which says "Only in" for
+;; trees/old/gone.jpg and trees/new/photo.png.
 ;; Each .goal file holds the expected text of the buffer that
 ;; `difffontify--prepare' returns, with each run of text that has faces
 ;; written as ⟨FACES|TEXT⟩ (see `difffontify-tests--markup').
@@ -167,6 +173,233 @@ The caller must kill the buffer."
                                                    'face))))
               (kill-buffer prepared))))
       (kill-buffer buffer))))
+
+;;; Images
+
+(defun difffontify-tests--file-bytes (file)
+  "Return the contents of FILE, relative to `difffontify-tests--dir'.
+The result is a unibyte string."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally
+     (expand-file-name file difffontify-tests--dir))
+    (buffer-string)))
+
+(defun difffontify-tests--image-summary (image)
+  "Return IMAGE, a `difffontify--image', as a list (FILE SIDE TYPE DATA)."
+  (list (difffontify--image-file image)
+        (difffontify--image-side image)
+        (difffontify--image-type image)
+        (difffontify--image-data image)))
+
+(ert-deftest difffontify-tests-images-git-diff ()
+  "In images.diff, a new SVG file and a new JPEG file are images.
+The SVG file comes from its hunk, and the JPEG file from the disk.  A note
+replaces the SVG file's hunk and follows the JPEG file's \"Binary files\"
+line.  The old version of the modified SVG file images/new.svg cannot be
+found, so its hunk remains."
+  (let ((buffer (find-file-noselect
+                 (expand-file-name "images.diff" difffontify-tests--dir))))
+    (unwind-protect
+        (with-current-buffer buffer
+          (let ((prepared (difffontify--prepare nil)))
+            (unwind-protect
+                (with-current-buffer prepared
+                  (should
+                   (equal (mapcar #'difffontify-tests--image-summary
+                                  difffontify--images)
+                          `(("images/added.svg" new "image/svg+xml"
+                             ,(concat "<svg xmlns=\"http://www.w3.org/2000/svg\""
+                                      " width=\"10\" height=\"10\">\n"
+                                      "  <circle cx=\"5\" cy=\"5\" r=\"4\"/>\n"
+                                      "</svg>\n"))
+                            ("images/photo.jpg" new "image/jpeg"
+                             ,(difffontify-tests--file-bytes
+                               "images/photo.jpg")))))
+                  (goto-char (point-min))
+                  (search-forward "+++ b/images/added.svg\n")
+                  (should (looking-at
+                           (regexp-quote
+                            (concat "[New version: image 1, after the diff]\n"
+                                    "diff --git a/images/photo.jpg"))))
+                  (search-forward "Binary files /dev/null and b/images/photo.jpg differ\n")
+                  (should (looking-at
+                           (regexp-quote
+                            (concat "[New version: image 2, after the diff]\n"
+                                    "diff --git a/images/new.svg"))))
+                  (should (search-forward "<circle" nil t)))
+              (kill-buffer prepared))))
+      (kill-buffer buffer))))
+
+(ert-deftest difffontify-tests-images-svg-uses-xml-mode ()
+  "A hunk of an SVG file is highlighted as XML, even in batch mode.
+In images.diff, the hunk of images/new.svg remains, and `diff-mode'
+highlights it using the file.  `auto-mode-alist' maps \".svg\" to
+`image-mode', which signals an error when the display cannot show images."
+  (let ((buffer (find-file-noselect
+                 (expand-file-name "images.diff" difffontify-tests--dir))))
+    (unwind-protect
+        (with-current-buffer buffer
+          (let ((prepared (difffontify--prepare nil)))
+            (unwind-protect
+                (with-current-buffer prepared
+                  (goto-char (point-min))
+                  (search-forward "+++ b/images/new.svg")
+                  (search-forward "<circle")
+                  (should (get-text-property (1- (point)) 'face)))
+              (kill-buffer prepared))))
+      (kill-buffer buffer))))
+
+(ert-deftest difffontify-tests-images-diff-buffer ()
+  "In a `*Diff*' buffer comparing two SVG files, both versions are images.
+Both come from the disk."
+  (let ((buffer (difffontify-tests--diff-buffer "images/old.svg"
+                                                "images/new.svg")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (let ((prepared (difffontify--prepare nil)))
+            (unwind-protect
+                (with-current-buffer prepared
+                  (should
+                   (equal (mapcar #'difffontify-tests--image-summary
+                                  difffontify--images)
+                          (let ((file (expand-file-name "images/new.svg"
+                                                        difffontify-tests--dir)))
+                            `((,file old "image/svg+xml"
+                                     ,(difffontify-tests--file-bytes
+                                       "images/old.svg"))
+                              (,file new "image/svg+xml"
+                                     ,(difffontify-tests--file-bytes
+                                       "images/new.svg"))))))
+                  (goto-char (point-min))
+                  (should (search-forward
+                           (concat "[Old version: image 1, after the diff]\n"
+                                   "[New version: image 2, after the diff]")
+                           nil t))
+                  (should-not (search-forward "<circle" nil t)))
+              (kill-buffer prepared))))
+      (kill-buffer buffer))))
+
+(ert-deftest difffontify-tests-images-diff-r ()
+  "In trees.diff, from \"diff -r\", each version of each image is an image.
+Each comes from the disk.  The tree of each \"Only in\" file comes from the
+names in the section for trees/new/a.svg."
+  (let ((buffer (find-file-noselect
+                 (expand-file-name "trees.diff" difffontify-tests--dir))))
+    (unwind-protect
+        (with-current-buffer buffer
+          (let ((prepared (difffontify--prepare nil)))
+            (unwind-protect
+                (with-current-buffer prepared
+                  (should
+                   (equal (mapcar #'difffontify-tests--image-summary
+                                  difffontify--images)
+                          `(("trees/new/a.svg" old "image/svg+xml"
+                             ,(difffontify-tests--file-bytes "trees/old/a.svg"))
+                            ("trees/new/a.svg" new "image/svg+xml"
+                             ,(difffontify-tests--file-bytes "trees/new/a.svg"))
+                            ("trees/old/gone.jpg" old "image/jpeg"
+                             ,(difffontify-tests--file-bytes
+                               "trees/old/gone.jpg"))
+                            ("trees/new/photo.png" new "image/png"
+                             ,(difffontify-tests--file-bytes
+                               "trees/new/photo.png")))))
+                  (goto-char (point-min))
+                  (search-forward "+++ trees/new/a.svg")
+                  (forward-line 1)
+                  (should (looking-at
+                           (regexp-quote
+                            (concat "[Old version: image 1, after the diff]\n"
+                                    "[New version: image 2, after the diff]\n"
+                                    "Only in trees/old: gone.jpg\n"
+                                    "[Old version: image 3, after the diff]\n"
+                                    "Only in trees/new: photo.png\n"
+                                    "[New version: image 4, after the diff]")))))
+              (kill-buffer prepared))))
+      (kill-buffer buffer))))
+
+(ert-deftest difffontify-tests-images-only-in-unknown-tree ()
+  "An \"Only in\" line stays alone if no section tells which tree it is in."
+  (with-temp-buffer
+    (setq default-directory difffontify-tests--dir)
+    (insert "Only in trees/new: photo.png\n")
+    (should-not (difffontify--extract-images))
+    (should (equal (buffer-string) "Only in trees/new: photo.png\n"))))
+
+(ert-deftest difffontify-tests-tree-roots ()
+  "The trees are the file names without the components they share at the end."
+  (cl-flet ((roots (old new)
+              (difffontify--tree-roots
+               (list (difffontify--section-create :old old :new new)))))
+    (should (equal (roots "old/src/a.c" "new/src/a.c") '("old" . "new")))
+    (should (equal (roots "/x/old/a.c" "/x/new/a.c") '("/x/old" . "/x/new")))
+    (should (equal (roots "a.c" "b.c") '("a.c" . "b.c")))
+    (should-not (roots "src/a.c" "src/a.c"))
+    (should-not (roots "/dev/null" "new/a.c"))))
+
+(ert-deftest difffontify-tests-sections-hunk-lines-like-headers ()
+  "A hunk's lines \"--- x\" and \"+++ y\" do not start a new section."
+  (with-temp-buffer
+    (insert "--- a.svg\n+++ b.svg\n@@ -1,2 +1,2 @@\n"
+            "--- x\n+++ y\n context\n")
+    (let ((sections (difffontify--sections)))
+      (should (= (length sections) 1))
+      (should (equal (difffontify--section-new (car sections)) "b.svg"))
+      (should (= (difffontify--section-end (car sections)) (point-max))))))
+
+(ert-deftest difffontify-tests-shorten-file-name ()
+  "A long file name loses leading directories, or else leading characters."
+  (should (equal (difffontify--shorten-file-name "a/b/c.svg" 20) "a/b/c.svg"))
+  (should (equal (difffontify--shorten-file-name "aaa/bbb/c.svg" 12)
+                 ".../c.svg"))
+  (should (equal (difffontify--shorten-file-name "aaa/bbbbbbbbbb.svg" 8)
+                 "bbbb.svg")))
+
+(ert-deftest difffontify-tests-normalize-svg ()
+  "An SVG document that has no \"viewBox\" gets one, from its size."
+  (skip-unless (executable-find "rsvg-convert"))
+  (let ((dir (make-temp-file "difffontify-tests-" t)))
+    (unwind-protect
+        (should (string-match-p
+                 "<svg [^>]*viewBox=\"0 0 20 10\""
+                 (difffontify--normalize-svg
+                  (concat "<svg xmlns=\"http://www.w3.org/2000/svg\""
+                          " width=\"20\" height=\"10\">"
+                          "<circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>")
+                  dir)))
+      (delete-directory dir t))))
+
+(ert-deftest difffontify-tests-images-pdf ()
+  "The PDF for images.diff has a page of text and a page for each image.
+Each page's header counts all three pages."
+  (skip-unless (and (executable-find "ps2pdf")
+                    (executable-find difffontify-latin-1-command)
+                    (executable-find "rsvg-convert")
+                    (executable-find "pdfunite")
+                    (executable-find "pdftotext")))
+  (let ((buffer (find-file-noselect
+                 (expand-file-name "images.diff" difffontify-tests--dir)))
+        (dir (make-temp-file "difffontify-tests-" t)))
+    (unwind-protect
+        (let ((pdf (expand-file-name "images.diff.pdf" dir)))
+          (with-current-buffer buffer
+            (difffontify--write-pdf pdf "images.diff" nil))
+          (cl-flet ((page-text (page)
+                      (with-temp-buffer
+                        (call-process "pdftotext" nil t nil
+                                      "-f" (number-to-string page)
+                                      "-l" (number-to-string page)
+                                      pdf "-")
+                        (buffer-string))))
+            (should (string-match-p "^1/3$" (page-text 1)))
+            (should (string-match-p "image 1, new version" (page-text 2)))
+            (should (string-match-p "^images/added\\.svg$" (page-text 2)))
+            (should (string-match-p "^2/3$" (page-text 2)))
+            (should (string-match-p "image 2, new version" (page-text 3)))
+            (should (string-match-p "^images/photo\\.jpg$" (page-text 3)))
+            (should (string-match-p "^3/3$" (page-text 3)))))
+      (kill-buffer buffer)
+      (delete-directory dir t))))
 
 (ert-deftest difffontify-tests-git-diff-uses-files ()
   "In a \"git diff\" file, the new file \"b/new/Foo.java\" is \"new/Foo.java\"."

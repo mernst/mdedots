@@ -6,6 +6,9 @@
 # files exist there, they make the highlighting more accurate.
 # The first page header shows the date.  Each other page header shows the file and
 # function at the top of the page, if the page starts within a hunk.
+# Each version of an SVG, JPEG, or PNG file that the diff changes appears as a picture on
+# its own page, after the diff's text; that requires the programs rsvg-convert and
+# pdfunite.
 # See ../emacs/difffontify.el, which also has commands for use within Emacs.
 
 if [ "$#" -eq 0 ]; then

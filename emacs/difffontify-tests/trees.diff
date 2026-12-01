@@ -1,0 +1,11 @@
+diff -u -r trees/old/a.svg trees/new/a.svg
+--- trees/old/a.svg	2026-12-01 09:25:23.771490219 -0800
++++ trees/new/a.svg	2026-12-01 09:25:23.772793252 -0800
+@@ -1,4 +1,4 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+-  <rect x="1" y="1" width="8" height="8"/>
++  <circle cx="5" cy="5" r="4"/>
+ </svg>
+Only in trees/old: gone.jpg
+Only in trees/new: photo.png
