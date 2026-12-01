@@ -774,11 +774,9 @@ alias gcb=git-checkout-branch
 alias gnb=git-new-branch
 alias gpu=git-pull-upstream
 alias gdu=git-diff-upstream
-# Print the name of the file to which gduf and gduc write the diff of the current
-# branch's pull request:  NNNN-BRANCHNAME.diff, where NNNN is the pull request's
-# number and BRANCHNAME is the current branch with each "/" replaced by "-".  For
-# example, it prints "1234-fix-foo.diff" for pull request #1234 from branch
-# "fix/foo".
+# Print NNNN-BRANCHNAME.diff, where NNNN is the number of the current branch's pull
+# request and BRANCHNAME is the current branch with each "/" replaced by "-".  For
+# example, print "1234-fix-foo.diff" for pull request #1234 from branch "fix/foo".
 pr_diff_file() {
   local number branch
   number=$(pr-number) || return
@@ -786,9 +784,7 @@ pr_diff_file() {
   printf '%s\n' "$number-${branch//\//-}.diff"
 }
 # Write the diff of the current branch's pull request to the file that
-# pr_diff_file names.  If a shell that defined gduf as an alias re-reads this file,
-# bash would expand the alias within the function definition, so remove the alias.
-unalias gduf 2> /dev/null
+# pr_diff_file names.
 gduf() {
   local diff_file
   diff_file=$(pr_diff_file) || return

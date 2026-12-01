@@ -19,7 +19,8 @@ where REPO is the repository's key in pr-status's config, such as
 "checker-framework"; USERNAME is the GitHub username of the person who opened the
 PR, such as "mernst", with each "/" replaced by "-", as in "app-dependabot"; N is
 the PR's number; and BRANCH is the branch of the PR's working copy directory, with
-each "/" replaced by "-", as in "fix-foo" for branch "fix/foo".
+each "/" replaced by "-", as in "fix-foo" for branch "fix/foo".  If the working
+copy directory has a detached HEAD, the file is ~/tmp/REPO-USERNAME-N.diff.pdf.
 
 With --no-pr-status, this program does not run `pr-status` other than as
 `pr-status --print-unblocked-prs`, so it uses the PRs that the most recent run of
@@ -322,10 +323,11 @@ def print_pr(pr: PullRequest) -> str | None:
     directory = pr.directory
     if not directory.is_dir():
         return f"no directory {directory}"
+    # A working copy with a detached HEAD gets a PDF too, because git-diff-upstream
+    # needs no branch.
     branch = current_branch(directory)
-    if branch is None:
-        return f"no branch in {directory}"
-    diff_file = directory / f"{pr.number}-{branch.replace('/', '-')}.diff"
+    branch_suffix = "" if branch is None else f"-{branch.replace('/', '-')}"
+    diff_file = directory / f"{pr.number}{branch_suffix}.diff"
     with diff_file.open("w", encoding="utf-8") as out:
         if not run(["git-diff-upstream"], directory, stdout=out):
             return "git-diff-upstream failed"
