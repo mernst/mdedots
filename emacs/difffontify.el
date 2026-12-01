@@ -30,6 +30,19 @@
 ;; parameters, and then the start of the file name, leaving its last path
 ;; components.
 ;;
+;; An SVG, JPEG, or PNG file appears as a picture, not as text.  The diff's
+;; text shows a note such as "[New version: image 2, after the diff]" in
+;; place of the file's hunks, or after "Binary files ... differ" or, from
+;; "diff -r", "Only in DIR: FILE".  Image 2 is on its own page after the
+;; diff's text.
+;; The page's header shows "image 2, new version", and the line below it
+;; shows the file's name.  Each image comes from the hunk, if the diff adds
+;; or deletes the file; otherwise from git, if the diff's directory is in a
+;; git repository that has the blob that the diff's "index" line names; and
+;; otherwise from the file on disk.  If some version of an SVG file cannot
+;; be found, the diff's text shows the SVG file's hunks as XML instead.
+;; Writing the images requires the programs rsvg-convert and pdfunite.
+;;
 ;; From the command line, to write FILE.diff.pdf:
 ;;   emacs -Q --batch -l difffontify.el -f difffontify-batch-pdf FILE.diff ...
 
@@ -39,6 +52,7 @@
 (require 'diff-mode)
 (require 'ps-print)
 (require 'subr-x)
+(require 'xml)
 
 (defgroup difffontify nil
   "Print diffs with syntax highlighting."
@@ -138,6 +152,10 @@ a contrast ratio of at least 7:1 against white.")
 
 (defvar difffontify--header-title nil
   "The diff's name, which starts each page header.")
+
+(defvar-local difffontify--images nil
+  "The images that follow the diff's text, as a list of `difffontify--image'.
+Image N, which a note in the diff's text names, is element N - 1.")
 
 (defvar difffontify--new-side nil
   "The new side of the hunk whose old side is being fontified, or nil.
@@ -248,8 +266,10 @@ The diff is simplified (see `difffontify--simplify'), each character's
 `face' property is a list of faces from `difffontify--faces' for COLOR, each
 line has a `difffontify-location' property (see
 `difffontify--mark-locations'), long lines are wrapped, and the \"Diff
-finished\" line that ends a `*Diff*' buffer is omitted.  The caller must
-kill the buffer."
+finished\" line that ends a `*Diff*' buffer is omitted.  The changes to
+each image file are replaced by notes, and `difffontify--images' holds the
+images (see `difffontify--extract-images').  The caller must kill the
+buffer."
   (let ((text (save-restriction
                 (widen)
                 (buffer-substring-no-properties (point-min) (point-max))))
@@ -260,17 +280,26 @@ kill the buffer."
         (dir (or diff-default-directory
                  (and buffer-file-name (file-name-directory buffer-file-name))
                  default-directory))
-        (buffer (generate-new-buffer " *difffontify*")))
+        (buffer (generate-new-buffer " *difffontify*"))
+        images)
     (with-current-buffer buffer
       (insert text)
-      (difffontify--delete-diff-finished)
-      (difffontify--simplify)
       (setq default-directory dir)
+      (difffontify--delete-diff-finished)
+      ;; Before simplifying, which can change the hunks' lines.
+      (setq images (difffontify--extract-images))
+      (difffontify--simplify)
       ;; A fresh buffer, rather than the user's buffer, so that the user's
       ;; settings (such as `diff-refine', whose faces would hide the syntax
       ;; faces) and hooks do not affect the result, and the user's buffer is
       ;; not modified.
       (let ((diff-font-lock-syntax 'hunk-also)
+            ;; `image-mode' signals an error when the display cannot show
+            ;; images, as in batch mode, and it never highlights text.
+            ;; Without it, an SVG file falls through to `xml-mode'.
+            (auto-mode-alist (cl-remove-if (lambda (entry)
+                                             (eq (cdr entry) 'image-mode))
+                                           auto-mode-alist))
             (diff-refine nil)
             (diff-font-lock-prettify nil)
             (orig-fontify-hunk (symbol-function 'diff-syntax-fontify-hunk))
@@ -308,6 +337,8 @@ kill the buffer."
       (difffontify--wrap-lines (difffontify--line-width))
       ;; `ps-print' calls `font-lock-ensure', which would replace the faces.
       (setq-local font-lock-ensure-function #'ignore)
+      ;; After calling `diff-mode', which kills local variables.
+      (setq difffontify--images images)
       (set-buffer-modified-p nil))
     buffer))
 
@@ -997,6 +1028,18 @@ of the page's first line."
 % [TITLE FILE NAME PARAMETERS], as in Emacs's `difffontify--header'.
 /DifffontifyHeaderParts [() () () ()] def
 
+% The number of pages of images that follow the pages that ps-print writes.
+/DifffontifyImagePages 0 def
+
+% -- string
+% Return the page number, followed if ShowNofN is true by \"/\" and the
+% number of pages in the PDF, which includes DifffontifyImagePages.  This is
+% ps-print's pagenumberstring, except for DifffontifyImagePages.
+/DifffontifyPageNumber{
+  PageNumber 32 string cvs
+  ShowNofN{(/)strcat PageCount DifffontifyImagePages add 32 string cvs strcat}if
+}def
+
 % string -- width
 /DfWidth{stringwidth pop}def
 
@@ -1046,7 +1089,7 @@ of the page's first line."
 /DifffontifyHeader{
   /DfAvailable
     PrintHeaderWidth HFPad 2 mul sub
-    pagenumberstring DfWidth sub
+    DifffontifyPageNumber DfWidth sub
     (    ) DfWidth sub
   def
   DifffontifyHeaderParts aload pop
@@ -1089,6 +1132,435 @@ of the page's first line."
 "
   "PostScript code that `ps-print' puts in its prologue, for the page header.
 Emacs does not know the widths of the characters in the header font.")
+
+;;; Images
+
+(defconst difffontify--image-types
+  '(("\\.svg\\'" . "image/svg+xml")
+    ("\\.jpe?g\\'" . "image/jpeg")
+    ("\\.png\\'" . "image/png"))
+  "The kinds of files that the PDF shows as pictures.
+Each element is (REGEXP . TYPE).  REGEXP matches a file name, ignoring case,
+and TYPE is the media type of such a file, as in \"image/jpeg\".")
+
+(defconst difffontify--unified-hunk-header-re
+  "^@@ -[0-9]+\\(?:,\\([0-9]+\\)\\)? \\+[0-9]+\\(?:,\\([0-9]+\\)\\)? @@"
+  "Matches the header of a hunk in a unified diff, as in \"@@ -1,4 +1,5 @@\".
+Group 1 matches the number of old lines and group 2 the number of new lines;
+either is absent if it is 1.")
+
+(cl-defstruct (difffontify--image (:constructor difffontify--image-create)
+                                  (:copier nil))
+  "A version of an image file that a diff changes.
+The PDF shows it on its own page, after the diff's text."
+  (file nil :documentation "The file's name in the diff, without a \"git
+diff\" prefix, as in \"docs/figure.svg\".")
+  (side nil :documentation "The symbol `old' or `new'.")
+  (type nil :documentation "The file's media type, as in \"image/jpeg\".")
+  (data nil :documentation "The file's contents, as a unibyte string."))
+
+(cl-defstruct (difffontify--section (:constructor difffontify--section-create)
+                                    (:copier nil))
+  "The part of a unified diff that changes one file."
+  (start nil :documentation "The position of the section's first line.")
+  (end nil :documentation "The position after the section's last line.")
+  (old nil :documentation "The old file's name, as in \"a/foo.svg\" or
+\"/dev/null\", or nil if the section does not name it.")
+  (new nil :documentation "The new file's name, like `old'.")
+  (old-hash nil :documentation "The abbreviated hash of the old file's git
+blob, as in \"d1d32fbf23\", from the \"index\" line of \"git diff\", or nil.")
+  (new-hash nil :documentation "The new file's hash, like `old-hash'.")
+  (hunks nil :documentation "The position of the first hunk header, or nil
+if the section has no hunk.")
+  (binary nil :documentation "True if the section has no hunks:  it says
+\"Binary files OLD and NEW differ\" or \"Only in DIR: FILE\".")
+  (only nil :documentation "For a section that is a line \"Only in DIR:
+FILE\", from \"diff -r\", the cons (DIR . FILE), as in (\"new/src\" .
+\"logo.png\"); otherwise nil."))
+
+(defun difffontify--extract-images ()
+  "Replace the changes to each image file in the current buffer by notes.
+Return the images, as a list of `difffontify--image' in the order of the
+notes.  The current buffer holds a unified diff, which this has not yet
+simplified.  An image file is one that `difffontify--image-types' matches.
+The note for image 2, if it is the new version, is \"[New version: image 2,
+after the diff]\".  The notes replace the file's hunks, or follow its
+\"Binary files ... differ\" or \"Only in DIR: FILE\" line.  If some version
+of an SVG file cannot be found (see `difffontify--version-data'), leave its
+hunks unchanged."
+  (let ((number 0)
+        edits
+        images)
+    (dolist (section (difffontify--sections))
+      (let ((section-images (difffontify--section-images section)))
+        (when section-images
+          (push (cons section
+                      (mapcar (lambda (image)
+                                (format
+                                 "[%s version: image %d, after the diff]\n"
+                                 (if (eq (difffontify--image-side image) 'old)
+                                     "Old"
+                                   "New")
+                                 (cl-incf number)))
+                              section-images))
+                edits)
+          (setq images (append images section-images)))))
+    ;; `edits' is in reverse order, so each edit leaves the positions of the
+    ;; remaining ones unchanged.
+    (dolist (edit edits)
+      (let* ((section (car edit))
+             (start (or (difffontify--section-hunks section)
+                        (difffontify--section-end section))))
+        (delete-region start (difffontify--section-end section))
+        (goto-char start)
+        (unless (or (bobp) (eq (char-before) ?\n))
+          (insert "\n"))
+        (apply #'insert (cdr edit))))
+    images))
+
+(defun difffontify--sections ()
+  "Return the sections of the unified diff in the current buffer, in order.
+The result is a list of `difffontify--section'.  A section starts at a line
+that starts with \"diff \", or at a \"--- \" line that a \"+++ \" line
+follows or a \"Binary files\" line, if either is outside the hunks of the
+section before it.  A section ends where the next one starts, or at a line
+after its hunks that is not part of a hunk.  A line \"Only in DIR: FILE\",
+which \"diff -r\" writes for a file in only one of the trees that it
+compares, is a section by itself; see `difffontify--set-only-names'."
+  (save-excursion
+    (goto-char (point-min))
+    (let (sections current)
+      (cl-flet ((finish ()
+                  (when current
+                    (setf (difffontify--section-end current) (point))
+                    (push current sections)
+                    (setq current nil)))
+                (named-or-done-p ()
+                  ;; True if the current section names its files, so a line
+                  ;; that names files starts a new section.
+                  (or (null current)
+                      (difffontify--section-old current)
+                      (difffontify--section-hunks current)
+                      (difffontify--section-binary current))))
+        (while (not (eobp))
+          (if (and current
+                   (difffontify--section-old current)
+                   (not (difffontify--section-binary current))
+                   (looking-at difffontify--unified-hunk-header-re))
+              (progn
+                (unless (difffontify--section-hunks current)
+                  (setf (difffontify--section-hunks current) (point)))
+                (difffontify--skip-hunk))
+            (cond
+             ((looking-at "diff ")
+              (finish)
+              (setq current (difffontify--section-create :start (point))))
+             ((looking-at "--- \\([^\t\n]*\\).*\n\\+\\+\\+ \\([^\t\n]*\\)")
+              (when (named-or-done-p)
+                (finish)
+                (setq current (difffontify--section-create :start (point))))
+              (setf (difffontify--section-old current)
+                    (match-string-no-properties 1)
+                    (difffontify--section-new current)
+                    (match-string-no-properties 2))
+              (forward-line 1))
+             ((looking-at "Binary files \\(.*\\) and \\(.*\\) differ$")
+              (when (named-or-done-p)
+                (finish)
+                (setq current (difffontify--section-create :start (point))))
+              (setf (difffontify--section-old current)
+                    (match-string-no-properties 1)
+                    (difffontify--section-new current)
+                    (match-string-no-properties 2)
+                    (difffontify--section-binary current) t))
+             ((looking-at "Only in \\(.*\\): \\(.*\\)$")
+              (finish)
+              (push (difffontify--section-create
+                     :start (point)
+                     :end (line-beginning-position 2)
+                     :binary t
+                     :only (cons (match-string-no-properties 1)
+                                 (match-string-no-properties 2)))
+                    sections))
+             ((and current
+                   (not (difffontify--section-old current))
+                   (looking-at "index \\([0-9a-f]+\\)\\.\\.\\([0-9a-f]+\\)"))
+              (setf (difffontify--section-old-hash current)
+                    (match-string-no-properties 1)
+                    (difffontify--section-new-hash current)
+                    (match-string-no-properties 2)))
+             ((and current
+                   (or (difffontify--section-hunks current)
+                       (difffontify--section-binary current)))
+              (finish)))
+            (forward-line 1)))
+        (finish))
+      (setq sections (nreverse sections))
+      (difffontify--set-only-names sections)
+      sections)))
+
+(defun difffontify--set-only-names (sections)
+  "Set the file names of each section in SECTIONS that is an \"Only in\" line.
+The line \"Only in DIR: FILE\" names the file DIR/FILE, which is in only
+one of the trees that \"diff -r\" compares.  If DIR is in the new tree,
+set the section's new file name to DIR/FILE and its old file name to
+\"/dev/null\", as for a file that the diff adds, and conversely if DIR is
+in the old tree.  If the trees are unknown (see `difffontify--tree-roots'),
+leave the names nil."
+  (let ((roots (difffontify--tree-roots sections)))
+    (when roots
+      (dolist (section sections)
+        (let ((only (difffontify--section-only section)))
+          (when only
+            (let ((name (concat (file-name-as-directory (car only))
+                                (cdr only))))
+              (cond ((difffontify--in-tree-p (car only) (cdr roots))
+                     (setf (difffontify--section-old section) "/dev/null"
+                           (difffontify--section-new section) name))
+                    ((difffontify--in-tree-p (car only) (car roots))
+                     (setf (difffontify--section-old section) name
+                           (difffontify--section-new section)
+                           "/dev/null"))))))))))
+
+(defun difffontify--tree-roots (sections)
+  "Return the trees that \"diff -r\" compares in SECTIONS, or nil.
+The result is a cons (OLD . NEW) of directory names.  They come from the
+first section in SECTIONS whose old and new file names both exist and
+differ before their last components; OLD and NEW are the names without the
+components that they share at the end.  For example, for \"old/src/a.c\"
+and \"new/src/a.c\", the result is (\"old\" . \"new\").  Return nil if no
+section has such names."
+  (cl-some
+   (lambda (section)
+     (let ((old (difffontify--section-old section))
+           (new (difffontify--section-new section)))
+       (and old new
+            (not (equal old "/dev/null"))
+            (not (equal new "/dev/null"))
+            (let ((old-parts (reverse (split-string old "/")))
+                  (new-parts (reverse (split-string new "/"))))
+              (while (and (cdr old-parts)
+                          (cdr new-parts)
+                          (equal (car old-parts) (car new-parts)))
+                (setq old-parts (cdr old-parts)
+                      new-parts (cdr new-parts)))
+              (let ((old-root (string-join (reverse old-parts) "/"))
+                    (new-root (string-join (reverse new-parts) "/")))
+                (and (not (equal old-root new-root))
+                     (cons old-root new-root)))))))
+   sections))
+
+(defun difffontify--in-tree-p (dir root)
+  "Return non-nil if the directory DIR is ROOT or is inside ROOT."
+  (or (equal dir root)
+      (string-prefix-p (file-name-as-directory root) dir)))
+
+(defun difffontify--skip-hunk ()
+  "Move point past the unified hunk whose header is at point.
+The counts in the hunk header tell where the hunk ends.  An empty line
+counts as a context line, because some programs delete trailing whitespace.
+Stop early at a line that cannot be in a hunk."
+  (looking-at difffontify--unified-hunk-header-re)
+  (let ((old (if (match-beginning 1) (string-to-number (match-string 1)) 1))
+        (new (if (match-beginning 2) (string-to-number (match-string 2)) 1)))
+    (forward-line 1)
+    (while (and (or (> old 0) (> new 0))
+                (memq (char-after) '(?- ?+ ?\s ?\n ?\\)))
+      (pcase (char-after)
+        (?- (cl-decf old))
+        (?+ (cl-decf new))
+        ((or ?\s ?\n) (cl-decf old) (cl-decf new)))
+      (forward-line 1))
+    ;; "\ No newline at end of file" can follow the hunk's last line.
+    (when (eq (char-after) ?\\)
+      (forward-line 1))))
+
+(defun difffontify--section-images (section)
+  "Return the versions of the image file that SECTION changes.
+The result is a list of `difffontify--image', the old version before the new
+one.  Return nil if SECTION does not change an image file (see
+`difffontify--image-types'), or if it changes an SVG file whose hunks it
+shows and some version of the file cannot be found.  A file that does not
+exist, as for the new version of a deleted file, has no version."
+  (let* ((old (difffontify--section-old section))
+         (new (difffontify--section-new section))
+         (old-p (and old (not (equal old "/dev/null"))))
+         (new-p (and new (not (equal new "/dev/null"))))
+         (file (and (or old-p new-p)
+                    (difffontify--strip-git-prefix (if new-p new old))))
+         (type (and file (difffontify--media-type file))))
+    (when (and type
+               (or (difffontify--section-hunks section)
+                   (difffontify--section-binary section)))
+      (let ((images
+             (delq nil
+                   (mapcar
+                    (lambda (side)
+                      (let ((data (difffontify--version-data section side)))
+                        (and data
+                             (difffontify--image-create
+                              :file file :side side :type type :data data))))
+                    (append (and old-p '(old)) (and new-p '(new)))))))
+        (and (or (difffontify--section-binary section)
+                 (= (length images) (+ (if old-p 1 0) (if new-p 1 0))))
+             images)))))
+
+(defun difffontify--media-type (file)
+  "Return the media type of FILE, as in \"image/jpeg\", or nil.
+It is nil if FILE is not an image file (see `difffontify--image-types')."
+  (let ((case-fold-search t))
+    (cdr (cl-find-if (lambda (entry) (string-match-p (car entry) file))
+                     difffontify--image-types))))
+
+(defun difffontify--version-data (section side)
+  "Return the contents of the file that SECTION changes, as a unibyte string.
+SIDE is `old' or `new', for the version before or after the change.  Look in
+the following places, in order, and return nil if none has the version:
+ - SECTION's hunk, if SECTION adds or deletes the file, so that the hunk
+   holds the whole file.
+ - The git repository that holds `default-directory', using the blob hash
+   from SECTION's \"index\" line.
+ - The file system, relative to `default-directory'.  This place does not
+   apply to the old version if SECTION's old and new file names are the
+   same file, as in \"git diff\", because that file holds the new version."
+  (let* ((old (difffontify--section-old section))
+         (new (difffontify--section-new section))
+         (name (if (eq side 'old) old new))
+         (other (if (eq side 'old) new old)))
+    (or (and (equal other "/dev/null")
+             (difffontify--section-hunks section)
+             (difffontify--hunk-contents section side))
+        (difffontify--git-blob (if (eq side 'old)
+                                   (difffontify--section-old-hash section)
+                                 (difffontify--section-new-hash section)))
+        (and (or (eq side 'new)
+                 (not (equal (difffontify--strip-git-prefix old)
+                             (difffontify--strip-git-prefix new))))
+             (let ((file (expand-file-name
+                          (difffontify--strip-git-prefix name))))
+               (and (file-readable-p file)
+                    (file-regular-p file)
+                    (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (insert-file-contents-literally file)
+                      (buffer-string))))))))
+
+(defun difffontify--hunk-contents (section side)
+  "Return the lines of SECTION's hunks that SIDE has, as a unibyte string.
+SIDE is `old' or `new'.  The lines are encoded in UTF-8, without their
+prefixes (\"-\", \"+\", or \" \"), and each ends with a newline unless a
+\"\\ No newline at end of file\" line follows it."
+  (save-excursion
+    (goto-char (difffontify--section-hunks section))
+    (let ((prefix (if (eq side 'old) ?- ?+))
+          (end (difffontify--section-end section))
+          lines
+          (final-newline t))
+      (while (< (point) end)
+        (let ((char (char-after)))
+          (cond ((memq char (list prefix ?\s))
+                 (push (buffer-substring-no-properties (1+ (point))
+                                                       (line-end-position))
+                       lines)
+                 (setq final-newline t))
+                ((eq char ?\n)
+                 (push "" lines)
+                 (setq final-newline t))
+                ((eq char ?\\)
+                 (setq final-newline nil))))
+        (forward-line 1))
+      (encode-coding-string
+       (concat (string-join (nreverse lines) "\n")
+               (if (and lines final-newline) "\n" ""))
+       'utf-8))))
+
+(defun difffontify--git-blob (hash)
+  "Return the contents of the git blob HASH, as a unibyte string, or nil.
+HASH is an abbreviated hash, as in \"d1d32fbf23\", or nil.  Look in the git
+repository that holds `default-directory'.  Return nil if HASH is nil or all
+zeros, or if git is not installed or cannot find the blob."
+  (and hash
+       (not (string-match-p "\\`0+\\'" hash))
+       (executable-find "git")
+       (with-temp-buffer
+         (set-buffer-multibyte nil)
+         (let ((coding-system-for-read 'binary))
+           (and (eql 0 (call-process "git" nil '(t nil) nil
+                                     "cat-file" "blob" hash))
+                (buffer-string))))))
+
+(defun difffontify--image-page (image data number title page pages)
+  "Return an SVG document that is a page of the PDF and shows IMAGE.
+IMAGE is a `difffontify--image', and it is image NUMBER.  DATA is the
+contents to show, as a unibyte string:  IMAGE's contents, or for an SVG
+file, the contents with an explicit \"viewBox\" attribute, without which
+the image would be stretched to fill the page.  The page's header is like
+that of a page of the diff's text:  it shows TITLE, \"image NUMBER, new
+version\" (or \"old version\"), and \"PAGE/PAGES\" at the right.  The line
+below the header shows IMAGE's file name, shortened at the left if it is
+too long.  The image fills the rest of the page, keeping its proportions."
+  (let* ((dimensions (cdr (assq difffontify--paper-type
+                                ps-page-dimensions-database)))
+         (width (nth 0 dimensions))
+         (height (nth 1 dimensions))
+         (margin difffontify--margin)
+         (header-baseline (+ margin 10))
+         (file-baseline (+ header-baseline 16))
+         (image-top (+ file-baseline 10))
+         (text-width (- width (* 2 margin)))
+         ;; Courier's characters are 0.6 em wide.
+         (file-chars (floor text-width (* 0.6 difffontify--header-font-size)))
+         (font-size difffontify--header-font-size))
+    (format "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%spt\" height=\"%spt\" viewBox=\"0 0 %s %s\">
+<g font-size=\"%s\" font-weight=\"bold\" xml:space=\"preserve\">
+<text x=\"%s\" y=\"%s\" font-family=\"Helvetica\">%s</text>
+<text x=\"%s\" y=\"%s\" font-family=\"Helvetica\" text-anchor=\"end\">%d/%d</text>
+<text x=\"%s\" y=\"%s\" font-family=\"Courier\">%s</text>
+</g>
+<image x=\"%s\" y=\"%s\" width=\"%s\" height=\"%s\" preserveAspectRatio=\"xMidYMin meet\" href=\"data:%s;base64,%s\"/>
+</svg>
+"
+            width height width height
+            font-size
+            margin header-baseline
+            (xml-escape-string
+             (format "%s      image %d, %s version" title number
+                     (difffontify--image-side image)))
+            (- width margin) header-baseline page pages
+            margin file-baseline
+            (xml-escape-string
+             (difffontify--shorten-file-name (difffontify--image-file image)
+                                             file-chars))
+            margin image-top text-width (- height margin image-top)
+            (difffontify--image-type image)
+            (base64-encode-string data t))))
+
+(defun difffontify--shorten-file-name (file length)
+  "Return FILE, a file name, shortened to at most LENGTH characters.
+If FILE is too long, omit leading directories and write \".../\" in their
+place, as in \".../confidential/figure.svg\"; if the last component alone is
+too long, return its last LENGTH characters."
+  (if (<= (length file) length)
+      file
+    (let ((components (split-string file "/")))
+      (while (and (cdr components)
+                  (> (+ 4 (length (string-join components "/"))) length))
+        (setq components (cdr components)))
+      (let ((result (concat ".../" (string-join components "/"))))
+        (if (<= (length result) length)
+            result
+          (substring file (- length)))))))
+
+(defun difffontify--ps-page-count (ps)
+  "Return the number of pages in PS, a PostScript file that `ps-print' wrote.
+It is the number on the file's \"%%Pages:\" line."
+  (with-temp-buffer
+    (insert-file-contents ps)
+    (goto-char (point-max))
+    (if (re-search-backward "^%%Pages: \\([0-9]+\\)" nil t)
+        (string-to-number (match-string 1))
+      (error "No %%%%Pages line in %s" ps))))
+
 
 ;;; Wrapping
 
@@ -1155,7 +1627,8 @@ any."
 
 (defun difffontify--write-pdf (pdf title color)
   "Write the current buffer's diff to file PDF, with page header TITLE.
-Use color if COLOR is non-nil."
+Use color if COLOR is non-nil.  Each image that the diff changes (see
+`difffontify--extract-images') gets its own page, after the diff's text."
   (unless (derived-mode-p 'diff-mode)
     (user-error "Not in a diff buffer"))
   (unless (executable-find "ps2pdf")
@@ -1163,6 +1636,7 @@ Use color if COLOR is non-nil."
   (unless (executable-find difffontify-latin-1-command)
     (user-error "Program %s not found" difffontify-latin-1-command))
   (let* ((buffer (difffontify--prepare color))
+         (images (buffer-local-value 'difffontify--images buffer))
          (dir (make-temp-file "difffontify-" t))
          (ps (expand-file-name "diff.ps" dir))
          ;; Ghostscript writes the PDF file in the temporary directory, and
@@ -1172,21 +1646,81 @@ Use color if COLOR is non-nil."
          (temp-pdf (expand-file-name "diff.pdf" dir)))
     (unwind-protect
         (progn
+          (when images
+            (dolist (program '("rsvg-convert" "pdfunite"))
+              (unless (executable-find program)
+                (user-error "Program %s not found; the diff changes images"
+                            program))))
           (difffontify--write-ps buffer ps title color)
-          (with-temp-buffer
-            ;; The PostScript file does not specify a paper size, and
-            ;; Ghostscript's default might differ.
-            (unless (eql 0 (call-process
-                            "ps2pdf" nil t nil
-                            (format "-sPAPERSIZE=%s" difffontify--paper-type)
-                            ps temp-pdf))
-              (when (file-exists-p pdf)
-                (delete-file pdf))
-              (error "Program ps2pdf failed: %s"
-                     (string-trim (buffer-string)))))
+          (condition-case err
+              (progn
+                ;; The PostScript file does not specify a paper size, and
+                ;; Ghostscript's default might differ.
+                (difffontify--run "ps2pdf"
+                                  (format "-sPAPERSIZE=%s"
+                                          difffontify--paper-type)
+                                  ps temp-pdf)
+                (when images
+                  (setq temp-pdf (difffontify--append-images
+                                  images temp-pdf
+                                  (difffontify--ps-page-count ps)
+                                  title dir))))
+            ;; An existing PDF file is out of date.
+            (error (when (file-exists-p pdf)
+                     (delete-file pdf))
+                   (signal (car err) (cdr err))))
           (rename-file temp-pdf pdf t))
       (kill-buffer buffer)
       (delete-directory dir t))))
+
+(defun difffontify--run (program &rest args)
+  "Run PROGRAM with arguments ARGS.
+If PROGRAM fails, signal an error whose message includes PROGRAM's output."
+  (with-temp-buffer
+    (unless (eql 0 (apply #'call-process program nil t nil args))
+      (error "Program %s failed: %s" program (string-trim (buffer-string))))))
+
+(defun difffontify--append-images (images text-pdf text-pages title dir)
+  "Write a PDF file that holds TEXT-PDF's pages, then a page for each image.
+IMAGES is a list of `difffontify--image', TEXT-PDF is a PDF file of the
+diff's text, which has TEXT-PAGES pages, and TITLE is the diff's name, for
+the page headers.  Write the new PDF file, and temporary files, in the
+directory DIR.  Return the new PDF file's name."
+  (let ((pages (+ text-pages (length images)))
+        (number 0)
+        image-pdfs)
+    (dolist (image images)
+      (cl-incf number)
+      (let ((svg (expand-file-name (format "image-%d.svg" number) dir))
+            (image-pdf (expand-file-name (format "image-%d.pdf" number) dir))
+            (data (difffontify--image-data image)))
+        (when (equal (difffontify--image-type image) "image/svg+xml")
+          (setq data (difffontify--normalize-svg data dir)))
+        (let ((coding-system-for-write 'utf-8-unix))
+          (with-temp-file svg
+            (insert (difffontify--image-page image data number title
+                                             (+ text-pages number) pages))))
+        (difffontify--run "rsvg-convert" "-f" "pdf" "-o" image-pdf svg)
+        (push image-pdf image-pdfs)))
+    (let ((result (expand-file-name "with-images.pdf" dir)))
+      (apply #'difffontify--run "pdfunite"
+             (append (list text-pdf) (nreverse image-pdfs) (list result)))
+      result)))
+
+(defun difffontify--normalize-svg (data dir)
+  "Return DATA, the contents of an SVG file, rewritten by rsvg-convert.
+The result is a unibyte string, an SVG document with the same appearance
+whose root element has a \"viewBox\" attribute.  Write temporary files in
+the directory DIR."
+  (let ((input (expand-file-name "normalize-input.svg" dir))
+        (output (expand-file-name "normalize-output.svg" dir)))
+    (let ((coding-system-for-write 'binary))
+      (write-region data nil input nil 'silent))
+    (difffontify--run "rsvg-convert" "-f" "svg" "-o" output input)
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert-file-contents-literally output)
+      (buffer-string))))
 
 (defun difffontify--write-ps (buffer ps title color)
   "Write BUFFER, prepared by `difffontify--prepare', to PostScript file PS.
@@ -1224,13 +1758,16 @@ TITLE is the page header.  Use color if COLOR is non-nil."
           (ps-header-font-family 'Helvetica)
           (ps-header-font-size difffontify--header-font-size)
           (ps-header-title-font-size difffontify--header-font-size)
-          (ps-user-defined-prologue difffontify--header-prologue)
+          (ps-user-defined-prologue
+           (concat difffontify--header-prologue
+                   (format "/DifffontifyImagePages %d def\n"
+                           (length difffontify--images))))
           ;; This hook runs at the start of each page, because each sheet of
           ;; paper holds one page.
           (ps-print-begin-sheet-hook (list #'difffontify--output-header))
           ;; ps-print executes a procedure when it shows the header.
           (ps-left-header '("/DifffontifyHeader load"))
-          (ps-right-header '("/pagenumberstring load"))
+          (ps-right-header '("/DifffontifyPageNumber load"))
           (ps-show-n-of-n t)
           (ps-selected-pages nil)
           (ps-even-or-odd-pages nil)
