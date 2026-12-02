@@ -22,7 +22,10 @@ after this one.  Always address it in the appropriate branch and PR.
 
 Finally, commit, push, and run `crreview-resolve --resolve-printed`, which
 resolves the printed review threads.  Do not resolve review threads in any
-other way.  Do not reply to any review thread.
+other way.  Do not reply to any review thread.  Do not commit the file
+`AGENT-todo.md`.  If you wrote a question to `AGENT-todo.md`, commit and push,
+but do not run `crreview-resolve --resolve-printed`, which would resolve every
+printed review thread, including the one that the question is about.
 
 Do not print anything except questions for the user and error messages
 (both should also be written to an `AGENT-todo.md` file).  In particular,
