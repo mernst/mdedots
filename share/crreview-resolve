@@ -506,8 +506,8 @@ if [ "$mode" = resolve ]; then
   fi
   # The session writes its questions and errors to AGENT-TODO.md, which is
   # not part of its changes.
-  created=$(untracked_json | jq -r --argjson data "$data" '
-    . - $data.untracked - ["AGENT-TODO.md"] | .[]') || exit 1
+  created=$(untracked_json | jq -r --argjson data "$data" \
+    '. - $data.untracked - ["AGENT-TODO.md"] | .[]') || exit 1
   if [ -n "$created" ]; then
     printf '%s\n' "$created" >&2
     echo "${0##*/}: the untracked files listed above did not exist when the" \
@@ -825,7 +825,7 @@ if [ -n "$dependent_dirs" ]; then
             | .prerequisites |= unique
             | select((.key | IN($keys[]) | not) and any(.prerequisites[]; IN($after[].key))))
       | unique_by(.key)
-      | .[] | . + {relation: "dependent"}' "$tmp/dependent-candidates") || exit 1
+      | .[] | .relation = "dependent"' "$tmp/dependent-candidates") || exit 1
     [ -n "$added" ] || break
     printf '%s\n' "$added" >> "$tmp/chain"
   done
