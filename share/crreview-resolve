@@ -37,12 +37,16 @@
 # directories:  see the comment where it checks.
 #
 # Conversely, a pull request that lands after the current one, directly or
-# indirectly, is a dependent of it.  A comment's fix might belong in a
-# dependent, as when the dependent rewrites the code that the comment is
-# about.  Each --dependent-dir option names a working copy directory whose
-# branch might be the head of such a dependent.  The session can edit the
-# working copies of the open dependents, whatever the current pull request's
-# base branch.
+# indirectly, is a dependent of it.  A PR lands directly after another if its
+# description has a "Land after" line that names the other, or if its base
+# is the other's branch.  A comment's fix might belong in a dependent, as
+# when the dependent rewrites the code that the comment is about.  Each
+# --dependent-dir option names a working copy directory whose branch might
+# be the head of such a dependent.  The session can edit the working copies
+# of the open dependents, whatever the current pull request's base branch.
+# A dependent is optional:  the script warns about, and leaves out, a
+# dependent whose working copy has uncommitted changes or whose branch does
+# not merge cleanly.
 #
 # The script handles each working copy that the session can edit as it
 # handles the current one.  Before the session, it pulls the working copy's
@@ -53,8 +57,13 @@
 # working copy, in landing order, it merges in the branches of the pull
 # requests that it lands after again and pushes.  So a fix in a prerequisite
 # or in the current PR reaches every PR in the chain from it to the current
-# PR's dependents.  A merge conflict stops the
-# script; it pushes nothing more, and resolves no review threads.
+# PR's dependents.  A merge conflict in the working copy of the current PR
+# or of a prerequisite stops the script; it pushes nothing more, and
+# resolves no review threads.  A merge conflict in a dependent's working
+# copy, or a failed push there, leaves that dependent unpushed, with a
+# warning, and the script goes on.  It resolves the review threads anyway,
+# unless the session made commits in that dependent, which then hold fixes
+# that are not pushed.
 #
 # With --print-comments, the script pulls, prints the comments, and runs no
 # agent; the crreview-resolve skill
@@ -65,9 +74,12 @@
 # and records that the printed "Outside diff range comments" were addressed.
 # It refuses if the current branch has commits that have not been pushed, if
 # the working tree has uncommitted changes, or if there are untracked files
-# that did not exist when the comments were printed, other than a file
-# AGENT-todo.md, where the crreview-resolve skill writes its questions and
-# errors.  The two options
+# that did not exist when the comments were printed, other than the file
+# AGENT-TODO.md at the top of the working tree, where the crreview-resolve
+# skill writes its questions and errors.  It also refuses if AGENT-TODO.md
+# has a line with a "?", which marks a question, that it did not have when
+# the comments were printed, because resolving every printed thread would
+# resolve the one that the question is about.  The two options
 # communicate through the file `crreview-resolve-printed.json` in the git
 # directory.
 #
@@ -365,8 +377,9 @@ find_pr() {
     # ID such as "PR_kwDOABCD1234"), "key" (the base repository's GitHub slug
     # and the PR's number, in lower case, such as "org/repo#123"), "title",
     # "baseRefName", "defaultBranch" (the default branch of the base
-    # repository, such as "main"), "url", "state" ("OPEN", "MERGED", or
-    # "CLOSED"), and "prerequisites".  The prerequisites are the PRs that the
+    # repository, such as "main"), "headRepo" (the head repository's GitHub
+    # slug, in lower case), "url", "state" ("OPEN", "MERGED", or "CLOSED"),
+    # and "prerequisites".  The prerequisites are the PRs that the
     # description's "Land after" lines name, such as "Land after #123.",
     # "land after ORG/REPO#123.", or
     # "Land after https://github.com/ORG/REPO/pull/123.", each in the form of
@@ -378,7 +391,7 @@ find_pr() {
               | .base.repo.full_name as $base_repo
               | {id: .node_id, key: ("\($base_repo)#\(.number)" | ascii_downcase), title,
                  baseRefName: .base.ref, defaultBranch: .base.repo.default_branch,
-                 url: .html_url,
+                 headRepo: (.head.repo.full_name | ascii_downcase), url: .html_url,
                  state: (if .state == "open" then "OPEN"
                          elif .merged_at then "MERGED" else "CLOSED" end),
                  prerequisites: [.body // ""
@@ -414,6 +427,13 @@ unchecked_file=$git_dir/crreview-resolve-unchecked
 # Print, as a JSON array, the untracked files that are not ignored.
 untracked_json() {
   untracked_files . | jq -Rs 'split("\u0000") | map(select(length > 0))'
+}
+
+# Print, as a JSON array, the lines of the file AGENT-TODO.md that contain a
+# "?", which marks a question.  The crreview-resolve skill writes its
+# questions and errors to that file.
+todo_questions_json() {
+  grep -F '?' AGENT-TODO.md 2> /dev/null | jq -Rs 'split("\n") | map(select(length > 0))'
 }
 
 # Record that the "Outside diff range comments" in $data were addressed.
@@ -484,10 +504,10 @@ if [ "$mode" = resolve ]; then
     show_tracked_changes . >&2
     exit 1
   fi
-  # The session writes its questions and errors to a file AGENT-todo.md,
-  # which is not part of its changes.
+  # The session writes its questions and errors to AGENT-TODO.md, which is
+  # not part of its changes.
   created=$(untracked_json | jq -r --argjson data "$data" '
-    . - $data.untracked | map(select(test("(^|/)agents?-todo\\.md$"; "i") | not)) | .[]') || exit 1
+    . - $data.untracked - ["AGENT-TODO.md"] | .[]') || exit 1
   if [ -n "$created" ]; then
     printf '%s\n' "$created" >&2
     echo "${0##*/}: the untracked files listed above did not exist when the" \
@@ -496,6 +516,14 @@ if [ "$mode" = resolve ]; then
   fi
   if ! git merge-base --is-ancestor HEAD '@{push}' 2> /dev/null; then
     echo "${0##*/}: push the current branch first" >&2
+    exit 1
+  fi
+  questions=$(todo_questions_json | jq -r --argjson data "$data" '. - ($data.todoQuestions // []) | .[]') || exit 1
+  if [ -n "$questions" ]; then
+    printf '%s\n' "$questions" >&2
+    echo "${0##*/}: AGENT-TODO.md has the questions listed above, which it did" \
+      "not have when the comments were printed; answer them, remove them," \
+      "and run \`${0##*/} --resolve-printed\` again" >&2
     exit 1
   fi
   record_outside || exit 1
@@ -659,9 +687,12 @@ if [ "$mode" = print ]; then
     echo "${0##*/}: could not pull $push_branch from $push_remote" >&2
     exit 1
   fi
-  # --resolve-printed refuses untracked files that are not listed here.
+  # --resolve-printed refuses untracked files and questions in AGENT-TODO.md
+  # that are not listed here.
   untracked=$(untracked_json) || exit 1
-  printf '%s\n' "$data" | jq --argjson untracked "$untracked" '. + {$untracked}' > "$printed_file" || exit 1
+  todo_questions=$(todo_questions_json) || exit 1
+  printf '%s\n' "$data" | jq --argjson untracked "$untracked" --argjson todoQuestions "$todo_questions" \
+    '. + {$untracked, $todoQuestions}' > "$printed_file" || exit 1
   printf '%s\n' "$comments"
   exit 0
 fi
@@ -765,9 +796,12 @@ if [ "$(printf '%s\n' "$pr" | jq -r '.baseRefName == .defaultBranch')" = true ];
   fi
 fi
 # Add to the chain the open dependents that the --dependent-dir directories
-# hold:  each PR that lands after this one or after a dependent already
-# added, until there are no more.  A PR that is already in the chain, as a
-# prerequisite in a cycle of "Land after" lines, is not added again.
+# hold:  each PR that lands directly after this one or after a dependent
+# already added, until there are no more.  A PR whose base is the branch of
+# a PR in the chain lands after that PR even without a "Land after" line, so
+# that PR's key is added to its "prerequisites", for the landing order and
+# the merges.  A PR that is already in the chain, as a prerequisite in a
+# cycle of "Land after" lines, is not added again.
 if [ -n "$dependent_dirs" ]; then
   : > "$tmp/dependent-candidates"
   printf '%s' "$dependent_dirs" | while IFS= read -r dir; do
@@ -775,16 +809,21 @@ if [ -n "$dependent_dirs" ]; then
       2> "$tmp/find-error"); then
       printf '%s\n' "$line" | jq -c 'select(.state == "OPEN")' >> "$tmp/dependent-candidates"
     else
-      echo "${0##*/}: ignoring --dependent-dir $dir, where no pull request was found:" >&2
+      echo "${0##*/}: ignoring --dependent-dir $dir, whose pull request could not be found:" >&2
       sed 's/^/  /' "$tmp/find-error" >&2
     fi
   done
   while :; do
-    # shellcheck disable=SC2016 # $chain, $keys, and $after are jq variables.
+    # shellcheck disable=SC2016 # $chain, $keys, $after, and $c are jq variables.
     added=$(jq -c -s --slurpfile chain "$tmp/chain" '
       ($chain | map(.key)) as $keys
-      | ([$chain[1:][] | select(.relation == "dependent") | .key] + [$chain[0].key]) as $after
-      | map(select((.key | IN($keys[]) | not) and any(.prerequisites[]; IN($after[]))))
+      | [$chain[0], ($chain[1:][] | select(.relation == "dependent"))] as $after
+      | map(. as $c
+            | .prerequisites += [$after[]
+                | select(.headRepo == ($c.key | sub("#.*"; "")) and .pushBranch == $c.baseRefName)
+                | .key]
+            | .prerequisites |= unique
+            | select((.key | IN($keys[]) | not) and any(.prerequisites[]; IN($after[].key))))
       | unique_by(.key)
       | .[] | . + {relation: "dependent"}' "$tmp/dependent-candidates") || exit 1
     [ -n "$added" ] || break
@@ -823,16 +862,38 @@ merge_prerequisites() {
   done
 }
 
+# Print a warning that the session cannot edit working copy $1, a
+# dependent's, because of $2, and remove the working copy from $order.  The
+# working copies of the dependents that land after it stay, and they still
+# merge its branch as GitHub has it.
+leave_out_dependent() {
+  echo "${0##*/}: leaving out $(wc_field "$1" url), checked out in" \
+    "$(wc_field "$1" dir), because of $2" >&2
+  # shellcheck disable=SC2086 # Split $order into numbers.
+  order=$(printf '%s\n' $order | grep -vx "$1" | paste -sd ' ')
+}
+
+# A dependent is optional, so a problem in its working copy leaves it out
+# rather than stopping the script.
 for i in $order; do
   dir=$(wc_field "$i" dir)
+  is_dependent=false
   if [ "$i" -ne 0 ]; then
     mkdir "$tmp/wc$i" || exit 1
+    if [ "$(wc_field "$i" relation)" = dependent ]; then
+      is_dependent=true
+    fi
   fi
   # The session commits its changes, which must not include unrelated ones.
   if [ -n "$(tracked_changes "$dir")" ]; then
-    echo "${0##*/}: $dir has uncommitted changes:" >&2
+    if [ "$is_dependent" = true ]; then
+      leave_out_dependent "$i" "these uncommitted changes:"
+    else
+      echo "${0##*/}: $dir has uncommitted changes:" >&2
+    fi
     show_tracked_changes "$dir" >&2
-    exit 1
+    [ "$is_dependent" = true ] || exit 1
+    continue
   fi
   # The commit before any pull or merge.
   git -C "$dir" rev-parse HEAD > "$tmp/wc$i/initial" || exit 1
@@ -845,9 +906,16 @@ for i in $order; do
     "$(wc_field "$i" pushRemote)" "$(wc_field "$i" pushBranch)"; then
     echo "${0##*/}: could not pull $(wc_field "$i" pushBranch) from" \
       "$(wc_field "$i" pushRemote) in $dir" >&2
-    exit 1
+    [ "$is_dependent" = true ] || exit 1
+    git -C "$dir" merge --abort 2> /dev/null
+    leave_out_dependent "$i" "the failed pull"
+    continue
   fi
-  merge_prerequisites "$i" || exit 1
+  if ! merge_prerequisites "$i"; then
+    [ "$is_dependent" = true ] || exit 1
+    leave_out_dependent "$i" "the failed merge"
+    continue
+  fi
   # The merges can change a .gitignore file, so a file that was ignored
   # before them would otherwise count as created by the session.  (For
   # working copy 0, this replaces the list that the script recorded before
@@ -1146,14 +1214,41 @@ for i in $order; do
   fi
 done
 
+# True if the script did not push a dependent's working copy after the
+# session.
+dependent_unpushed=false
+# True if one of those working copies holds commits that the session, or an
+# earlier session, made.
+fixes_unpushed=false
+# Exit, unless working copy $1 is a dependent's.  Otherwise, print a warning
+# that the script did not push the working copy, and set $dependent_unpushed
+# and, if $2 is true, $fixes_unpushed.  $2 is true if the working copy holds
+# commits that a session made.
+not_pushed() {
+  [ "$(wc_field "$1" relation)" = dependent ] || exit 1
+  echo "${0##*/}: did not push $(wc_field "$1" dir); merge and push it by hand" >&2
+  dependent_unpushed=true
+  if [ "$2" = true ]; then
+    fixes_unpushed=true
+  fi
+}
+
 # Push the working copies in landing order.  Before pushing a working copy,
 # merge in the branches of the PRs that it lands after, which carry any fixes
 # that the session made in them.
 for i in $order; do
   dir=$(wc_field "$i" dir)
-  merge_prerequisites "$i" || exit 1
-  head=$(git -C "$dir" rev-parse HEAD) || exit 1
   checked=$(cat "$tmp/wc$i/checked")
+  has_session_commits=false
+  if [ "$(git -C "$dir" rev-parse HEAD)" != "$(cat "$tmp/wc$i/start")" ] \
+    || [ "$checked" != "$(cat "$tmp/wc$i/initial")" ]; then
+    has_session_commits=true
+  fi
+  if ! merge_prerequisites "$i"; then
+    not_pushed "$i" "$has_session_commits"
+    continue
+  fi
+  head=$(git -C "$dir" rev-parse HEAD) || exit 1
   # Push if this session, an earlier session, or a merge after the session
   # made commits, but not for just the pull and the merges before the
   # session, nor for just the user's own unpushed commits.
@@ -1168,10 +1263,14 @@ for i in $order; do
       if ! command -v git-lfs > /dev/null; then
         echo "${0##*/}: the repository in $dir uses Git LFS, which is not" \
           "installed; push manually after installing it" >&2
-        exit 1
+        not_pushed "$i" "$has_session_commits"
+        continue
       fi
-      git -C "$dir" lfs push "$(wc_field "$i" pushRemote)" \
-        "$(git -C "$dir" symbolic-ref --short HEAD)" || exit 1
+      if ! git -C "$dir" lfs push "$(wc_field "$i" pushRemote)" \
+        "$(git -C "$dir" symbolic-ref --short HEAD)"; then
+        not_pushed "$i" "$has_session_commits"
+        continue
+      fi
     fi
     # The repository's own hooks directory, not the one that this script set.
     pre_push_hook=$(GIT_CONFIG_COUNT=$original_config_count \
@@ -1180,9 +1279,20 @@ for i in $order; do
       echo "${0##*/}: not running $pre_push_hook, which could run code that the" \
         "session edited" >&2
     fi
-    git -C "$dir" push || exit 1
+    if ! git -C "$dir" push; then
+      not_pushed "$i" "$has_session_commits"
+      continue
+    fi
   fi
   rm -f "$(cat "$tmp/wc$i/unchecked")"
 done
+# A thread whose fix is in an unpushed commit stays unresolved, so a later
+# run addresses it again.
+if [ "$fixes_unpushed" = true ]; then
+  echo "${0##*/}: did not resolve the review threads, because the session's" \
+    "commits in a working copy listed above are not pushed" >&2
+  exit 1
+fi
 record_outside || exit 1
-resolve_threads
+resolve_threads || exit
+[ "$dependent_unpushed" = false ] || exit 1
