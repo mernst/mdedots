@@ -22,26 +22,34 @@
 # checks cannot be read, as when the current branch has no pull request, this runs
 # `rerun-failed-ci` and Claude Code anyway.
 #
-# Before it runs Claude Code, this reformats the project with `compile-project
-# --format`, which runs the formatter that the buildfile configures, such as
-# `./gradlew spotlessApply`.  If the formatter changes a tracked file, this commits the
-# formatter's changes with the message "Reformat" and pushes them, which starts a new CI
-# run.  Then it runs Claude Code, and tells Claude Code about the push, so that Claude
-# Code reruns no job and fixes only the failures that the reformatting does not fix.  A
-# failure of a formatting check, such as `./gradlew spotlessCheck`, can hide another
-# failure, as when a CI job stops at its first failed step; the new CI run reveals the
-# hidden failure, and you can run this command again after the new CI run finishes.
+# If `rerun-failed-ci` reports that a CI job's formatting check failed (with a line that
+# contains "; formatting check failed: "), then before it runs Claude Code, this
+# reformats the project with `compile-project --format`, which runs the formatter that
+# the buildfile configures, such as `./gradlew spotlessApply`.  If the formatter changes
+# a tracked file, this commits the formatter's changes with the message "Reformat" and
+# pushes them to the pull request's branch, which starts a new CI run.  Then it runs
+# Claude Code, and tells Claude Code about the push, so that Claude Code reruns no job
+# and fixes only the failures that the reformatting does not fix.  A failure of a
+# formatting check, such as `./gradlew spotlessCheck`, can hide another failure, as when
+# a CI job stops at its first failed step; the new CI run reveals the hidden failure, and
+# you can run this command again after the new CI run finishes.
 # This does not reformat if any of the following holds:
+#  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
+#    a version of it that does not recognize formatting checks does.
+#  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
+#    would cancel the CI run that the push starts.
 #  * `compile-project` is not on the PATH.
 #  * A tracked file has uncommitted changes, or the working copy has an untracked file
 #    that `.gitignore` does not ignore, because the formatter could rewrite that file.
 #  * HEAD is not the head commit of the pull request (as `gh pr view` reports it), which
 #    CI tested.
-#  * After `git fetch` from the branch's push remote, the commit that `git push` would
-#    update (as `git rev-parse @{push}` gives it) is not the head commit of the pull
-#    request, as when the branch pushes somewhere other than the pull request's branch.
-# If the formatter, the commit, or the push fails, this restores the tracked files to
-# HEAD as it was before the formatter ran, and runs Claude Code.  If that restoration
+#  * The pull request's branch, in the remote that `git push` pushes to (as `git
+#    for-each-ref --format='%(push:remotename)'` gives it), is not at the head commit
+#    of the pull request, as when the branch pushes to some other repository.
+# If the formatter or the commit fails, this restores the tracked files to HEAD as it was
+# before the formatter ran, and runs Claude Code.  If the push fails and the pull
+# request's branch does not hold the commit, this undoes the commit, and runs Claude
+# Code, telling it that the formatter changes files.  If that restoration or undoing
 # fails, this exits with a failure status, without running Claude Code.
 #
 # `rerun-failed-ci --only-if-all-transient` reruns no job, not even one that failed
@@ -71,17 +79,26 @@ restore_tracked_files() {
   fi
 }
 
-# Text for Claude Code that describes the commit that reformat_and_push pushed, or the
-# empty string if reformat_and_push pushed no commit.
+# Text for Claude Code that describes what reformat_and_push did, or the empty string
+# if it changed nothing.
 reformat_context=""
 
 # Reformats the project with `compile-project --format`.  If that changes a tracked
-# file, commits the changes with the message "Reformat", pushes them, and sets
-# reformat_context.  The header comment of this file lists the conditions under which
-# this does not reformat.  If the formatter, the commit, or the push fails, restores the
-# tracked files to their contents before the formatter ran; if that restoration fails,
-# exits with status 1.
+# file, commits the changes with the message "Reformat", pushes them to the pull
+# request's branch, and sets reformat_context.  The header comment of this file lists the
+# conditions under which this does not reformat.  If the formatter or the commit fails,
+# restores the tracked files to their contents before the formatter ran.  If the push
+# fails, and the pull request's branch does not hold the commit, undoes the commit and
+# sets reformat_context.  If the restoration or the undoing fails, exits with status 1.
 reformat_and_push() {
+  # rerun_output and blocked_context are set by the code that runs `rerun-failed-ci`.
+  if ! grep -q -e '; formatting check failed: ' <<< "$rerun_output"; then
+    return 0
+  fi
+  if [ -n "$blocked_context" ]; then
+    echo "$PROGRAM: the pull request is blocked by an open prerequisite, so this did not reformat." >&2
+    return 0
+  fi
   if ! command -v compile-project > /dev/null; then
     echo "$PROGRAM: compile-project is not on the PATH, so this did not reformat." >&2
     return 0
@@ -93,20 +110,21 @@ reformat_and_push() {
   # CI tested the head commit of the pull request.  If HEAD is another commit, the
   # formatter's changes would not fix what CI tested, and the push would push other
   # commits too, or fail.
-  local pr_head
-  pr_head=$(gh pr view --json headRefOid --jq .headRefOid 2> /dev/null)
-  if [ -z "$pr_head" ] || [ "$(git rev-parse HEAD)" != "$pr_head" ]; then
+  local pr_head pr_branch
+  if ! read -r pr_head pr_branch < <(gh pr view --json headRefOid,headRefName \
+    --jq '.headRefOid + " " + .headRefName' 2> /dev/null) \
+    || [ -z "$pr_branch" ] \
+    || [ "$(git rev-parse HEAD)" != "$pr_head" ]; then
     echo "$PROGRAM: HEAD is not the head commit of the pull request, or the pull request could not be read, so this did not reformat." >&2
     return 0
   fi
-  # `git push` must update the pull request's branch, by a fast-forward.
+  # The push must update the pull request's branch, by a fast-forward.
   local branch_ref push_remote
   if ! branch_ref=$(git symbolic-ref -q HEAD) \
     || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
     || [ -z "$push_remote" ] \
-    || ! git fetch -q "$push_remote" \
-    || [ "$(git rev-parse --verify --quiet '@{push}')" != "$pr_head" ]; then
-    echo "$PROGRAM: \`git push\` would not update the pull request's branch, so this did not reformat." >&2
+    || [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
+    echo "$PROGRAM: the pull request's branch in the push remote is not at HEAD, so this did not reformat." >&2
     return 0
   fi
   echo "$PROGRAM: reformatting." >&2
@@ -127,12 +145,20 @@ reformat_and_push() {
   fi
   local reformat_commit
   reformat_commit=$(git rev-parse --short HEAD)
-  if ! git push -q; then
-    echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, so this did not reformat." >&2
+  # Push only the pull request's branch, so that no other branch's failure to push makes
+  # the push fail.
+  if ! git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" \
+    && [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$(git rev-parse HEAD)" ]; then
     if ! git reset -q --keep HEAD~1; then
-      echo "$PROGRAM: could not undo commit $reformat_commit; run \`git reset --keep HEAD~1\` to undo it." >&2
+      echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, or undo it; run \`git reset --keep HEAD~1\` to undo it." >&2
       exit 1
     fi
+    echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, so this undid it." >&2
+    reformat_context="
+
+Before you started, \`fix-ci\` ran the formatter (\`compile-project --format\`), which \
+changed some files, but \`fix-ci\` could not push its commit of the formatter's changes, \
+so it undid the commit.  Reformat the project, too, when you fix the failures."
     return 0
   fi
   echo "$PROGRAM: pushed commit $reformat_commit, which reformats the project." >&2
@@ -142,6 +168,12 @@ Before you started, \`fix-ci\` ran the formatter, committed the formatter's chan
 commit $reformat_commit, and pushed that commit, which started a new CI run.  So rerun no \
 job.  Fix each failure that the reformatting does not fix, commit, and push.  If the \
 reformatting fixes every failure that is not transient, then change no code."
+}
+
+# Prints the commit of branch $2 in remote $1, as `git ls-remote` reports it, or nothing
+# if the remote has no such branch or cannot be read.
+remote_branch_commit() {
+  git ls-remote "$1" "refs/heads/$2" 2> /dev/null | awk -v ref="refs/heads/$2" '$2 == ref { print $1 }'
 }
 
 # For each check of the pull request, one line:  "fail", "pending", or "other" (such as
@@ -237,6 +269,8 @@ line that shows that the failure is transient, so that \`rerun-failed-ci\` can l
 to recognize it.${blocked_context}${pending_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
+  rerun_output=""
+  blocked_context=""
   rerun_context=""
 fi
 
