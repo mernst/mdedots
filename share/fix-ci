@@ -47,10 +47,14 @@
 #    for-each-ref --format='%(push:remotename)'` gives it), is not at the head commit
 #    of the pull request, as when the branch pushes to some other repository.
 # If the formatter or the commit fails, this restores the tracked files to HEAD as it was
-# before the formatter ran, and runs Claude Code.  If the push fails and the pull
-# request's branch does not hold the commit, this undoes the commit, and runs Claude
-# Code, telling it that the formatter changes files.  If that restoration or undoing
-# fails, this exits with a failure status, without running Claude Code.
+# before the formatter ran, and runs Claude Code.  If the push fails, this asks the push
+# remote for the pull request's branch.  If the branch holds the commit, the push
+# succeeded after all.  If the branch is at another commit, this undoes the commit, and
+# runs Claude Code, telling it that the push failed and that the formatter changes
+# files.  If the remote does not answer, this keeps the commit and exits with a failure
+# status, without running Claude Code, because the push might have succeeded.  If the
+# restoration or the undoing fails, this exits with a failure status, without running
+# Claude Code.
 #
 # `rerun-failed-ci --only-if-all-transient` reruns no job, not even one that failed
 # transiently, if some job did not fail transiently, because pushing the fix would start
@@ -79,8 +83,8 @@ restore_tracked_files() {
   fi
 }
 
-# Text for Claude Code that describes what reformat_and_push did, or the empty string
-# if it changed nothing.
+# Text for Claude Code that describes the commit of the formatter's changes that
+# reformat_and_push made, or the empty string if reformat_and_push made no such commit.
 reformat_context=""
 
 # Reformats the project with `compile-project --format`.  If that changes a tracked
@@ -88,8 +92,9 @@ reformat_context=""
 # request's branch, and sets reformat_context.  The header comment of this file lists the
 # conditions under which this does not reformat.  If the formatter or the commit fails,
 # restores the tracked files to their contents before the formatter ran.  If the push
-# fails, and the pull request's branch does not hold the commit, undoes the commit and
-# sets reformat_context.  If the restoration or the undoing fails, exits with status 1.
+# fails, and the pull request's branch is at another commit, undoes the commit and sets
+# reformat_context.  If the push fails and the push remote does not report the branch's
+# commit, or if the restoration or the undoing fails, exits with status 1.
 reformat_and_push() {
   # rerun_output and blocked_context are set by the code that runs `rerun-failed-ci`.
   if ! grep -q -e '; formatting check failed: ' <<< "$rerun_output"; then
@@ -120,11 +125,17 @@ reformat_and_push() {
   fi
   # The push must update the pull request's branch, by a fast-forward.
   local branch_ref push_remote
-  if ! branch_ref=$(git symbolic-ref -q HEAD) \
-    || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
-    || [ -z "$push_remote" ] \
-    || [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
-    echo "$PROGRAM: the pull request's branch in the push remote is not at HEAD, so this did not reformat." >&2
+  if ! branch_ref=$(git symbolic-ref -q HEAD); then
+    echo "$PROGRAM: HEAD is detached, so this did not reformat." >&2
+    return 0
+  fi
+  push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref")
+  if [ -z "$push_remote" ]; then
+    echo "$PROGRAM: \`git push\` has no remote to push to, so this did not reformat." >&2
+    return 0
+  fi
+  if [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
+    echo "$PROGRAM: branch $pr_branch in remote $push_remote is not at HEAD, or $push_remote could not be read, so this did not reformat." >&2
     return 0
   fi
   echo "$PROGRAM: reformatting." >&2
@@ -133,33 +144,45 @@ reformat_and_push() {
     restore_tracked_files
     return 0
   fi
-  if git diff --quiet; then
+  # Compare with HEAD, so that changes that the formatter staged count too.
+  if git diff --quiet HEAD; then
     return 0
   fi
   echo "$PROGRAM: the formatter changed these files:" >&2
-  git diff --name-only >&2
+  git diff --name-only HEAD >&2
   if ! git commit -q -a -m Reformat; then
     echo "$PROGRAM: could not commit the formatter's changes, so this did not reformat." >&2
     restore_tracked_files
     return 0
   fi
-  local reformat_commit
+  local reformat_commit push_output remote_commit
   reformat_commit=$(git rev-parse --short HEAD)
   # Push only the pull request's branch, so that no other branch's failure to push makes
   # the push fail.
-  if ! git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" \
-    && [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$(git rev-parse HEAD)" ]; then
-    if ! git reset -q --keep HEAD~1; then
-      echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, or undo it; run \`git reset --keep HEAD~1\` to undo it." >&2
+  if ! push_output=$(git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
+    printf '%s\n' "$push_output" >&2
+    remote_commit=$(remote_branch_commit "$push_remote" "$pr_branch")
+    if [ -z "$remote_commit" ]; then
+      echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, nor read branch $pr_branch in remote $push_remote to see whether the push succeeded anyway." >&2
+      echo "Run \`git push $push_remote HEAD:$pr_branch\` to push it, or \`git reset --keep HEAD~1\` to undo it." >&2
       exit 1
     fi
-    echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, so this undid it." >&2
-    reformat_context="
+    if [ "$remote_commit" != "$(git rev-parse HEAD)" ]; then
+      if ! git reset -q --keep HEAD~1; then
+        echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, or undo it; run \`git reset --keep HEAD~1\` to undo it." >&2
+        exit 1
+      fi
+      echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, so this undid it." >&2
+      reformat_context="
 
 Before you started, \`fix-ci\` ran the formatter (\`compile-project --format\`), which \
 changed some files, but \`fix-ci\` could not push its commit of the formatter's changes, \
-so it undid the commit.  Reformat the project, too, when you fix the failures."
-    return 0
+so it undid the commit.  Reformat the project, too, when you fix the failures.  The \
+output of \`git push $push_remote HEAD:$pr_branch\` was:
+
+$push_output"
+      return 0
+    fi
   fi
   echo "$PROGRAM: pushed commit $reformat_commit, which reformats the project." >&2
   reformat_context="
