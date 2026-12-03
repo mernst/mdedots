@@ -101,11 +101,11 @@ if command -v rerun-failed-ci > /dev/null; then
     echo "$PROGRAM: some CI checks are still running, but some job failed for a non-transient reason." >&2
     pending_context="
 
-Some CI checks were still running when you started.  Fix the failures that have been \
-reported; do not wait for the running checks to finish.  If you judge every reported \
-failure to be transient after all, then rerun no job and change no code, because some \
-checks are still running, and tell me the log line that shows that each failure is \
-transient."
+Some CI checks were still running when you started.  Fix the failures of the checks \
+that have finished, including the jobs that \`rerun-failed-ci\` did not examine; do not \
+wait for the running checks to finish.  If you judge every failure of a finished check \
+to be transient after all, then rerun no job and change no code, because some checks are \
+still running, and tell me the log line that shows that each failure is transient."
   fi
   blocked_context=""
   if grep -q "is blocked by an open prerequisite" "$output_file"; then
@@ -124,16 +124,21 @@ job that was cancelled; fix only the failures that are not transient."
 Before you started, \`rerun-failed-ci --only-if-all-transient \
 --stop-if-not-transient\` ran and reran no CI job.  If its output says \"Examining no \
 more jobs\", it examined no job after the one that it names, so examine the other failed \
-jobs yourself.  The output of \`rerun-failed-ci\` was:
+jobs yourself.  If one of those jobs failed because a file is not formatted, run the \
+project's formatter, such as \`./gradlew spotlessApply\`, as part of your fix.  The \
+output of \`rerun-failed-ci\` was:
 
 $rerun_output
 
-However, if every failure is transient but \`rerun-failed-ci\` says that some job has \
-already been run the maximum number of times, then rerun no job and change no code, and \
-tell me which job has been run the maximum number of times.  For each failure that is \
-transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
-line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${pending_context}"
+However, if every failure is transient but some job has already been run the maximum \
+number of times, then rerun no job and change no code, and tell me which job has been \
+run the maximum number of times.  \`rerun-failed-ci\` says so for each job that it \
+examined.  If it examined no more jobs after some job, then before you rerun any job, \
+run \`rerun-failed-ci --dry-run\`, which examines every failed job and reruns none, to \
+learn whether one of the other jobs has been run the maximum number of times.  For each \
+job that \`rerun-failed-ci\` reported as not transient but whose failure is transient, \
+tell me the log line that shows that the failure is transient, so that \
+\`rerun-failed-ci\` can learn to recognize it.${blocked_context}${pending_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH; running Claude." >&2
   rerun_context=""
