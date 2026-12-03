@@ -7,7 +7,9 @@
 # are still running, this exits.  Otherwise, this runs `rerun-failed-ci
 # --only-if-all-transient`, which reruns the failed CI jobs if every one failed for a
 # transient reason, such as a network error or a CI runner that was lost or never
-# started.  If that reran some job, this exits, because the CI is running again.  If the
+# started.  It passes `--stop-if-not-transient` too, so that `rerun-failed-ci` stops
+# examining jobs at the first one that did not fail transiently, which needs a fix.  If
+# `rerun-failed-ci` reran some job, this exits, because the CI is running again.  If the
 # pull request is blocked by an open prerequisite, `rerun-failed-ci` reruns no job of it,
 # because `cancel-blocked-ci` deliberately cancels its CI jobs; and if `rerun-failed-ci`
 # examined every failed or cancelled check and found no job that failed for a
@@ -34,7 +36,7 @@
 # one that depends on no other open pull request; for example, a pull request whose
 # branch is based on another pull request's branch is not unblocked.  `fix-ci-all --help`
 # gives the details.  This command requires a version of `rerun-failed-ci` that supports
-# `--exit-5-if-blocked`.
+# `--stop-if-not-transient`.
 
 PROGRAM=fix-ci
 
@@ -61,18 +63,19 @@ if [ -n "$checks" ] && ! grep -q -x fail <<< "$checks"; then
 fi
 
 if command -v rerun-failed-ci > /dev/null; then
-  if ! rerun-failed-ci --help 2> /dev/null | grep -q -e --exit-5-if-blocked; then
-    echo "$PROGRAM: $(command -v rerun-failed-ci) does not support --exit-5-if-blocked." >&2
+  if ! rerun-failed-ci --help 2> /dev/null | grep -q -e --stop-if-not-transient; then
+    echo "$PROGRAM: $(command -v rerun-failed-ci) does not support --stop-if-not-transient." >&2
     echo "Update it from https://github.com/plume-lib/manage-git-branches ." >&2
     exit 1
   fi
   output_file=$(mktemp)
   trap 'rm -f "$output_file"' EXIT
   # A job that failed for a non-transient reason needs a fix, and pushing the fix starts
-  # a new CI run, so rerunning the jobs that failed transiently would waste CI time.
+  # a new CI run, so rerunning the jobs that failed transiently would waste CI time, and
+  # examining the jobs after the first one that needs a fix would waste time.
   # Show the output as it is printed, and also keep it for Claude.
-  rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
-    --exit-5-if-blocked 2>&1 \
+  rerun-failed-ci --only-if-all-transient --stop-if-not-transient --exit-3-if-reran \
+    --exit-4-if-not-transient --exit-5-if-blocked 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -118,8 +121,10 @@ job that was cancelled; fix only the failures that are not transient."
   rm -f "$output_file"
   rerun_context="
 
-Before you started, \`rerun-failed-ci --only-if-all-transient\` ran and reran no CI \
-job.  The output of \`rerun-failed-ci\` was:
+Before you started, \`rerun-failed-ci --only-if-all-transient \
+--stop-if-not-transient\` ran and reran no CI job.  If its output says \"Examining no \
+more jobs\", it examined no job after the one that it names, so examine the other failed \
+jobs yourself.  The output of \`rerun-failed-ci\` was:
 
 $rerun_output
 
