@@ -50,12 +50,9 @@ from typing import Any, NamedTuple
 # The directory to which this program moves the PDFs.
 OUTPUT_DIR = Path.home() / "tmp"
 
-# The directory that holds this program, `difffontify`, and the sibling directory
-# "emacs".  This program might be run via a symbolic link.
+# The directory that holds this program, `difffontify`, and `diff-clean.py`.  This
+# program might be run via a symbolic link.
 SHARE = Path(__file__).resolve().parent
-
-# The directory that holds the Emacs library diff-clean.el.
-EMACS_LISP = SHARE.parent / "emacs"
 
 # The file, in a directory in which `pr-status` runs, where `pr-status` records the
 # PRs that `pr-status --print-unblocked-prs` prints.
@@ -258,32 +255,34 @@ def run(cmd: list[str], directory: Path, **kwargs) -> bool:
 
 
 def clean_diff(diff_file: Path) -> bool:
-    """Simplify the given diff file in place with `diff-clean-tests` and `diff-clean-imports`.
+    """Simplify `diff_file` in place, without the changes to tests and to import statements.
+
+    Runs diff-clean.py, which also removes the diffs of the files that git ignores.
 
     Args:
         diff_file: a file that contains a diff.
 
     Returns:
-        True if Emacs succeeded.
+        True if diff-clean.py succeeded.
     """
-    return run(
-        [
-            "emacs",
-            "-Q",
-            "--batch",
-            # Load diff-clean.el rather than a stale diff-clean.elc.
-            "--eval",
-            "(setq load-prefer-newer t)",
-            "-L",
-            str(EMACS_LISP),
-            "-l",
-            "diff-clean",
-            "-f",
-            "diff-clean-batch-tests-and-imports",
-            diff_file.name,
-        ],
-        diff_file.parent,
-    )
+    cleaned_file = diff_file.with_name(diff_file.name + ".cleaned")
+    with cleaned_file.open("wb") as out:
+        succeeded = run(
+            [
+                str(SHARE / "diff-clean.py"),
+                "--ignore-case",
+                "--remove-tests",
+                "--imports",
+                diff_file.name,
+            ],
+            diff_file.parent,
+            stdout=out,
+        )
+    if succeeded:
+        cleaned_file.replace(diff_file)
+    else:
+        cleaned_file.unlink()
+    return succeeded
 
 
 def current_branch(directory: Path) -> str | None:
@@ -332,7 +331,7 @@ def print_pr(pr: PullRequest) -> str | None:
         if not run(["git-diff-upstream"], directory, stdout=out):
             return "git-diff-upstream failed"
     if not clean_diff(diff_file):
-        return "Emacs diff-clean-tests or diff-clean-imports failed"
+        return "diff-clean.py failed"
     if diff_file.stat().st_size == 0:
         return f"{diff_file} is empty after cleaning"
     if not run([str(SHARE / "difffontify"), diff_file.name], directory):
