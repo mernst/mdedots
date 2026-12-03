@@ -441,12 +441,23 @@ record_outside() {
   printf '%s\n' "$data" | jq -r '.outside[].id' >> "$handled_file"
 }
 
+# Resolve the review threads whose ids are in the GraphQL variables that the
+# arguments define, as in `-f t0=ID0 -f t1=ID1`.  $variables declares those
+# variables and $fields holds one resolveReviewThread mutation for each.
+# Return 0 if every thread was resolved and 1 otherwise.
+resolve_batch() {
+  retry gh api graphql "$@" -f query="mutation($variables) {$fields }" > /dev/null || {
+    echo "${0##*/}: could not resolve the review threads" >&2
+    return 1
+  }
+}
+
 # Resolve the review threads in $data.  Leave unresolved any thread that got a
 # reply since $data was fetched, which the session did not see, or that was
 # deleted.  Return 0 if every thread was resolved, 2 if every thread except
 # those was resolved, and 1 if the threads could not be read or resolved.
 resolve_threads() {
-  # Query and resolve all the threads at once.
+  # Query all the threads at once, and resolve them in batches.
   if [ "$(printf '%s\n' "$data" | jq '.threads | length')" -eq 0 ]; then
     return 0
   fi
@@ -468,6 +479,10 @@ resolve_threads() {
     echo "${0##*/}: could not compare the review threads" >&2
     return 1
   }
+  # Resolve the threads in batches.  GitHub rejects a mutation that resolves
+  # too many threads at once, with the error "Resource limits for this query
+  # exceeded"; a mutation that resolves 34 threads exceeds that limit.
+  batch_size=10
   set --
   variables=""
   fields=""
@@ -477,12 +492,16 @@ resolve_threads() {
     fields="$fields t$i: resolveReviewThread(input: {threadId: \$t$i}) { thread { id } }"
     set -- "$@" -f "t$i=$thread"
     i=$((i + 1))
+    if [ "$i" -eq "$batch_size" ]; then
+      resolve_batch "$@" || return 1
+      set --
+      variables=""
+      fields=""
+      i=0
+    fi
   done
   if [ "$i" -ne 0 ]; then
-    retry gh api graphql "$@" -f query="mutation($variables) {$fields }" > /dev/null || {
-      echo "${0##*/}: could not resolve the review threads" >&2
-      return 1
-    }
+    resolve_batch "$@" || return 1
   fi
   changed=$(printf '%s\n' "$statuses" | sed -n 's/^changed //p')
   if [ -n "$changed" ]; then
