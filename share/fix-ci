@@ -24,18 +24,25 @@
 #
 # Before it runs Claude Code, this reformats the project with `compile-project
 # --format`, which runs the formatter that the buildfile configures, such as
-# `./gradlew spotlessApply`.  If the formatter changes a tracked file, then a CI job
-# that checks the formatting, such as one that runs `./gradlew spotlessCheck`, failed
-# or would fail.  So this commits the formatter's changes with the message "Reformat",
-# pushes them, and exits without running Claude Code; the push starts a new CI run, and
-# you can run this command again after it finishes, if some other failure remains.  A
-# failure of the formatting check can also hide another failure, as when a CI job stops
-# at its first failed step.  This does not reformat if `compile-project` is not on the
-# PATH, if a tracked file has uncommitted changes, or if HEAD is not the commit of the
-# branch's upstream branch (as `git rev-parse @{upstream}` gives it), which CI tested.
-# If the formatter or the commit fails, this restores the tracked files and runs Claude
-# Code.  If the push fails, this exits with a failure status, leaving the commit in
-# place.
+# `./gradlew spotlessApply`.  If the formatter changes a tracked file, this commits the
+# formatter's changes with the message "Reformat" and pushes them, which starts a new CI
+# run.  Then it runs Claude Code, and tells Claude Code about the push, so that Claude
+# Code reruns no job and fixes only the failures that the reformatting does not fix.  A
+# failure of a formatting check, such as `./gradlew spotlessCheck`, can hide another
+# failure, as when a CI job stops at its first failed step; the new CI run reveals the
+# hidden failure, and you can run this command again after the new CI run finishes.
+# This does not reformat if any of the following holds:
+#  * `compile-project` is not on the PATH.
+#  * A tracked file has uncommitted changes, or the working copy has an untracked file
+#    that `.gitignore` does not ignore, because the formatter could rewrite that file.
+#  * HEAD is not the head commit of the pull request (as `gh pr view` reports it), which
+#    CI tested.
+#  * After `git fetch` from the branch's push remote, the commit that `git push` would
+#    update (as `git rev-parse @{push}` gives it) is not the head commit of the pull
+#    request, as when the branch pushes somewhere other than the pull request's branch.
+# If the formatter, the commit, or the push fails, this restores the tracked files to
+# HEAD as it was before the formatter ran, and runs Claude Code.  If that restoration
+# fails, this exits with a failure status, without running Claude Code.
 #
 # `rerun-failed-ci --only-if-all-transient` reruns no job, not even one that failed
 # transiently, if some job did not fail transiently, because pushing the fix would start
@@ -56,7 +63,7 @@ PROGRAM=fix-ci
 # Restores the tracked files to their committed contents, after the formatter or the
 # commit of its changes failed.  Before the formatter ran, no tracked file had
 # uncommitted changes, so this discards only the changes of the formatter and of any
-# pre-commit hook.
+# pre-commit hook.  If the restoration fails, exits with status 1.
 restore_tracked_files() {
   if ! git restore --staged --worktree -- :/; then
     echo "$PROGRAM: could not restore the tracked files; \`git status\` shows what changed." >&2
@@ -64,29 +71,42 @@ restore_tracked_files() {
   fi
 }
 
+# Text for Claude Code that describes the commit that reformat_and_push pushed, or the
+# empty string if reformat_and_push pushed no commit.
+reformat_context=""
+
 # Reformats the project with `compile-project --format`.  If that changes a tracked
-# file, commits the changes with the message "Reformat", pushes them, and exits with
-# status 0; if the push fails, exits with status 1.  Returns 0, without reformatting,
-# if `compile-project` is not on the PATH, if a tracked file has uncommitted changes, or
-# if HEAD is not the commit of the upstream branch.  Also returns 0 if the formatter
-# changes no tracked file, and, after restoring the tracked files, if the formatter or
-# the commit fails.
+# file, commits the changes with the message "Reformat", pushes them, and sets
+# reformat_context.  The header comment of this file lists the conditions under which
+# this does not reformat.  If the formatter, the commit, or the push fails, restores the
+# tracked files to their contents before the formatter ran; if that restoration fails,
+# exits with status 1.
 reformat_and_push() {
   if ! command -v compile-project > /dev/null; then
     echo "$PROGRAM: compile-project is not on the PATH, so this did not reformat." >&2
     return 0
   fi
-  if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-    echo "$PROGRAM: tracked files have uncommitted changes, so this did not reformat." >&2
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, so this did not reformat." >&2
     return 0
   fi
-  # CI tested the commit that was pushed.  If HEAD is another commit, the formatter's
-  # changes would not fix what CI tested, and the push would push other commits too, or
-  # fail.
-  local upstream_commit
-  if ! upstream_commit=$(git rev-parse --verify --quiet '@{upstream}') \
-    || [ "$(git rev-parse HEAD)" != "$upstream_commit" ]; then
-    echo "$PROGRAM: HEAD is not the commit of its upstream branch, so this did not reformat." >&2
+  # CI tested the head commit of the pull request.  If HEAD is another commit, the
+  # formatter's changes would not fix what CI tested, and the push would push other
+  # commits too, or fail.
+  local pr_head
+  pr_head=$(gh pr view --json headRefOid --jq .headRefOid 2> /dev/null)
+  if [ -z "$pr_head" ] || [ "$(git rev-parse HEAD)" != "$pr_head" ]; then
+    echo "$PROGRAM: HEAD is not the head commit of the pull request, or the pull request could not be read, so this did not reformat." >&2
+    return 0
+  fi
+  # `git push` must update the pull request's branch, by a fast-forward.
+  local branch_ref push_remote
+  if ! branch_ref=$(git symbolic-ref -q HEAD) \
+    || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
+    || [ -z "$push_remote" ] \
+    || ! git fetch -q "$push_remote" \
+    || [ "$(git rev-parse --verify --quiet '@{push}')" != "$pr_head" ]; then
+    echo "$PROGRAM: \`git push\` would not update the pull request's branch, so this did not reformat." >&2
     return 0
   fi
   echo "$PROGRAM: reformatting." >&2
@@ -105,13 +125,23 @@ reformat_and_push() {
     restore_tracked_files
     return 0
   fi
+  local reformat_commit
+  reformat_commit=$(git rev-parse --short HEAD)
   if ! git push -q; then
-    echo "$PROGRAM: could not push commit $(git rev-parse --short HEAD), which reformats the project." >&2
-    exit 1
+    echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, so this did not reformat." >&2
+    if ! git reset -q --keep HEAD~1; then
+      echo "$PROGRAM: could not undo commit $reformat_commit; run \`git reset --keep HEAD~1\` to undo it." >&2
+      exit 1
+    fi
+    return 0
   fi
-  echo "$PROGRAM: pushed commit $(git rev-parse --short HEAD), which reformats the project." >&2
-  echo "Run $PROGRAM again after the CI finishes, if some other failure remains." >&2
-  exit 0
+  echo "$PROGRAM: pushed commit $reformat_commit, which reformats the project." >&2
+  reformat_context="
+
+Before you started, \`fix-ci\` ran the formatter, committed the formatter's changes as \
+commit $reformat_commit, and pushed that commit, which started a new CI run.  So rerun no \
+job.  Fix each failure that the reformatting does not fix, commit, and push.  If the \
+reformatting fixes every failure that is not transient, then change no code."
 }
 
 # For each check of the pull request, one line:  "fail", "pending", or "other" (such as
@@ -233,4 +263,4 @@ exec claude "$@" "Fix the CI failure, commit, and push.  If some failure is not 
 transient, fix it, commit, and push, and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.  If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
-jobs rather than changing the code.${rerun_context}"
+jobs rather than changing the code.${rerun_context}${reformat_context}"
