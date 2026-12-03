@@ -130,7 +130,7 @@ class FileMatcher:
         return string in self.filenames or any(regexp.fullmatch(string) for regexp in self.regexps)
 
     def matches_diff_filename(self, text: str) -> bool:
-        """Return true if this matches the filename in a "---" or "+++" line of a diff.
+        """Return true if this matches the filename in text, which follows "--- " or "+++ ".
 
         Diff writes a tab and a timestamp after the filename, and git writes nothing after it,
         but a filename can contain a tab; so the filename is any prefix of text that ends before
@@ -147,7 +147,7 @@ class FileMatcher:
         return any(self.matches(text[: tab.start()]) for tab in re.finditer(r"\t", text))
 
     def matches_differ_line(self, text: str) -> bool:
-        """Return true if this matches a filename in a line such as "Binary files X and Y differ".
+        """Return true if this matches either of the two filenames in text.
 
         Because a filename can contain " and ", this tries every way of splitting text into two
         filenames.
@@ -184,7 +184,12 @@ def remove_files(diff: str, matcher: FileMatcher) -> str:
     if not matcher.regexps and not matcher.filenames:
         return diff
 
-    # Remove the diff sections.
+    # Remove the diff sections.  The text that is kept accumulates in kept, rather than diff
+    # being rebuilt for each removal, which would take time proportional to the size of diff
+    # times the number of removals.  diff[:copied] has been either copied to kept or removed.
+    # Each nonempty element of kept consists of whole lines.
+    kept: list[str] = []
+    copied = 0
     pos = 0
     while (match := FILE_SECTION_START.search(diff, pos)) is not None:
         if match[3] is not None:
@@ -199,9 +204,24 @@ def remove_files(diff: str, matcher: FileMatcher) -> str:
         begin = match.start()
         end_match = FILE_SECTION_END.search(diff, match.end())
         end = len(diff) if end_match is None else end_match.start() + 1
-        diff = diff[:begin] + diff[end:]
-        # Resume at the start of the line that precedes the removed text.
-        pos = 0 if begin == 0 else diff.rfind("\n", 0, begin - 1) + 1
+        if begin > copied:
+            kept.append(diff[copied:begin])
+        copied = pos = end
+        # The removal joins the last kept line to the text after the removed section.  If that
+        # line starts with "diff ", it can now start a file section, so the search resumes at
+        # it.  This is rare, so rebuilding diff, which takes time proportional to its size, is
+        # acceptable here.
+        if kept:
+            last_line_start = kept[-1].rfind("\n", 0, -1) + 1
+            if kept[-1].startswith("diff ", last_line_start):
+                diff = kept[-1][last_line_start:] + diff[end:]
+                if last_line_start == 0:
+                    kept.pop()
+                else:
+                    kept[-1] = kept[-1][:last_line_start]
+                copied = pos = 0
+    kept.append(diff[copied:])
+    diff = "".join(kept)
 
     # An "Only in DIR: NAME" line puts ": " in place of the last "/" directory separator, so
     # neither a regexp nor a filename of matcher matches it; colon_matcher adjusts for that.  A
@@ -313,7 +333,7 @@ def gitignored_filenames(diff: str) -> set[str]:
 
 
 def gitignored_pathname(diff_name: str) -> Path | None:
-    """Return the pathname on disk of a filename that appears in a diff.
+    """Return the pathname on disk of diff_name.
 
     Git writes filenames with an "a/" or "b/" prefix, and "diff -r" writes them with the
     compared directory as a prefix, so diff_name without its first component is also a
@@ -332,11 +352,13 @@ def gitignored_pathname(diff_name: str) -> Path | None:
     """
     if diff_name == "/dev/null":
         return None
-    candidates = [Path(diff_name).expanduser().absolute()]
+    # A "~" in diff_name is part of a filename, as in "~$Report.docx", because the shell
+    # expands a "~" before diff or git sees it.
+    candidates = [Path(diff_name).absolute()]
     # A diff_name that has only one component has no prefix.
     prefix = re.match(r"[^/]+/", diff_name)
     if prefix is not None:
-        candidates.append(Path(diff_name[prefix.end() :]).expanduser().absolute())
+        candidates.append(Path(diff_name[prefix.end() :]).absolute())
     for candidate in candidates:
         if candidate.exists():
             return candidate
@@ -655,6 +677,11 @@ def concatenate_hunks(diff: str) -> str:
     return concatenate_hunks_with_indicator(diff, "-")
 
 
+# The size, in characters, at which concatenate_hunks_with_indicator starts looking for the end
+# of a segment of a diff.
+CONCATENATE_SEGMENT_SIZE = 10000
+
+
 def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
     """Return diff with each two runs of lines that are separated only by punctuation merged.
 
@@ -671,7 +698,6 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
     Returns:
         diff, with the runs merged
     """
-    opposite = {"+": "-", "-": "+"}[indicator]
     escaped = re.escape(indicator)
     regexp = re.compile(
         rf"^[^{escaped}].*\n"
@@ -681,27 +707,64 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
         rf"[^{escaped}]",
         re.MULTILINE,
     )
+    # Each merge rebuilds the text that it is applied to, which takes time proportional to the
+    # size of that text.  To keep the total time linear in the size of diff, this merges within
+    # segments of about CONCATENATE_SEGMENT_SIZE characters, which overlap at a barrier line.  A
+    # barrier line does not start with indicator and contains a character that the punctuation
+    # lines cannot contain, so a barrier line can be the line before a merged run or the line
+    # after it, but no merge changes a barrier line or spans one.  Therefore, merging within
+    # each segment has the same result as merging within all of diff.
+    barrier = re.compile(rf"^(?!{escaped}).*[^\]\[(){{}}* \t\r\n].*\n", re.MULTILINE)
+    merged: list[str] = []
+    segment_start = 0
+    while (
+        segment_end := barrier.search(diff, segment_start + CONCATENATE_SEGMENT_SIZE)
+    ) is not None:
+        segment = concatenate_runs(diff[segment_start : segment_end.end()], indicator, regexp)
+        # The barrier line starts the next segment.
+        merged.append(segment[: len(segment) - (segment_end.end() - segment_end.start())])
+        segment_start = segment_end.start()
+    merged.append(concatenate_runs(diff[segment_start:], indicator, regexp))
+    return "".join(merged)
+
+
+def concatenate_runs(text: str, indicator: str, regexp: re.Pattern[str]) -> str:
+    """Return text with each two runs of lines that regexp matches merged.
+
+    See concatenate_hunks_with_indicator.
+
+    Args:
+        text: some lines of a diff
+        indicator: "+" or "-"
+        regexp: the regexp, which concatenate_hunks_with_indicator builds, that matches the line
+            before two runs of lines that start with indicator, the runs (groups 1 and 2), the
+            punctuation lines between them, and the first character after them
+
+    Returns:
+        text, with the runs merged
+    """
+    opposite = {"+": "-", "-": "+"}[indicator]
     pos = 0
-    while (match := regexp.search(diff, pos)) is not None:
+    while (match := regexp.search(text, pos)) is not None:
         change1_begin = match.start(1)
         punctuation_begin = match.end(1)
         punctuation_end = match.start(2)
         change2_end = match.end(2)
-        punctuation = diff[punctuation_begin:punctuation_end]
-        diff = (
-            diff[:punctuation_begin]
+        punctuation = text[punctuation_begin:punctuation_end]
+        text = (
+            text[:punctuation_begin]
             + change_indicator(punctuation, " ", indicator)
-            + diff[punctuation_end:]
+            + text[punctuation_end:]
         )
         insertion_point = change1_begin if indicator == "+" else change2_end
-        diff = (
-            diff[:insertion_point]
+        text = (
+            text[:insertion_point]
             + change_indicator(punctuation, " ", opposite)
-            + diff[insertion_point:]
+            + text[insertion_point:]
         )
         # Resume at the start of the line that precedes the merged runs.
-        pos = diff.rfind("\n", 0, change1_begin - 1) + 1
-    return diff
+        pos = text.rfind("\n", 0, change1_begin - 1) + 1
+    return text
 
 
 def change_indicator(text: str, old_indicator: str, new_indicator: str) -> str:
@@ -1675,7 +1738,7 @@ def main(argv: list[str] | None = None) -> None:
     """Clean up the diff named on the command line, or the one on standard input.
 
     Args:
-        argv: the command-line arguments, or None for sys.argv[1:]
+        argv: some command-line arguments, or None for sys.argv[1:]
     """
     # Exit quietly, rather than with a traceback, when a reader such as `head` or `less` exits.
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)

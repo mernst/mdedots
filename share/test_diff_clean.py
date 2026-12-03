@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
@@ -497,6 +498,16 @@ class ConcatenateTest(unittest.TestCase):
         diff = lines(" a", "+b", " x", "+c", " d")
         self.assertEqual(diff_clean.concatenate_hunks(diff), diff)
 
+    def test_segments(self):
+        """Merging within short segments of a diff has the same result as within all of it."""
+        diff = lines(" a", "+b", " }", "+c", " d", "-e", " )", "-f", " g", "+h", " ]", "+i", " j")
+        merged = lines(" a", "-}", "+b", "+}", "+c", " d", "-e", "-)", "-f", "+)", " g")
+        merged += lines("-]", "+h", "+]", "+i", " j")
+        self.assertEqual(diff_clean.concatenate_hunks(diff), merged)
+        for size in range(1, len(diff) + 1):
+            with mock.patch.object(diff_clean, "CONCATENATE_SEGMENT_SIZE", size):
+                self.assertEqual(diff_clean.concatenate_hunks(diff), merged, size)
+
 
 class EmptyPartsTest(unittest.TestCase):
     """Tests for remove_empty_parts."""
@@ -694,6 +705,30 @@ class RemoveFilesTest(unittest.TestCase):
             lines("only in proj: build"),
         )
 
+    def test_section_after_removed_section(self):
+        """A "diff" line before a removed section can start a section with the text after it."""
+        self.assertEqual(
+            clean(
+                lines(
+                    "diff -r a/y b/y",
+                    "diff --git a/build/x b/build/x",
+                    "--- a/build/x",
+                    "+++ b/build/x",
+                    "@@ -1 +1 @@",
+                    "-a",
+                    "index 1..2",
+                    "--- a/y",
+                    "+++ b/y",
+                    "@@ -1 +1 @@",
+                    "-a",
+                    "Only in a: z",
+                ),
+                ".*/build/.*",
+                "a/y",
+            ),
+            lines("Only in a: z"),
+        )
+
     def test_diff_finished_is_not_a_section(self):
         """Emacs's "Diff finished." line does not start a file's section."""
         diff = lines(
@@ -772,6 +807,17 @@ class GitignoredTest(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(diff_clean.clean_diff(diff, remove_gitignored=False), diff)
+
+    def test_tilde(self):
+        """A filename that starts with "~" is a filename, not a user's home directory."""
+        diff = lines("Only in a: ~nosuchuser.log", "Only in a: ~nosuchuser.txt")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            (root / ".gitignore").write_text("*.log\n", encoding="utf-8")
+            (root / "a").mkdir()
+            with contextlib.chdir(root):
+                self.assertEqual(diff_clean.clean_diff(diff), lines("Only in a: ~nosuchuser.txt"))
 
     def test_not_in_repository(self):
         """No file is ignored if the files are in no git repository."""
