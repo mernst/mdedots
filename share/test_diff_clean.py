@@ -493,6 +493,14 @@ class ConcatenateTest(unittest.TestCase):
             lines(" a", "-b", "-)", "-c", "+)", " d"),
         )
 
+    def test_after_empty_line(self):
+        """Runs that follow an empty line are merged."""
+        diff = lines(" a", "", "+b", " }", "+c", "", "-d", " )", "-e", "")
+        self.assertEqual(
+            diff_clean.concatenate_hunks(diff),
+            lines(" a", "", "-}", "+b", "+}", "+c", "", "-d", "-)", "-e", "+)", ""),
+        )
+
     def test_not_punctuation(self):
         """Two runs separated by a context line that has a letter are not merged."""
         diff = lines(" a", "+b", " x", "+c", " d")

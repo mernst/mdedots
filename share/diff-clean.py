@@ -700,7 +700,8 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
     """
     escaped = re.escape(indicator)
     regexp = re.compile(
-        rf"^[^{escaped}].*\n"
+        # The line before the first run, which can be empty.
+        rf"^(?!{escaped}).*\n"
         rf"((?:{escaped}.*\n)+)"
         r"(?: [\]\[(){}* \t\n\r]*\n)+"
         rf"((?:{escaped}.*\n)+)"
