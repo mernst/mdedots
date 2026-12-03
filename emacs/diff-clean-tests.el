@@ -42,24 +42,12 @@ FILE is a name relative to `diff-clean-tests--dir'.  TIMES defaults to 1."
    function (diff-clean-tests--file-contents file) times))
 
 
-;;; diff-clean-regroup-interleaved
-
-(ert-deftest diff-clean-tests-regroup-interleaved ()
-  "Changes interleaved with short context lines after \"/**\" are regrouped."
-  (should (equal (diff-clean-tests--apply #'diff-clean-regroup-interleaved
-                                          "interleaved.diff")
-                 (diff-clean-tests--file-contents "interleaved.goal"))))
-
-(ert-deftest diff-clean-tests-regroup-not-interleaved ()
-  "A change after \"/**\" that no context line interrupts is unchanged."
-  (should (equal (diff-clean-tests--apply #'diff-clean-regroup-interleaved
-                                          "not-interleaved.diff")
-                 (diff-clean-tests--file-contents "not-interleaved.diff"))))
+;;; diff-clean-meaning-preserving
 
 (ert-deftest diff-clean-tests-meaning-preserving-regroups ()
   "`diff-clean-meaning-preserving' regroups, and running it again changes nothing.
-In particular, `diff-clean-prefix-suffix' does not turn the \"/**\" lines at
-the start of the two blocks into a context line."
+In particular, the second run does not collapse the \"/**\" lines at the start
+of the two blocks into a context line."
   (let ((goal (diff-clean-tests--file-contents "interleaved.goal")))
     (should (equal (diff-clean-tests--apply #'diff-clean-meaning-preserving
                                             "interleaved.diff")
@@ -68,114 +56,10 @@ the start of the two blocks into a context line."
                                             "interleaved.diff" 2)
                    goal))))
 
-(ert-deftest diff-clean-tests-regroup-stops-at-file-header ()
-  "Regrouping does not take in the header of the next file's diff."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "--- a/Foo.java\n+++ b/Foo.java\n@@ -1,3 +1,3 @@\n"
-                          " /**\n-x\n }\n+y\n"
-                          "--- a/Bar.java\n+++ b/Bar.java\n@@ -1 +1 @@\n"
-                          "-p\n+q\n"))
-                 (concat "--- a/Foo.java\n+++ b/Foo.java\n@@ -1,3 +1,3 @@\n"
-                         "-/**\n-x\n-}\n+/**\n+}\n+y\n"
-                         "--- a/Bar.java\n+++ b/Bar.java\n@@ -1 +1 @@\n"
-                         "-p\n+q\n"))))
-
-(ert-deftest diff-clean-tests-regroup-stops-at-patch-signature ()
-  "Regrouping does not take in the \"-- \" line before a patch's signature."
-  (let ((text (concat "@@ -1,3 +1,4 @@\n   /**\n+   * New doc.\n    */\n }\n"
-                      "-- \n2.43.0\n")))
-    (should (equal (diff-clean-tests--apply-to-string
-                    #'diff-clean-regroup-interleaved text)
-                   text))))
-
-(ert-deftest diff-clean-tests-regroup-no-newline-marker ()
-  "A \"\\ No newline at end of file\" line stays with the line before it."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "@@ -1,3 +1,4 @@\n"
-                          " /**\n+a\n }\n-}\n\\ No newline at end of file\n+}\n"))
-                 (concat "@@ -1,3 +1,4 @@\n"
-                         "-/**\n-}\n-}\n\\ No newline at end of file\n"
-                         "+/**\n+a\n+}\n+}\n"))))
-
-(ert-deftest diff-clean-tests-regroup-closing-braces ()
-  "Regrouping takes in the \"}\" context lines that follow the last change.
-It stops at the blank context line, which is not a \"}\" line."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "@@ -1,7 +1,7 @@\n"
-                          " /**\n-x\n }\n+y\n   }\n }\n \n z\n"))
-                 (concat "@@ -1,7 +1,7 @@\n"
-                         "-/**\n-x\n-}\n-  }\n-}\n"
-                         "+/**\n+}\n+y\n+  }\n+}\n"
-                         " \n z\n"))))
-
-(ert-deftest diff-clean-tests-regroup-closing-braces-with-punctuation ()
-  "Regrouping takes in closing-brace context lines that have punctuation.
-Examples are \"},\", \"}))\", \"});\", and \"};\"."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "@@ -1,8 +1,8 @@\n"
-                          " /**\n-x\n }\n+y\n     },\n    }))\n   });\n };\n z\n"))
-                 (concat "@@ -1,8 +1,8 @@\n"
-                         "-/**\n-x\n-}\n-    },\n-   }))\n-  });\n-};\n"
-                         "+/**\n+}\n+y\n+    },\n+   }))\n+  });\n+};\n"
-                         " z\n"))))
-
-(ert-deftest diff-clean-tests-regroup-closing-brace-after-filler ()
-  "Regrouping does not take in a \"}\" context line that follows a filler line.
-The \"*/\" context line separates the \"}\" line from the last change."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "@@ -1,6 +1,6 @@\n"
-                          " /**\n-x\n }\n+y\n     */\n   }\n z\n"))
-                 (concat "@@ -1,6 +1,6 @@\n"
-                         "-/**\n-x\n-}\n"
-                         "+/**\n+}\n+y\n"
-                         "     */\n   }\n z\n"))))
-
-(ert-deftest diff-clean-tests-regroup-closing-brace-before-change ()
-  "A \"}\" context line that a later change follows is part of the region.
-The region extends through the later change, not only through the \"}\" line."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "@@ -1,6 +1,5 @@\n"
-                          " /**\n-x\n }\n+y\n   }\n-w\n z\n"))
-                 (concat "@@ -1,6 +1,5 @@\n"
-                         "-/**\n-x\n-}\n-  }\n-w\n"
-                         "+/**\n+}\n+y\n+  }\n"
-                         " z\n"))))
-
-(ert-deftest diff-clean-tests-regroup-closing-brace-of-enclosing-scope ()
-  "Regrouping does not take in a \"}\" line indented less than the \"/**\" line.
-That \"}\" closes a scope that encloses the documented code, such as a class."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "@@ -1,5 +1,5 @@\n"
-                          "   /**\n-  x\n   }\n+  y\n   }\n }\n"))
-                 (concat "@@ -1,5 +1,5 @@\n"
-                         "-  /**\n-  x\n-  }\n-  }\n"
-                         "+  /**\n+  }\n+  y\n+  }\n"
-                         " }\n"))))
-
-(ert-deftest diff-clean-tests-regroup-closing-brace-no-newline-marker ()
-  "A \"\\ No newline at end of file\" line after a \"}\" context line goes to both."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-regroup-interleaved
-                  (concat "@@ -1,4 +1,4 @@\n"
-                          " /**\n-x\n }\n+y\n }\n"
-                          "\\ No newline at end of file\n"))
-                 (concat "@@ -1,4 +1,4 @@\n"
-                         "-/**\n-x\n-}\n-}\n"
-                         "\\ No newline at end of file\n"
-                         "+/**\n+}\n+y\n+}\n"
-                         "\\ No newline at end of file\n"))))
-
 (ert-deftest diff-clean-tests-meaning-preserving-closing-braces ()
   "Running `diff-clean-meaning-preserving' twice is the same as running it once.
-The regrouped old text and new text end with the same \"}\" lines, which
-`diff-clean-prefix-suffix' leaves alone."
+The regrouped old text and new text end with the same \"}\" lines, which the
+second run does not collapse into context lines."
   (let* ((text "@@ -1,5 +1,5 @@\n /**\n-x\n }\n+y\n   }\n }\n")
          (once (diff-clean-tests--apply-to-string
                 #'diff-clean-meaning-preserving text)))
@@ -188,8 +72,8 @@ The regrouped old text and new text end with the same \"}\" lines, which
 
 (ert-deftest diff-clean-tests-meaning-preserving-same-last-line ()
   "Running `diff-clean-meaning-preserving' twice is the same as running it once.
-The regrouped old text and new text end with the same line, which
-`diff-clean-prefix-suffix' leaves alone."
+The regrouped old text and new text end with the same line, which the second
+run does not collapse into a context line."
   (let* ((text "@@ -1,3 +1,3 @@\n /**\n+a\n }\n-}\n")
          (once (diff-clean-tests--apply-to-string
                 #'diff-clean-meaning-preserving text)))
@@ -197,33 +81,6 @@ The regrouped old text and new text end with the same line, which
     (should (equal (diff-clean-tests--apply-to-string
                     #'diff-clean-meaning-preserving text 2)
                    once))))
-
-(ert-deftest diff-clean-tests-regroup-skips-combined-diff ()
-  "Regrouping leaves alone a hunk of a combined diff."
-  (let ((text "@@@ -1,2 -1,2 +1,4 @@@\n  /**\n+ * a\n  */\n+ }\n"))
-    (should (equal (diff-clean-tests--apply-to-string
-                    #'diff-clean-regroup-interleaved text)
-                   text))))
-
-
-;;; diff-clean-prefix-suffix
-
-(ert-deftest diff-clean-tests-prefix-suffix-match-before-replacement ()
-  "`diff-clean-prefix-suffix' makes a replacement that an earlier one enables.
-Turning \"-x\" ... \"+x\" into a context line makes \"-y\" adjacent to the
-added lines, which include \"+y\"."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-prefix-suffix "-y\n-x\n+w\n+y\n+x\n")
-                 "+w\n y\n x\n")))
-
-(ert-deftest diff-clean-tests-prefix-suffix-merges-javadoc-start ()
-  "`diff-clean-prefix-suffix' merges \"/**\" lines that no regrouping created."
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-prefix-suffix "-  /**\n+  /**\n-   * a\n+   * b\n")
-                 "   /**\n-   * a\n+   * b\n"))
-  (should (equal (diff-clean-tests--apply-to-string
-                  #'diff-clean-prefix-suffix "-  /**\n-   * a\n+  /**\n+   * b\n")
-                 "   /**\n-   * a\n+   * b\n")))
 
 ;;; diff-clean-imports
 
@@ -445,15 +302,174 @@ In a diff with no context lines, the hunk header of such an insertion,
                          "@@ -5,1 +7,1 @@ class Foo {\n"
                          "-  int x;\n+  List x;\n"))))
 
-(ert-deftest diff-clean-tests-imports-in-hunk-unmodified ()
-  "`diff-clean-imports-in-hunk' does not modify a hunk that has no import."
-  (with-temp-buffer
-    (insert "--- a/Foo.java\n+++ b/Foo.java\n@@ -1,2 +1,2 @@\n x\n-a\n+b\n")
-    (set-buffer-modified-p nil)
-    (goto-char (point-min))
-    (forward-line 2)
-    (diff-clean-imports-in-hunk)
-    (should-not (buffer-modified-p))))
+;;; diff-clean, which runs `diff-clean-command'
+
+(ert-deftest diff-clean-tests-diff-clean-removes-files-and-simplifies ()
+  "`diff-clean' removes the files that `diff-clean-removed-files' matches.
+It also collapses a removed line and an identical added line."
+  (let ((diff-clean-removed-files '(".*/\\(build\\|target\\)/.*"))
+        (case-fold-search nil))
+    (should (equal (diff-clean-tests--apply-to-string
+                    (lambda () (diff-clean t))
+                    (concat "diff --git a/build/x b/build/x\n"
+                            "--- a/build/x\n+++ b/build/x\n@@ -1 +1 @@\n-a\n+b\n"
+                            "diff --git a/Build/x b/Build/x\n"
+                            "--- a/Build/x\n+++ b/Build/x\n@@ -1 +1 @@\n-a\n+b\n"
+                            "diff --git a/Foo.java b/Foo.java\n"
+                            "--- a/Foo.java\n+++ b/Foo.java\n@@ -1,2 +1,2 @@\n"
+                            "-x\n-y\n+x\n+z\n"))
+                   (concat "diff --git a/Build/x b/Build/x\n"
+                           "--- a/Build/x\n+++ b/Build/x\n@@ -1 +1 @@\n-a\n+b\n"
+                           "diff --git a/Foo.java b/Foo.java\n"
+                           "--- a/Foo.java\n+++ b/Foo.java\n@@ -1,2 +1,2 @@\n"
+                           " x\n-y\n+z\n")))))
+
+(ert-deftest diff-clean-tests-diff-clean-case-fold-search ()
+  "`diff-clean' matches `diff-clean-removed-files' case-insensitively if
+`case-fold-search' is non-nil."
+  (let ((diff-clean-removed-files '(".*/build/.*"))
+        (case-fold-search t))
+    (should (equal (diff-clean-tests--apply-to-string
+                    (lambda () (diff-clean t))
+                    (concat "diff --git a/Build/x b/Build/x\n"
+                            "--- a/Build/x\n+++ b/Build/x\n@@ -1 +1 @@\n-a\n+b\n"
+                            "Only in proj: BUILD\n"))
+                   ""))))
+
+(ert-deftest diff-clean-tests-diff-clean-only-files ()
+  "`diff-clean-only-files' removes only the files that its argument matches."
+  (let ((diff-clean-removed-files '(".*/build/.*"))
+        (case-fold-search nil))
+    (should (equal (diff-clean-tests--apply-to-string
+                    (lambda () (diff-clean-only-files ".*\\.json"))
+                    (concat "Only in a: x.json\n"
+                            "Only in a/build: y\n"))
+                   "Only in a/build: y\n"))))
+
+(ert-deftest diff-clean-tests-diff-clean-gitignored ()
+  "`diff-clean' removes the files that git ignores, relative to `default-directory'."
+  (let* ((directory (file-name-as-directory (make-temp-file "diff-clean-tests" t)))
+         (default-directory directory)
+         (diff-clean-removed-files '())
+         (diff (concat "diff -ru a/x.log b/x.log\n"
+                       "--- a/x.log\n+++ b/x.log\n@@ -1 +1 @@\n-a\n+b\n"
+                       "diff -ru a/y.txt b/y.txt\n"
+                       "--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-a\n+b\n")))
+    (unwind-protect
+        (progn
+          (should (eql 0 (call-process "git" nil nil nil "init" "--quiet")))
+          (with-temp-file ".gitignore"
+            (insert "*.log\n"))
+          (should (equal (diff-clean-tests--apply-to-string #'diff-clean diff)
+                         (concat "diff -ru a/y.txt b/y.txt\n"
+                                 "--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-a\n+b\n")))
+          (should (equal (diff-clean-tests--apply-to-string
+                          (lambda () (diff-clean t)) diff)
+                         diff)))
+      (delete-directory directory t))))
+
+(ert-deftest diff-clean-tests-diff-clean-twice ()
+  "Running `diff-clean' twice is the same as running it once.
+The program learns which lines the first run regrouped, so the second run does
+not turn the \"/**\" lines at the start of the two blocks into a context line."
+  (let ((diff-clean-removed-files '())
+        (goal (diff-clean-tests--file-contents "interleaved.goal")))
+    (should (equal (diff-clean-tests--apply (lambda () (diff-clean t)) "interleaved.diff")
+                   goal))
+    (should (equal (diff-clean-tests--apply (lambda () (diff-clean t)) "interleaved.diff" 2)
+                   goal))))
+
+(ert-deftest diff-clean-tests-diff-clean-then-imports ()
+  "`diff-clean-imports' after `diff-clean-tests' keeps the regrouping."
+  (let ((diff-clean-removed-files '()))
+    (should (equal (diff-clean-tests--apply-to-string
+                    (lambda ()
+                      (diff-clean-tests t)
+                      (diff-clean-imports))
+                    (concat (diff-clean-tests--file-contents "interleaved.diff")
+                            "diff --git a/src/test/T.java b/src/test/T.java\n"
+                            "--- a/src/test/T.java\n+++ b/src/test/T.java\n"
+                            "@@ -1 +1 @@\n-a\n+b\n"))
+                   (diff-clean-tests--file-contents "interleaved.goal")))))
+
+(ert-deftest diff-clean-tests-diff-clean-command-fails ()
+  "`diff-clean' signals an error, and leaves the buffer alone, if its program fails."
+  (let ((diff-clean-command "false"))
+    (with-temp-buffer
+      (insert "-a\n+a\n")
+      (should-error (diff-clean t))
+      (should (equal (buffer-string) "-a\n+a\n")))))
+
+;;; diff-clean-delete-non-matching-hunks
+
+(ert-deftest diff-clean-tests-delete-non-matching-hunks ()
+  "`diff-clean-delete-non-matching-hunks' keeps only the hunks that match its regexp.
+It also deletes the header of the file whose hunks were all deleted, and it
+matches case-insensitively if `case-fold-search' is non-nil."
+  (let ((diff (concat "diff --git a/Foo.java b/Foo.java\n"
+                      "--- a/Foo.java\n+++ b/Foo.java\n"
+                      "@@ -1 +1 @@\n-a\n+b\n"
+                      "@@ -5 +5 @@\n-import X;\n+c\n"
+                      "diff --git a/Bar.java b/Bar.java\n"
+                      "--- a/Bar.java\n+++ b/Bar.java\n"
+                      "@@ -1 +1 @@\n-d\n+e\n"))
+        (goal (concat "diff --git a/Foo.java b/Foo.java\n"
+                      "--- a/Foo.java\n+++ b/Foo.java\n"
+                      "@@ -5 +5 @@\n-import X;\n+c\n")))
+    (let ((case-fold-search nil))
+      (should (equal (diff-clean-tests--apply-to-string
+                      (lambda () (diff-clean-delete-non-matching-hunks "^-import"))
+                      diff)
+                     goal))
+      (should (equal (diff-clean-tests--apply-to-string
+                      (lambda () (diff-clean-delete-non-matching-hunks "^-IMPORT"))
+                      diff)
+                     "")))
+    (let ((case-fold-search t))
+      (should (equal (diff-clean-tests--apply-to-string
+                      (lambda () (diff-clean-delete-non-matching-hunks "^-IMPORT"))
+                      diff)
+                     goal)))))
+
+;;; diff-clean--python-regexp
+
+(ert-deftest diff-clean-tests-python-regexp-groups ()
+  "`diff-clean--python-regexp' translates groups, alternatives, and intervals."
+  (should (equal (diff-clean--python-regexp ".*/\\(java\\|stub\\)parser.*/target/.*")
+                 ".*/(java|stub)parser.*/target/.*"))
+  (should (equal (diff-clean--python-regexp "\\(?:ab\\)\\{2,3\\}\\(c\\)\\1")
+                 "(?:ab){2,3}(c)\\1")))
+
+(ert-deftest diff-clean-tests-python-regexp-literals ()
+  "`diff-clean--python-regexp' quotes the characters that only Python treats specially.
+Those are parentheses, braces, and \"|\" everywhere; \"*\", \"+\", and \"?\" where
+Emacs treats them literally; and \"^\" and \"$\" where they are not anchors."
+  (should (equal (diff-clean--python-regexp "a\\.b(c)|{d}") "a\\.b\\(c\\)\\|\\{d\\}"))
+  (should (equal (diff-clean--python-regexp "*a\\(+b\\|?c\\)") "\\*a(\\+b|\\?c)"))
+  (should (equal (diff-clean--python-regexp "a^b$c") "a\\^b\\$c"))
+  (should (equal (diff-clean--python-regexp "^*a$") "^\\*a$")))
+
+(ert-deftest diff-clean-tests-python-regexp-backslash-constructs ()
+  "`diff-clean--python-regexp' translates backslash constructs."
+  (should (equal (diff-clean--python-regexp "\\`a\\'") "\\Aa\\Z"))
+  (should (equal (diff-clean--python-regexp "\\<a\\w\\W\\s-\\S-\\>") "\\ba\\w\\W\\s\\S\\b")))
+
+(ert-deftest diff-clean-tests-python-regexp-bracket-expressions ()
+  "`diff-clean--python-regexp' translates bracket expressions."
+  (should (equal (diff-clean--python-regexp "[^/]*") "[^/]*"))
+  (should (equal (diff-clean--python-regexp "[]a]") "[\\]a]"))
+  ;; An Emacs bracket expression has no escape sequences.
+  (should (equal (diff-clean--python-regexp "[\\[]") "[\\\\\\[]"))
+  (should (equal (diff-clean--python-regexp "[[:digit:]a-f]") "[0-9a-f]")))
+
+(ert-deftest diff-clean-tests-python-regexp-unsupported ()
+  "`diff-clean--python-regexp' signals an error for a construct that it does not translate."
+  (should-error (diff-clean--python-regexp "\\_<a"))
+  (should-error (diff-clean--python-regexp "\\=a"))
+  (should-error (diff-clean--python-regexp "\\(?1:a\\)"))
+  (should-error (diff-clean--python-regexp "[[:punct:]]"))
+  (should-error (diff-clean--python-regexp "[a"))
+  (should-error (diff-clean--python-regexp "a\\")))
 
 (provide 'diff-clean-tests)
 

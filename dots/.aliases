@@ -795,8 +795,12 @@ gduc() {
   local diff_file
   diff_file=$(pr_diff_file) || return
   git-diff-upstream > "$diff_file" || return
-  emacs -Q --batch --eval '(setq load-prefer-newer t)' -L ~/emacs -l diff-clean \
-    -f diff-clean-batch-tests-and-imports "$diff_file"
+  if ! diff-clean.py --ignore-case --remove-tests --imports "$diff_file" \
+    > "$diff_file.cleaned"; then
+    rm -f "$diff_file.cleaned"
+    return 1
+  fi
+  mv -f "$diff_file.cleaned" "$diff_file"
 }
 alias gpdu='cronic --permit-stderr git-pull-upstream && git-diff-upstream'
 alias pdu=gpdu
