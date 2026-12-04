@@ -7,9 +7,7 @@
 # are still running, this exits.  Otherwise, this runs `rerun-failed-ci
 # --only-if-all-transient`, which reruns the failed CI jobs if every one failed for a
 # transient reason, such as a network error or a CI runner that was lost or never
-# started.  It passes `--stop-if-not-transient` too, so that `rerun-failed-ci` stops
-# examining jobs at the first one that did not fail transiently, which needs a fix.  If
-# `rerun-failed-ci` reran some job, this exits, because the CI is running again.  If the
+# started.  If that reran some job, this exits, because the CI is running again.  If the
 # pull request is blocked by an open prerequisite, `rerun-failed-ci` reruns no job of it,
 # because `cancel-blocked-ci` deliberately cancels its CI jobs; and if `rerun-failed-ci`
 # examined every failed or cancelled check and found no job that failed for a
@@ -91,7 +89,7 @@
 # one that depends on no other open pull request; for example, a pull request whose
 # branch is based on another pull request's branch is not unblocked.  `fix-ci-all --help`
 # gives the details.  This command requires a version of `rerun-failed-ci` that supports
-# `--stop-if-not-transient`.
+# `--exit-5-if-blocked`.
 
 PROGRAM=fix-ci
 
@@ -325,19 +323,18 @@ if [ -n "$checks" ] && ! grep -q -x fail <<< "$checks"; then
 fi
 
 if command -v rerun-failed-ci > /dev/null; then
-  if ! rerun-failed-ci --help 2> /dev/null | grep -q -e --stop-if-not-transient; then
-    echo "$PROGRAM: $(command -v rerun-failed-ci) does not support --stop-if-not-transient." >&2
+  if ! rerun-failed-ci --help 2> /dev/null | grep -q -e --exit-5-if-blocked; then
+    echo "$PROGRAM: $(command -v rerun-failed-ci) does not support --exit-5-if-blocked." >&2
     echo "Update it from https://github.com/plume-lib/manage-git-branches ." >&2
     exit 1
   fi
   output_file=$(mktemp)
   trap 'rm -f "$output_file"' EXIT
   # A job that failed for a non-transient reason needs a fix, and pushing the fix starts
-  # a new CI run, so rerunning the jobs that failed transiently would waste CI time, and
-  # examining the jobs after the first one that needs a fix would waste time.
+  # a new CI run, so rerunning the jobs that failed transiently would waste CI time.
   # Show the output as it is printed, and also keep it for Claude.
-  rerun-failed-ci --only-if-all-transient --stop-if-not-transient --exit-3-if-reran \
-    --exit-4-if-not-transient --exit-5-if-blocked 2>&1 \
+  rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
+    --exit-5-if-blocked 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -363,11 +360,11 @@ if command -v rerun-failed-ci > /dev/null; then
     echo "$PROGRAM: some CI checks are still running, but some job failed for a non-transient reason." >&2
     pending_context="
 
-Some CI checks were still running when you started.  Fix the failures of the checks \
-that have finished, including the jobs that \`rerun-failed-ci\` did not examine; do not \
-wait for the running checks to finish.  If you judge every failure of a finished check \
-to be transient after all, then rerun no job and change no code, because some checks are \
-still running, and tell me the log line that shows that each failure is transient."
+Some CI checks were still running when you started.  Fix the failures that have been \
+reported; do not wait for the running checks to finish.  If you judge every reported \
+failure to be transient after all, then rerun no job and change no code, because some \
+checks are still running, and tell me the log line that shows that each failure is \
+transient."
   fi
   blocked_context=""
   if grep -q "is blocked by an open prerequisite" "$output_file"; then
@@ -383,24 +380,17 @@ job that was cancelled; fix only the failures that are not transient."
   rm -f "$output_file"
   rerun_context="
 
-Before you started, \`rerun-failed-ci --only-if-all-transient \
---stop-if-not-transient\` ran and reran no CI job.  If its output says \"Examining no \
-more jobs\", it examined no job after the one that it names, so examine the other failed \
-jobs yourself.  If one of those jobs failed because a file is not formatted, run the \
-project's formatter, such as \`./gradlew spotlessApply\`, as part of your fix.  The \
-output of \`rerun-failed-ci\` was:
+Before you started, \`rerun-failed-ci --only-if-all-transient\` ran and reran no CI \
+job.  The output of \`rerun-failed-ci\` was:
 
 $rerun_output
 
-However, if every failure is transient but some job has already been run the maximum \
-number of times, then rerun no job and change no code, and tell me which job has been \
-run the maximum number of times.  \`rerun-failed-ci\` says so for each job that it \
-examined.  If it examined no more jobs after some job, then before you rerun any job, \
-run \`rerun-failed-ci --dry-run\`, which examines every failed job and reruns none, to \
-learn whether one of the other jobs has been run the maximum number of times.  For each \
-job that \`rerun-failed-ci\` reported as not transient but whose failure is transient, \
-tell me the log line that shows that the failure is transient, so that \
-\`rerun-failed-ci\` can learn to recognize it.${blocked_context}${pending_context}"
+However, if every failure is transient but \`rerun-failed-ci\` says that some job has \
+already been run the maximum number of times, then rerun no job and change no code, and \
+tell me which job has been run the maximum number of times.  For each failure that is \
+transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
+line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
+to recognize it.${blocked_context}${pending_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
