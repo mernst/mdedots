@@ -22,6 +22,26 @@
 # checks cannot be read, as when the current branch has no pull request, this runs
 # `rerun-failed-ci` and Claude Code anyway.
 #
+# Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
+# repository's default branch into the current branch, builds, and pushes the result, in
+# case a change in the upstream repository fixes the failure.  If the pull request's
+# branch, in the remote that `git push` pushes to (as `git ls-remote` reports it),
+# changes while `git-pull-upstream` runs, as when `git-pull-upstream` pushes a merge,
+# then a new CI run has started, so this exits, and you can run this command again after
+# the new CI run finishes.  If that branch cannot be read after `git-pull-upstream` runs,
+# this exits with a failure status, without running Claude Code.  If
+# `git-pull-upstream` fails, as when the working copy has uncommitted changes, or when
+# the merge conflicts or the build fails and the AI agent that `git-pull-upstream` asks
+# does not fix the problem, this runs Claude Code and gives it the end of the output of
+# `git-pull-upstream`, so that Claude Code can finish a merge that `git-pull-upstream`
+# left unfinished.  This does not run `git-pull-upstream` if any of the following holds:
+#  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
+#    would cancel the CI run that a push starts.
+#  * `git-pull-upstream` is not on the PATH.
+#  * The pull request cannot be read, as when the current branch has no pull request.
+#  * HEAD is detached, or `git push` has no remote to push to.
+#  * The pull request's branch, in the remote that `git push` pushes to, cannot be read.
+#
 # If `rerun-failed-ci` reports that a CI job's formatting check failed (with a line that
 # contains "; formatting check failed: "), then before it runs Claude Code, this
 # reformats the project with `compile-project --format`, which runs the formatter that
@@ -62,7 +82,8 @@
 # some failed build is still in progress, or some job has already been run the maximum
 # number of times; `rerun-failed-ci --help` lists every such condition.
 #
-# `rerun-failed-ci` is in https://github.com/plume-lib/manage-git-branches .  So is
+# `rerun-failed-ci` and `git-pull-upstream` are in
+# https://github.com/plume-lib/manage-git-branches .  So is
 # `fix-ci-all`, which runs this command for each unblocked pull request whose CI failed,
 # that you opened, and that has a working copy directory.  An unblocked pull request is
 # one that depends on no other open pull request; for example, a pull request whose
@@ -199,6 +220,86 @@ remote_branch_commit() {
   git ls-remote "$1" "refs/heads/$2" 2> /dev/null | awk -v ref="refs/heads/$2" '$2 == ref { print $1 }'
 }
 
+# Text for Claude Code that describes the failure of `git-pull-upstream`, or the empty
+# string if pull_upstream did not run `git-pull-upstream` or `git-pull-upstream`
+# succeeded.
+pull_upstream_context=""
+
+# Runs `git-pull-upstream`, which merges the upstream repository's default branch into
+# the current branch, builds, and pushes the result.  If the pull request's branch, in
+# the remote that `git push` pushes to, changes meanwhile, exits with status 0, because a
+# new CI run has started.  If `git-pull-upstream` fails, sets pull_upstream_context.  If
+# that branch cannot be read after `git-pull-upstream` runs, exits with status 1.  The
+# header comment of this file lists the conditions under which this does not run
+# `git-pull-upstream`.
+pull_upstream() {
+  # blocked_context is set by the code that runs `rerun-failed-ci`.
+  if [ -n "$blocked_context" ]; then
+    echo "$PROGRAM: the pull request is blocked by an open prerequisite, so this did not run git-pull-upstream." >&2
+    return 0
+  fi
+  if ! command -v git-pull-upstream > /dev/null; then
+    echo "$PROGRAM: git-pull-upstream is not on the PATH, so this did not run it." >&2
+    return 0
+  fi
+  local pr_branch
+  pr_branch=$(gh pr view --json headRefName --jq .headRefName 2> /dev/null)
+  if [ -z "$pr_branch" ]; then
+    echo "$PROGRAM: the pull request could not be read, so this did not run git-pull-upstream." >&2
+    return 0
+  fi
+  # `git ls-remote` shows a push as soon as the push finishes, whereas the head commit
+  # that `gh pr view` reports changes only after GitHub processes the push.
+  local branch_ref push_remote branch_before branch_after
+  if ! branch_ref=$(git symbolic-ref -q HEAD) \
+    || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
+    || [ -z "$push_remote" ]; then
+    echo "$PROGRAM: HEAD is detached, or \`git push\` has no remote to push to, so this did not run git-pull-upstream." >&2
+    return 0
+  fi
+  branch_before=$(remote_branch_commit "$push_remote" "$pr_branch")
+  if [ -z "$branch_before" ]; then
+    echo "$PROGRAM: branch $pr_branch in remote $push_remote could not be read, so this did not run git-pull-upstream." >&2
+    return 0
+  fi
+  echo "$PROGRAM: running git-pull-upstream." >&2
+  # Show the output as it is printed, and also keep it for Claude.  The output goes to
+  # the inherited standard error; `tee /dev/stderr` would reopen standard error, which
+  # truncates it if it is redirected to a file.
+  local pull_output_file pull_output pull_status
+  pull_output_file=$(mktemp)
+  git-pull-upstream 2>&1 | tee "$pull_output_file" >&2
+  pull_status=${PIPESTATUS[0]}
+  pull_output=$(< "$pull_output_file")
+  rm -f "$pull_output_file"
+  branch_after=$(remote_branch_commit "$push_remote" "$pr_branch")
+  if [ -z "$branch_after" ]; then
+    echo "$PROGRAM: branch $pr_branch in remote $push_remote could not be read after git-pull-upstream ran (exit status $pull_status)." >&2
+    echo "If it pushed a commit, a new CI run has started; run $PROGRAM again after the CI finishes." >&2
+    exit 1
+  fi
+  if [ "$branch_after" != "$branch_before" ]; then
+    echo "$PROGRAM: branch $pr_branch in remote $push_remote changed from ${branch_before:0:12} to ${branch_after:0:12} while git-pull-upstream ran (exit status $pull_status), so a new CI run has started." >&2
+    echo "Run $PROGRAM again after the CI finishes." >&2
+    exit 0
+  fi
+  if [ "$pull_status" -eq 0 ]; then
+    return 0
+  fi
+  echo "$PROGRAM: git-pull-upstream failed (exit status $pull_status)." >&2
+  pull_upstream_context="
+
+Before you started, \`fix-ci\` ran \`git-pull-upstream\`, which merges the upstream \
+repository's default branch into the current branch, builds, and pushes the result, \
+and it failed.  The end of its output (at most 100 lines) was:
+
+$(tail -n 100 <<< "$pull_output")
+
+If \`git-pull-upstream\` left a merge unfinished, either in progress or committed but \
+not pushed, then finish that merge as part of your fix.  Otherwise, do not merge the \
+upstream repository's default branch."
+}
+
 # For each check of the pull request, one line:  "fail", "pending", or "other" (such as
 # a check that passed or was skipped).
 checks=$(gh pr view --json statusCheckRollup --jq '
@@ -297,6 +398,7 @@ else
   rerun_context=""
 fi
 
+pull_upstream
 reformat_and_push
 echo "$PROGRAM: running Claude." >&2
 
@@ -320,4 +422,4 @@ exec claude "$@" "Fix the CI failure, commit, and push.  If some failure is not 
 transient, fix it, commit, and push, and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.  If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
-jobs rather than changing the code.${rerun_context}${reformat_context}"
+jobs rather than changing the code.${rerun_context}${pull_upstream_context}${reformat_context}"
