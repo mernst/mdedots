@@ -376,10 +376,54 @@ class BlankCommonPrefixTest(unittest.TestCase):
         text = hunk("@@ -1 +1 @@", "-    foo(a);", "+    foo(b);")
         self.assertEqual(diff_simplify.simplify_diff(text), text)
 
-    def test_only_first_lines(self):
-        """Only the first "-" line and the first "+" line are compared."""
-        text = hunk("@@ -1,2 +1,2 @@", "-a", "-bc", "+bcd", "+ef")
+    def test_middle_old_line_is_not_extended(self):
+        """A "-" line that is neither the first nor the last one stays a "-" line."""
+        text = hunk("@@ -1,3 +1,2 @@", "-a", "-bc", "-x", "+bcd", "+ef")
         self.assertEqual(diff_simplify.simplify_diff(text), text)
+
+    def test_last_old_line(self):
+        """A later "+" line that extends the last "-" line follows it as a continuation."""
+        self.assertEqual(
+            diff_simplify.simplify_diff(
+                hunk("@@ -1,2 +1,4 @@", "-a", "-bc", "+d", "+e", "+bc, f", "+g"), mark_blanked=True
+            ),
+            hunk("@@ -1,2 +1,5 @@", "-a", "+d", "+e", " bc", "+» , f", "+g"),
+        )
+
+    def test_last_old_line_earliest_extension(self):
+        """The last "-" line is paired with the earliest "+" line that extends it."""
+        self.assertEqual(
+            diff_simplify.simplify_diff(hunk("@@ -1,2 +1,3 @@", "-a", "-bc", "+bcd", "+bce", "+f")),
+            hunk("@@ -1,2 +1,4 @@", "-a", " bc", "+  d", "+bce", "+f"),
+        )
+
+    def test_first_and_last_old_lines(self):
+        """Both the first "-" line and the last "-" line can be extended."""
+        self.assertEqual(
+            diff_simplify.simplify_diff(
+                hunk("@@ -1,3 +1,4 @@", "-ab", "-c", "-de", "+abx", "+y", "+def", "+z")
+            ),
+            hunk("@@ -1,3 +1,6 @@", " ab", "-c", "+  x", "+y", " de", "+  f", "+z"),
+        )
+
+    def test_only_old_line_extended_by_later_line(self):
+        """A lone "-" line can be extended by a "+" line that is not the first one."""
+        self.assertEqual(
+            diff_simplify.simplify_diff(hunk("@@ -1 +1,2 @@", "-ab", "+x", "+abc")),
+            hunk("@@ -1,1 +1,3 @@", "+x", " ab", "+  c"),
+        )
+
+    def test_closing_line_is_not_extended_by_later_line(self):
+        """A "-" line such as "}" is not paired with a "+" line that does not follow it."""
+        text = hunk("@@ -1,2 +1,2 @@", "-a", "-  }", "+b", "+  });")
+        self.assertEqual(diff_simplify.simplify_diff(text), text)
+
+    def test_closing_line_is_extended_by_next_line(self):
+        """A "-" line such as "}" is paired with the "+" line that immediately follows it."""
+        self.assertEqual(
+            diff_simplify.simplify_diff(hunk("@@ -1,2 +1,2 @@", "-a", "-  }", "+  } else {", "+b")),
+            hunk("@@ -1,2 +1,3 @@", "-a", "   }", "+    else {", "+b"),
+        )
 
     def test_javadoc_opener_is_not_extended(self):
         """A "+" line that starts with a "-" line that is only "/**" is unchanged."""

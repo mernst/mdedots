@@ -30,7 +30,14 @@ The simplifications are:
    "+" line starts with all of the (non-blank) first "-" line, then the "-"
    line becomes a context line, and the common prefix in the "+" line becomes
    whitespace of the same display width.  So the "+" line shows only the text
-   that was appended.  The two lines can differ in one punctuation character
+   that was appended.  Likewise, if any other "+" line of the run starts with
+   all of the last "-" line, then the "-" line becomes a context line, and the
+   earliest such "+" line shows only the appended text.  This program reorders
+   the "-" and "+" lines so that the context line immediately precedes that
+   "+" line, as when a paragraph is rewrapped and text is appended to its last
+   line.  A "-" line that consists only of closing brackets and punctuation,
+   such as "}", is paired only with the "+" line that immediately follows it.
+   Each pair of lines can differ in one punctuation character
    (see PUNCTUATION) that ends the "-" line, as when a sentence that ended
    with "." is continued after a ",":  then the "+" line shows its own
    punctuation character, followed by any appended text.  This makes the new
@@ -352,11 +359,11 @@ def merge_change_groups(body: list[Line], mark_blanked: bool = False) -> list[Li
 def blank_common_prefix(group: list[Line], mark_blanked: bool = False) -> list[Line]:
     """Blank out the prefix that a "+" line shares with a "-" line that the "+" line extends.
 
-    If a run of "-" lines is followed by a run of "+" lines, and the first "+" line extends the
-    first "-" line (see extended_length), then the "-" line becomes a context line and the common
-    prefix in the "+" line becomes whitespace of the same display width.  A line's
-    trailing carriage return, as in a diff of a file with CRLF line terminators, is not part of
-    the comparison, but the two lines must both have one or both lack one.
+    In each run of "-" lines and the run of "+" lines that follows it, if the first "+" line
+    extends the first "-" line (see extended_length), then the "-" line becomes a context line
+    and the common prefix in the "+" line becomes whitespace of the same display width.  The
+    last "-" line and the earliest "+" line that extends it are treated similarly; see
+    blank_runs.
 
     Args:
         group: a change group
@@ -365,26 +372,109 @@ def blank_common_prefix(group: list[Line], mark_blanked: bool = False) -> list[L
     Returns:
         the change group, with each common prefix blanked out
     """
-    result = list(group)
-    for i, line in enumerate(group):
-        if line.kind != "-" or (i > 0 and group[i - 1].kind == "-"):
-            continue
+    result: list[Line] = []
+    i = 0
+    while i < len(group):
         first_new = i
         while first_new < len(group) and group[first_new].kind == "-":
             first_new += 1
-        if first_new == len(group) or group[first_new].kind != "+":
-            continue
-        old = line.content.removesuffix("\r")
-        new = group[first_new].content
-        if new.endswith("\r") != line.content.endswith("\r") or line.no_newline is not None:
-            continue
-        common = extended_length(old, new.removesuffix("\r"))
-        if common is not None:
-            result[i] = line.with_kind(" ")
-            result[first_new] = dataclasses.replace(
-                group[first_new], content=blanked_prefix(new[:common], mark_blanked) + new[common:]
-            )
+        end = first_new
+        while end < len(group) and group[end].kind == "+":
+            end += 1
+        result.extend(blank_runs(group[i:first_new], group[first_new:end], mark_blanked))
+        i = end
     return result
+
+
+def blank_runs(old: list[Line], new: list[Line], mark_blanked: bool) -> list[Line]:
+    """Return the lines of old and new, with the prefixes shared with "-" lines blanked out.
+
+    If the first "+" line extends the first "-" line (see extended_length), then this procedure
+    makes the "-" line a context line and blanks out the common prefix in the "+" line (see
+    blanked_pair); the "+" line stays after the other "-" lines.  Then, if a remaining "+" line
+    extends the last remaining "-" line, this procedure treats that "-" line and the earliest
+    such "+" line the same way, and it reorders the lines so that the context line immediately
+    precedes that "+" line:  the other "-" lines, then the "+" lines that precede that "+" line,
+    then the context line, then that "+" line, then the "+" lines that follow it.  The
+    reordering changes neither the old side nor the new side of the hunk.  This procedure pairs a
+    "-" line that consists only of closing brackets and punctuation (see CLOSING_LINE), such as
+    "}", only with the first remaining "+" line, which immediately follows it, because a pairing
+    with a later "+" line is usually coincidental.
+
+    Args:
+        old: a run of "-" lines
+        new: the run of "+" lines that follows them
+        mark_blanked: true if each blanked-out prefix starts with BLANKED_MARK (see blanked_prefix)
+
+    Returns:
+        the lines of old and new, with the common prefixes blanked out
+    """
+    # The context line that the first "-" line becomes, if any.
+    first_context: list[Line] = []
+    # The blanked-out first "+" line, if any.  It follows the other "-" lines.
+    first_blanked: list[Line] = []
+    if old and new:
+        common = line_extended_length(old[0], new[0])
+        if common is not None:
+            context, blanked = blanked_pair(old[0], new[0], common, mark_blanked)
+            first_context = [context]
+            first_blanked = [blanked]
+            old = old[1:]
+            new = new[1:]
+    if old:
+        closing = CLOSING_LINE.fullmatch(old[-1].content.removesuffix("\r")) is not None
+        for j, line in enumerate(new[:1] if closing else new):
+            common = line_extended_length(old[-1], line)
+            if common is not None:
+                return (
+                    first_context
+                    + old[:-1]
+                    + first_blanked
+                    + new[:j]
+                    + blanked_pair(old[-1], line, common, mark_blanked)
+                    + new[j + 1 :]
+                )
+    return first_context + old + first_blanked + new
+
+
+def line_extended_length(old: Line, new: Line) -> int | None:
+    """Return the length of the prefix that the "+" line shares with the "-" line it extends.
+
+    A line's trailing carriage return, as in a diff of a file with CRLF line terminators, is not
+    part of the comparison, but the two lines must both have one or both lack one.  A "-" line
+    that has no newline is never extended.
+
+    Args:
+        old: a "-" line
+        new: a "+" line
+
+    Returns:
+        the length of the common prefix (see extended_length), or None if new does not extend old
+    """
+    if new.content.endswith("\r") != old.content.endswith("\r") or old.no_newline is not None:
+        return None
+    return extended_length(old.content.removesuffix("\r"), new.content.removesuffix("\r"))
+
+
+def blanked_pair(old: Line, new: Line, common: int, mark_blanked: bool) -> list[Line]:
+    """Return old as a context line, followed by new with its common prefix blanked out.
+
+    Args:
+        old: a "-" line
+        new: a "+" line that extends old
+        common: the length of the prefix that new shares with old
+        mark_blanked: true if the blanked-out prefix starts with BLANKED_MARK (see blanked_prefix)
+
+    Returns:
+        old as a context line, and new with its first common characters blanked out
+    """
+    content = new.content
+    return [
+        old.with_kind(" "),
+        dataclasses.replace(
+            new, content=blanked_prefix(content[:common], mark_blanked) + content[common:]
+        ),
+    ]
 
 
 def extended_length(old: str, new: str) -> int | None:
