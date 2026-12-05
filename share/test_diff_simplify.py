@@ -307,7 +307,7 @@ class BlankCommonPrefixTest(unittest.TestCase):
             diff_simplify.simplify_diff(
                 hunk("@@ -1,3 +1,3 @@", " a", "-# one two", "-three", "+# one two, and", "+four")
             ),
-            hunk("@@ -1,3 +1,4 @@", " a", " # one two", "-three", "+         , and", "+four"),
+            hunk("@@ -1,3 +1,4 @@", " a", " # one two", "+         , and", "-three", "+four"),
         )
 
     def test_tabs_are_kept(self):
@@ -403,7 +403,7 @@ class BlankCommonPrefixTest(unittest.TestCase):
             diff_simplify.simplify_diff(
                 hunk("@@ -1,3 +1,4 @@", "-ab", "-c", "-de", "+abx", "+y", "+def", "+z")
             ),
-            hunk("@@ -1,3 +1,6 @@", " ab", "-c", "+  x", "+y", " de", "+  f", "+z"),
+            hunk("@@ -1,3 +1,6 @@", " ab", "+  x", "-c", "+y", " de", "+  f", "+z"),
         )
 
     def test_only_old_line_extended_by_later_line(self):

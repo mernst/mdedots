@@ -32,10 +32,10 @@ The simplifications are:
    whitespace of the same display width.  So the "+" line shows only the text
    that was appended.  Likewise, if any other "+" line of the run starts with
    all of the last "-" line, then the "-" line becomes a context line, and the
-   earliest such "+" line shows only the appended text.  This program reorders
-   the "-" and "+" lines so that the context line immediately precedes that
-   "+" line, as when a paragraph is rewrapped and text is appended to its last
-   line.  A "-" line that consists only of closing brackets and punctuation,
+   earliest such "+" line shows only the appended text, as when a paragraph is
+   rewrapped and text is appended to its last line.  In each case, this program
+   reorders the "-" and "+" lines so that the context line immediately precedes
+   the "+" line that extends it.  A "-" line that consists only of closing brackets and punctuation,
    such as "}", is paired only with the "+" line that immediately follows it.
    Each pair of lines can differ in one punctuation character
    (see PUNCTUATION) that ends the "-" line, as when a sentence that ended
@@ -391,12 +391,13 @@ def blank_runs(old: list[Line], new: list[Line], mark_blanked: bool) -> list[Lin
 
     If the first "+" line extends the first "-" line (see extended_length), then this procedure
     makes the "-" line a context line and blanks out the common prefix in the "+" line (see
-    blanked_pair); the "+" line stays after the other "-" lines.  Then, if a remaining "+" line
-    extends the last remaining "-" line, this procedure treats that "-" line and the earliest
-    such "+" line the same way, and it reorders the lines so that the context line immediately
-    precedes that "+" line:  the other "-" lines, then the "+" lines that precede that "+" line,
-    then the context line, then that "+" line, then the "+" lines that follow it.  The
-    reordering changes neither the old side nor the new side of the hunk.  This procedure pairs a
+    blanked_pair), and it moves the "+" line before the other "-" lines, so that the context
+    line immediately precedes it.  Then, if a remaining "+" line extends the last remaining "-"
+    line, this procedure treats that "-" line and the earliest such "+" line the same way, and it
+    reorders the lines so that the context line immediately precedes that "+" line:  the other
+    "-" lines, then the "+" lines that precede that "+" line, then the context line, then that
+    "+" line, then the "+" lines that follow it.  Neither reordering changes the old side or the
+    new side of the hunk.  This procedure pairs a
     "-" line that consists only of closing brackets and punctuation (see CLOSING_LINE), such as
     "}", only with the first remaining "+" line, which immediately follows it, because a pairing
     with a later "+" line is usually coincidental.
@@ -409,16 +410,12 @@ def blank_runs(old: list[Line], new: list[Line], mark_blanked: bool) -> list[Lin
     Returns:
         the lines of old and new, with the common prefixes blanked out
     """
-    # The context line that the first "-" line becomes, if any.
-    first_context: list[Line] = []
-    # The blanked-out first "+" line, if any.  It follows the other "-" lines.
-    first_blanked: list[Line] = []
+    # The first "-" line as a context line and the blanked-out first "+" line, if any.
+    first_pair: list[Line] = []
     if old and new:
         common = line_extended_length(old[0], new[0])
         if common is not None:
-            context, blanked = blanked_pair(old[0], new[0], common, mark_blanked)
-            first_context = [context]
-            first_blanked = [blanked]
+            first_pair = blanked_pair(old[0], new[0], common, mark_blanked)
             old = old[1:]
             new = new[1:]
     if old:
@@ -427,14 +424,13 @@ def blank_runs(old: list[Line], new: list[Line], mark_blanked: bool) -> list[Lin
             common = line_extended_length(old[-1], line)
             if common is not None:
                 return (
-                    first_context
+                    first_pair
                     + old[:-1]
-                    + first_blanked
                     + new[:j]
                     + blanked_pair(old[-1], line, common, mark_blanked)
                     + new[j + 1 :]
                 )
-    return first_context + old + first_blanked + new
+    return first_pair + old + new
 
 
 def line_extended_length(old: Line, new: Line) -> int | None:
