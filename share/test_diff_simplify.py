@@ -425,6 +425,30 @@ class BlankCommonPrefixTest(unittest.TestCase):
             hunk("@@ -1,2 +1,3 @@", "-a", "   }", "+    else {", "+b"),
         )
 
+    def test_closing_line_is_extended_by_first_unpaired_line(self):
+        """A "-" line such as "}" is paired with the first "+" line that is not already paired."""
+        self.assertEqual(
+            diff_simplify.simplify_diff(
+                hunk("@@ -1,2 +1,2 @@", "-foo", "-  }", "+foo bar", "+  } else {")
+            ),
+            hunk("@@ -1,2 +1,4 @@", " foo", "+    bar", "   }", "+    else {"),
+        )
+
+    def test_wordless_line_is_not_extended_by_later_line(self):
+        """A "-" line that contains no letter or digit is not paired with a later "+" line."""
+        text = hunk("@@ -1,2 +1,2 @@", "-a", "-   */", "+b", "+   */ int x;")
+        self.assertEqual(diff_simplify.simplify_diff(text), text)
+
+    def test_comment_marker_line_is_not_extended_by_later_line(self):
+        """A "-" line that is only "#" is not paired with a later "+" line."""
+        text = hunk("@@ -1,2 +1,3 @@", "-x = 1", "-#", "+y = 2", "+z = 3", "+# unrelated comment")
+        self.assertEqual(diff_simplify.simplify_diff(text), text)
+
+    def test_comment_marker_line_is_not_extended(self):
+        """A "+" line that starts with a "-" line that is only " *" is unchanged."""
+        text = hunk("@@ -1,2 +1 @@", "- * Old paragraph.", "- *", "+ * New text.")
+        self.assertEqual(diff_simplify.simplify_diff(text), text)
+
     def test_javadoc_opener_is_not_extended(self):
         """A "+" line that starts with a "-" line that is only "/**" is unchanged."""
         text = hunk(

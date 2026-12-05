@@ -25,28 +25,33 @@ The simplifications are:
    coincidental match; but it leaves at least one context line before the next
    change group.
 
- * Blank out a common prefix.  If, in a change group that is not
-   merged, a run of "-" lines is followed by a run of "+" lines, and the first
-   "+" line starts with all of the (non-blank) first "-" line, then the "-"
-   line becomes a context line, and the common prefix in the "+" line becomes
-   whitespace of the same display width.  So the "+" line shows only the text
-   that was appended.  Likewise, if any other "+" line of the run starts with
-   all of the last "-" line, then the "-" line becomes a context line, and the
-   earliest such "+" line shows only the appended text, as when a paragraph is
-   rewrapped and text is appended to its last line.  In each case, this program
-   reorders the "-" and "+" lines so that the context line immediately precedes
-   the "+" line that extends it.  A "-" line that consists only of closing brackets and punctuation,
-   such as "}", is paired only with the "+" line that immediately follows it.
-   Each pair of lines can differ in one punctuation character
-   (see PUNCTUATION) that ends the "-" line, as when a sentence that ended
-   with "." is continued after a ",":  then the "+" line shows its own
-   punctuation character, followed by any appended text.  This makes the new
-   side of the hunk show text that is not in the new file.  With
-   --mark-blanked, the blanked-out prefix starts with "»", so the "+" line
-   looks like a continuation of the line before it.  A "-" line that consists
-   only of a block comment opener (see BLOCK_COMMENT_OPENERS) and whitespace
-   is never extended:  a "+" line such as "/** Do it. */" usually replaces a
-   multi-line comment rather than continuing the "/**" line.
+ * Blank out a common prefix.  If, in a change group that is not merged, a run
+   of "-" lines is followed by a run of "+" lines, and the first "+" line
+   starts with all of the (non-blank) first "-" line, then this program pairs
+   the two lines:  the "-" line becomes a context line, and the common prefix
+   in the "+" line becomes whitespace of the same display width.  So the "+"
+   line shows only the text that was appended.  Then, if a "+" line that is not
+   already paired starts with all of the last "-" line that is not already
+   paired, then this program pairs that "-" line with the earliest such "+"
+   line in the same way, as when a paragraph is rewrapped and text is appended
+   to its last line.  For each pair, this program reorders the "-" and "+"
+   lines so that the context line immediately precedes the "+" line that
+   extends it.  This program pairs a last "-" line that contains no letter or
+   digit, such as "}" or " */", only with the first "+" line that is not
+   already paired, because a pairing with a later "+" line is usually
+   coincidental.  The lines of a pair can differ in one punctuation character
+   (see PUNCTUATION) that ends the "-" line, as when a sentence that ended with
+   "." is continued after a ",":  then the "+" line shows its own punctuation
+   character, followed by any appended text.  This makes the new side of the
+   hunk show text that is not in the new file.  With --mark-blanked, the
+   blanked-out prefix starts with "»", so the "+" line looks like a
+   continuation of the line before it.  A "-" line that consists only of a
+   block comment opener (see BLOCK_COMMENT_OPENERS) and whitespace is never
+   extended:  a "+" line such as "/** Do it. */" usually replaces a multi-line
+   comment rather than continuing the "/**" line.  Likewise, a "-" line that
+   consists only of a comment marker (see COMMENT_MARKER_LINE), such as " *" or
+   "#", is never extended:  a "+" line such as " * Do it." is usually a
+   different comment line.
 
 Each hunk header's line counts are updated to match the hunk's lines.
 """
@@ -81,6 +86,11 @@ PUNCTUATION = frozenset(".,;:?!")
 # A "-" line that consists only of one of them, and whitespace, is not extended by any "+" line.
 # See extended_length.
 BLOCK_COMMENT_OPENERS = frozenset(["/*", "/**", '"""', "'''", "<!--", "(*", "{-"])
+
+# Matches a line that consists only of a line comment marker, or of the "*" that continues a block
+# comment, and whitespace, such as "#", " *", "//", "%", "--", or ";;".  No "+" line extends such
+# a "-" line.  See extended_length.
+COMMENT_MARKER_LINE = re.compile(r"\s*(?:#+|\*|//+|%+|--|;;+)\s*")
 
 # A line that consists only of closing brackets and punctuation, and that is not blank.
 CLOSING_LINE = re.compile(r"\s*[)\]};:,.][)\]};:,.\s]*")
@@ -391,16 +401,15 @@ def blank_runs(old: list[Line], new: list[Line], mark_blanked: bool) -> list[Lin
 
     If the first "+" line extends the first "-" line (see extended_length), then this procedure
     makes the "-" line a context line and blanks out the common prefix in the "+" line (see
-    blanked_pair), and it moves the "+" line before the other "-" lines, so that the context
-    line immediately precedes it.  Then, if a remaining "+" line extends the last remaining "-"
-    line, this procedure treats that "-" line and the earliest such "+" line the same way, and it
-    reorders the lines so that the context line immediately precedes that "+" line:  the other
-    "-" lines, then the "+" lines that precede that "+" line, then the context line, then that
-    "+" line, then the "+" lines that follow it.  Neither reordering changes the old side or the
-    new side of the hunk.  This procedure pairs a
-    "-" line that consists only of closing brackets and punctuation (see CLOSING_LINE), such as
-    "}", only with the first remaining "+" line, which immediately follows it, because a pairing
-    with a later "+" line is usually coincidental.
+    blanked_pair), and it moves the "+" line before the other "-" lines, so that the context line
+    immediately precedes it.  Then, if a remaining "+" line extends the last remaining "-" line,
+    this procedure treats that "-" line and the earliest such "+" line the same way, and it
+    reorders the lines so that the context line immediately precedes that "+" line:  the other "-"
+    lines, then the "+" lines that precede that "+" line, then the context line, then that "+"
+    line, then the "+" lines that follow it.  If the last remaining "-" line contains no letter or
+    digit, such as "}" or " */", then this procedure considers only the first remaining "+"
+    line for it, because a later "+" line that extends such a "-" line usually does so
+    coincidentally.  Neither reordering changes the old side or the new side of the hunk.
 
     Args:
         old: a run of "-" lines
@@ -419,8 +428,8 @@ def blank_runs(old: list[Line], new: list[Line], mark_blanked: bool) -> list[Lin
             old = old[1:]
             new = new[1:]
     if old:
-        closing = CLOSING_LINE.fullmatch(old[-1].content.removesuffix("\r")) is not None
-        for j, line in enumerate(new[:1] if closing else new):
+        wordless = not any(c.isalnum() for c in old[-1].content)
+        for j, line in enumerate(new[:1] if wordless else new):
             common = line_extended_length(old[-1], line)
             if common is not None:
                 return (
@@ -486,7 +495,8 @@ def extended_length(old: str, new: str) -> int | None:
 
     No line extends an old line that consists only of a string in BLOCK_COMMENT_OPENERS and
     whitespace, because a new line such as "/** Do it. */" usually replaces a multi-line comment
-    that starts with that old line.
+    that starts with that old line.  No line extends an old line that COMMENT_MARKER_LINE matches,
+    such as " *", because a new line such as " * Do it." is usually a different comment line.
 
     Args:
         old: a line, without its line terminator
@@ -495,7 +505,12 @@ def extended_length(old: str, new: str) -> int | None:
     Returns:
         the length of the common prefix, or None if the new line does not extend the old line
     """
-    if new == old or len(new) < len(old) or old.strip() in BLOCK_COMMENT_OPENERS:
+    if (
+        new == old
+        or len(new) < len(old)
+        or old.strip() in BLOCK_COMMENT_OPENERS
+        or COMMENT_MARKER_LINE.fullmatch(old)
+    ):
         return None
     if len(new) > len(old) and old.strip() and new.startswith(old):
         return len(old)
