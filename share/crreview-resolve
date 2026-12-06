@@ -65,6 +65,15 @@
 # unless the session made commits in that dependent, which then hold fixes
 # that are not pushed.
 #
+# While it runs, except with --resolve-printed, the script locks the working
+# copies that it can change, with `working-tree-lock` from
+# https://github.com/plume-lib/manage-git-branches , if that is on the PATH.
+# So no run of `git-push-to` or `git-pull-upstream` merges into them
+# meanwhile, and the script does not work in a working copy where one of
+# them, or another script that locks working copies, is working:  it then
+# exits with status 1.  A run by `crreview-resolve-all`, which locks the same
+# working copies, is not refused.
+#
 # With --print-comments, the script pulls, prints the comments, and runs no
 # agent; the crreview-resolve skill
 # (dots/.agents/skills/crreview-resolve/SKILL.md) uses it.  It refuses if an
@@ -576,6 +585,26 @@ if [ "$mode" = resolve ]; then
   exit 0
 fi
 
+# Lock the working copies that this run can change (see the comment at the
+# top).  `working-tree-lock` lets a run by a script that holds the locks, such
+# as `crreview-resolve-all`, take them too.
+locked=false
+lock_dir=$PWD
+unlock_working_copies() {
+  if [ "$locked" = true ]; then
+    # shellcheck disable=SC2086 # related_dir admits no blank and no pattern character.
+    working-tree-lock unlock "$$" "${0##*/}" "$lock_dir" $prerequisite_dirs $dependent_dirs
+  fi
+}
+if command -v working-tree-lock > /dev/null; then
+  # shellcheck disable=SC2086 # related_dir admits no blank and no pattern character.
+  working-tree-lock lock "$$" "${0##*/}" "$lock_dir" $prerequisite_dirs $dependent_dirs || exit 1
+  locked=true
+  trap unlock_working_copies EXIT
+  # Some shells do not run the EXIT trap when a signal kills the script.
+  trap 'exit 1' HUP INT TERM
+fi
+
 if [ "$mode" = print ]; then
   rm -f "$printed_file"
   # Pushing would push the commits that an earlier run left for a manual check.
@@ -599,7 +628,7 @@ if [ "$mode" = run ]; then
     # contain the git directory.
     tmp=$(mktemp -d) || exit 1
   fi
-  trap 'rm -rf "$tmp"' EXIT
+  trap 'rm -rf "$tmp"; unlock_working_copies' EXIT
   # Some shells do not run the EXIT trap when a signal kills the script.
   trap 'exit 1' HUP INT TERM
   # The state of each working copy that the session can edit is in a

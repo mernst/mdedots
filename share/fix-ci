@@ -91,6 +91,14 @@
 # gives the details.  This command requires a version of `rerun-failed-ci` that supports
 # `--exit-5-if-blocked`.
 
+# Before it runs `git-pull-upstream`, this locks the working copy, with `working-tree-lock`
+# from https://github.com/plume-lib/manage-git-branches , if that is on the PATH, until it
+# exits.  So no other run of `git-push-to` or `git-pull-upstream` merges into it while
+# this, or Claude Code, edits, commits, and pushes there.  If another script that locks
+# working copies is working there, this exits with status 1.  The `git-pull-upstream`
+# that this runs works in the working copy for this command, so the lock does not refuse
+# it.
+
 PROGRAM=fix-ci
 
 # Restores the tracked files to their committed contents, after the formatter or the
@@ -376,7 +384,7 @@ job that was cancelled; fix only the failures that are not transient."
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
-  # The EXIT trap does not run after `exec`.
+  # The EXIT trap of the lock below replaces the one that removes the file.
   rm -f "$output_file"
   rerun_context="
 
@@ -396,6 +404,16 @@ else
   rerun_output=""
   blocked_context=""
   rerun_context=""
+fi
+
+# Lock the working copy (see the comment at the top).  Claude Code runs as a child of
+# this shell, rather than replacing it, so that the lock, whose owner is this process,
+# lasts until Claude Code exits, and so that the EXIT trap releases it.
+if command -v working-tree-lock > /dev/null; then
+  lock_dir=$PWD
+  working-tree-lock lock "$$" "${0##*/}" "$lock_dir" || exit 1
+  # Bash runs the EXIT trap also when a signal such as SIGINT kills it.
+  trap 'working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"' EXIT
 fi
 
 pull_upstream
@@ -418,7 +436,7 @@ if [ -f "$config_file" ] \
   fi
 fi
 
-exec claude "$@" "Fix the CI failure, commit, and push.  If some failure is not \
+claude "$@" "Fix the CI failure, commit, and push.  If some failure is not \
 transient, fix it, commit, and push, and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.  If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
