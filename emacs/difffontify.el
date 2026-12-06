@@ -149,6 +149,8 @@ printout is legible on a black-and-white printer.  Each foreground color has
 a contrast ratio of at least 7:1 against white.")
 
 (defvar ps-multibyte-buffer)            ; in ps-mule.el
+(defvar c-buffer-is-cc-mode)            ; in cc-vars.el
+(declare-function c-foreign-init-lit-pos-cache "cc-engine" ())
 
 (defvar difffontify--header-title nil
   "The diff's name, which starts each page header.")
@@ -304,7 +306,8 @@ buffer."
             (diff-font-lock-prettify nil)
             (orig-fontify-hunk (symbol-function 'diff-syntax-fontify-hunk))
             (orig-fontify-props (symbol-function 'diff-syntax-fontify-props))
-            (orig-file-names (symbol-function 'diff-hunk-file-names)))
+            (orig-file-names (symbol-function 'diff-hunk-file-names))
+            (orig-font-lock-ensure (symbol-function 'font-lock-ensure)))
         (delay-mode-hooks (diff-mode))
         (setq-local diff-default-directory dir)
         (setq tab-width 8)
@@ -318,6 +321,10 @@ buffer."
                    (lambda (file text line-nb &optional hunk-only)
                      (difffontify--fontify-props
                       orig-fontify-props file text line-nb hunk-only)))
+                  ((symbol-function 'font-lock-ensure)
+                   (lambda (&optional beg end)
+                     (difffontify--font-lock-ensure
+                      orig-font-lock-ensure beg end)))
                   ((symbol-function 'diff-hunk-file-names)
                    ;; When fontifying the old side using the new file, the
                    ;; old side's file names are the new side's.
@@ -397,6 +404,22 @@ highlight the hunk text alone."
              (insert text)
              (with-demoted-errors "%S"
                (funcall orig file text line-nb t))))))
+
+(defun difffontify--font-lock-ensure (orig beg end)
+  "Call ORIG, which is `font-lock-ensure', on BEG and END.
+If the current buffer is in a CC Mode major mode, such as `java-mode', first
+clear CC Mode's caches of where comments and strings are.  In Emacs 30.2 and
+31.1, `c-common-init' leaves wrong entries in those caches:  it calls
+`c-unmark-<>-around-region' as though the whole buffer had just been
+inserted, so that function gives every character punctuation syntax while it
+looks for comments, and it caches what it finds.  When the region to fontify
+starts inside a comment, as when a hunk starts in the middle of a Javadoc
+comment, `c-font-lock-doc-comments' can then take the start of an earlier
+comment for the start of the comment, and signal \"Invalid search bound
+\(wrong side of point)\"."
+  (when (bound-and-true-p c-buffer-is-cc-mode)
+    (c-foreign-init-lit-pos-cache))
+  (funcall orig beg end))
 
 (defun difffontify--new-side-of-hunk (file-names beg end)
   "Return the new side of the given hunk, for fontifying its old side.

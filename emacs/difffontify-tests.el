@@ -497,6 +497,38 @@ inside a Java block comment is a comment."
                          "  * Three.  \n")
                  "- * Deleted."))))
 
+(defun difffontify-tests--filler-comment-lines (count)
+  "Return COUNT lines of the body of a Java block comment, as one string."
+  (apply #'concat (make-list count "   * Filler line for CC Mode's cache.\n")))
+
+(ert-deftest difffontify-tests-git-diff-old-side-cc-mode-cache ()
+  "In a \"git diff\" hunk that starts inside a long Java block comment that
+follows a semicolon, a deleted line is a doc comment.  CC Mode caches the
+state of every 3000th position of the buffer; each of the two block comments
+in Foo.java contains one of those positions.  `c-common-init' leaves a wrong
+entry in another CC Mode cache, which says that the semicolon is inside the
+first block comment (see `difffontify--font-lock-ensure')."
+  (should (memq 'font-lock-doc-face
+                (difffontify-tests--git-diff-faces
+                 (concat "class Foo {\n"
+                         "  /**\n"
+                         (difffontify-tests--filler-comment-lines 100)
+                         "   */\n"
+                         "  int x;\n"
+                         "\n"
+                         "  /**\n"
+                         (difffontify-tests--filler-comment-lines 100)
+                         "   */\n"
+                         "  void f() {}\n"
+                         "}\n")
+                 (concat "diff --git a/Foo.java b/Foo.java\n"
+                         "--- a/Foo.java\n"
+                         "+++ b/Foo.java\n"
+                         "@@ -107,2 +107,1 @@\n"
+                         "-   * Deleted.\n"
+                         "    * Filler line for CC Mode's cache.\n")
+                 "-   * Deleted."))))
+
 (ert-deftest difffontify-tests-new-side-of-hunk ()
   "The old side is fontified using the new file only if the old and new file
 names are the same file name with \"a/\" and \"b/\" prefixes."
