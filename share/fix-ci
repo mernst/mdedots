@@ -95,9 +95,9 @@
 # from https://github.com/plume-lib/manage-git-branches , if that is on the PATH, until it
 # exits.  So no other run of `git-push-to` or `git-pull-upstream` merges into it while
 # this, or Claude Code, edits, commits, and pushes there.  If another script that locks
-# working copies is working there, this exits with status 1.  The `git-pull-upstream`
-# that this runs works in the working copy for this command, so the lock does not refuse
-# it.
+# working copies is working there, this exits with status 1.  The lock admits a
+# `git-pull-upstream` or `git-push-to` that this command or Claude Code runs, because
+# this command, which holds the lock, is an ancestor of that process.
 
 PROGRAM=fix-ci
 
@@ -384,7 +384,7 @@ job that was cancelled; fix only the failures that are not transient."
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
-  # The EXIT trap of the lock below replaces the one that removes the file.
+  # The EXIT trap of the lock below, if any, replaces the one that removes the file.
   rm -f "$output_file"
   rerun_context="
 
@@ -414,6 +414,11 @@ if command -v working-tree-lock > /dev/null; then
   working-tree-lock lock "$$" "${0##*/}" "$lock_dir" || exit 1
   # Bash runs the EXIT trap also when a signal such as SIGINT kills it.
   trap 'working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"' EXIT
+  # A signal that kills bash while it waits for a child, such as Claude Code, would run
+  # the EXIT trap and release the lock while the child goes on working.  Bash runs a
+  # signal's trap only after the child exits, so these traps keep the lock until then.
+  trap 'exit 129' HUP
+  trap 'exit 143' TERM
 fi
 
 pull_upstream
