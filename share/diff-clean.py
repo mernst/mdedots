@@ -917,9 +917,9 @@ UNIFIED_HUNK_HEADER = re.compile(
     r"@@ -(?P<old_start>\d+)(?:,(?P<old>\d+))? \+(?P<new_start>\d+)(?:,(?P<new>\d+))? @@"
 )
 
-# Matches a context line that closes a block:  a closing brace or the end of a comment.  The
-# closing brace "}" can be followed by closing parentheses, closing brackets, commas, and
-# semicolons, as in "   });", "   },", or "   }))".  The end of a comment is "*/", as in "    */".
+# Matches a context line that consists of a closing brace or the end of a comment.  The closing
+# brace "}" can be followed by closing parentheses, closing brackets, commas, and semicolons, as
+# in "   });", "   },", or "   }))".  The end of a comment is "*/", as in "    */".
 REGROUP_CLOSING_LINE = re.compile(r" [ \t]*(?:\}[\]),;]*|\*/)[ \t\r]*")
 
 # The Unicode general categories of the characters that Emacs's regexp class [:alnum:] matches:
@@ -1018,10 +1018,12 @@ def regroup_interleaved(diff_lines: DiffLines) -> bool:
     that immediately follow its last removed or added line, so that the old text and the new
     text each end with the braces and the "*/" that close them; REGROUP_CLOSING_LINE matches
     those lines.  The run of such lines stops before the first one that is indented less than
-    the "/**" line, because such a brace closes a scope that encloses the documented code, such
-    as a class, and it belongs to neither text.  Each context line of the region, including the
-    "/**" line, appears in both.  A "\ No newline at end of file" line just after the region
-    stays with the line that precedes it, and it appears in both if that line is a context line.
+    the "/**" line, because such a line closes a construct that encloses the documented code,
+    such as a class or an enclosing comment, and it belongs to neither text.  The "*/" that ends
+    the Javadoc comment is indented more than the "/**" line, so the run takes it in.  Each
+    context line of the region, including the "/**" line, appears in both.  A "\ No newline at
+    end of file" line just after the region stays with the line that precedes it, and it appears
+    in both if that line is a context line.
 
     The first removed line and the first added line, which are the "/**" lines, are marked as
     regrouped, so that collapse_identical_lines leaves the regrouped lines alone.
