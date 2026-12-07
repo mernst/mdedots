@@ -52,24 +52,33 @@
 # the first script that fails.  CI makes `gradlew-retry` (from
 # https://github.com/plume-lib/plume-scripts ), which runs `./gradlew` and retries a
 # build whose dependency resolution failed transiently, in an earlier step, so this runs
-# `./gradlew` wherever a script runs `gradlew-retry`.
+# `./gradlew` wherever a script runs `gradlew-retry`.  If a script changes the working
+# copy, then after the script this restores the tracked files and removes each untracked
+# file that `.gitignore` does not ignore, so that the working copy is as it was before the
+# script ran.
 #  * If every script succeeds, this exits, and you can run this command again after the
 #    new CI run finishes.
-#  * If some script fails, this runs Claude Code, and gives it the script and the end of
-#    its output.  A script can depend on the CI service's environment, such as an
-#    environment variable or a file that an earlier step made, so it can fail on this
-#    machine even where the CI failure does not recur; this tells Claude Code so.
+#  * If some script fails, this runs Claude Code, and gives it the script, the end of its
+#    output, and the files that it changed.  A script can depend on the CI service's
+#    environment, such as an environment variable or a file that an earlier step made,
+#    so it can fail on this machine even where the CI failure does not recur; this tells
+#    Claude Code so.
 #  * If this cannot rerun some failed step, this runs Claude Code, and tells it to
 #    determine whether the failures recur.  This cannot rerun a step that ran an action
 #    rather than a script, a step whose log does not show its script, or a step of a
-#    job that ran longer than its time limit; nor can it rerun anything if
-#    `rerun-failed-ci` reported no failed step.
+#    job that ran longer than its time limit.  This does not rerun a step whose shell is
+#    not a POSIX shell such as bash or sh, as on Windows, nor a step whose script runs
+#    `sudo` or uses `--global` or `--system`, because such a script, written for a
+#    throwaway CI machine, could change this machine's configuration.  This reruns no
+#    step if `rerun-failed-ci` did not write the failed steps or reported none, or if
+#    the working copy has uncommitted changes or untracked files that `.gitignore` does
+#    not ignore, because a script could change those files.
 #  * If `rerun-failed-ci` is not on the PATH or does not support `--failed-steps-file`,
 #    or if HEAD is not the commit that the pull request's branch now holds, as when
 #    someone else pushed to the branch, this exits, and you can run this command again
 #    after the new CI run finishes.
-# Running a script from CI on this machine runs whatever the repository's CI
-# configuration says, as building the project does.
+# Except for the scripts that this refuses, running a script from CI on this machine runs
+# whatever the repository's CI configuration says, as building the project does.
 #
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
@@ -266,13 +275,30 @@ remote_branch_commit() {
 # succeeded.
 pull_upstream_context=""
 
+# Sets pull_upstream_context to describe the failure of `git-pull-upstream`, which exited
+# with status $1 and printed $2.
+set_pull_upstream_context() {
+  pull_upstream_context="
+
+Before you started, \`fix-ci\` ran \`git-pull-upstream\`, which merges the upstream \
+repository's default branch into the current branch, builds, and pushes the result, \
+and it failed with exit status $1.  The end of its output (at most 100 lines) was:
+
+$(tail -n 100 <<< "$2")
+
+If \`git-pull-upstream\` left a merge unfinished, either in progress or committed but \
+not pushed, then finish that merge as part of your fix.  Otherwise, do not merge the \
+upstream repository's default branch."
+}
+
 # Runs `git-pull-upstream`, which merges the upstream repository's default branch into
-# the current branch, builds, and pushes the result.  If the pull request's branch, in
-# the remote that `git push` pushes to, changes meanwhile, exits with status 0, because a
-# new CI run has started.  If `git-pull-upstream` fails, sets pull_upstream_context.  If
-# that branch cannot be read after `git-pull-upstream` runs, exits with status 1.  The
-# header comment of this file lists the conditions under which this does not run
-# `git-pull-upstream`.
+# the current branch, builds, and pushes the result.  If `git-pull-upstream` fails, sets
+# pull_upstream_context.  If the pull request's branch, in the remote that `git push`
+# pushes to, changes meanwhile, a new CI run has started, so this calls
+# rerun_failed_steps, which reruns the failed steps on HEAD and either exits with status 0
+# or sets rerun_steps_context.  If that branch cannot be read after `git-pull-upstream`
+# runs, exits with status 1.  The header comment of this file lists the conditions under
+# which this does not run `git-pull-upstream`.
 pull_upstream() {
   # blocked_context is set by the code that runs `rerun-failed-ci`.
   if [ -n "$blocked_context" ]; then
@@ -319,6 +345,9 @@ pull_upstream() {
   fi
   if [ "$branch_after" != "$branch_before" ]; then
     echo "$PROGRAM: branch $pr_branch in remote $push_remote changed from ${branch_before:0:12} to ${branch_after:0:12} while git-pull-upstream ran (exit status $pull_status), so a new CI run has started." >&2
+    if [ "$pull_status" -ne 0 ]; then
+      set_pull_upstream_context "$pull_status" "$pull_output"
+    fi
     rerun_failed_steps "$branch_after"
     return 0
   fi
@@ -326,18 +355,38 @@ pull_upstream() {
     return 0
   fi
   echo "$PROGRAM: git-pull-upstream failed (exit status $pull_status)." >&2
-  pull_upstream_context="
-
-Before you started, \`fix-ci\` ran \`git-pull-upstream\`, which merges the upstream \
-repository's default branch into the current branch, builds, and pushes the result, \
-and it failed.  The end of its output (at most 100 lines) was:
-
-$(tail -n 100 <<< "$pull_output")
-
-If \`git-pull-upstream\` left a merge unfinished, either in progress or committed but \
-not pushed, then finish that merge as part of your fix.  Otherwise, do not merge the \
-upstream repository's default branch."
+  set_pull_upstream_context "$pull_status" "$pull_output"
 }
+
+# Restores the working copy to HEAD, after a script that rerun_failed_steps ran changed
+# it:  restores the tracked files, and removes each untracked file that `.gitignore` does
+# not ignore.  Before the script ran, the working copy had neither uncommitted changes
+# nor such untracked files, so this discards only the script's changes.  If the
+# restoration fails, exits with status 1.
+restore_working_copy() {
+  if ! git restore --staged --worktree -- :/ || ! git clean -q -f -d -- :/; then
+    echo "$PROGRAM: could not restore the working copy after a rerun script changed it; \`git status\` shows what changed." >&2
+    exit 1
+  fi
+}
+
+# A jq program that reads the failed steps that `rerun-failed-ci` wrote, and prints, as
+# "JOB: STEP (REASON)", each failed step that rerun_failed_steps does not rerun.  A step's
+# shell is runnable if it is a POSIX shell such as "/usr/bin/bash -e {0}" or
+# "/usr/bin/env sh {0}", and it contains no quote or backslash, which `read -a` would
+# not parse as a shell does.
+# shellcheck disable=SC2016 # The $ are jq's, not the shell's.
+unrunnable_steps_jq='
+  def reason:
+    if .shell == null or .script == null then
+      "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
+    elif (.shell | test("^(\\S*/)?(env\\s+(\\S*/)?)?(ba|da|k)?sh(\\s|$)")
+          and contains("{0}") and (test("[\"'"'"'\\\\]") | not)) | not then
+      "it ran in shell `\(.shell)`, which is not a POSIX shell that fix-ci can run"
+    elif .script | test("\\bsudo\\b|--global\\b|--system\\b") then
+      "its script runs `sudo` or uses `--global` or `--system`, so it could change this machine'"'"'s configuration"
+    else empty end;
+  .[] | reason as $reason | "\(.job): \(.step // "unknown step") (\($reason))"'
 
 # Text for Claude Code that says that the pull request's branch changed while
 # `git-pull-upstream` ran and describes the rerun of the failed steps, or the empty
@@ -348,9 +397,10 @@ rerun_steps_context=""
 # $failed_steps_file, after the pull request's branch changed to commit $1 while
 # `git-pull-upstream` ran.  If every script succeeds, or if this cannot learn the failed
 # steps, exits with status 0, because the new CI run will show whether the failures
-# recur.  If some script fails, or if this cannot rerun some failed step, sets
-# rerun_steps_context.  "Rerunning the failed steps" in the header comment of this file
-# gives the details.
+# recur.  If some script fails, or if this does not rerun some failed step, sets
+# rerun_steps_context.  After each script that changes the working copy, restores the
+# working copy.  "Rerunning the failed steps" in the header comment of this file gives
+# the details.
 rerun_failed_steps() {
   local branch_commit=$1
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
@@ -370,18 +420,25 @@ which merges the upstream repository's default branch into the current branch, b
 and pushes the result.  So a new CI run has started:  rerun no job."
   # Why this cannot rerun the failed steps, or the empty string if it can.
   local unrunnable=""
-  if ! jq -e 'type == "array" and length > 0' "$failed_steps_file" > /dev/null 2>&1; then
+  if [ ! -f "$failed_steps_file" ]; then
+    unrunnable="\`rerun-failed-ci\` did not write the failed steps, so \`fix-ci\` could \
+not rerun any failed step on HEAD."
+  elif ! jq -e 'type == "array"' "$failed_steps_file" > /dev/null 2>&1; then
+    unrunnable="\`rerun-failed-ci\` wrote something other than a list of failed steps, \
+so \`fix-ci\` could not rerun any failed step on HEAD."
+  elif ! jq -e 'length > 0' "$failed_steps_file" > /dev/null; then
     unrunnable="\`rerun-failed-ci\` reported no failed step, so \`fix-ci\` could not \
 rerun any failed step on HEAD."
+  elif [ -n "$(git status --porcelain)" ]; then
+    unrunnable="The working copy has uncommitted changes, or untracked files that \
+\`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
+because a script could change those files."
   else
     local unknown_steps
-    # Each failed step whose script this cannot rerun, as "JOB: STEP".
-    unknown_steps=$(jq -r '.[] | select(.shell == null or .script == null)
-      | "\(.job): \(.step // "unknown step")"' "$failed_steps_file")
+    unknown_steps=$(jq -r "$unrunnable_steps_jq" "$failed_steps_file")
     if [ -n "$unknown_steps" ]; then
-      unrunnable="\`fix-ci\` could not rerun these failed steps on HEAD, because each \
-ran an action rather than a script, or its script is unknown, or its job ran longer \
-than its time limit:
+      unrunnable="\`fix-ci\` did not rerun these failed steps on HEAD, for the reason in \
+parentheses after each:
 
 $unknown_steps"
     fi
@@ -407,7 +464,7 @@ If no failure recurs, change no code."
   while IFS= read -r step_json; do
     n=$((n + 1))
     local jobs step shell script_file step_output_file words word command=() status
-    local script_note=""
+    local script_note="" changed_files changes_note=""
     jobs=$(jq -r '.jobs | join(", ")' <<< "$step_json")
     step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
     shell=$(jq -r '.shell' <<< "$step_json")
@@ -422,15 +479,29 @@ If no failure recurs, change no code."
       script_note=", in which \`fix-ci\` replaced each run of \`gradlew-retry\` (which CI \
 made in an earlier step) by \`./gradlew\`,"
     fi
+    # unrunnable_steps_jq admits no shell that contains a quote or a backslash, so this
+    # splits the shell into words as a shell would.
     read -r -a words <<< "$shell"
     for word in "${words[@]}"; do
-      command+=("${word//"$placeholder"/$script_file}")
+      command+=("${word//"$placeholder"/"$script_file"}")
     done
     echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
     cat "$script_file" >&2
     echo >&2
     (cd "$toplevel" && "${runner[@]}" "${command[@]}") < /dev/null 2>&1 | tee "$step_output_file" >&2
     status=${PIPESTATUS[0]}
+    changed_files=$(git status --porcelain)
+    if [ -n "$changed_files" ]; then
+      echo "$PROGRAM: the script changed these files, so this restored them:" >&2
+      printf '%s\n' "$changed_files" >&2
+      restore_working_copy
+      changes_note="
+
+The script changed these files, as \`git status --porcelain\` showed them, and then \
+\`fix-ci\` restored them:
+
+$changed_files"
+    fi
     if [ "$status" -ne 0 ]; then
       echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status)." >&2
       rerun_steps_context="
@@ -444,7 +515,7 @@ $(< "$script_file")
 
 It failed with exit status $status.  The end of its output (at most 100 lines) was:
 
-$(tail -n 100 "$step_output_file")
+$(tail -n 100 "$step_output_file")${changes_note}
 
 The script can depend on the CI service's environment, such as an environment variable \
 or a file that an earlier step of the CI job made, so it can fail on this machine even \
