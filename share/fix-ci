@@ -53,9 +53,12 @@
 # such as /usr/bin/bash, does not exist on this machine, this runs the program of the
 # same name on the PATH, such as bash.  It stops at the first script that fails.  If this
 # receives SIGINT (as on Ctrl-C), SIGTERM, or SIGHUP while a script runs, it stops the
-# script, waits until the script exits, and exits.  It does not rerun the steps of a job
-# whose formatting check failed, as `rerun-failed-ci` reports it:  a merge does not fix a
-# formatting failure, and reformatting (described below) does.  CI makes `gradlew-retry` (from
+# script, waits until the script exits, and exits.  If a process that a script started
+# in the background, such as `Xvfb :99 &`, still holds the script's output 10 seconds
+# after the script exits, this stops showing the output and leaves that process running.
+# It does not rerun the steps of a job whose formatting check failed, as
+# `rerun-failed-ci` reports it:  a merge does not fix a formatting failure, and
+# reformatting (described below) does.  CI makes `gradlew-retry` (from
 # https://github.com/plume-lib/plume-scripts ), which runs `./gradlew` and retries a
 # build whose dependency resolution failed transiently, in an earlier step, so this runs
 # `./gradlew` wherever a script runs `gradlew-retry`.
@@ -74,12 +77,20 @@
 #    determine whether the failures recur.  This cannot rerun a step that ran an action
 #    rather than a script, a step whose log does not show its script, or a step of a
 #    job that ran longer than its time limit.  This does not rerun a step whose shell is
-#    not a POSIX shell such as bash or sh, as on Windows.  Nor does it rerun a step whose
-#    script, written for a throwaway CI machine, contains a common command that changes
-#    this machine's configuration, the repository's hooks, or a remote repository, such
-#    as `sudo`, `pip install`, `npm install -g`, `pre-commit install`, `git push`, or an
-#    option `--global` or `--system`.  These are only common cases; this does not
-#    recognize every such command.  This reruns no step if `rerun-failed-ci` did not
+#    not a POSIX shell such as bash or sh, as on Windows.  It does not rerun a step of a
+#    job whose name is that of a job whose formatting check failed, if more than one
+#    failed job has that name, because `rerun-failed-ci` does not say which of them
+#    failed its formatting check.  It does not rerun any step of a CI service, such as
+#    GitHub Actions, whose configuration in the repository sets the directory in which
+#    some step runs, such as with `working-directory`, `workingDirectory`, or
+#    `working_directory`, because `rerun-failed-ci` does not report that directory.  Nor
+#    does it rerun a step whose script, written for a throwaway CI machine, contains a
+#    common command that changes this machine's configuration, the repository's hooks or
+#    ignored files, a remote repository, or a package registry, such as `sudo`, `pip
+#    install`, `npm install -g`, `pre-commit install`, `git push`, `git clean`,
+#    `./gradlew publish`, `mvn deploy`, `gh release`, a redirection into the home
+#    directory, or an option `--global` or `--system`.  These are only common cases;
+#    this does not recognize every such command.  This reruns no step if `rerun-failed-ci` did not
 #    write the failed steps or reported none, if `jq` cannot read the failed steps, or if
 #    the working copy has uncommitted changes or untracked files that `.gitignore` does
 #    not ignore, because a script could change those files.
@@ -383,14 +394,16 @@ repository_state() {
 # status.  If this shell receives SIGINT (as on Ctrl-C), SIGTERM, or SIGHUP meanwhile,
 # sends SIGTERM to the command, waits until the command exits, and then exits with status
 # 128 plus the number of the signal, so that the EXIT trap releases the lock only after
-# the command has stopped.
+# the command has stopped.  If a process that the command started in the background,
+# such as `Xvfb :99 &`, still holds the command's output 10 seconds after the command
+# exits, this stops showing the output, leaves that process running, and says so.
 #
 # The command runs in the background, because bash runs a signal's trap only after the
-# foreground command exits.  It must be signalled explicitly, because the terminal's
-# SIGINT does not reach it:  bash starts a background command with SIGINT ignored, and
-# `timeout`, which the command can start with, moves itself to a new process group.  This
-# sends SIGTERM rather than SIGINT, because `build-slot` keeps ignoring a signal that was
-# ignored when it started.
+# foreground command exits.  run_step must signal the command explicitly, because the
+# terminal's SIGINT does not reach it:  bash starts a background command with SIGINT
+# ignored, and `timeout`, which the command can start with, moves itself to a new process
+# group.  run_step sends SIGTERM rather than SIGINT, because `build-slot` keeps ignoring a
+# signal that was ignored when it started.
 run_step() {
   local output_file=$1 dir=$2
   shift 2
@@ -419,6 +432,18 @@ run_step() {
   trap - INT TERM HUP
   eval "$saved_traps"
   exec {output_fd}>&-
+  # tee exits when every process that holds the output pipe has closed it.  A process
+  # that the command left running in the background can hold the pipe forever, so this
+  # waits at most 10 seconds for tee to copy the rest of the output.
+  local tenths=0
+  while kill -0 "$tee_pid" 2> /dev/null && [ "$tenths" -lt 100 ]; do
+    sleep 0.1
+    tenths=$((tenths + 1))
+  done
+  if kill -0 "$tee_pid" 2> /dev/null; then
+    kill -TERM "$tee_pid" 2> /dev/null
+    echo "$PROGRAM: a process that the rerun script started in the background still runs and holds the script's output, so this stopped showing that output.  Stop that process if it is not needed." >&2
+  fi
   wait "$tee_pid"
   if [ -n "$signal_status" ]; then
     echo "$PROGRAM: interrupted; stopped the rerun of the failed step." >&2
@@ -428,30 +453,54 @@ run_step() {
 }
 
 # A jq program that reads the failed steps that `rerun-failed-ci` wrote, a JSON list of
-# objects with keys "job", "step", "shell", and "script", such as {"job": "build",
-# "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew
-# build"}, in which "step", "shell", and "script" can be null.  It prints, as "JOB: STEP
-# (REASON)", each failed step that rerun_failed_steps does not rerun.  A step's shell is
-# runnable if it is a POSIX shell such as "/usr/bin/bash -e {0}" or "/usr/bin/env sh
-# {0}", and it contains no quote or backslash, which `read -a` would not parse as a shell
-# does.  The regular expression `risky` matches some common commands that change this
-# machine's configuration, the repository's hooks, or a remote repository, such as
-# `sudo`, `pre-commit install`, and `git -C DIR push`.
+# objects with keys "job", "url", "step", "shell", and "script", such as {"job": "build",
+# "url": "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew
+# build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build"}, in which "step",
+# "shell", and "script" can be null, and to which formatting_jq has added the key
+# "formatting".  It prints, as "JOB: STEP (REASON)", each failed step that
+# rerun_failed_steps does not rerun.  A step's shell is runnable if it is a POSIX shell
+# such as "/usr/bin/bash -e {0}" or "/usr/bin/env sh {0}", and it contains no quote or
+# backslash, which `read -a` would not parse as a shell does.  The regular expression
+# `risky` matches some common commands that change this machine's configuration, the
+# repository's hooks or ignored files, a remote repository, or a package registry, such
+# as `sudo`, `pre-commit install`, `git -C DIR push`, `git clean`, and `./gradlew
+# publish`.  The jq variable $working_directory_keys is a JSON object that maps the name
+# of a CI service, "github", "azure", or "circleci", to the key, such as
+# "working-directory", with which the repository's configuration for that CI service
+# sets the directory in which a step runs; it omits a CI service whose configuration sets
+# no such directory.  `service` gives the CI service of a step's job, from its URL, or
+# null if the URL is null or is not that of a CI service that it knows.
 # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
 unrunnable_steps_jq='
   def risky:
     "\\bsudo\\b|\\bdoas\\b|--(global|system)(\\s|=|$)|\\b(npm|pnpm|yarn)\\b[^\\n]*\\s-g\\b"
     + "|\\bpip3?\\s+install\\b|\\b(pre-commit|prek)\\s+install\\b"
-    + "|\\bgit(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*\\s+push\\b"
-    + "|>>\\s*(~|\"?\\$HOME)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";
+    + "|\\bgit(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*\\s+(push|clean)\\b"
+    + "|\\bgradlew?\\b[^\\n]*\\spublish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
+    + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
+    + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";
+  def service:
+    (.url // "") as $url
+    | if $url | test("^https://github\\.com/[^/]+/[^/]+/actions/") then "github"
+      elif $url | test("^https://(dev\\.azure\\.com|[^/]+\\.visualstudio\\.com)/") then "azure"
+      elif $url | test("^https://(app\\.)?circleci\\.com/") then "circleci"
+      else null end;
   def reason:
-    if .shell == null or .script == null then
+    service as $service
+    | ($working_directory_keys
+       | if $service == null then . else with_entries(select(.key == $service)) end
+       | [.[]] | first) as $working_directory_key
+    | if .formatting == "unknown" then
+      "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, so fix-ci cannot tell whether this step'"'"'s job is that one"
+    elif .shell == null or .script == null then
       "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
     elif (.shell | test("^(\\S*/)?(env\\s+(\\S*/)?)?(ba|da|k)?sh(\\s|$)")
           and contains("{0}") and (test("[\"'"'"'\\\\]") | not)) | not then
       "it ran in shell `\(.shell)`, which is not a POSIX shell that fix-ci can run"
+    elif $working_directory_key != null then
+      "the CI configuration sets `\($working_directory_key)`, so the step might have run in a directory other than the top-level directory of the working copy"
     elif .script | test(risky) then
-      "its script contains `\(.script | match(risky).string)`, which could change this machine'"'"'s configuration, the repository'"'"'s hooks, or a remote repository"
+      "its script contains `\(.script | match(risky).string)`, which could change this machine'"'"'s configuration, the repository'"'"'s hooks or ignored files, a remote repository, or a package registry"
     else empty end;
   .[] | reason as $reason | "\(.job): \(.step // "unnamed step") (\($reason))"'
 
@@ -503,15 +552,43 @@ $changed"
   local formatting_jobs
   formatting_jobs=$(sed -n -E 's/^ +(.*): (timed out, )?not transient; formatting check failed: .*/\1/p' \
     <<< "$rerun_output")
-  # A jq program that prints true if the job of the failed step that it reads is in
-  # $formatting_jobs.
+  # A jq program that reads the failed steps in $failed_steps_file and adds to each the
+  # key "formatting":  "failed" if the formatting check of its job failed, "unknown" if
+  # the formatting check of a failed job of the same name failed but more than one
+  # failed job (as their URLs distinguish them) has that name, or null otherwise.  The
+  # output of `rerun-failed-ci` names a job whose formatting check failed, but not the
+  # job's URL.
   # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
-  local formatting_step_jq='.job as $job | any($formatting_jobs | split("\n")[]; . == $job)'
-  # The failed steps that this reruns, as in $failed_steps_file but without the steps of a
-  # job whose formatting check failed; and each distinct pair of a shell and a script
+  local formatting_jq='. as $steps
+    | ($formatting_jobs | split("\n")) as $formatting_job_names
+    | map(.job as $job
+          | .formatting = if any($formatting_job_names[]; . == $job) | not then null
+              elif ([$steps[] | select(.job == $job) | .url] | unique | length) > 1 then "unknown"
+              else "failed" end)'
+  # The JSON object $working_directory_keys that unrunnable_steps_jq describes, from the
+  # configuration at HEAD, such as {"github": "working-directory"}.  `fix-ci` runs each
+  # script in the top-level directory of the working copy, but `rerun-failed-ci` does
+  # not report the directory in which CI ran it.  A CircleCI job's `working_directory`
+  # is usually where the job checks out the repository, which is harmless, but this does
+  # not distinguish it from a step's `working_directory`.
+  local working_directory_keys='{' separator=''
+  local service key pathspec
+  while read -r service key pathspec; do
+    if git grep -q -E "^([^#]*[^#[:alnum:]_-])?${key}[[:space:]]*:" HEAD -- "$pathspec" 2> /dev/null; then
+      working_directory_keys+="$separator\"$service\": \"$key\""
+      separator=', '
+    fi
+  done <<< 'github working-directory .github/workflows
+azure workingDirectory :(glob)**/*.y*ml
+circleci working_directory .circleci'
+  working_directory_keys+='}'
+  # The failed steps in $failed_steps_file, with the key "formatting" that formatting_jq
+  # adds; the failed steps that this reruns, which are the same but without the steps
+  # whose "formatting" is "failed"; and each distinct pair of a shell and a script
   # among them, one JSON object per line, in the order that rerun-failed-ci wrote them,
   # with the names of the jobs that ran it, such as {"jobs": ["build"], "step": "Run
   # ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build"}.
+  local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
   # this does not rerun for another reason, as "JOB: STEP" and "JOB: STEP (REASON)".
@@ -531,12 +608,15 @@ rerun any failed step on HEAD."
     unrunnable="The working copy has uncommitted changes, or untracked files that \
 \`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
 because a script could change those files."
-  elif ! formatting_steps=$(jq -r --arg formatting_jobs "$formatting_jobs" \
-    ".[] | select($formatting_step_jq) | \"\(.job): \(.step // \"unnamed step\")\"" \
-    "$failed_steps_file") \
-    || ! jq --arg formatting_jobs "$formatting_jobs" "map(select($formatting_step_jq | not))" \
-      "$failed_steps_file" > "$rerun_steps_file" \
-    || ! unknown_steps=$(jq -r "$unrunnable_steps_jq" "$rerun_steps_file") \
+  elif ! jq --arg formatting_jobs "$formatting_jobs" "$formatting_jq" \
+    "$failed_steps_file" > "$classified_steps_file" \
+    || ! formatting_steps=$(jq -r \
+      '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
+      "$classified_steps_file") \
+    || ! jq 'map(select(.formatting != "failed"))' \
+      "$classified_steps_file" > "$rerun_steps_file" \
+    || ! unknown_steps=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
+      "$unrunnable_steps_jq" "$rerun_steps_file") \
     || ! jq -c 'reduce .[] as $s ([];
         (map(.shell == $s.shell and .script == $s.script) | index(true)) as $i
         | if $i == null then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script}]
