@@ -260,10 +260,10 @@ class RegroupTest(unittest.TestCase):
     def test_closing_brace_after_filler(self):
         """Regrouping does not take in a "}" context line that follows a filler line.
 
-        The "*/" context line separates the "}" line from the last change.
+        The blank context line separates the "}" line from the last change.
         """
         self.assertEqual(
-            regroup(lines("@@ -1,6 +1,6 @@", " /**", "-x", " }", "+y", "     */", "   }", " z")),
+            regroup(lines("@@ -1,6 +1,6 @@", " /**", "-x", " }", "+y", " ", "   }", " z")),
             lines(
                 "@@ -1,6 +1,6 @@",
                 "-/**",
@@ -272,8 +272,60 @@ class RegroupTest(unittest.TestCase):
                 "+/**",
                 "+}",
                 "+y",
-                "     */",
+                " ",
                 "   }",
+                " z",
+            ),
+        )
+
+    def test_end_of_comment(self):
+        """Regrouping takes in the "*/" context line that follows the last change.
+
+        The old text and the new text each end with the "*/" that closes the "/**".
+        """
+        self.assertEqual(
+            regroup(
+                lines(
+                    "@@ -1,6 +1,6 @@",
+                    "   /**",
+                    "-   * Returns x.",
+                    "+   * Returns y.",
+                    "    *",
+                    "-   * @return x",
+                    "+   * @return y",
+                    "    */",
+                    "   int f() {",
+                )
+            ),
+            lines(
+                "@@ -1,6 +1,6 @@",
+                "-  /**",
+                "-   * Returns x.",
+                "-   *",
+                "-   * @return x",
+                "-   */",
+                "+  /**",
+                "+   * Returns y.",
+                "+   *",
+                "+   * @return y",
+                "+   */",
+                "   int f() {",
+            ),
+        )
+
+    def test_end_of_comment_of_enclosing_scope(self):
+        """Regrouping does not take in a "*/" line indented less than the "/**" line."""
+        self.assertEqual(
+            regroup(lines("@@ -1,5 +1,5 @@", "   /**", "-  x", "   }", "+  y", " */", " z")),
+            lines(
+                "@@ -1,5 +1,5 @@",
+                "-  /**",
+                "-  x",
+                "-  }",
+                "+  /**",
+                "+  }",
+                "+  y",
+                " */",
                 " z",
             ),
         )

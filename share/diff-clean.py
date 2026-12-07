@@ -917,10 +917,10 @@ UNIFIED_HUNK_HEADER = re.compile(
     r"@@ -(?P<old_start>\d+)(?:,(?P<old>\d+))? \+(?P<new_start>\d+)(?:,(?P<new>\d+))? @@"
 )
 
-# Matches a context line that is a closing brace.  The closing brace "}" can be followed by
-# closing parentheses, closing brackets, commas, and semicolons, as in "   });", "   },", or
-# "   }))".
-REGROUP_CLOSING_BRACE = re.compile(r" [ \t]*\}[\]),;]*[ \t\r]*")
+# Matches a context line that consists of a closing brace or the end of a comment.  The closing
+# brace "}" can be followed by closing parentheses, closing brackets, commas, and semicolons, as
+# in "   });", "   },", or "   }))".  The end of a comment is "*/", as in "    */".
+REGROUP_CLOSING_LINE = re.compile(r" [ \t]*(?:\}[\]),;]*|\*/)[ \t\r]*")
 
 # The Unicode general categories of the characters that Emacs's regexp class [:alnum:] matches:
 # letters, marks, and numbers that are not other numbers, such as "½".
@@ -1014,14 +1014,16 @@ def regroup_interleaved(diff_lines: DiffLines) -> bool:
     unrelated, and they share only short lines such as "    */"; showing them interleaved is
     confusing.  So, replace the region by all of its old text as removed lines, followed by all
     of its new text as added lines.  The region then also takes in the context lines that
-    consist of a closing brace, such as "   }" or "   });", that immediately follow its last
-    removed or added line, so that the old text and the new text each end with the braces that
-    close them; REGROUP_CLOSING_BRACE matches those lines.  The run of such lines stops before
-    the first one that is indented less than the "/**" line, because that brace closes a scope
-    that encloses the documented code, such as a class, and it belongs to neither text.  Each
+    consist of a closing brace or the end of a comment, such as "   }", "   });", or "    */",
+    that immediately follow its last removed or added line, so that the old text and the new
+    text each end with the braces and the "*/" that close them; REGROUP_CLOSING_LINE matches
+    those lines.  The run of such lines stops before the first one that is indented less than
+    the "/**" line, because such a line closes a construct that encloses the documented code,
+    such as a class or an enclosing comment, and it belongs to neither text.  The "*/" that ends
+    the Javadoc comment is indented more than the "/**" line, so the run takes it in.  Each
     context line of the region, including the "/**" line, appears in both.  A "\ No newline at
-    end of file" line just after the region stays with the line that precedes it, and it
-    appears in both if that line is a context line.
+    end of file" line just after the region stays with the line that precedes it, and it appears
+    in both if that line is a context line.
 
     The first removed line and the first added line, which are the "/**" lines, are marked as
     regrouped, so that collapse_identical_lines leaves the regrouped lines alone.
@@ -1102,10 +1104,10 @@ def find_regroup_region(lines: list[Line], begin: int, counts: tuple[int, int]) 
     region_indentation = indentation(lines[begin].text)
     # The index of the line after the region's last removed or added line.
     region_end = None
-    # The index of the line after the run of context lines that consist of a closing brace, that
+    # The index of the line after the run of context lines that REGROUP_CLOSING_LINE matches, that
     # immediately follows region_end, and that is indented at least as much as the "/**" line;
     # or None if there is no such line.
-    closing_braces_end = None
+    closing_lines_end = None
     # The numbers of old and new lines of the hunk after the current line.
     old_remaining = counts[0] - 1
     new_remaining = counts[1] - 1
@@ -1126,11 +1128,11 @@ def find_regroup_region(lines: list[Line], begin: int, counts: tuple[int, int]) 
             if region_end is not None:
                 context_after_change = True
                 if (
-                    index == (region_end if closing_braces_end is None else closing_braces_end)
-                    and REGROUP_CLOSING_BRACE.fullmatch(line.text)
+                    index == (region_end if closing_lines_end is None else closing_lines_end)
+                    and REGROUP_CLOSING_LINE.fullmatch(line.text)
                     and indentation(line.text) >= region_indentation
                 ):
-                    closing_braces_end = index + 1
+                    closing_lines_end = index + 1
             index += 1
             continue
         else:
@@ -1139,13 +1141,13 @@ def find_regroup_region(lines: list[Line], begin: int, counts: tuple[int, int]) 
         if context_after_change:
             interleaved = True
         region_end = index + 1
-        closing_braces_end = None
+        closing_lines_end = None
         index += 1
 
     if not interleaved or region_end is None:
         return None
-    if closing_braces_end is not None:
-        region_end = closing_braces_end
+    if closing_lines_end is not None:
+        region_end = closing_lines_end
     # A "\ No newline at end of file" line belongs to the line before it, so it moves along
     # with that line.
     if region_end < len(lines) and lines[region_end].indicator == "\\":
