@@ -65,11 +65,30 @@
 # unless the session made commits in that dependent, which then hold fixes
 # that are not pushed.
 #
+# While it runs, except with --resolve-printed, the script locks the working
+# copies that it changes, with `working-tree-lock` from
+# https://github.com/plume-lib/manage-git-branches , if that is on the PATH.
+# So no run of `git-push-to` or `git-pull-upstream` merges into them
+# meanwhile, and the script does not work in a working copy where one of
+# them, or another script that locks working copies, is working.  The script
+# locks the current directory's working copy before it fetches the comments,
+# and it exits with status 1 if another script holds that lock.  It locks
+# each other working copy that the session can edit just before it pulls
+# there.  If another script holds the lock of a prerequisite's working copy,
+# the script exits with status 1; if another script holds the lock of a
+# dependent's working copy, the script leaves that dependent out.  A run by
+# `crreview-resolve-all`, which locks the same working copies, is not
+# refused.
+#
 # With --print-comments, the script pulls, prints the comments, and runs no
 # agent; the crreview-resolve skill
 # (dots/.agents/skills/crreview-resolve/SKILL.md) uses it.  It refuses if an
 # earlier run left unpushed commits that the script has not checked (see the
-# pre-push checks below).  After the comments are addressed and the commits are pushed, --resolve-printed
+# pre-push checks below).  The script's lock lasts only until the script
+# exits, so the lock covers the pull but not the edits, commits, and pushes
+# that the skill makes afterward.  Nothing then keeps a run of `git-push-to`
+# or `git-pull-upstream` from merging into the working copy, unless a script
+# that runs the skill, such as `crreview-resolve-all`, holds the lock.  After the comments are addressed and the commits are pushed, --resolve-printed
 # resolves the printed review threads, as the script does after a session,
 # and records that the printed "Outside diff range comments" were addressed.
 # It refuses if the current branch has commits that have not been pushed, if
@@ -576,6 +595,30 @@ if [ "$mode" = resolve ]; then
   exit 0
 fi
 
+# The working copy directories that this run locked (see the comment at the
+# top), each followed by a newline.
+locked_dirs=""
+# Lock the working copy of directory $1 for this run, if `working-tree-lock`
+# is on the PATH.  Return 1, after `working-tree-lock` prints a diagnostic,
+# if another script holds the lock.  `working-tree-lock` lets a run by a
+# script that holds the lock, such as `crreview-resolve-all`, take it too.
+lock_working_copy() {
+  command -v working-tree-lock > /dev/null || return 0
+  working-tree-lock lock "$$" "${0##*/}" "$1" || return 1
+  locked_dirs="$locked_dirs$1
+"
+}
+# Unlock the working copies that this run locked.
+unlock_working_copies() {
+  printf '%s' "$locked_dirs" | while IFS= read -r locked_dir; do
+    working-tree-lock unlock "$$" "${0##*/}" "$locked_dir"
+  done
+}
+lock_working_copy "$PWD" || exit 1
+trap unlock_working_copies EXIT
+# Some shells do not run the EXIT trap when a signal kills the script.
+trap 'exit 1' HUP INT TERM
+
 if [ "$mode" = print ]; then
   rm -f "$printed_file"
   # Pushing would push the commits that an earlier run left for a manual check.
@@ -599,7 +642,7 @@ if [ "$mode" = run ]; then
     # contain the git directory.
     tmp=$(mktemp -d) || exit 1
   fi
-  trap 'rm -rf "$tmp"' EXIT
+  trap 'rm -rf "$tmp"; unlock_working_copies' EXIT
   # Some shells do not run the EXIT trap when a signal kills the script.
   trap 'exit 1' HUP INT TERM
   # The state of each working copy that the session can edit is in a
@@ -914,6 +957,12 @@ for i in $order; do
     mkdir "$tmp/wc$i" || exit 1
     if [ "$(wc_field "$i" relation)" = dependent ]; then
       is_dependent=true
+    fi
+    # The script locked working copy 0 before it fetched the comments.
+    if ! lock_working_copy "$dir"; then
+      [ "$is_dependent" = true ] || exit 1
+      leave_out_dependent "$i" "the lock that another script holds"
+      continue
     fi
   fi
   # The session commits its changes, which must not include unrelated ones.
