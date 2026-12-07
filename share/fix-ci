@@ -51,10 +51,11 @@
 # that CI ran it with, under `build-slot` if `build-slot` is on the PATH, and under
 # `timeout` with a limit of 2 hours if `timeout` is on the PATH.  If the shell's program,
 # such as /usr/bin/bash, does not exist on this machine, this runs the program of the
-# same name on the PATH, such as bash.  It stops at the first script that fails.  It does
-# not rerun the steps of a job whose formatting check failed, as `rerun-failed-ci`
-# reports it:  a merge does not fix a formatting failure, and reformatting (described
-# below) does.  CI makes `gradlew-retry` (from
+# same name on the PATH, such as bash.  It stops at the first script that fails.  If this
+# receives SIGINT (as on Ctrl-C), SIGTERM, or SIGHUP while a script runs, it stops the
+# script, waits until the script exits, and exits.  It does not rerun the steps of a job
+# whose formatting check failed, as `rerun-failed-ci` reports it:  a merge does not fix a
+# formatting failure, and reformatting (described below) does.  CI makes `gradlew-retry` (from
 # https://github.com/plume-lib/plume-scripts ), which runs `./gradlew` and retries a
 # build whose dependency resolution failed transiently, in an earlier step, so this runs
 # `./gradlew` wherever a script runs `gradlew-retry`.
@@ -377,6 +378,55 @@ repository_state() {
   sha256sum < "$(git rev-parse --git-path config)"
 }
 
+# Runs the command $3... in directory $2, with standard input from /dev/null, shows its
+# output on standard error, and writes its output to file $1.  Returns the command's exit
+# status.  If this shell receives SIGINT (as on Ctrl-C), SIGTERM, or SIGHUP meanwhile,
+# sends SIGTERM to the command, waits until the command exits, and then exits with status
+# 128 plus the number of the signal, so that the EXIT trap releases the lock only after
+# the command has stopped.
+#
+# The command runs in the background, because bash runs a signal's trap only after the
+# foreground command exits.  It must be signalled explicitly, because the terminal's
+# SIGINT does not reach it:  bash starts a background command with SIGINT ignored, and
+# `timeout`, which the command can start with, moves itself to a new process group.  This
+# sends SIGTERM rather than SIGINT, because `build-slot` keeps ignoring a signal that was
+# ignored when it started.
+run_step() {
+  local output_file=$1 dir=$2
+  shift 2
+  local step_pid tee_pid output_fd status signal_status=""
+  # tee ignores SIGINT, so that a Ctrl-C does not make the command's output pipe break
+  # before the command stops.
+  exec {output_fd}> >(
+    trap '' INT
+    exec tee "$output_file" >&2
+  )
+  tee_pid=$!
+  (cd "$dir" && exec "$@") < /dev/null >&"$output_fd" 2>&1 &
+  step_pid=$!
+  local saved_traps
+  saved_traps=$(trap -p INT TERM HUP)
+  trap 'signal_status=130; kill -TERM "$step_pid" 2> /dev/null' INT
+  trap 'signal_status=143; kill -TERM "$step_pid" 2> /dev/null' TERM
+  trap 'signal_status=129; kill -TERM "$step_pid" 2> /dev/null' HUP
+  # A trapped signal interrupts `wait`, which then returns while the command still runs.
+  wait "$step_pid"
+  status=$?
+  while kill -0 "$step_pid" 2> /dev/null; do
+    wait "$step_pid"
+    status=$?
+  done
+  trap - INT TERM HUP
+  eval "$saved_traps"
+  exec {output_fd}>&-
+  wait "$tee_pid"
+  if [ -n "$signal_status" ]; then
+    echo "$PROGRAM: interrupted; stopped the rerun of the failed step." >&2
+    exit "$signal_status"
+  fi
+  return "$status"
+}
+
 # A jq program that reads the failed steps that `rerun-failed-ci` wrote, a JSON list of
 # objects with keys "job", "step", "shell", and "script", such as {"job": "build",
 # "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew
@@ -561,8 +611,8 @@ made in an earlier step) by \`./gradlew\`,"
     cat "$script_file" >&2
     echo >&2
     start_seconds=$SECONDS
-    (cd "$toplevel" && "${runner[@]}" "${command[@]}") < /dev/null 2>&1 | tee "$step_output_file" >&2
-    status=${PIPESTATUS[0]}
+    run_step "$step_output_file" "$toplevel" "${runner[@]}" "${command[@]}"
+    status=$?
     if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
       echo "$PROGRAM: the script of failed step \"$step\" of $jobs (exit status $status) changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
       git status --short --branch >&2
