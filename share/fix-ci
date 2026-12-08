@@ -68,7 +68,10 @@
 #    `git-pull-upstream` failed, this runs Claude Code.
 #  * If some script fails, or some job's formatting check failed, this runs Claude Code.
 #    It gives Claude Code each script that failed, the end of each one's output, and the
-#    file that holds each one's whole output.  A
+#    file that holds each one's whole output.  The end of the output omits each line of
+#    nested shell tracing, which starts with "++ ", "+++ ", and so on, as in "++ local
+#    verbose=" from a file that a script under `set -o xtrace` sources; such lines can
+#    fill the whole end of the output and push the error message out of it.  A
 #    script can depend on the CI service's environment, such as an environment variable
 #    or a file that an earlier step made, so it can fail on this machine even where the
 #    CI failure does not recur; this tells Claude Code so.
@@ -596,6 +599,15 @@ pull_upstream() {
   set_pull_upstream_context "$pull_status" "$pull_output"
 }
 
+# Prints the last $2 lines of file $1, omitting each line of nested shell tracing, which
+# starts with two or more "+" characters and a space, as in "++ local verbose=".  Bash
+# writes such a line under `set -o xtrace` for a command in a file that a traced script
+# sources or in a command substitution.  This keeps a top-level trace line, which starts
+# with a single "+ ", because it shows which command of the script failed.
+output_end_without_nested_trace() {
+  grep -v -E '^[+]{2,} ' "$1" | tail -n "$2"
+}
+
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
 # change:  HEAD, the branch that HEAD names, and a hash of the repository's configuration
 # file.
@@ -960,10 +972,11 @@ output.")
     for i in "${!failure_texts[@]}"; do
       failures+="
 
-${failure_texts[i]}  The end of its output (at most 100 lines and $output_bytes bytes) \
-was:
+${failure_texts[i]}  The end of its output (at most 100 lines and $output_bytes bytes), \
+omitting each line of nested shell tracing (which starts with \"++ \", \"+++ \", and so \
+on), was:
 
-$(tail -n 100 "${failure_output_files[i]}" | tail -c "$output_bytes")"
+$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$output_bytes")"
     done
     local others=""
     if [ "$failure_count" -lt "$n" ]; then
