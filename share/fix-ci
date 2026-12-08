@@ -111,6 +111,15 @@
 # :framework:checkInterning`, rather than the CI job's whole script, which can take much
 # longer.
 #
+# If `rerun-failed-ci` reports that `ci-lint-diff` (from
+# https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
+# that contains "; ci-lint-diff reported it, from the diagnostics in FILE"), then this
+# tells Claude Code that FILE was on the CI runner, and that the command that wrote
+# FILE also prints diagnostics on lines that the pull request does not change, which
+# did not cause the failure.  It tells Claude Code to use `lint-diff.py` (also from
+# plume-scripts) to select the diagnostics on changed lines, which include the lines
+# that Claude Code's own edits change.
+#
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
 # would automate more of the work of fixing the CI or improve it.
@@ -1118,9 +1127,10 @@ job that was cancelled; fix only the failures that are not transient."
   # A command that runs each Gradle task that failed, from lines of the output of
   # `rerun-failed-ci` such as "  build: not transient; Gradle task :compileJava failed:
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test`", or the empty string if no
-  # Gradle task failed.
+  # Gradle task failed.  It omits the lines of a job's run history, such as "    run 1:
+  # not transient; ...", which describe earlier runs, not the latest failure.
   # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
-  gradle_commands=$(sed -n -E 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed.*/`.\/gradlew \3`/p' \
+  gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed.*/`.\/gradlew \3`/p' \
     <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
   gradle_context=""
   if [ -n "$gradle_commands" ]; then
@@ -1129,6 +1139,38 @@ job that was cancelled; fix only the failures that are not transient."
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
 ($gradle_commands) rather than the CI job's whole script, which can take much longer.  \
 After you fix the failure, run the task again to confirm the fix."
+  fi
+  # Each file of diagnostics from which `ci-lint-diff` reported an error, from lines of
+  # the output of `rerun-failed-ci` such as "  build: not transient; error: ...;
+  # ci-lint-diff reported it, from the diagnostics in /tmp/warnings.txt", as in
+  # "`/tmp/warnings.txt`, `/tmp/warnings-rjp.txt`", or the empty string if there is none.
+  # Like `gradle_commands`, it omits the lines of a job's run history.
+  # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
+  lint_diff_files=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+).*/`\2`/p' \
+    <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
+  lint_diff_context=""
+  if [ -n "$lint_diff_files" ]; then
+    lint_diff_context="
+
+\`rerun-failed-ci\` reports that \`ci-lint-diff\` reported an error.  In each CI job \
+with such an error, a command wrote its diagnostics to a file on the CI runner \
+($lint_diff_files), and then \`ci-lint-diff\` printed only the diagnostics on lines \
+that the pull request changes.  That file is not on this machine:  a local file at the \
+same path is unrelated, unless you write it by running the command.  The job's script \
+shows the command.  When you run that command, its output also includes diagnostics \
+on lines that the pull request does not change; they did not cause the failure, so \
+ignore them.  However, \`ci-lint-diff\` treats as changed each line that the pull \
+request's diff changes, and each line near one, and after you push, that diff includes \
+your own edits.  So do not ignore a diagnostic on a line that you edit, or the next CI \
+run fails again.  To select the diagnostics on changed lines, write the command's output \
+to a file in a scratch directory, write \`git diff\` from the merge base of HEAD and the \
+pull request's base branch to another file (this diff includes your uncommitted edits), \
+and run \`lint-diff.py --guess-strip DIFF-FILE OUTPUT-FILE\`, from \
+https://github.com/plume-lib/plume-scripts , which prints only the diagnostics on \
+changed lines.  If the command runs a Gradle task for every subproject, as \
+\`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
+file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
+less time."
   fi
   rerun_context="
 
@@ -1142,7 +1184,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${pending_context}${gradle_context}"
+to recognize it.${blocked_context}${pending_context}${gradle_context}${lint_diff_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
