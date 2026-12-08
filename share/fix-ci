@@ -69,9 +69,10 @@
 #  * If some script fails, or some job's formatting check failed, this runs Claude Code.
 #    It gives Claude Code each script that failed, the end of each one's output, and the
 #    file that holds each one's whole output.  The end of the output omits each line of
-#    nested shell tracing, which starts with "++ ", "+++ ", and so on, as in "++ local
-#    verbose=" from a file that a script under `set -o xtrace` sources; such lines can
-#    fill the whole end of the output and push the error message out of it.  A
+#    nested shell tracing except the last 10; such a line starts with "++ ", "+++ ", and
+#    so on, as in "++ local verbose=" from a file that a script under `set -o xtrace`
+#    sources, and such lines can fill the whole end of the output and push the error
+#    message out of it.  The end of the output keeps each line of a unified diff.  A
 #    script can depend on the CI service's environment, such as an environment variable
 #    or a file that an earlier step made, so it can fail on this machine even where the
 #    CI failure does not recur; this tells Claude Code so.
@@ -599,13 +600,50 @@ pull_upstream() {
   set_pull_upstream_context "$pull_status" "$pull_output"
 }
 
-# Prints the last $2 lines of file $1, omitting each line of nested shell tracing, which
-# starts with two or more "+" characters and a space, as in "++ local verbose=".  Bash
-# writes such a line under `set -o xtrace` for a command in a file that a traced script
-# sources or in a command substitution.  This keeps a top-level trace line, which starts
-# with a single "+ ", because it shows which command of the script failed.
+# Prints the last $2 lines of file $1 that remain after this omits each line of nested
+# shell tracing except the last 10.  A line of nested shell tracing starts with two or
+# more "+" characters and a space, as in "++ local verbose=".  Bash writes such a line
+# under `set -o xtrace` for a command in a file that a traced script sources or in a
+# command substitution.  This keeps each top-level trace line, which starts with a single
+# "+ ", and the last 10 lines of nested shell tracing, because they show which command of
+# the script failed.  This also keeps each line of a unified diff, even one that starts
+# like nested shell tracing, such as the header "+++ b/README.md" or the added line
+# "++ item" (whose content is "+ item").  This reads file $1 as bytes, so a NUL byte or
+# a byte sequence that is not valid UTF-8 does not change which lines it prints.
 output_end_without_nested_trace() {
-  grep -v -E '^[+]{2,} ' "$1" | tail -n "$2"
+  LC_ALL=C awk -v keep_last=10 '
+    # Returns 1 if the current line is a line of nested shell tracing, and 0 otherwise.
+    # Updates the state of the unified diff that the current line belongs to, if any:
+    # old_left and new_left are the numbers of lines of the old file and the new file
+    # that the current hunk has yet to show, and after_minus is 1 if the previous line
+    # starts with "--- ".
+    function is_nested_trace(   first, old_range, new_range, prev_minus) {
+      prev_minus = after_minus
+      after_minus = /^--- /
+      if (old_left > 0 || new_left > 0) {
+        first = substr($0, 1, 1)
+        if (first == " ") { old_left--; new_left--; return 0 }
+        if (first == "-") { old_left--; return 0 }
+        if (first == "+") { new_left--; return 0 }
+        if (first == "\\") { return 0 }
+        old_left = new_left = 0
+      }
+      if (/^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@/) {
+        split($2, old_range, ",")
+        split($3, new_range, ",")
+        old_left = (2 in old_range) ? old_range[2] + 0 : 1
+        new_left = (2 in new_range) ? new_range[2] + 0 : 1
+        return 0
+      }
+      if (prev_minus && /^\+\+\+ /) { return 0 }
+      return /^\+\+++ /
+    }
+    # The first pass counts the lines of nested shell tracing.
+    NR == FNR { trace_count += is_nested_trace(); next }
+    FNR == 1 { old_left = new_left = after_minus = 0 }
+    is_nested_trace() && ++trace_seen <= trace_count - keep_last { next }
+    { print }
+  ' "$1" "$1" | tail -n "$2"
 }
 
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
@@ -974,7 +1012,7 @@ output.")
 
 ${failure_texts[i]}  The end of its output (at most 100 lines and $output_bytes bytes), \
 omitting each line of nested shell tracing (which starts with \"++ \", \"+++ \", and so \
-on), was:
+on) except the last 10 and except each line of a unified diff, was:
 
 $(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$output_bytes")"
     done
