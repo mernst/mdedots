@@ -123,22 +123,37 @@
 #  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
 #    would cancel the CI run that the push starts.
 #  * `compile-project` is not on the PATH.
-#  * A tracked file has uncommitted changes, or the working copy has an untracked file
-#    that `.gitignore` does not ignore, because the formatter could rewrite that file.
 #  * HEAD is not the head commit of the pull request (as `gh pr view` reports it), which
 #    CI tested.
 #  * The pull request's branch, in the remote that `git push` pushes to (as `git
 #    for-each-ref --format='%(push:remotename)'` gives it), is not at the head commit
 #    of the pull request, as when the branch pushes to some other repository.
+#  * The working copy has uncommitted changes or untracked files, and `git worktree add`
+#    cannot make a temporary worktree (described next).
+# If a tracked file has uncommitted changes, or the working copy has an untracked file
+# that `.gitignore` does not ignore, then the formatter could rewrite that file.  So this
+# does not reformat in the working copy, but in a temporary linked worktree at HEAD, which
+# `git worktree add --detach` makes in a fresh temporary directory, and which this removes
+# afterward.  That worktree starts with no build output, so the formatter can take longer
+# there.  This commits the formatter's changes and pushes them from that worktree, as
+# described above.  After the push succeeds, this fast-forwards the current branch to the
+# commit with `git merge --ff-only`, which leaves the uncommitted changes and the untracked
+# files in place.  Git refuses the fast-forward if a file that the commit changes has
+# uncommitted changes.  Then this leaves the current branch where it is, one commit behind
+# the pull request's branch in the push remote, and tells Claude Code which files have
+# both uncommitted changes and the formatter's changes, and that Claude Code must bring the
+# current branch up to date before it commits anything.
 # If the formatter or the commit fails, this restores the tracked files to HEAD as it was
-# before the formatter ran, and runs Claude Code.  If the push fails, this asks the push
-# remote for the pull request's branch.  If the branch holds the commit, the push
-# succeeded after all.  If the branch is at another commit, this undoes the commit, and
-# runs Claude Code, telling it that the push failed and that the formatter changes
-# files.  If the remote does not answer, this keeps the commit and exits with a failure
-# status, without running Claude Code, because the push might have succeeded.  If the
-# restoration or the undoing fails, this exits with a failure status, without running
-# Claude Code.
+# before the formatter ran (or removes the temporary worktree), and runs Claude Code.  If
+# the push fails, this asks the push remote for the pull request's branch.  If the branch
+# holds the commit, the push succeeded after all.  If the branch is at another commit,
+# this undoes the commit (or removes the temporary worktree, which holds the only copy of
+# the commit), and runs Claude Code, telling it that the push failed and that the
+# formatter changes files.  If the remote does not answer, this keeps the commit (on the
+# current branch, or, for a commit in the temporary worktree, in the repository, where no
+# branch holds it, and this prints its hash) and exits with a failure status, without
+# running Claude Code, because the push might have succeeded.  If the restoration or the
+# undoing fails, this exits with a failure status, without running Claude Code.
 #
 # `rerun-failed-ci --only-if-all-transient` reruns no job, not even one that failed
 # transiently, if some job did not fail transiently, because pushing the fix would start
@@ -165,12 +180,31 @@
 
 PROGRAM=fix-ci
 
-# Restores the tracked files to their committed contents, after the formatter or the
-# commit of its changes failed.  Before the formatter ran, no tracked file had
-# uncommitted changes, so this discards only the changes of the formatter and of any
-# pre-commit hook.  If the restoration fails, exits with status 1.
-restore_tracked_files() {
-  if ! git restore --staged --worktree -- :/; then
+# The temporary linked worktree in which reformat_and_push reformats, such as
+# /tmp/tmp.AbC123/reformat-worktree, or the empty string if there is none.  The EXIT trap
+# removes it.
+reformat_worktree=""
+
+# Removes the temporary linked worktree $reformat_worktree, if there is one, and sets
+# reformat_worktree to the empty string.  If `git worktree remove` fails, says so.
+remove_reformat_worktree() {
+  if [ -n "$reformat_worktree" ]; then
+    if ! git worktree remove --force "$reformat_worktree"; then
+      echo "$PROGRAM: could not remove the temporary worktree $reformat_worktree; after this exits, run \`git worktree prune\` to make git forget it." >&2
+    fi
+    reformat_worktree=""
+  fi
+}
+
+# Discards the formatter's changes, after the formatter or the commit of its changes
+# failed.  If reformat_and_push reformatted in a temporary worktree, removes that worktree.
+# Otherwise, restores the tracked files to their committed contents:  before the formatter
+# ran, no tracked file had uncommitted changes, so this discards only the changes of the
+# formatter and of any pre-commit hook.  If the restoration fails, exits with status 1.
+discard_formatter_changes() {
+  if [ -n "$reformat_worktree" ]; then
+    remove_reformat_worktree
+  elif ! git restore --staged --worktree -- :/; then
     echo "$PROGRAM: could not restore the tracked files; \`git status\` shows what changed." >&2
     exit 1
   fi
@@ -182,12 +216,17 @@ reformat_context=""
 
 # Reformats the project with `compile-project --format`.  If that changes a tracked
 # file, commits the changes with the message "Reformat", pushes them to the pull
-# request's branch, and sets reformat_context.  The header comment of this file lists the
-# conditions under which this does not reformat.  If the formatter or the commit fails,
-# restores the tracked files to their contents before the formatter ran.  If the push
-# fails, and the pull request's branch is at another commit, undoes the commit and sets
-# reformat_context.  If the push fails and the push remote does not report the branch's
-# commit, or if the restoration or the undoing fails, exits with status 1.
+# request's branch, and sets reformat_context.  If the working copy has uncommitted
+# changes or untracked files, does all that in a temporary linked worktree at HEAD, and
+# after the push succeeds, fast-forwards the current branch to the commit, or, if git
+# refuses because a file that the commit changes has uncommitted changes, says so in
+# reformat_context.  The header comment of this file lists the conditions under which
+# this does not reformat.  If the formatter or the commit fails, restores the tracked
+# files to their contents before the formatter ran, or removes the temporary worktree.  If
+# the push fails, and the pull request's branch is at another commit, undoes the commit
+# (or removes the temporary worktree) and sets reformat_context.  If the push fails and
+# the push remote does not report the branch's commit, or if the restoration or the
+# undoing fails, exits with status 1.
 reformat_and_push() {
   # rerun_output and blocked_context are set by the code that runs `rerun-failed-ci`.
   if ! grep -q -e '; formatting check failed: ' <<< "$rerun_output"; then
@@ -199,10 +238,6 @@ reformat_and_push() {
   fi
   if ! command -v compile-project > /dev/null; then
     echo "$PROGRAM: compile-project is not on the PATH, so this did not reformat." >&2
-    return 0
-  fi
-  if [ -n "$(git status --porcelain)" ]; then
-    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, so this did not reformat." >&2
     return 0
   fi
   # CI tested the head commit of the pull request.  If HEAD is another commit, the
@@ -231,46 +266,76 @@ reformat_and_push() {
     echo "$PROGRAM: branch $pr_branch in remote $push_remote is not at HEAD, or $push_remote could not be read, so this did not reformat." >&2
     return 0
   fi
+  # The directory in which this reformats, commits, and pushes:  the working copy, or a
+  # temporary worktree if the formatter could rewrite an uncommitted change or an
+  # untracked file in the working copy.  in_worktree is true if this reformats in a
+  # temporary worktree, even after this removes that worktree.
+  local format_dir=. in_worktree=false
+  if [ -n "$(git status --porcelain)" ]; then
+    reformat_worktree=$tmp_dir/reformat-worktree
+    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, so this reformats in a temporary worktree, $reformat_worktree." >&2
+    if ! git worktree add -q --detach "$reformat_worktree" HEAD; then
+      echo "$PROGRAM: could not make a temporary worktree, so this did not reformat." >&2
+      reformat_worktree=""
+      return 0
+    fi
+    format_dir=$reformat_worktree
+    in_worktree=true
+  fi
   echo "$PROGRAM: reformatting." >&2
-  if ! compile-project --format; then
+  if ! (cd "$format_dir" && compile-project --format); then
     echo "$PROGRAM: the formatter failed, so this did not reformat." >&2
-    restore_tracked_files
+    discard_formatter_changes
     return 0
   fi
   # Compare with HEAD, so that changes that the formatter staged count too.
-  if git diff --quiet HEAD; then
+  if git -C "$format_dir" diff --quiet HEAD; then
+    remove_reformat_worktree
     return 0
   fi
   echo "$PROGRAM: the formatter changed these files:" >&2
-  git diff --name-only HEAD >&2
-  if ! git commit -q -a -m Reformat; then
+  git -C "$format_dir" diff --name-only HEAD >&2
+  if ! git -C "$format_dir" commit -q -a -m Reformat; then
     echo "$PROGRAM: could not commit the formatter's changes, so this did not reformat." >&2
-    restore_tracked_files
+    discard_formatter_changes
     return 0
   fi
-  local reformat_commit push_output remote_commit
-  reformat_commit=$(git rev-parse --short HEAD)
+  # reformat_commit is abbreviated, for messages; reformat_hash is not.
+  local reformat_commit reformat_hash push_output remote_commit
+  reformat_commit=$(git -C "$format_dir" rev-parse --short HEAD)
+  reformat_hash=$(git -C "$format_dir" rev-parse HEAD)
   # Push only the pull request's branch, so that no other branch's failure to push makes
   # the push fail.
-  if ! push_output=$(git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
+  if ! push_output=$(git -C "$format_dir" push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
     printf '%s\n' "$push_output" >&2
     remote_commit=$(remote_branch_commit "$push_remote" "$pr_branch")
     if [ -z "$remote_commit" ]; then
       echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, nor read branch $pr_branch in remote $push_remote to see whether the push succeeded anyway." >&2
-      echo "Run \`git push $push_remote HEAD:$pr_branch\` to push it, or \`git reset --keep HEAD~1\` to undo it." >&2
+      if [ "$in_worktree" = true ]; then
+        echo "No branch holds the commit.  If the push failed, run \`git push $push_remote $reformat_hash:refs/heads/$pr_branch\` to push it.  Then run \`git merge --ff-only $reformat_hash\` to fast-forward the current branch to it." >&2
+      else
+        echo "Run \`git push $push_remote HEAD:$pr_branch\` to push it, or \`git reset --keep HEAD~1\` to undo it." >&2
+      fi
       exit 1
     fi
-    if [ "$remote_commit" != "$(git rev-parse HEAD)" ]; then
-      if ! git reset -q --keep HEAD~1; then
+    if [ "$remote_commit" != "$reformat_hash" ]; then
+      # The verb that says how this undid the commit:  "undid" or "discarded".
+      local undid
+      if [ "$in_worktree" = true ]; then
+        remove_reformat_worktree
+        undid=discarded
+      elif ! git reset -q --keep HEAD~1; then
         echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, or undo it; run \`git reset --keep HEAD~1\` to undo it." >&2
         exit 1
+      else
+        undid=undid
       fi
-      echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, so this undid it." >&2
+      echo "$PROGRAM: could not push commit $reformat_commit, which reformats the project, so this $undid it." >&2
       reformat_context="
 
 Before you started, \`fix-ci\` ran the formatter (\`compile-project --format\`), which \
 changed some files, but \`fix-ci\` could not push its commit of the formatter's changes, \
-so it undid the commit.  Reformat the project, too, when you fix the failures.  The \
+so it $undid the commit.  Reformat the project, too, when you fix the failures.  The \
 output of \`git push $push_remote HEAD:$pr_branch\` was:
 
 $push_output"
@@ -284,6 +349,43 @@ Before you started, \`fix-ci\` ran the formatter, committed the formatter's chan
 commit $reformat_commit, and pushed that commit, which started a new CI run.  So rerun no \
 job.  Fix each failure that the reformatting does not fix, commit, and push.  If the \
 reformatting fixes every failure that is not transient, then change no code."
+  if [ "$in_worktree" = false ]; then
+    return 0
+  fi
+  remove_reformat_worktree
+  # Git refuses to fast-forward, and changes nothing, if a file that the commit changes
+  # has uncommitted changes.
+  local merge_output
+  if merge_output=$(git merge --ff-only --quiet "$reformat_hash" 2>&1); then
+    echo "$PROGRAM: fast-forwarded the current branch to commit $reformat_commit, leaving the uncommitted changes in place." >&2
+    return 0
+  fi
+  printf '%s\n' "$merge_output" >&2
+  echo "$PROGRAM: could not fast-forward the current branch to commit $reformat_commit, so the current branch is one commit behind branch $pr_branch in remote $push_remote." >&2
+  # Each file that has uncommitted changes and that the commit changes, one per line.
+  local both_changed reason
+  both_changed=$(comm -12 <(git diff --name-only HEAD | sort) \
+    <(git diff --name-only HEAD "$reformat_hash" | sort))
+  if [ -n "$both_changed" ]; then
+    reason="these files have uncommitted changes, and the commit reformats them:
+
+$both_changed"
+  else
+    reason="the output of \`git merge --ff-only $reformat_hash\` was:
+
+$merge_output"
+  fi
+  reformat_context+="
+
+The working copy has uncommitted changes or untracked files, so \`fix-ci\` reformatted, \
+committed, and pushed in a temporary worktree.  Then it could not fast-forward the \
+current branch to commit $reformat_commit, because $reason
+
+So the current branch is one commit behind branch $pr_branch in remote $push_remote.  \
+Before you commit anything, bring the current branch up to date with commit \
+$reformat_commit, for example by setting the uncommitted changes aside, running \
+\`git merge --ff-only $reformat_commit\`, and restoring the uncommitted changes, or by \
+committing the uncommitted changes and then running \`git merge $reformat_commit\`."
 }
 
 # Prints the commit of branch $2 in remote $1, as `git ls-remote` reports it, or nothing
@@ -790,6 +892,7 @@ tmp_dir=$(mktemp -d) || exit 1
 # it holds no lock.
 lock_dir=""
 cleanup() {
+  remove_reformat_worktree
   rm -rf "$tmp_dir"
   if [ -n "$lock_dir" ]; then
     working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"
