@@ -68,7 +68,11 @@
 #    `git-pull-upstream` failed, this runs Claude Code.
 #  * If some script fails, or some job's formatting check failed, this runs Claude Code.
 #    It gives Claude Code each script that failed, the end of each one's output, and the
-#    file that holds each one's whole output.  A
+#    file that holds each one's whole output.  The end of the output omits each line of
+#    nested shell tracing except the last 10; such a line starts with "++ ", "+++ ", and
+#    so on, as in "++ local verbose=" from a file that a script under `set -o xtrace`
+#    sources, and such lines can fill the whole end of the output and push the error
+#    message out of it.  The end of the output keeps each line of a unified diff.  A
 #    script can depend on the CI service's environment, such as an environment variable
 #    or a file that an earlier step made, so it can fail on this machine even where the
 #    CI failure does not recur; this tells Claude Code so.
@@ -113,6 +117,15 @@
 # test classes: ValueTest, ValueUncheckedDefaultsTest"), the command runs only those
 # classes' tests, as in `./gradlew :framework:test --tests ValueTest --tests
 # ValueUncheckedDefaultsTest`.
+#
+# If `rerun-failed-ci` reports that `ci-lint-diff` (from
+# https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
+# that contains "; ci-lint-diff reported it, from the diagnostics in FILE"), then this
+# tells Claude Code that FILE was on the CI runner, and that the command that wrote
+# FILE also prints diagnostics on lines that the pull request does not change, which
+# did not cause the failure.  It tells Claude Code to use `lint-diff.py` (also from
+# plume-scripts) to select the diagnostics on changed lines, which include the lines
+# that Claude Code's own edits change.
 #
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
@@ -599,6 +612,52 @@ pull_upstream() {
   set_pull_upstream_context "$pull_status" "$pull_output"
 }
 
+# Prints the last $2 lines of file $1 that remain after this omits each line of nested
+# shell tracing except the last 10.  A line of nested shell tracing starts with two or
+# more "+" characters and a space, as in "++ local verbose=".  Bash writes such a line
+# under `set -o xtrace` for a command in a file that a traced script sources or in a
+# command substitution.  This keeps each top-level trace line, which starts with a single
+# "+ ", and the last 10 lines of nested shell tracing, because they show which command of
+# the script failed.  This also keeps each line of a unified diff, even one that starts
+# like nested shell tracing, such as the header "+++ b/README.md" or the added line
+# "++ item" (whose content is "+ item").  This reads file $1 as bytes, so a NUL byte or
+# a byte sequence that is not valid UTF-8 does not change which lines it prints.
+output_end_without_nested_trace() {
+  LC_ALL=C awk -v keep_last=10 '
+    # Returns 1 if the current line is a line of nested shell tracing, and 0 otherwise.
+    # Updates the state of the unified diff that the current line belongs to, if any:
+    # old_left and new_left are the numbers of lines of the old file and the new file
+    # that the current hunk has yet to show, and after_minus is 1 if the previous line
+    # starts with "--- ".
+    function is_nested_trace(   first, old_range, new_range, prev_minus) {
+      prev_minus = after_minus
+      after_minus = /^--- /
+      if (old_left > 0 || new_left > 0) {
+        first = substr($0, 1, 1)
+        if (first == " ") { old_left--; new_left--; return 0 }
+        if (first == "-") { old_left--; return 0 }
+        if (first == "+") { new_left--; return 0 }
+        if (first == "\\") { return 0 }
+        old_left = new_left = 0
+      }
+      if (/^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@/) {
+        split($2, old_range, ",")
+        split($3, new_range, ",")
+        old_left = (2 in old_range) ? old_range[2] + 0 : 1
+        new_left = (2 in new_range) ? new_range[2] + 0 : 1
+        return 0
+      }
+      if (prev_minus && /^\+\+\+ /) { return 0 }
+      return /^\+\+++ /
+    }
+    # The first pass counts the lines of nested shell tracing.
+    NR == FNR { trace_count += is_nested_trace(); next }
+    FNR == 1 { old_left = new_left = after_minus = 0 }
+    is_nested_trace() && ++trace_seen <= trace_count - keep_last { next }
+    { print }
+  ' "$1" "$1" | tail -n "$2"
+}
+
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
 # change:  HEAD, the branch that HEAD names, and a hash of the repository's configuration
 # file.
@@ -963,10 +1022,11 @@ output.")
     for i in "${!failure_texts[@]}"; do
       failures+="
 
-${failure_texts[i]}  The end of its output (at most 100 lines and $output_bytes bytes) \
-was:
+${failure_texts[i]}  The end of its output (at most 100 lines and $output_bytes bytes), \
+omitting each line of nested shell tracing (which starts with \"++ \", \"+++ \", and so \
+on) except the last 10 and except each line of a unified diff, was:
 
-$(tail -n 100 "${failure_output_files[i]}" | tail -c "$output_bytes")"
+$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$output_bytes")"
     done
     local others=""
     if [ "$failure_count" -lt "$n" ]; then
@@ -1121,18 +1181,19 @@ job that was cancelled; fix only the failures that are not transient."
   # A command that runs each Gradle task that failed, from lines of the output of
   # `rerun-failed-ci` such as "  build: not transient; Gradle task :compileJava failed:
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test`", or the empty string if no
-  # Gradle task failed.  If such a line ends with the classes of the tests that failed,
-  # as in "; failed test classes: ATest, org.example.BTest", the command runs only those
-  # classes' tests, as in "`./gradlew :test --tests ATest --tests org.example.BTest`".
-  # It runs every test of the task if `rerun-failed-ci` omits some of the classes (with
-  # ", and N more") or if some class's name is not a plain Java name, such as
-  # "Outer$Inner", which the shell would expand.  It passes no `--tests` option to a task
-  # whose name does not end in "test" or "Test", such as ":framework:checkInterning",
-  # because Gradle rejects that option for a task that does not run tests.  Such a line
-  # can name both a task that is not a test task and the classes of failed tests, because
-  # `rerun-failed-ci` names the first task that failed, but the failed test classes of
-  # every task.
-  gradle_commands=$(sed -n -E 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\3\t\4/p' \
+  # Gradle task failed.  It omits the lines of a job's run history, such as "    run 1:
+  # not transient; ...", which describe earlier runs, not the latest failure.  If such a
+  # line ends with the classes of the tests that failed, as in "; failed test classes:
+  # ATest, org.example.BTest", the command runs only those classes' tests, as in
+  # "`./gradlew :test --tests ATest --tests org.example.BTest`".  It runs every test of
+  # the task if `rerun-failed-ci` omits some of the classes (with ", and N more") or if
+  # some class's name is not a plain Java name, such as "Outer$Inner", which the shell
+  # would expand.  It passes no `--tests` option to a task whose name does not end in
+  # "test" or "Test", such as ":framework:checkInterning", because Gradle rejects that
+  # option for a task that does not run tests.  Such a line can name both a task that is
+  # not a test task and the classes of failed tests, because `rerun-failed-ci` names the
+  # first task that failed, but the failed test classes of every task.
+  gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\3\t\4/p' \
     <<< "$rerun_output" \
     | while IFS=$'\t' read -r task rest; do
       tests=""
@@ -1159,6 +1220,38 @@ Gradle reports \"No tests found for given includes\", run the task without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task."
   fi
+  # Each file of diagnostics from which `ci-lint-diff` reported an error, from lines of
+  # the output of `rerun-failed-ci` such as "  build: not transient; error: ...;
+  # ci-lint-diff reported it, from the diagnostics in /tmp/warnings.txt", as in
+  # "`/tmp/warnings.txt`, `/tmp/warnings-rjp.txt`", or the empty string if there is none.
+  # Like `gradle_commands`, it omits the lines of a job's run history.
+  # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
+  lint_diff_files=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+).*/`\2`/p' \
+    <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
+  lint_diff_context=""
+  if [ -n "$lint_diff_files" ]; then
+    lint_diff_context="
+
+\`rerun-failed-ci\` reports that \`ci-lint-diff\` reported an error.  In each CI job \
+with such an error, a command wrote its diagnostics to a file on the CI runner \
+($lint_diff_files), and then \`ci-lint-diff\` printed only the diagnostics on lines \
+that the pull request changes.  That file is not on this machine:  a local file at the \
+same path is unrelated, unless you write it by running the command.  The job's script \
+shows the command.  When you run that command, its output also includes diagnostics \
+on lines that the pull request does not change; they did not cause the failure, so \
+ignore them.  However, \`ci-lint-diff\` treats as changed each line that the pull \
+request's diff changes, and each line near one, and after you push, that diff includes \
+your own edits.  So do not ignore a diagnostic on a line that you edit, or the next CI \
+run fails again.  To select the diagnostics on changed lines, write the command's output \
+to a file in a scratch directory, write \`git diff\` from the merge base of HEAD and the \
+pull request's base branch to another file (this diff includes your uncommitted edits), \
+and run \`lint-diff.py --guess-strip DIFF-FILE OUTPUT-FILE\`, from \
+https://github.com/plume-lib/plume-scripts , which prints only the diagnostics on \
+changed lines.  If the command runs a Gradle task for every subproject, as \
+\`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
+file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
+less time."
+  fi
   rerun_context="
 
 Before you started, \`rerun-failed-ci --only-if-all-transient\` ran and reran no CI \
@@ -1171,7 +1264,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${pending_context}${gradle_context}"
+to recognize it.${blocked_context}${pending_context}${gradle_context}${lint_diff_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
