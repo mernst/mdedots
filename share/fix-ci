@@ -102,6 +102,12 @@
 # Except for the scripts that this refuses, running a script from CI on this machine runs
 # whatever the repository's CI configuration says, as building the project does.
 #
+# If `rerun-failed-ci` reports that a Gradle task failed (with a line that contains
+# "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
+# and to confirm its fix, by running that task, as in `./gradlew
+# :framework:checkInterning`, rather than the CI job's whole script, which can take much
+# longer.
+#
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
 # would automate more of the work of fixing the CI or improve it.
@@ -861,6 +867,21 @@ job that was cancelled; fix only the failures that are not transient."
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
+  # A command that runs each Gradle task that failed, from lines of the output of
+  # `rerun-failed-ci` such as "  build: not transient; Gradle task :compileJava failed:
+  # ...", as in "`./gradlew :compileJava`, `./gradlew :test`", or the empty string if no
+  # Gradle task failed.
+  # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
+  gradle_commands=$(sed -n -E 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed.*/`.\/gradlew \3`/p' \
+    <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
+  gradle_context=""
+  if [ -n "$gradle_commands" ]; then
+    gradle_context="
+
+To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
+($gradle_commands) rather than the CI job's whole script, which can take much longer.  \
+After you fix the failure, run the task again to confirm the fix."
+  fi
   rerun_context="
 
 Before you started, \`rerun-failed-ci --only-if-all-transient\` ran and reran no CI \
@@ -873,7 +894,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${pending_context}"
+to recognize it.${blocked_context}${pending_context}${gradle_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
