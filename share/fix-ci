@@ -113,7 +113,10 @@
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
 # and to confirm its fix, by running that task, as in `./gradlew
 # :framework:checkInterning`, rather than the CI job's whole script, which can take much
-# longer.
+# longer.  If the line also names the classes of the tests that failed (as in "; failed
+# test classes: ValueTest, ValueUncheckedDefaultsTest"), the command runs only those
+# classes' tests, as in `./gradlew :framework:test --tests ValueTest --tests
+# ValueUncheckedDefaultsTest`.
 #
 # This tells Claude Code which commits that the pull request's branch merged from other
 # branches, such as the upstream repository's default branch, change a file in a
@@ -1277,17 +1280,43 @@ job that was cancelled; fix only the failures that are not transient."
   # `rerun-failed-ci` such as "  build: not transient; Gradle task :compileJava failed:
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test`", or the empty string if no
   # Gradle task failed.  It omits the lines of a job's run history, such as "    run 1:
-  # not transient; ...", which describe earlier runs, not the latest failure.
-  # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
-  gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed.*/`.\/gradlew \3`/p' \
-    <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
+  # not transient; ...", which describe earlier runs, not the latest failure.  If such a
+  # line ends with the classes of the tests that failed, as in "; failed test classes:
+  # ATest, org.example.BTest", the command runs only those classes' tests, as in
+  # "`./gradlew :test --tests ATest --tests org.example.BTest`".  It runs every test of
+  # the task if `rerun-failed-ci` omits some of the classes (with ", and N more") or if
+  # some class's name is not a plain Java name, such as "Outer$Inner", which the shell
+  # would expand.  It passes no `--tests` option to a task whose name does not end in
+  # "test" or "Test", such as ":framework:checkInterning", because Gradle rejects that
+  # option for a task that does not run tests.  Such a line can name both a task that is
+  # not a test task and the classes of failed tests, because `rerun-failed-ci` names the
+  # first task that failed, but the failed test classes of every task.
+  gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\3\t\4/p' \
+    <<< "$rerun_output" \
+    | while IFS=$'\t' read -r task rest; do
+      tests=""
+      if [[ $task == *[Tt]est ]] \
+        && [[ $rest =~ \;\ failed\ test\ classes:\ ([A-Za-z0-9_., ]+)$ ]] \
+        && [[ ${BASH_REMATCH[1]} != *" more" ]]; then
+        read -r -a classes <<< "${BASH_REMATCH[1]//,/ }"
+        for class in "${classes[@]}"; do
+          tests+=" --tests $class"
+        done
+      fi
+      echo "\`./gradlew $task$tests\`"
+    done | sort -u | paste -s -d , - | sed 's/,/, /g')
   gradle_context=""
   if [ -n "$gradle_commands" ]; then
     gradle_context="
 
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
-($gradle_commands) rather than the CI job's whole script, which can take much longer.  \
-After you fix the failure, run the task again to confirm the fix."
+rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
+Run each of these commands as written:  a \`--tests\` option in it already selects the \
+test classes that failed, and a command without one runs the whole task.  If \
+Gradle reports \"No tests found for given includes\", run the task without any \
+\`--tests\` option.  After you fix the failure, run the task again without any \
+\`--tests\` option to confirm the fix, because the fix might break another test of the \
+task."
   fi
   # Each file of diagnostics from which `ci-lint-diff` reported an error, from lines of
   # the output of `rerun-failed-ci` such as "  build: not transient; error: ...;
