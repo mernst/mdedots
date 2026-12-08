@@ -85,6 +85,10 @@ When editing English text (files with extension .txt, .md, .tex, etc.), follow t
 
 * The justification for a Checker-Framework-related type-checking warning suppression must start on the same line as the message key string (which is inside `@SuppressWarnings(...)`), and should ideally be brief enough to fit on that same line.
 
+### Python type checking
+
+* I type-check Python with ty, not Pyright.  Do not report, investigate, or fix Pyright diagnostics, such as those that the editor reports after an edit.  To check types, run ty (for example, `ty check FILE` or the project's pre-commit hook), and report only what ty says.
+
 ### Historical comments
 
 * Do not write comments about how the code used to work.  Comments should focus on how it works now.  It is acceptable to mention how the code would fail if the implementation were changed -- that is, it is fine to discuss an alternative implementation, but never mention whether the implementation ever was like that.
