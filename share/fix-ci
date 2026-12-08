@@ -51,9 +51,10 @@
 # that CI ran it with, under `build-slot` if `build-slot` is on the PATH, and under
 # `timeout` with a limit of 2 hours if `timeout` is on the PATH.  If the shell's program,
 # such as /usr/bin/bash, does not exist on this machine, this runs the program of the
-# same name on the PATH, such as bash.  It stops at the first script that fails.  If this
-# receives SIGINT (as on Ctrl-C), SIGTERM, or SIGHUP while a script runs, it stops the
-# script, waits until the script exits, and exits.  If a process that a script started
+# same name on the PATH, such as bash.  It reruns every script, even after one fails, so
+# that Claude Code learns of each failure that recurs; so the reruns can take as long as
+# 2 hours per script.  If this receives SIGINT (as on Ctrl-C), SIGTERM, or SIGHUP while
+# a script runs, it stops the script, waits until the script exits, and exits.  If a process that a script started
 # in the background, such as `Xvfb :99 &`, still holds the script's output 10 seconds
 # after the script exits, this stops showing the output and leaves that process running.
 # It does not rerun the steps of a job whose formatting check failed, as
@@ -66,10 +67,10 @@
 #    can run this command again after the new CI run finishes.  But if
 #    `git-pull-upstream` failed, this runs Claude Code.
 #  * If some script fails, or some job's formatting check failed, this runs Claude Code.
-#    It gives Claude Code the script that failed and the end of its output.  A script
-#    can depend on the CI service's environment, such as an environment variable or a
-#    file that an earlier step made, so it can fail on this machine even where the CI
-#    failure does not recur; this tells Claude Code so.
+#    It gives Claude Code each script that failed and the end of each one's output.  A
+#    script can depend on the CI service's environment, such as an environment variable
+#    or a file that an earlier step made, so it can fail on this machine even where the
+#    CI failure does not recur; this tells Claude Code so.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -646,7 +647,9 @@ If no failure recurs, change no code."
     printf '%s\n' "$formatting_steps" >&2
   fi
   local toplevel runner=() placeholder='{0}' n=0 step_json state_before
-  local time_limit_seconds=7200 time_limit_text="2 hours" time_limited=false failure=""
+  local time_limit_seconds=7200 time_limit_text="2 hours" time_limited=false
+  # Text for Claude Code that describes each script that failed, and how many failed.
+  local failures="" failure_count=0
   toplevel=$(git rev-parse --show-toplevel) || exit 1
   if command -v build-slot > /dev/null; then
     runner=(build-slot)
@@ -709,25 +712,38 @@ made in an earlier step) by \`./gradlew\`,"
       timeout_note=", because it ran longer than $time_limit_text and \`fix-ci\` stopped it"
     fi
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
-    failure="  Then \`fix-ci\` reran on HEAD the scripts of the failed steps, and stopped \
-at the first one that failed:  that of failed step \"$step\" of these CI jobs:  $jobs.  \
-\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the script, in the \
-top-level directory of the working copy.  The script${script_note} was:
+    failure_count=$((failure_count + 1))
+    failures+="
+
+The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \`fix-ci\` ran \
+\`$shell\`, in which {0} stands for a file that holds the script.  The script${script_note} \
+was:
 
 $(< "$script_file")
 
 It failed with exit status $status$timeout_note.  The end of its output (at most 100 \
 lines) was:
 
-$(tail -n 100 "$step_output_file")
+$(tail -n 100 "$step_output_file")"
+  done < "$distinct_steps_file"
+  # Text for Claude Code about the rerun scripts, or the empty string if none failed.
+  local failure=""
+  if [ "$failure_count" -gt 0 ]; then
+    local others=""
+    if [ "$failure_count" -lt "$n" ]; then
+      others="
 
-The script can depend on the CI service's environment, such as an environment variable \
-or a file that an earlier step of the CI job made, so it can fail on this machine even \
-if the CI failure does not recur.  If it failed only for such a reason, determine \
+The script of each other failed step succeeded on HEAD."
+    fi
+    failure="  Then \`fix-ci\` reran on HEAD the script of each failed step, in the top-level \
+directory of the working copy.  Of the $n distinct scripts, $failure_count failed.${failures}${others}
+
+A script can depend on the CI service's environment, such as an environment variable or \
+a file that an earlier step of the CI job made, so it can fail on this machine even if \
+the CI failure does not recur.  If a script failed only for such a reason, determine \
 whether the CI failure recurs on HEAD some other way, such as by running the command \
 that failed in CI."
-    break
-  done < "$distinct_steps_file"
+  fi
   # Text for Claude Code about the steps of the jobs whose formatting check failed, or the
   # empty string if there are none.
   local formatting_note=""
