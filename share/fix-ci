@@ -152,8 +152,8 @@
 # This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
 # repository's jobs without credentials, and which `gh` commands print the log of a
 # GitHub Actions job using `gh`'s own stored login, so that Claude Code does not read a
-# file that holds a token in order to read a log.  This tells Claude Code this whether
-# or not `rerun-failed-ci` is on the PATH.
+# file that holds a token in order to read a log.  Claude Code gets these instructions
+# whether or not `rerun-failed-ci` is on the PATH.
 #
 # This tells Claude Code which commits that the pull request's branch merged from other
 # branches, such as the upstream repository's default branch, change a file in a
@@ -1848,13 +1848,16 @@ CircleCI serves a workflow's jobs, each with its status and its job number in \
 \"job_number\", at https://circleci.com/api/v2/workflow/WORKFLOW/job , where WORKFLOW \
 is the workflow's UUID, such as 28344022-4ebc-4f96-89a5-26d9d7bc5193 in \
 https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/28344022-4ebc-4f96-89a5-26d9d7bc5193 \
-.  CircleCI serves a job's steps, each with the URL of its output in \"output_url\", \
-at https://circleci.com/api/v1.1/project/gh/ORG/REPO/JOB_NUMBER , where JOB_NUMBER is \
+.  CircleCI serves a job's steps at \
+https://circleci.com/api/v1.1/project/gh/ORG/REPO/JOB_NUMBER , where JOB_NUMBER is \
 the job's number, such as 354992 in \
-https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/WORKFLOW/jobs/354992 .
+https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/WORKFLOW/jobs/354992 \
+.  Each step has a list of actions in \"actions\", and each action has its status and \
+the URL of its output in \"output_url\".
 
-\`gh run view --log-failed --job JOB_ID\` prints the log of the failed steps of a \
-GitHub Actions job, where JOB_ID is the job's id, such as 145572254594 in \
+\`gh run view --repo ORG/REPO --log-failed --job JOB_ID\` prints the log of the failed \
+steps of a GitHub Actions job, where ORG/REPO is the GitHub slug of the repository in \
+the job's URL and JOB_ID is the job's id, such as 145572254594 in \
 https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 , not the run's \
 id, such as 47487443055, and not the job's name.  If that command prints nothing, or \
 refuses because the run is still in progress, then \
