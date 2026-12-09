@@ -88,6 +88,14 @@
 # under that agent.  The script treats such a working copy as it treats one
 # whose lock another script holds, before it tries to lock it.
 #
+# If a Claude session stops because the user's Claude plan has reached a
+# usage limit, such as the 5-hour limit, the script waits until the limit
+# resets, at the time that the session's log gives, and then resumes the
+# session.  The script keeps its locks while it waits.  If the limit does not
+# reset within 6 hours after the session first stops, as the weekly limit
+# might not, the script does not wait, and the session fails.  (A Codex
+# session that stops because of a usage limit fails.)
+#
 # With --print-comments, the script pulls, prints the comments, and runs no
 # agent; the crreview-resolve skill
 # (dots/.agents/skills/crreview-resolve/SKILL.md) uses it.  It refuses if an
@@ -1161,18 +1169,79 @@ if [ "$agent" = claude ]; then
   if [ -n "$chain_prompt" ]; then
     where=" in each working copy where you make them"
   fi
-  # Restricted mode ignores the user settings file, so set its commit attribution here.
   prompt "Then commit your changes$where, staging only the files that you \
-edit or create.  Do not push." \
-    | claude --restricted --strict-mcp-config --model opus \
+edit or create.  Do not push." > "$tmp/prompt"
+  : > "$log"
+  # Print the time $1, in seconds since the epoch, in the local time zone.
+  # GNU date takes -d; BSD date takes -r.
+  format_time() {
+    date -d "@$1" 2> /dev/null || date -r "$1"
+  }
+  # The session to resume, a UUID such as 7ba7d517-44fa-47d9-b7a7-4613386afb55,
+  # or empty to start a new session.
+  session_id=""
+  # The time after which the script stops waiting for a usage limit to
+  # reset, in seconds since the epoch, or empty before the first stop.
+  deadline=""
+  # When the session stops because the user's Claude plan has reached a
+  # usage limit, wait until the limit resets, then resume the session, which
+  # continues where it stopped.  Do not wait past 6 hours after the first
+  # stop, which is enough for the 5-hour limit to reset.  Each attempt
+  # appends to the log, and $tmp/attempt holds the latest attempt's records.
+  while :; do
+    first_line=$(($(wc -l < "$log") + 1))
+    # Restricted mode ignores the user settings file, so set its commit attribution here.
+    claude --restricted --strict-mcp-config --model opus \
       --settings '{"attribution": {"commit": "", "pr": ""}}' \
       --tools "Bash,Read,Edit,Write,Glob,Grep" --permission-mode acceptEdits \
+      ${session_id:+--resume "$session_id"} \
       --allowedTools "$@" \
       --disallowedTools "Bash(git *--output*)" \
-      --output-format stream-json --verbose -p > "$log"
-  status=$?
-  jq -r 'select(.type == "result") | .result' "$log"
-  check_session Claude "$status" 'any(.[]; .type == "result" and .is_error == false)'
+      --output-format stream-json --verbose -p < "$tmp/prompt" >> "$log"
+    status=$?
+    tail -n +"$first_line" "$log" > "$tmp/attempt"
+    jq -r -s 'last(.[] | select(.type == "result")) | .result // empty' "$tmp/attempt"
+    if ! jq -s -e 'last(.[] | select(.type == "result"))
+        | .is_error == true and .api_error == "usage_limit_reached"' "$tmp/attempt" > /dev/null; then
+      break
+    fi
+    session_id=$(jq -r -s 'last(.[] | select(.type == "result")) | .session_id // empty' "$tmp/attempt")
+    if [ -z "$session_id" ]; then
+      echo "${0##*/}: Claude's usage limit stopped the session, and the log" \
+        "gives no session id to resume" >&2
+      break
+    fi
+    now=$(date +%s)
+    if [ -z "$deadline" ]; then
+      deadline=$((now + 6 * 60 * 60))
+    fi
+    # The time when the limit resets, in seconds since the epoch, from the
+    # attempt's records that rejected a request, or empty if there is none.
+    # When several limits are reached, the latest reset is the one that
+    # matters.  If the log gives no reset time in the future, try again in
+    # 10 minutes.
+    resets_at=$(jq -r -s '[.[] | (select(.type == "rate_limit_event") | .rate_limit_info),
+        .api_error_params?.rate_limit_info? | select(.status? == "rejected") | .resetsAt
+        | numbers | floor] | max // empty' "$tmp/attempt")
+    if [ -n "$resets_at" ] && [ "$resets_at" -gt "$now" ]; then
+      # Wait an extra minute, in case this machine's clock is ahead of the
+      # server's.
+      delay=$((resets_at - now + 60))
+    else
+      delay=600
+    fi
+    if [ $((now + delay)) -gt "$deadline" ]; then
+      echo "${0##*/}: Claude's usage limit does not reset by" \
+        "$(format_time "$deadline"), 6 hours after the session first stopped;" \
+        "not waiting" >&2
+      break
+    fi
+    echo "${0##*/}: waiting until $(format_time $((now + delay))) to resume" \
+      "the Claude session" >&2
+    sleep "$delay"
+    printf '%s\n' "Continue." > "$tmp/prompt"
+  done
+  check_session Claude "$status" 'last(.[] | select(.type == "result")) | .is_error == false'
 else
   # The other working copies, each after "--add-dir".
   set --
