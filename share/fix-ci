@@ -1127,9 +1127,11 @@ failure_lines_before_end() {
 }
 
 # Matches the URL of a GitHub Actions job, such as
-# https://github.com/ORG/REPO/actions/runs/123/job/456, capturing its repository's
-# GitHub slug, such as "ORG/REPO", and the job's id, such as 456.
-GITHUB_JOB_URL_RE='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
+# https://github.com/ORG/REPO/actions/runs/123/job/456, possibly with an attempt, as in
+# .../runs/123/attempts/2/job/456, and possibly followed by a query or a fragment, as in
+# .../job/456?pr=7.  Captures, as BASH_REMATCH[1], its repository's GitHub slug, such as
+# "ORG/REPO", and as BASH_REMATCH[3], the job's id, such as 456.
+GITHUB_JOB_URL_RE='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+(/attempts/[0-9]+)?/job/([0-9]+)([?#]|$)'
 
 # Writes to file $5 the log of failed step $2 of the GitHub Actions job whose URL is $1,
 # such as https://github.com/ORG/REPO/actions/runs/123/job/456, and prints the lines of
@@ -1148,19 +1150,19 @@ ci_failure_lines() {
     return 1
   fi
   local raw_log_file=$5.raw status
-  gh run view --log-failed --job "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" \
+  gh run view --log-failed --job "${BASH_REMATCH[3]}" -R "${BASH_REMATCH[1]}" \
     > "$raw_log_file" 2> /dev/null
   # The first pass over the log sets "found" if a line belongs to step $2.
   LC_ALL=C awk -v step="$2" 'BEGIN { FS = OFS = "\t" }
     NR == FNR { if ($2 == step) { found = 1 }; next }
     !found || $2 == step {
       $1 = ""; $2 = ""; sub(/^\t\t/, ""); sub(/^\357\273\277/, "")
-      sub(/^[0-9][-0-9T:.]*Z ?/, ""); print
+      sub(/^[0-9][-0-9T:.]*Z ?/, "")
+      if (!/^##\[error\]Process completed with exit code [0-9]+\.$/) { print }
     }
     END { exit !found }' "$raw_log_file" "$raw_log_file" > "$5"
   status=$?
-  failure_lines_before_end "$5" "$(($(wc -l < "$5") + 1))" "$3" "$4" \
-    | LC_ALL=C grep -v -E '^[0-9]+:##\[error\]Process completed with exit code [0-9]+\.$'
+  failure_lines_before_end "$5" "$(($(wc -l < "$5") + 1))" "$3" "$4"
   return "$status"
 }
 
@@ -1178,7 +1180,7 @@ step_ran_on_macos() {
   done < <(jq -r '.jobs // [] | .[]' <<< "$1")
   while IFS= read -r url; do
     if [[ $url =~ $GITHUB_JOB_URL_RE ]] \
-      && gh api "repos/${BASH_REMATCH[1]}/actions/jobs/${BASH_REMATCH[2]}" --jq '.labels[]' \
+      && gh api "repos/${BASH_REMATCH[1]}/actions/jobs/${BASH_REMATCH[3]}" --jq '.labels[]' \
         2> /dev/null | grep -q -i macos; then
       return 0
     fi
@@ -1988,7 +1990,7 @@ formatting check did not fail"
     if [ "$line_bytes" -gt 300 ]; then
       line_bytes=300
     fi
-    local end_bytes first_end_line job_urls job_url ci_lines ci_text ci_log_file ci_log_text
+    local end_bytes first_end_line job_urls job_url job_id ci_lines ci_text ci_log_file ci_log_text
     for i in "${!failure_texts[@]}"; do
       # Text about the lines of the CI log of the failed step of the first job that ran
       # the script, among those whose log has lines that look like reports of failures,
@@ -2000,7 +2002,9 @@ formatting check did not fail"
       if [ "$line_bytes" -ge 40 ]; then
         read -r -a job_urls <<< "${failure_job_urls[i]}"
         for job_url in "${job_urls[@]}"; do
-          ci_log_file=$tmp_dir/ci-log-$((i + 1))-${job_url##*/}.txt
+          job_id=${job_url%%[?#]*}
+          job_id=${job_id##*/}
+          ci_log_file=$tmp_dir/ci-log-$((i + 1))-$job_id.txt
           if ci_lines=$(ci_failure_lines "$job_url" "${failure_steps[i]}" 10 "$line_bytes" \
             "$ci_log_file"); then
             ci_log_text="failed step \"${failure_steps[i]}\" of job $job_url"
@@ -2012,7 +2016,8 @@ formatting check did not fail"
 
 These lines of the CI log of $ci_log_text look like reports of failures.  File \
 $ci_log_file holds that log, as \`gh run view --log-failed\` prints it but without the \
-job's name, the step's name, and the time at the start of each line.  \`fix-ci\` \
+job's name, the step's name, the time at the start of each line, and the line that \
+reports the step's exit code.  \`fix-ci\` \
 precedes each line by its line number in that file and truncates it to $line_bytes \
 bytes, and if more than 20 such lines match, \`fix-ci\` shows only the first 10 and the \
 last 10 of them:
