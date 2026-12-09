@@ -118,9 +118,11 @@
 # classes' tests, as in `./gradlew :framework:test --tests ValueTest --tests
 # ValueUncheckedDefaultsTest`.
 #
-# This tells Claude Code where Azure Pipelines, CircleCI, and GitHub Actions serve the
-# logs of a public repository's jobs without credentials, so that Claude Code does not
-# read a file that holds a token in order to read a log.
+# This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
+# repository's jobs without credentials, and which `gh` commands print the log of a
+# GitHub Actions job using `gh`'s own stored login, so that Claude Code does not read a
+# file that holds a token in order to read a log.  This tells Claude Code this whether
+# or not `rerun-failed-ci` is on the PATH.
 #
 # This tells Claude Code which commits that the pull request's branch merged from other
 # branches, such as the upstream repository's default branch, change a file in a
@@ -1366,18 +1368,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.
-
-To read the log of a failed job of a public repository, you need no credentials, so do \
-not read a file that holds a token.  Azure Pipelines serves a build's records, each with \
-the URL of its log in \"log.url\", at \
-https://dev.azure.com/ORG/PROJECT/_apis/build/builds/BUILD/timeline?api-version=7.0 . \
-CircleCI serves a job's steps, each with the URL of its output in \"output_url\", at \
-https://circleci.com/api/v1.1/project/gh/ORG/REPO/JOB , and a workflow's jobs, with \
-their statuses, at https://circleci.com/api/v2/workflow/WORKFLOW/job . \
-\`gh run view --log-failed --job JOB\` prints the log of a GitHub Actions job.  Write \
-a long log to a file in a scratch directory and search it, rather than printing it \
-whole.${blocked_context}${pending_context}${gradle_context}${lint_diff_context}"
+to recognize it.${blocked_context}${pending_context}${gradle_context}${lint_diff_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
@@ -1419,6 +1410,39 @@ if [ -f "$config_file" ] \
   fi
 fi
 
+# Where Claude Code can read the log of a failed job (see the comment at the top).
+logs_context="
+
+To read the log of a failed job, do not read a file that holds a token.  Azure \
+Pipelines and CircleCI serve the logs of a public repository's jobs without \
+credentials, and \`gh\` uses its own stored login.
+
+Azure Pipelines serves a build's records, each with the URL of its log in \
+\"log.url\", at \
+https://dev.azure.com/ORG/PROJECT/_apis/build/builds/BUILD_ID/timeline?api-version=7.0 \
+, where BUILD_ID is the build's id, such as 12345 in \
+https://dev.azure.com/ORG/PROJECT/_build/results?buildId=12345 , not its build number, \
+such as 20261208.3.
+
+CircleCI serves a workflow's jobs, each with its status and its job number in \
+\"job_number\", at https://circleci.com/api/v2/workflow/WORKFLOW/job , where WORKFLOW \
+is the workflow's UUID, such as 28344022-4ebc-4f96-89a5-26d9d7bc5193 in \
+https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/28344022-4ebc-4f96-89a5-26d9d7bc5193 \
+.  CircleCI serves a job's steps, each with the URL of its output in \"output_url\", \
+at https://circleci.com/api/v1.1/project/gh/ORG/REPO/JOB_NUMBER , where JOB_NUMBER is \
+the job's number, such as 354992 in \
+https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/WORKFLOW/jobs/354992 .
+
+\`gh run view --log-failed --job JOB_ID\` prints the log of the failed steps of a \
+GitHub Actions job, where JOB_ID is the job's id, such as 145572254594 in \
+https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 , not the run's \
+id, such as 47487443055, and not the job's name.  If that command prints nothing, or \
+refuses because the run is still in progress, then \
+\`gh api repos/ORG/REPO/actions/jobs/JOB_ID/logs\` prints the job's whole log.
+
+Write a long log to a file in a scratch directory and search it, rather than printing \
+it whole."
+
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
 
@@ -1426,7 +1450,7 @@ claude "$@" "Fix the CI failure, commit, and push.  If some failure is not \
 transient, fix it, commit, and push, and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.  If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
-jobs rather than changing the code.${rerun_context}${pull_upstream_context}\
+jobs rather than changing the code.${rerun_context}${logs_context}${pull_upstream_context}\
 ${rerun_steps_context}${reformat_context}${merged_context}
 
 When you have finished, suggest changes to \`fix-ci\` (file $fix_ci_file), to \
