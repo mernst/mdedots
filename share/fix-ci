@@ -3,6 +3,9 @@
 #
 # Usage:  fix-ci [CLAUDE-OPTION]...
 #
+# If another script that locks working copies is working in this working copy, this
+# exits with status 1 and reports nothing about the CI (see the paragraph about
+# `working-tree-lock` below).
 # If no CI check of the pull request has failed, because every check passed or some
 # are still running, this exits.  Otherwise, this runs `rerun-failed-ci
 # --only-if-all-transient`, which reruns the failed CI jobs if every one failed for a
@@ -328,11 +331,13 @@
 # gives the details.  This command requires a version of `rerun-failed-ci` that supports
 # `--exit-5-if-blocked`.
 
-# Before it runs `git-pull-upstream`, this locks the working copy, with `working-tree-lock`
+# Before it reads the CI checks, this locks the working copy, with `working-tree-lock`
 # from https://github.com/plume-lib/manage-git-branches , if that is on the PATH, until it
 # exits.  So no other run of `git-push-to` or `git-pull-upstream` merges into it while
 # this, or Claude Code, edits, commits, and pushes there.  If another script that locks
-# working copies is working there, this exits with status 1.  The lock admits a
+# working copies is working there, this exits with status 1, and `working-tree-lock`
+# names that script; this reports nothing about the CI, because that script can push a
+# change that starts a new CI run.  The lock admits a
 # `git-pull-upstream` or `git-push-to` that this command or Claude Code runs, because
 # this command, which holds the lock, is an ancestor of that process.
 
@@ -2152,6 +2157,38 @@ $pushed${quick_jobs_note}${succeeded}"
   exit 0
 }
 
+# A directory for temporary files, which the EXIT trap removes.
+tmp_dir=$(mktemp -d) || exit 1
+# The directory of the working copy that this command locks, or the empty string before
+# it tries to lock one.
+lock_dir=""
+cleanup() {
+  remove_reformat_worktree
+  rm -rf "$tmp_dir"
+  if [ -n "$lock_dir" ]; then
+    working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"
+  fi
+}
+# Bash runs the EXIT trap also when a signal such as SIGINT kills it.
+trap cleanup EXIT
+
+# Lock the working copy (see the comment at the top).  Claude Code runs as a child of
+# this shell, rather than replacing it, so that the lock, whose owner is this process,
+# lasts until Claude Code exits, and so that the EXIT trap releases it.
+if command -v working-tree-lock > /dev/null; then
+  # Setting lock_dir first lets the EXIT trap release the lock even if a signal arrives
+  # just after `working-tree-lock lock` takes it.  If `working-tree-lock lock` fails,
+  # the EXIT trap's unlock does nothing, because `working-tree-lock unlock` removes
+  # only a lock that this process holds.
+  lock_dir=$PWD
+  working-tree-lock lock "$$" "${0##*/}" "$PWD" || exit 1
+  # A signal that kills bash while it waits for a child, such as Claude Code, would run
+  # the EXIT trap and release the lock while the child goes on working.  Bash runs a
+  # signal's trap only after the child exits, so these traps keep the lock until then.
+  trap 'exit 129' HUP
+  trap 'exit 143' TERM
+fi
+
 # For each check of the pull request, one line:  "fail", "pending", or "other" (such as
 # a check that passed or was skipped).
 checks=$(gh pr view --json statusCheckRollup --jq '
@@ -2173,21 +2210,6 @@ if [ -n "$checks" ] && ! grep -q -x fail <<< "$checks"; then
   fi
   exit 0
 fi
-
-# A directory for temporary files, which the EXIT trap removes.
-tmp_dir=$(mktemp -d) || exit 1
-# The directory of the working copy that this command locks, or the empty string while
-# it holds no lock.
-lock_dir=""
-cleanup() {
-  remove_reformat_worktree
-  rm -rf "$tmp_dir"
-  if [ -n "$lock_dir" ]; then
-    working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"
-  fi
-}
-# Bash runs the EXIT trap also when a signal such as SIGINT kills it.
-trap cleanup EXIT
 
 # The file to which `rerun-failed-ci` writes the failed steps, as a JSON list of objects
 # with keys "job", "url", "step", "shell", and "script" (unrunnable_steps_jq describes
@@ -2323,19 +2345,6 @@ else
   rerun_output=""
   blocked_context=""
   rerun_context=""
-fi
-
-# Lock the working copy (see the comment at the top).  Claude Code runs as a child of
-# this shell, rather than replacing it, so that the lock, whose owner is this process,
-# lasts until Claude Code exits, and so that the EXIT trap releases it.
-if command -v working-tree-lock > /dev/null; then
-  working-tree-lock lock "$$" "${0##*/}" "$PWD" || exit 1
-  lock_dir=$PWD
-  # A signal that kills bash while it waits for a child, such as Claude Code, would run
-  # the EXIT trap and release the lock while the child goes on working.  Bash runs a
-  # signal's trap only after the child exits, so these traps keep the lock until then.
-  trap 'exit 129' HUP
-  trap 'exit 143' TERM
 fi
 
 pull_upstream
