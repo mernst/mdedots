@@ -191,18 +191,18 @@
 # FILE also prints diagnostics on lines that the pull request does not change, which
 # did not cause the failure.  It tells Claude Code to use `lint-diff.py` (also from
 # plume-scripts) to select the diagnostics on changed lines, which include the lines
-# that Claude Code's own edits change.  It quotes, as "PATH:LINE: TEXT", each line (at
-# most 10 for each FILE) of the repository's CI configuration (in `.circleci/`,
-# `.github/`, `.azure*/`, and `azure-pipelines*.yml`) and shell scripts (`*.sh` and
-# `*.bash`) that redirects output to FILE, with ">", ">>", or "tee", such as
+# that Claude Code's own edits change.  It quotes, as "PATH:LINE: TEXT", each line of
+# the repository's CI configuration (in `.circleci/`, `.github/`, `.azure*/`, and
+# `azure-pipelines*.yml`) and shell scripts (`*.sh` and `*.bash`) that redirects output
+# to FILE, with ">", ">>", or "tee", such as
 # "checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew checkNullness >
 # /tmp/warnings-checkNullness.txt 2>&1) || true".  If such a line is part of a command
 # that a backslash at the end of a line continues onto other lines, it quotes the whole
-# command, as "PATH:FIRST-LAST:" followed by the command's lines.  If no line redirects
-# output to FILE,
-# it tells Claude Code that the job's script shows the command.  It does not quote a
-# line whose first non-blank character is "#", such as a commented-out command.  It
-# gives Claude Code the command that writes the diff to pass to `lint-diff.py`, `git diff
+# command once, as "PATH:FIRST-LAST:" followed by the command's lines.  It quotes at
+# most 10 commands for each FILE.  If no line redirects output to FILE, it tells Claude
+# Code that the job's script shows the command.  It does not quote a line whose first
+# non-blank character is "#", such as a commented-out command.  It gives Claude Code
+# the command that writes the diff to pass to `lint-diff.py`, `git diff
 # --merge-base BASE`, where BASE is the head commit of the pull request's base branch,
 # which the preceding paragraph defines.  It tells Claude Code to first run `git add -N`
 # on each file that Claude Code creates, because the diff otherwise omits each untracked
@@ -742,20 +742,25 @@ $(head -n 20 <<< "$related")"
 # several lines.  A command spans several lines if a backslash at the end of a line
 # continues it onto the next line.  A replaced line becomes "  PATH:FIRST-LAST:", where
 # FIRST and LAST are the numbers of the command's first and last lines, followed by each
-# line of the command, without its leading blanks, after four spaces.  PATH is relative
-# to the top-level directory of the repository of the current directory.  A line whose
-# file cannot be read is printed unchanged.
+# line of the command, without its leading blanks, after four spaces.  If several lines
+# of $1 belong to the same command, this prints the command once, for the first of them;
+# it assumes that such lines are adjacent in $1, as they are in the output of `git grep`.
+# PATH is relative to the top-level directory of the repository of the current
+# directory.  A line whose file cannot be read is printed unchanged.
 print_whole_commands() {
-  local top quoted path line
+  local top quoted path line block previous_header=""
   top=$(git rev-parse --show-toplevel 2> /dev/null)
   while IFS= read -r quoted; do
     if [[ $quoted =~ ^\ \ ([^:]+):([0-9]+): ]] && [ -r "$top/${BASH_REMATCH[1]}" ]; then
       path=${BASH_REMATCH[1]}
       line=${BASH_REMATCH[2]}
-      # A line continues onto the next one if it ends with an odd number of backslashes.
-      # The environment, unlike `awk -v`, passes a backslash unchanged.
-      TARGET=$line QUOTED_PATH=$path QUOTED=$quoted awk '
-        function continues(text) { return text ~ /(^|[^\\])(\\\\)*\\$/ }
+      # A line continues onto the next one if it ends with an odd number of backslashes
+      # and its first non-blank character is not "#":  a backslash does not continue a
+      # comment.  The environment, unlike `awk -v`, passes a backslash unchanged.
+      block=$(TARGET=$line QUOTED_PATH=$path QUOTED=$quoted awk '
+        function continues(text) {
+          return text !~ /^[[:space:]]*#/ && text ~ /(^|[^\\])(\\\\)*\\$/
+        }
         { text[NR] = $0 }
         END {
           target = ENVIRON["TARGET"] + 0
@@ -773,7 +778,12 @@ print_whole_commands() {
             sub(/^[[:space:]]+/, "", command_line)
             print "    " command_line
           }
-        }' "$top/$path"
+        }' "$top/$path")
+      # The first line of the block, which names the command's file and lines.
+      if [ "${block%%$'\n'*}" != "$previous_header" ]; then
+        printf '%s\n' "$block"
+        previous_header=${block%%$'\n'*}
+      fi
     else
       printf '%s\n' "$quoted"
     fi
@@ -788,9 +798,9 @@ print_whole_commands() {
 # path per line, such as "/tmp/warnings.txt".  A line redirects output to a file if it
 # contains ">", ">>", or "tee" (and options), then the file's path, and its first
 # non-blank character is not "#", which starts a comment.  The text quotes at most 10
-# such lines for each file; if more lines redirect output to the file, the text says how
-# many do, as in "15 commands in the repository write `/tmp/warnings.txt`, and these are
-# the first 10".  The text begins and ends with a blank line.  For a file to which
+# commands for each file; if more commands redirect output to the file, the text says
+# how many do, as in "15 commands in the repository write `/tmp/warnings.txt`, and these
+# are the first 10".  The text begins and ends with a blank line.  For a file to which
 # no line redirects output, the text says that the job's script shows the command that
 # writes the file.  If no line redirects output to any of the files, this prints
 # "  The job's script shows the command.  ".
@@ -808,8 +818,11 @@ print_lint_diff_writers() {
       -- "${pathspecs[@]}" 2> /dev/null \
       | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' \
       | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/  \1 /')
-    count=$(grep -c . <<< "$matches")
-    matches=$(print_whole_commands "$(head -n 10 <<< "$matches")")
+    matches=$(print_whole_commands "$matches")
+    # The first line of each command starts with two spaces, and each other line of a
+    # command starts with four.
+    count=$(grep -c '^  [^ ]' <<< "$matches")
+    matches=$(awk '/^  [^ ]/ { commands++ } commands <= 10' <<< "$matches")
     if [ "$count" -eq 0 ]; then
       text+="
 
