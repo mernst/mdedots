@@ -1542,14 +1542,18 @@ fi
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
 
-claude "$@" "Fix the CI failure, commit, and push.  If some failure is not \
-transient, fix it, commit, and push, and do not rerun any job, not even one that failed \
-transiently, because the push starts a new CI run.  If every failure is transient, such \
+claude "$@" "Examine the CI failures.
+
+If some failure is not transient, fix all non-transient failures, commit, and push, \
+and do not rerun any job, not even one that failed \
+transiently, because the push starts a new CI run.
+
+If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
 jobs rather than changing the code.${rerun_context}${pull_upstream_context}\
 ${rerun_steps_context}${reformat_context}${merged_context}
 
-When you have finished, suggest changes to \`fix-ci\` (file $fix_ci_file), to \
+When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \
 in https://github.com/plume-lib/manage-git-branches ), that would automate more of this \
 work or improve it.  For example, \`rerun-failed-ci\` could recognize a transient \
