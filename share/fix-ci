@@ -299,6 +299,12 @@
 # working copies is working there, this exits with status 1.  The lock admits a
 # `git-pull-upstream` or `git-push-to` that this command or Claude Code runs, because
 # this command, which holds the lock, is an ancestor of that process.
+#
+# Then, if an AI agent, such as an interactive Claude Code session, is working in the
+# working copy, or might be, this exits with status 1, without changing the working copy
+# and without running Claude Code, which would change the working copy under that agent.
+# `is-agent-working`, from https://github.com/plume-lib/manage-git-branches , tells
+# without starting an agent; if it is not on the PATH, this does not check.
 
 PROGRAM=fix-ci
 
@@ -1904,6 +1910,29 @@ if command -v working-tree-lock > /dev/null; then
   # signal's trap only after the child exits, so these traps keep the lock until then.
   trap 'exit 129' HUP
   trap 'exit 143' TERM
+fi
+
+# Do nothing where an AI agent is working (see the comment at the top).
+# `is-agent-working` does not report the agent that runs this command, if one does.  It
+# prints a line such as "4242 claude" for each agent that it finds.
+if command -v is-agent-working > /dev/null; then
+  agents=$(is-agent-working "$PWD")
+  case $? in
+    0)
+      agent_list=""
+      while read -r agent_pid agent_command; do
+        agent_list+="${agent_list:+, }$agent_command (process $agent_pid)"
+      done <<< "$agents"
+      echo "$PROGRAM: not running Claude Code in $PWD, because an AI agent is working there: $agent_list." >&2
+      exit 1
+      ;;
+    2)
+      echo "$PROGRAM: not running Claude Code in $PWD, because an AI agent might be working there." >&2
+      exit 1
+      ;;
+  esac
+else
+  echo "$PROGRAM: is-agent-working is not on the PATH, so this does not check whether an AI agent is working in $PWD." >&2
 fi
 
 pull_upstream

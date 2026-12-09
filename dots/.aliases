@@ -169,21 +169,21 @@ alias claude-review='claude "/review $(pr-number)"'
 alias claude-fix-ci=fix-ci
 alias claude-ci=fix-ci
 #
-alias claude-fix-merge-conflict='claude "If an AGENT-TODO.md file exists, follow its directions then delete it (except that often doing work in this session is better than resuming a previous session).  Fix merge conflict, commit, and push."'
+alias claude-fix-merge-conflict='claude-unless-agent-working "If an AGENT-TODO.md file exists, follow its directions then delete it (except that often doing work in this session is better than resuming a previous session).  Fix merge conflict, commit, and push."'
 alias claude-merge-conflict=claude-fix-merge-conflict
 #
 alias claude-fix-crreview=crreview-resolve
 alias claude-crreview-resolve=crreview-resolve
 #
-alias claude-fix-todo='claude "Follow the instructions in the AGENT-TODO.md file."'
+alias claude-fix-todo='claude-unless-agent-working "Follow the instructions in the AGENT-TODO.md file."'
 alias claude-todo=claude-fix-todo
 #
-alias claude-fix-build='claude "Fix the build failure, then commit and push."'
+alias claude-fix-build='claude-unless-agent-working "Fix the build failure, then commit and push."'
 alias claude-build=claude-fix-build
 #
-alias claude-uncommitted-changes='Claude "Is another session working here?  If not, assess the uncommitted changes; commit and push them if worthwhile."'
+alias claude-uncommitted-changes='claude-unless-agent-working "Assess the uncommitted changes; commit and push them if worthwhile."'
 #
-alias claude-agent-todo='if [ -f @AGENT-TODO.md ] ; then claude "See @AGENT-TODO.md .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."; else echo "No AGENT-TODO.md file exists."; exit 1; fi'
+alias claude-agent-todo='if [ -f @AGENT-TODO.md ] ; then claude-unless-agent-working "See @AGENT-TODO.md .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."; else echo "No AGENT-TODO.md file exists."; exit 1; fi'
 
 
 alias claudemax='claudetrustdir && command claude --model fable --effort max'
@@ -201,6 +201,31 @@ function claude {
     */avocado-agent | */avocado-agent-*) setting_sources=(--setting-sources user,local) ;;
   esac
   claudetrustdir && command claude --model opus --dangerously-skip-permissions "${setting_sources[@]}" "$@"
+}
+#
+# Run `claude` with the arguments, unless an AI agent, such as another Claude Code
+# session, is working in the current directory's working tree, or might be.
+# `is-agent-working`, from https://github.com/plume-lib/manage-git-branches , tells
+# without starting an agent.  To start a session anyway, run `claude` directly.
+function claude-unless-agent-working {
+  if ! command -v is-agent-working > /dev/null; then
+    echo "is-agent-working is not on the PATH, so whether an AI agent is working here is unknown." >&2
+  else
+    local agents
+    agents=$(is-agent-working)
+    case $? in
+      0)
+        echo "Not starting claude, because an AI agent is working here (process id and command):" >&2
+        printf '%s\n' "$agents" >&2
+        return 1
+        ;;
+      2)
+        echo "Not starting claude, because an AI agent might be working here." >&2
+        return 1
+        ;;
+    esac
+  fi
+  claude "$@"
 }
 #
 alias claude-use-cse='export CLAUDE_CONFIG_DIR=~/.claude-cse'
