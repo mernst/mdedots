@@ -690,9 +690,11 @@ $(head -n 20 <<< "$related")"
 # diagnostics, one path per line, such as "/tmp/warnings.txt".  A line redirects output
 # to a file if it contains ">", ">>", or "tee" (and options), then the file's path, and
 # its first non-blank character is not "#", which starts a comment.  The text quotes at
-# most 10 lines for each file, and it begins and ends with a blank line.  For a file to
-# which no line redirects output, the text says that the job's script shows the command
-# that writes the file.  If no line redirects output to any of the files, this prints
+# most 10 lines for each file; if more lines redirect output to the file, the text says
+# how many do, as in "15 lines of the repository write `/tmp/warnings.txt`, and these
+# are the first 10".  The text begins and ends with a blank line.  For a file to which
+# no line redirects output, the text says that the job's script shows the command that
+# writes the file.  If no line redirects output to any of the files, this prints
 # "  The job's script shows the command.  ".
 print_lint_diff_writers() {
   local path pattern matches count found="" text=""
@@ -707,8 +709,9 @@ print_lint_diff_writers() {
       -e "(>>?|(^|[^[:alnum:]_-])tee([[:space:]]+-[[:alnum:]-]+)*)[[:space:]]*[\"']?$pattern([^[:alnum:]_./-]|\$)" \
       -- "${pathspecs[@]}" 2> /dev/null \
       | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' \
-      | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/  \1 /' | head -n 10)
+      | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/  \1 /')
     count=$(grep -c . <<< "$matches")
+    matches=$(head -n 10 <<< "$matches")
     if [ "$count" -eq 0 ]; then
       text+="
 
@@ -721,11 +724,17 @@ The job's script shows the command that writes \`$path\`."
 
 This line of the repository writes \`$path\`:
 $matches"
-    else
+    elif [ "$count" -le 10 ]; then
       text+="
 
 These lines of the repository write \`$path\`; the job's script shows which of them \
 the job ran:
+$matches"
+    else
+      text+="
+
+$count lines of the repository write \`$path\`, and these are the first 10; the \
+job's script shows which of them the job ran:
 $matches"
     fi
   done <<< "$1"
