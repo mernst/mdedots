@@ -14,7 +14,5 @@ It is not acceptable to make a split where a merge would silently work (or mostl
 If I approve of a split:
 
 * For PRs authored by people besides me, add the split suggestion as a comment on the pull request.
-* For PRs authored by me:
-
-  * Give credit to original authors, via a "Co-authored-by:" line in the commit message.
-  * Add, at the top of all relevant PR descriptions, "Land before #N." or "Land after #N.".
+* For PRs authored by me, give credit to original authors, via a "Co-authored-by:" line in the commit message.
+* Add, at the top of all relevant PR descriptions, "Land before #N." or "Land after #N.".
