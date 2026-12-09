@@ -79,7 +79,14 @@
 # earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.  This
 # runs each distinct pair of a shell and a script only once.  Two shells that differ
 # only in the directory of their program, such as "/usr/bin/bash -e {0}" and the shell
-# "bash -e {0}" of step "formatting check", count as the same shell.
+# "bash -e {0}" of step "formatting check", count as the same shell.  If a job that ran
+# a script ran on macOS, this runs the script with the environment variable TMPDIR set
+# to a directory name that ends with "/", as TMPDIR does on macOS, because a script can
+# fail only there, as when it compares a pathname that it built from TMPDIR, such as
+# "/var/folders/T//test.F0mOAm", with the pathname that `pwd` prints, which has no "//".
+# A job ran on macOS if its name contains "macos", in any case, as in "tests
+# (macos-latest)", or if it is a GitHub Actions job one of whose runner labels, such as
+# "macos-latest", contains "macos", in any case.
 #  * If every script succeeds, and either no job's formatting check failed or this ran
 #    the Gradle tasks of the formatting checks, this exits, and you can run this command
 #    again after the new CI run finishes.  But if `git-pull-upstream` failed, this runs
@@ -1117,6 +1124,11 @@ failure_lines_before_end() {
     '
 }
 
+# Matches the URL of a GitHub Actions job, such as
+# https://github.com/ORG/REPO/actions/runs/123/job/456, capturing its repository's
+# GitHub slug, such as "ORG/REPO", and the job's id, such as 456.
+GITHUB_JOB_URL_RE='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
+
 # Prints the lines of the log of the failed steps of the GitHub Actions job whose URL is
 # $1, such as https://github.com/ORG/REPO/actions/runs/123/job/456, that
 # FAILURE_LINE_RE matches, as failure_lines_before_end prints the lines of a whole file
@@ -1125,8 +1137,7 @@ failure_lines_before_end() {
 # name, and the time with which that log begins the line.  Prints nothing if $1 is not the
 # URL of a GitHub Actions job or if `gh` cannot read its log.
 ci_failure_lines() {
-  local github_job_url_re='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
-  if ! [[ $1 =~ $github_job_url_re ]]; then
+  if ! [[ $1 =~ $GITHUB_JOB_URL_RE ]]; then
     return 0
   fi
   local log_file=$tmp_dir/ci-log-${BASH_REMATCH[2]}.txt
@@ -1135,6 +1146,28 @@ ci_failure_lines() {
       { $1 = ""; $2 = ""; sub(/^\t\t/, ""); sub(/^[0-9][-0-9T:.]*Z ?/, ""); print }' \
       > "$log_file"
   failure_lines_before_end "$log_file" "$(($(wc -l < "$log_file") + 1))" "$2" "$3"
+}
+
+# Returns 0 if a CI job that ran the script of step $1 ran on macOS, and 1 otherwise.  $1
+# is a JSON object with the keys "jobs" and "urls", as distinct_jq in rerun_failed_steps
+# prints it.  A job ran on macOS if its name contains "macos", in any case, as in "tests
+# (macos-latest)", or if its URL is that of a GitHub Actions job one of whose runner
+# labels, such as "macos-latest" or "macos-14", contains "macos", in any case.
+step_ran_on_macos() {
+  local name url
+  while IFS= read -r name; do
+    if [[ ${name,,} == *macos* ]]; then
+      return 0
+    fi
+  done < <(jq -r '.jobs // [] | .[]' <<< "$1")
+  while IFS= read -r url; do
+    if [[ $url =~ $GITHUB_JOB_URL_RE ]] \
+      && gh api "repos/${BASH_REMATCH[1]}/actions/jobs/${BASH_REMATCH[2]}" --jq '.labels[]' \
+        2> /dev/null | grep -q -i macos; then
+      return 0
+    fi
+  done < <(jq -r '.urls // [] | .[] | select(. != null)' <<< "$1")
+  return 1
 }
 
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
@@ -1790,6 +1823,7 @@ If no failure recurs, change no code."
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file words word command=() status
     local script_note="" timeout_note="" hook_note="" hook changed_files start_seconds
+    local tmpdir_note="" macos_tmpdir
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
       continue
@@ -1823,7 +1857,18 @@ made in an earlier step) by \`./gradlew\`,"
       && command -v "${command[0]##*/}" > /dev/null; then
       command[0]=${command[0]##*/}
     fi
-    echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
+    if step_ran_on_macos "$step_json"; then
+      macos_tmpdir=${TMPDIR:-/tmp}
+      if [[ $macos_tmpdir != */ ]]; then
+        macos_tmpdir+=/
+      fi
+      command=(env "TMPDIR=$macos_tmpdir" "${command[@]}")
+      tmpdir_note=", and it set the environment variable TMPDIR to \`$macos_tmpdir\`, \
+which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the script ran"
+      echo "$PROGRAM: rerunning failed step \"$step\" of $jobs with TMPDIR=$macos_tmpdir, because a job that ran it ran on macOS:" >&2
+    else
+      echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
+    fi
     cat "$script_file" >&2
     echo >&2
     start_seconds=$SECONDS
@@ -1879,8 +1924,8 @@ $changed_files
     failure_output_files+=("$step_output_file")
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
-\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the script.  The \
-script${script_note} was:
+\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
+script${tmpdir_note}.  The script${script_note} was:
 
 $(< "$script_file")
 
