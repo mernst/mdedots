@@ -292,29 +292,31 @@
 #    "@org.checkerframework.checker.nullness.qual.Nullable"; the annotation is followed
 #    by a space, not by arguments; and the diagnostic's message names the annotation by
 #    its simple name, as "@Nullable" in the example above.
-# This removes the annotation and the space after it.  Then, if a file imports an
-# annotation that this removed, and no line of the file outside a comment still uses
-# that annotation by its simple name, this restores the files to HEAD, because the
-# import would be unused.  Otherwise, if `compile-project` is on the PATH, this
-# reformats the project with `compile-project --format`, because the removal can let the
-# formatter join lines, as google-java-format does for a parameter list that now fits on
-# one line; it keeps the formatter's changes to the files that it edited, and discards
-# the formatter's changes to other files.  If the formatter fails, this restores the
-# files to HEAD.  Then it runs each command again, and runs `lint-diff.py` on its output and on the output of `git diff --merge-base BASE`, which now includes
-# the removals.  If no command ran longer than the time limit or failed without
-# reporting a diagnostic, and `lint-diff.py` selects no line, this commits the removals
-# with the message "Remove redundant annotations".  If the pull request is not blocked
-# by an open prerequisite, the commit before that commit is the head commit of the pull
-# request, and the pull request's branch, in the remote that `git push` pushes to, is at
-# that head commit, this pushes the commit, which starts a new CI run.  If the push succeeds, every failure that
-# `rerun-failed-ci` reports as not transient is an error that `ci-lint-diff` reported
-# from a file that this ran the command of, and neither `git-pull-upstream` nor the
-# rerunning of the failed steps left something for Claude Code to do, then this exits
-# without running Claude Code, and you can run this command again after the new CI run
-# finishes.  Otherwise, this tells Claude Code what it did, and runs Claude Code.  If any
-# of the conditions above fails, this removes no annotation; if a command fails or
-# `lint-diff.py` selects some line after the removal, or the commit fails, this restores
-# the files to HEAD.
+# This removes the annotation and the space after it.  Then, if a file imports
+# an annotation that this removed, and the file, outside its comments and
+# string and character literals, no longer uses that annotation by its simple
+# name, this restores the files to HEAD, because the import would be unused.
+# Otherwise, if `compile-project` is on the PATH, this reformats the project with
+# `compile-project --format`, because the removal can let the formatter join lines,
+# as google-java-format does for a parameter list that now fits on one line; it keeps
+# the formatter's changes to the files that it edited, and discards the formatter's
+# changes to other files.  If the formatter fails, this restores the files to HEAD.
+# Then it runs each command again, and runs `lint-diff.py` on its output and on the
+# output of `git diff --merge-base BASE`, which now includes the removals.  If no
+# command ran longer than the time limit or failed without reporting a diagnostic,
+# and `lint-diff.py` selects no line, this commits the removals with the message
+# "Remove redundant annotations".  If the pull request is not blocked by an open
+# prerequisite, the commit before that commit is the head commit of the pull request,
+# and the pull request's branch, in the remote that `git push` pushes to, is at
+# that head commit, this pushes the commit, which starts a new CI run.  If the push
+# succeeds, every failure that `rerun-failed-ci` reports as not transient is an error
+# that `ci-lint-diff` reported from a file that this ran the command of, and neither
+# `git-pull-upstream` nor the rerunning of the failed steps left something for Claude
+# Code to do, then this exits without running Claude Code, and you can run this command
+# again after the new CI run finishes.  Otherwise, this tells Claude Code what it
+# did, and runs Claude Code.  If any of the conditions above fails, this removes no
+# annotation; if a command fails or `lint-diff.py` selects some line after the removal,
+# or the commit fails, this restores the files to HEAD.
 #
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
@@ -1178,6 +1180,8 @@ command."
   local path writers count file line text pattern command_re command
   local output_file log_file errors_file status start_seconds selected selected_status
   local selected_count n=0 state_before
+  # The number of files of diagnostics whose command this did not run.
+  local skipped=0
   # The text of each line that this ran as a command, and the file of diagnostics that
   # the line writes, such as "/tmp/warnings.txt", in the same order.
   local ran_texts=() ran_paths=()
@@ -1192,9 +1196,13 @@ command."
     count=$(grep -c . <<< "$writers")
     if [ "$count" -ne 1 ]; then
       echo "$PROGRAM: $count lines of the repository write $path, so this does not run any of them." >&2
+      skipped=$((skipped + 1))
       continue
     fi
-    [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]] || continue
+    if ! [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]]; then
+      skipped=$((skipped + 1))
+      continue
+    fi
     file=${BASH_REMATCH[1]}
     line=${BASH_REMATCH[2]}
     text=${BASH_REMATCH[3]}
@@ -1210,6 +1218,7 @@ command."
       || [ "$(jq -n --arg script "$text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
       echo "$PROGRAM: $file:$line, which writes $path, is not a simple command, so this does not run it:" >&2
       echo "  $text" >&2
+      skipped=$((skipped + 1))
       continue
     fi
     n=$((n + 1))
@@ -1291,7 +1300,8 @@ $(head -n 50 <<< "$selected")"
 
 To check your fix, run each command again after your edits, as described above."
   fi
-  if [ "$n" -gt 0 ] && [ "$all_selected_ok" = true ] && [ -n "$all_selected" ]; then
+  if [ "$n" -gt 0 ] && [ "$skipped" -eq 0 ] && [ "$all_selected_ok" = true ] \
+    && [ -n "$all_selected" ]; then
     remove_redundant_annotations "$base" "$toplevel" "$all_selected" "$n"
   fi
 }
@@ -1347,12 +1357,13 @@ redundant_annotation_fix() {
 # removal by running the commands of run_lint_diff_writers again, commits the removals,
 # and pushes the commit, as the header comment of this file describes.  Then exits with
 # status 0 if no other failure needs Claude Code; otherwise, if this removed some
-# annotation, appends text to lint_diff_run_context that reports what this did.  $1 is the head commit of the pull request's base branch, $2 is
-# the top-level directory of the working copy, $3 is the lines that `lint-diff.py`
-# selected from the output of the commands, and $4 is the number of commands, as in the
-# arrays ran_texts and ran_paths of run_lint_diff_writers.  Exits with status 1 if a
-# command changes the working copy other than by the removals, HEAD, the branch that HEAD
-# names, or the repository's configuration file.
+# annotation, appends text to lint_diff_run_context that reports what this did.  $1 is
+# the head commit of the pull request's base branch, $2 is the top-level directory of
+# the working copy, $3 is the lines that `lint-diff.py` selected from the output of the
+# commands, and $4 is the number of commands, as in the arrays ran_texts and ran_paths
+# of run_lint_diff_writers.  Exits with status 1 if a command changes the working copy
+# other than by the removals, HEAD, the branch that HEAD names, or the repository's
+# configuration file.
 remove_redundant_annotations() {
   local base=$1 toplevel=$2 selected=$3 count=$4
   # The diagnostics among the selected lines, each once, such as
@@ -1374,16 +1385,12 @@ remove_redundant_annotations() {
     fixes+=$result$'\n'
   done <<< "$diagnostics"
   fixes=$(sort -u <<< "$fixes" | grep .)
-  local file line name text
+  local file line name
   # The files that this changed, each once.
   local edited=()
   while IFS=$'\t' read -r file line name; do
-    text=$(sed -n "${line}p" "$file")
     # The line has exactly one "@", which starts the annotation.
-    text=$(sed -E "s/@[A-Za-z_][A-Za-z0-9_.]* //" <<< "$text")
-    if ! LINE=$line TEXT=$text awk 'NR == ENVIRON["LINE"] { print ENVIRON["TEXT"]; next } { print }' \
-      "$file" > "$tmp_dir/redundant-anno.tmp" \
-      || ! cat "$tmp_dir/redundant-anno.tmp" > "$file"; then
+    if ! sed -i -E "${line}s/@[A-Za-z_][A-Za-z0-9_.]* //" "$file"; then
       echo "$PROGRAM: could not remove @$name from $file:$line, so this restores the files." >&2
       git restore --source=HEAD --worktree -- "$file" "${edited[@]}"
       return 0
@@ -1393,12 +1400,16 @@ remove_redundant_annotations() {
     fi
     echo "$PROGRAM: removed @$name, which a diagnostic reports as redundant, from $file:$line." >&2
   done <<< "$fixes"
-  # An import of a removed annotation must still be used, outside a comment.  This
-  # treats a line that starts with "/*" or "*" as a comment, and deletes the text after
-  # "//", so it can miss a use, but never counts a use in a comment.
+  # An import of a removed annotation must still be used, outside the comments and the
+  # string and character literals of the file.  The Perl program replaces each comment,
+  # text block, string literal, and character literal by a space.  It matches each one
+  # at the leftmost place where one starts, so a "//" or "/*" inside a string literal
+  # does not start a comment.  An unterminated literal or comment does not match, so it
+  # stays, but no Java file that compiles has one.
+  local strip_comments_and_literals='s{/\*.*?\*/|//[^\n]*|""".*?"""|"(?:[^"\\\n]|\\.)*"|\x27(?:[^\x27\\\n]|\\.)*\x27}{ }gs'
   while IFS=$'\t' read -r file name; do
     if grep -q -E "^[[:space:]]*import[[:space:]]+[A-Za-z0-9_.]+\\.${name}[[:space:]]*;" "$file" \
-      && ! sed -E -e '/^[[:space:]]*(\/\*|\*)/d' -e 's://.*$::' "$file" \
+      && ! perl -0777 -pe "$strip_comments_and_literals" "$file" \
         | grep -q -E "@$name([^A-Za-z0-9_]|\$)"; then
       echo "$PROGRAM: after the removal of the redundant annotations, $file would not use its import of $name, so this restores the files." >&2
       git restore --source=HEAD --worktree -- "${edited[@]}"
