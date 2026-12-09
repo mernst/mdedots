@@ -128,13 +128,25 @@ def private_searches(key: str) -> tuple[str, ...]:
 
     Returns:
         The search terms, such as ("from:alice@example.org",), or an empty tuple if the
-        file does not exist or does not contain `key`.
+        file does not exist or does not contain `key`.  If the file is unreadable or
+        malformed, or its value for `key` is not a list of strings, print a warning
+        that names the file and return an empty tuple.
     """
     try:
         searches = json.loads(PRIVATE_SEARCHES_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return ()
-    return tuple(searches.get(key, ()))
+    except (OSError, ValueError) as error:
+        warn(f"ignoring unusable file {PRIVATE_SEARCHES_PATH}: {error}")
+        return ()
+    if not isinstance(searches, dict):
+        warn(f"ignoring file {PRIVATE_SEARCHES_PATH}, which does not hold a JSON object")
+        return ()
+    value = searches.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(search, str) for search in value):
+        warn(f'ignoring "{key}" in file {PRIVATE_SEARCHES_PATH}, which is not a list of strings')
+        return ()
+    return tuple(value)
 
 
 def missing_library_message(error: ImportError) -> str:

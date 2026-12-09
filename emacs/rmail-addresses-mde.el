@@ -36,7 +36,9 @@ File `rmail-addresses-mde-data-file' sets this variable.")
 (defvar rmail-addresses-mde-data-file "~/private/mdedots/rmail-addresses-mde-data.el"
   "File that sets `addr-info-list-1', `subj-info-list', and `addr-info-list-2'.
 The file is not in the public mdedots repository, because the rules name
-correspondents.  If the file does not exist, the three lists are empty.")
+correspondents.  If the file does not exist, the three lists are empty.
+The file should set the lists with `setq', not `defvar', so that saving
+the file replaces the rules; see `rmail-addresses-mde-reload-data'.")
 
 (load rmail-addresses-mde-data-file t t t)
 
@@ -157,6 +159,16 @@ correspondents.  If the file does not exist, the three lists are empty.")
 	  addr-info-list-2))
   )
 (setup-addresses)
+
+(defun rmail-addresses-mde-reload-data ()
+  "Reload the rules and apply them, if the current buffer visits the data file.
+The data file is `rmail-addresses-mde-data-file'.  This function is on
+`after-save-hook', so saving an edit to the rules applies it."
+  (when (and buffer-file-name
+             (file-equal-p buffer-file-name rmail-addresses-mde-data-file))
+    (load rmail-addresses-mde-data-file nil t t)
+    (setup-addresses)))
+(add-hook 'after-save-hook #'rmail-addresses-mde-reload-data)
 
 
 (provide 'rmail-addresses-mde)

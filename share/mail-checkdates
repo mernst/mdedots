@@ -19,7 +19,8 @@ set -- "mernst${at}alum.mit.edu"
 # MAIL_CHECKDATES_RECIPIENTS_FILE, if set, names a different file.
 RECIPIENTS_FILE="${MAIL_CHECKDATES_RECIPIENTS_FILE:-$HOME/private/mdedots/mail-checkdates-recipients}"
 if [ -f "${RECIPIENTS_FILE}" ]; then
-  while IFS= read -r recipient; do
+  # The test of "${recipient}" handles a last line that lacks a newline.
+  while IFS= read -r recipient || [ -n "${recipient}" ]; do
     if [ -n "${recipient}" ]; then
       set -- "$@" "${recipient}"
     fi

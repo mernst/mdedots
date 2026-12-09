@@ -364,6 +364,30 @@ class PrivateSearchesTest(unittest.TestCase):
             with mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path):
                 self.assertEqual(mail_review.private_searches("senders"), ())
 
+    def assert_unusable(self, contents, key="senders"):
+        """Assert that `private_searches(key)` warns about a file holding `contents`."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "searches.json"
+            path.write_text(contents, encoding="utf-8")
+            with (
+                mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(mail_review.private_searches(key), ())
+            self.assertIn(str(path), stderr.getvalue())
+
+    def test_malformed_json_warns(self):
+        self.assert_unusable('{"senders": ["from:alice@example.org",]}')
+
+    def test_non_object_warns(self):
+        self.assert_unusable('["from:alice@example.org"]')
+
+    def test_string_value_warns(self):
+        self.assert_unusable('{"senders": "from:alice@example.org"}')
+
+    def test_non_string_element_warns(self):
+        self.assert_unusable('{"senders": ["from:alice@example.org", 3]}')
+
 
 class MissingLibraryMessageTest(unittest.TestCase):
     """Test the explanation of a missing library."""
