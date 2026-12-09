@@ -4,6 +4,10 @@
 # Do nothing by default
 default:
 
+# Run the tests of the Python scripts in share/.
+test:
+	uv run pytest
+
 # Configuration files that dots/ duplicates from the plume-scripts repository.
 PLUME_SCRIPTS_CONFIGS = \
 	.coderabbit.yaml \

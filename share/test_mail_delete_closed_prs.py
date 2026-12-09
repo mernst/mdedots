@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
@@ -22,6 +25,7 @@ GITHUB, AZURE, CIRCLECI = mdcp.SOURCES
 IssueRef = mdcp.IssueRef
 BranchRef = mdcp.BranchRef
 RefState = mdcp.RefState
+Ref = mdcp.Ref
 Disposition = mdcp.Disposition
 
 
@@ -519,6 +523,288 @@ class BatchExecuteTest(unittest.TestCase):
         )
         interval = mdcp.GMAIL_BATCH_SIZE * self.UNITS / mdcp.GMAIL_QUOTA_UNITS_PER_SECOND
         self.assertEqual(sleeps, [interval, interval])
+
+
+class FakeGmailRequest:
+    """A fake Gmail API request, which returns the result of `function` when executed."""
+
+    def __init__(self, function):
+        self.function = function
+
+    def execute(self, num_retries=0):
+        del num_retries
+        return self.function()
+
+
+class FakeGmailBatch:
+    """A fake Gmail batch request, which executes its requests one at a time."""
+
+    def __init__(self, callback):
+        self.callback = callback
+        self.requests = []
+
+    def add(self, request, request_id):
+        self.requests.append((request_id, request))
+
+    def execute(self):
+        for request_id, request in self.requests:
+            try:
+                response = request.execute()
+            except Exception as error:  # ruff: ignore[blind-except]
+                self.callback(request_id, None, error)
+            else:
+                self.callback(request_id, response, None)
+
+
+class FakeGmail:
+    """A fake Gmail service that holds threads and records the messages that it trashes.
+
+    The service implements the users(), users().threads(), and users().messages()
+    resources itself.  Its constructor's arguments are:
+
+    * `searches`: a map from a Gmail query to the pages of thread ids that
+      threads.list returns for it; a query that is absent matches no thread
+    * `threads`: a map from a thread id to the thread, as a dict like one parsed
+      from the Gmail API's JSON, with keys "id" and "messages"
+    * `errors`: a map from a thread id or message id to the exception that a
+      threads.get or messages.trash request for it raises
+    """
+
+    def __init__(self, searches, threads, errors=None):
+        self.searches = searches
+        self.thread_data = threads
+        self.errors = {} if errors is None else errors
+        self.list_arguments = []
+        self.trashed = []
+
+    def users(self):
+        return self
+
+    def threads(self):
+        return self
+
+    def messages(self):
+        return self
+
+    def new_batch_http_request(self, callback):
+        return FakeGmailBatch(callback)
+
+    def list(self, **arguments):
+        self.list_arguments.append(arguments)
+        pages = self.searches.get(arguments["q"], [[]])
+        index = int(arguments["pageToken"] or 0)
+        response = {}
+        if pages[index]:
+            response["threads"] = [{"id": thread_id} for thread_id in pages[index]]
+        if index + 1 < len(pages):
+            response["nextPageToken"] = str(index + 1)
+        return FakeGmailRequest(lambda: response)
+
+    def get(self, **arguments):
+        thread_id = arguments["id"]
+
+        def run():
+            if thread_id in self.errors:
+                raise self.errors[thread_id]
+            return self.thread_data[thread_id]
+
+        return FakeGmailRequest(run)
+
+    def trash(self, **arguments):
+        message_id = arguments["id"]
+
+        def run():
+            if message_id in self.errors:
+                raise self.errors[message_id]
+            self.trashed.append(message_id)
+            return {"id": message_id}
+
+        return FakeGmailRequest(run)
+
+
+def gmail_thread(thread_id, subject, message_ids, sender="notifications@github.com"):
+    """Return a thread, as a dict like one parsed from the Gmail API's JSON for threads.get.
+
+    The dict has the keys "id" and "messages".  Every message of the thread has
+    the given subject and sender.
+    """
+    headers = [{"name": "Subject", "value": subject}, {"name": "From", "value": sender}]
+    return {
+        "id": thread_id,
+        "messages": [
+            {"id": message_id, "labelIds": ["INBOX"], "payload": {"headers": headers}}
+            for message_id in message_ids
+        ],
+    }
+
+
+class ThreadIdsTest(unittest.TestCase):
+    """Test the listing of the threads that a Gmail search finds."""
+
+    def test_every_page_is_read(self):
+        service = FakeGmail({"q": [["t1", "t2"], ["t3"], ["t4"]]}, {})
+        self.assertEqual(mdcp.thread_ids(service, "q"), ["t1", "t2", "t3", "t4"])
+        self.assertEqual(
+            [arguments["pageToken"] for arguments in service.list_arguments], [None, "1", "2"]
+        )
+
+    def test_no_match(self):
+        self.assertEqual(mdcp.thread_ids(FakeGmail({}, {}), "q"), [])
+
+    def test_failed_search(self):
+        class FailingGmail(FakeGmail):
+            def list(self, **_arguments):
+                return FakeGmailRequest(mock.Mock(side_effect=http_error(400, "bad query")))
+
+        with self.assertRaisesRegex(RuntimeError, "Gmail search failed: q: bad query"):
+            mdcp.thread_ids(FailingGmail({}, {}), "q")
+
+
+class TrashMessagesTest(unittest.TestCase):
+    """Test the moving of messages to the trash."""
+
+    def test_failures_are_returned(self):
+        not_found = http_error(404, "not found")
+        service = FakeGmail({}, {}, {"m2": not_found})
+        self.assertEqual(mdcp.trash_messages(service, ["m1", "m2", "m3"]), {"m2": not_found})
+        self.assertEqual(service.trashed, ["m1", "m3"])
+
+
+class CandidatesTest(unittest.TestCase):
+    """Test the collection of the threads that the sources' searches find."""
+
+    def test_thread_found_by_two_sources_belongs_to_the_first(self):
+        azure_subject = "[Build failed] mernst.daikon - mernst/daikon:b - daikon - 5429bfbb"
+        service = FakeGmail(
+            {
+                f"{GITHUB.query} in:inbox": [["t1", "t2"]],
+                f"{AZURE.query} in:inbox": [["t2", "t3"]],
+            },
+            {
+                "t1": gmail_thread("t1", "[o/r] One (PR #1)", ["m1"]),
+                "t2": gmail_thread("t2", "[o/r] Two (PR #2)", ["m2"]),
+                "t3": gmail_thread("t3", azure_subject, ["m3"], "azuredevops@microsoft.com"),
+            },
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            search = mdcp.candidates(service, "in:inbox")
+        self.assertEqual(
+            [(candidate.source, candidate.thread.thread_id) for candidate in search.candidates],
+            [(GITHUB, "t1"), (GITHUB, "t2"), (AZURE, "t3")],
+        )
+        self.assertEqual(search.failures, {})
+        self.assertEqual(
+            stdout.getvalue(), "GitHub: 2 threads\nAzure DevOps: 1 threads\nCircleCI: 0 threads\n"
+        )
+
+    def test_failed_fetch_is_reported(self):
+        not_found = http_error(404, "not found")
+        service = FakeGmail(
+            {GITHUB.query: [["t1", "t2"]]},
+            {"t1": gmail_thread("t1", "[o/r] One (PR #1)", ["m1"])},
+            {"t2": not_found},
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            search = mdcp.candidates(service, "")
+        self.assertEqual([candidate.thread.thread_id for candidate in search.candidates], ["t1"])
+        self.assertEqual(search.failures, {"t2": not_found})
+
+
+class MainTest(unittest.TestCase):
+    """Test the whole script, with fake Gmail and GitHub services."""
+
+    CLOSED = RefState(True, "closed")
+    OPEN = RefState(False, "open")
+    AZURE_SUBJECT = "[Build failed] mernst.daikon - mernst/daikon:gone - daikon - 5429bfbb"
+    # The GitHub search finds t1, t2, and t3, and the Azure DevOps search finds
+    # t3 again and t4.  t2 is about an open pull request, and every other thread
+    # is about a closed one.
+    STATES: ClassVar[dict[Ref, RefState]] = {
+        IssueRef("o/r", 1): CLOSED,
+        IssueRef("o/r", 2): OPEN,
+        IssueRef("o/r", 3): CLOSED,
+        BranchRef("mernst/daikon", "gone"): CLOSED,
+    }
+
+    def service(self, errors=None):
+        """Return a fake Gmail service whose searches find the threads that STATES describes."""
+        window = mdcp.DEFAULT_WINDOW
+        return FakeGmail(
+            {
+                f"{GITHUB.query} {window}": [["t1", "t2"], ["t3"]],
+                f"{AZURE.query} {window}": [["t3", "t4"]],
+            },
+            {
+                "t1": gmail_thread("t1", "[o/r] One (PR #1)", ["m1a", "m1b"]),
+                "t2": gmail_thread("t2", "[o/r] Two (PR #2)", ["m2"]),
+                "t3": gmail_thread("t3", "[o/r] Three (PR #3)", ["m3"]),
+                "t4": gmail_thread("t4", self.AZURE_SUBJECT, ["m4"], "azuredevops@microsoft.com"),
+            },
+            errors,
+        )
+
+    def ref_states(self, refs):
+        """Return the state of each of the given refs, as STATES gives it."""
+        return {ref: self.STATES[ref] for ref in refs}
+
+    def run_main(self, service, *arguments):
+        """Run main() with the given command-line arguments.
+
+        Returns:
+            main()'s result, and what main() printed to standard output and to
+            standard error.
+        """
+        with (
+            mock.patch.object(sys, "argv", ["mail-delete-closed-prs.py", *arguments]),
+            mock.patch.object(mdcp, "gmail_service", return_value=service) as gmail_service,
+            mock.patch.object(mdcp, "ref_states", self.ref_states),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            status = mdcp.main()
+        self.assertEqual(gmail_service.call_args.args[2], mdcp.GMAIL_MODIFY_SCOPE)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_without_delete_trashes_nothing(self):
+        service = self.service()
+        status, stdout, _stderr = self.run_main(service)
+        self.assertEqual(status, 0)
+        self.assertEqual(service.trashed, [])
+        self.assertIn("Kept 1 threads: 1 not closed.", stdout)
+        self.assertIn("Would trash 3 threads; pass --delete to trash them.", stdout)
+
+    def test_delete_trashes_messages_of_closed_threads(self):
+        service = self.service()
+        status, stdout, _stderr = self.run_main(service, "--delete")
+        self.assertEqual(status, 0)
+        self.assertEqual(service.trashed, ["m1a", "m1b", "m3", "m4"])
+        self.assertIn("Trashed 3 threads.", stdout)
+
+    def test_failed_trash_fails(self):
+        service = self.service({"m1b": http_error(404, "not found")})
+        status, stdout, stderr = self.run_main(service, "--delete")
+        self.assertEqual(status, 1)
+        self.assertEqual(service.trashed, ["m1a", "m3", "m4"])
+        self.assertIn("Trashed 2 threads.", stdout)
+        self.assertIn("cannot trash message m1b: not found", stderr)
+
+    def test_failed_fetch_fails_but_trashes_the_rest(self):
+        service = self.service({"t3": http_error(404, "not found")})
+        status, stdout, stderr = self.run_main(service, "--delete")
+        self.assertEqual(status, 1)
+        self.assertEqual(service.trashed, ["m1a", "m1b", "m4"])
+        self.assertIn("Trashed 2 threads.", stdout)
+        self.assertIn("cannot fetch thread t3: not found", stderr)
+
+    def test_query_restricts_every_search(self):
+        service = FakeGmail({}, {})
+        status, stdout, _stderr = self.run_main(service, "--query", "in:inbox")
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            [arguments["q"] for arguments in service.list_arguments],
+            [f"{source.query} in:inbox {mdcp.DEFAULT_WINDOW}" for source in mdcp.SOURCES],
+        )
+        self.assertIn("No threads to trash.", stdout)
 
 
 if __name__ == "__main__":
