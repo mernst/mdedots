@@ -59,14 +59,33 @@
 # still holds the script's output 10 seconds after the script exits, this stops showing
 # the output and leaves that process running.  It does not rerun the steps of a job
 # whose formatting check failed, as `rerun-failed-ci` reports it:  a merge does not fix
-# a formatting failure, and reformatting (described below) does.  CI makes
+# a formatting failure, and reformatting (described below) does.  But `git-pull-upstream`
+# also reformats the files that the pull request changes, so a formatting failure might
+# not recur on HEAD.  So this checks the formatting first, if `rerun-failed-ci` names,
+# for each job whose formatting check failed, a Gradle formatting task that failed, and
+# the top-level directory of the working copy has an executable `gradlew`.  The job's
+# line names such a task if it contains both "; formatting check failed: " and "; Gradle
+# task TASK failed", where the last component of TASK contains "spotless" or "format"
+# (with its first letter in either case), as in ":framework:spotlessJavaCheck".  (The
+# line names the first task that failed in the job's last Gradle build, which can be a
+# task other than the formatting check, such as ":compileJava".)  This runs those Gradle
+# tasks on HEAD before any step, as in `./gradlew :framework:spotlessJavaCheck`, in the
+# same way that it runs a script, as the script of a step named "formatting check".  If
+# they succeed, this then reruns the failed steps of those jobs too, because a
+# formatting failure can hide another failure, as when Gradle stops at its first failed
+# task.  If they fail, this does not rerun those steps.  CI makes
 # `gradlew-retry` (from https://github.com/plume-lib/plume-scripts ), which runs
 # `./gradlew` and retries a build whose dependency resolution failed transiently, in an
-# earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.
-#  * If every script succeeds, and no job's formatting check failed, this exits, and you
-#    can run this command again after the new CI run finishes.  But if
-#    `git-pull-upstream` failed, this runs Claude Code.
-#  * If some script fails, or some job's formatting check failed, this runs Claude Code.
+# earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.  This
+# runs each distinct pair of a shell and a script only once.  Two shells that differ
+# only in the directory of their program, such as "/usr/bin/bash -e {0}" and the shell
+# "bash -e {0}" of step "formatting check", count as the same shell.
+#  * If every script succeeds, and either no job's formatting check failed or this ran
+#    the Gradle tasks of the formatting checks, this exits, and you can run this command
+#    again after the new CI run finishes.  But if `git-pull-upstream` failed, this runs
+#    Claude Code.
+#  * If some script fails, or some job's formatting check failed and this did not run
+#    the Gradle tasks of the formatting checks, this runs Claude Code.
 #    It gives Claude Code each script that failed, the end of each one's output, and the
 #    file that holds each one's whole output.  The end of the output omits each line of
 #    nested shell tracing except the last 10; such a line starts with "++ ", "+++ ", and
@@ -1249,15 +1268,19 @@ rerun_steps_context=""
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "step", "shell", and
 # "script", as unrunnable_steps_jq describes it), after the pull request's branch changed
-# to commit $1 while `git-pull-upstream` ran.  If every script succeeds and no job's
-# formatting check failed, or if this cannot learn the failed steps, exits with status
-# 0, because the new CI run will show whether the failures recur; but if
+# to commit $1 while `git-pull-upstream` ran.  For the jobs whose formatting check
+# failed, runs first the Gradle formatting tasks that failed in those formatting checks,
+# if `rerun-failed-ci` names them, and reruns the failed steps of those jobs only if
+# those tasks succeed.  If every script succeeds, and either no job's formatting check
+# failed or this ran those Gradle tasks, or if this cannot learn the failed steps, exits
+# with status 0, because the new CI run will show whether the failures recur; but if
 # `git-pull-upstream` failed (pull_upstream_context is set), sets rerun_steps_context
 # instead, so that Claude Code runs.  If some script fails, if some job's formatting
-# check failed, or if this does not rerun some failed step for another reason, sets
-# rerun_steps_context.  If a script changes the working copy, HEAD, the branch that HEAD
-# names, or the repository's configuration file, exits with status 1.  "Rerunning the
-# failed steps" in the header comment of this file gives the details.
+# check failed and this did not run those Gradle tasks, or if this does not rerun some
+# failed step for another reason, sets rerun_steps_context.  If a script changes the
+# working copy, HEAD, the branch that HEAD names, or the repository's configuration file,
+# exits with status 1.  "Rerunning the failed steps" in the header comment of this file
+# gives the details.
 rerun_failed_steps() {
   local branch_commit=$1
   local changed="Before you started, the pull request's branch changed to commit \
@@ -1283,6 +1306,43 @@ $changed"
     exit 0
   fi
   local pushed="$changed  That commit is HEAD."
+  # Each job whose formatting check failed, one per line, from lines of the output of
+  # `rerun-failed-ci` such as "  build: not transient; formatting check failed: ...".
+  # It omits the lines of a job's run history, such as "    run 1: not transient; ...",
+  # which name a run rather than a job.  rerun_output is set by the code that runs
+  # `rerun-failed-ci`.
+  local formatting_jobs
+  formatting_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' \
+    -e 's/^ +(.*): (timed out, )?not transient; formatting check failed: .*/\1/p' \
+    <<< "$rerun_output")
+  local toplevel
+  toplevel=$(git rev-parse --show-toplevel) || exit 1
+  # The Gradle formatting tasks that failed in the formatting checks, as in
+  # ":framework:spotlessJavaCheck :checker:spotlessJavaCheck", or the empty string if this
+  # does not run them.  This runs them, as one more script, if `rerun-failed-ci` names a
+  # failed Gradle formatting task for each job whose formatting check failed, and each of
+  # those names contains only characters that are safe in a shell script.  The header
+  # comment of this file says which tasks are formatting tasks.
+  local formatting_tasks=""
+  if [ -n "$formatting_jobs" ] && [ -x "$toplevel/gradlew" ]; then
+    local line task formatting_line_re='^  [^ ].*: (timed out, )?not transient; formatting check failed: '
+    local task_re='; Gradle task (:?[A-Za-z0-9_][A-Za-z0-9_:.-]*) failed'
+    local formatting_task_re='[Ss]potless|[Ff]ormat'
+    while IFS= read -r line; do
+      if ! [[ $line =~ $task_re ]]; then
+        formatting_tasks=""
+        break
+      fi
+      task=${BASH_REMATCH[1]}
+      if ! [[ ${task##*:} =~ $formatting_task_re ]]; then
+        formatting_tasks=""
+        break
+      fi
+      if [[ " $formatting_tasks " != *" $task "* ]]; then
+        formatting_tasks+="${formatting_tasks:+ }$task"
+      fi
+    done < <(grep -E -e "$formatting_line_re" <<< "$rerun_output")
+  fi
   # A jq program that reads the failed steps in $failed_steps_file and the output of
   # `rerun-failed-ci` in $rerun_output, and adds to each step the key "formatting":
   #  * null if `rerun-failed-ci` reports no failed job of the step's job name whose
@@ -1320,8 +1380,7 @@ $changed"
   # not report the directory in which CI ran it.  A CircleCI job's `working_directory`
   # is usually where the job checks out the repository, which is harmless, but this does
   # not distinguish it from a step's `working_directory`.
-  local toplevel runners
-  toplevel=$(git rev-parse --show-toplevel) || exit 1
+  local runners
   local working_directory_keys='{' separator=''
   local service key pathspec
   while read -r service key pathspec; do
@@ -1336,13 +1395,19 @@ circleci working_directory .circleci'
   # The JSON object $hook_runners that hook_steps_jq describes.
   runners=$(hook_runners "$toplevel") || exit 1
   # The failed steps in $failed_steps_file, with the key "formatting" that formatting_jq
-  # adds and the keys that hook_steps_jq adds; the failed steps that this reruns, which
-  # are the same but without the steps whose "formatting" is "failed"; and each distinct
-  # pair of a shell and a script among them, one JSON object per line, in the order that
-  # rerun-failed-ci wrote them, with the names of the jobs that ran it, such as {"jobs":
-  # ["build"], "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script":
-  # "./gradlew build", "hook": null}, in which "hook" is true if hook_steps_jq gave the
-  # step its script.
+  # adds and the keys that hook_steps_jq adds; the failed steps that this can rerun,
+  # which are the same but, unless formatting_tasks is set, without the steps whose
+  # "formatting" is "failed"; and each distinct pair of a shell and a script among them,
+  # one JSON object per line, in the order that rerun-failed-ci wrote them, after the
+  # script of step "formatting check" that runs formatting_tasks, if formatting_tasks is
+  # set.  Such an object has the names of the jobs that ran the script; the key "kind":
+  # "task" for the script of step "formatting check", "formatting" for a script that
+  # only jobs whose formatting check failed ran, or null otherwise; and the key "hook",
+  # which is true if hook_steps_jq gave the step its script, as in {"jobs": ["build"],
+  # "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew
+  # build", "kind": null, "hook": null}.  Two pairs are the same if their scripts are the
+  # same and their shells are the same except for the directory of the shell's program,
+  # as in "/usr/bin/bash -e {0}" and "bash -e {0}".
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
@@ -1371,14 +1436,29 @@ because a script could change those files."
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
       "$classified_steps_file") \
-    || ! jq 'map(select(.formatting != "failed"))' \
+    || ! jq --arg tasks "$formatting_tasks" \
+      'map(select(.formatting != "failed" or $tasks != ""))' \
       "$classified_steps_file" > "$rerun_steps_file" \
     || ! unknown_steps=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
       "$unrunnable_steps_jq" "$rerun_steps_file") \
-    || ! jq -c 'reduce .[] as $s ([];
-        (map(.shell == $s.shell and .script == $s.script) | index(true)) as $i
-        | if $i == null then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, hook: $s.hook}]
-          else .[$i].jobs += [$s.job] end)
+    || ! jq -c --arg tasks "$formatting_tasks" '
+      def shell_key: if type == "string" then sub("^\\S*/"; "") else . end;
+      (if $tasks == "" then []
+       else [.[] | select(.formatting == "failed") | .job] | unique
+         | map({job: ., step: "formatting check", shell: "bash -e {0}",
+                script: ("./gradlew " + $tasks), kind: "task"})
+       end)
+      + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
+      | reduce .[] as $s ([];
+        (map((.shell | shell_key) == ($s.shell | shell_key) and .script == $s.script)
+         | index(true)) as $i
+        | if $i == null
+          then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
+          else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
+                              elif . == "formatting" and $s.kind == "formatting" then "formatting"
+                              else null end)
+            | if any(.[$i].jobs[]; . == $s.job) then . else .[$i].jobs += [$s.job] end
+          end)
       | .[]' "$rerun_steps_file" > "$distinct_steps_file"; then
     unrunnable="\`jq\` could not read the failed steps that \`rerun-failed-ci\` wrote, \
 so \`fix-ci\` could not rerun any failed step on HEAD."
@@ -1399,12 +1479,17 @@ machine the command that failed in CI.  Fix each failure that recurs, commit, an
 If no failure recurs, change no code."
     return 0
   fi
-  if [ -n "$formatting_steps" ]; then
+  if [ -n "$formatting_tasks" ]; then
+    echo "$PROGRAM: a formatting check of these jobs failed, so this reruns these steps only if \`./gradlew $formatting_tasks\` succeeds on HEAD:" >&2
+    printf '%s\n' "$formatting_steps" >&2
+  elif [ -n "$formatting_steps" ]; then
     echo "$PROGRAM: a formatting check of these jobs failed, so this does not rerun these steps:" >&2
     printf '%s\n' "$formatting_steps" >&2
   fi
   local runner=() placeholder='{0}' n=0 step_json state_before
   local time_limit_seconds=7200 time_limit_text="2 hours" time_limited=false
+  # True if the script of step "formatting check", which runs formatting_tasks, failed.
+  local formatting_tasks_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
   # holds its output, and a one-line summary such as '"Run ./gradlew build" of build (exit
   # status 1)'.
@@ -1418,9 +1503,13 @@ If no failure recurs, change no code."
   fi
   state_before=$(repository_state)
   while IFS= read -r step_json; do
-    n=$((n + 1))
-    local jobs step shell script_file step_output_file words word command=() status
+    local kind jobs step shell script_file step_output_file words word command=() status
     local script_note="" timeout_note="" hook_note="" hook changed_files start_seconds
+    kind=$(jq -r '.kind // ""' <<< "$step_json")
+    if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
+      continue
+    fi
+    n=$((n + 1))
     jobs=$(jq -r '.jobs | join(", ")' <<< "$step_json")
     hook=$(jq -r '.hook // false' <<< "$step_json")
     step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
@@ -1491,6 +1580,9 @@ $changed_files
     if [ "$status" -eq 0 ] && [ -z "$hook_note" ]; then
       continue
     fi
+    if [ "$kind" = task ]; then
+      formatting_tasks_failed=true
+    fi
     # `timeout` exits with status 124 when it stops the script, or 137 when it then has to
     # kill it.  The elapsed time includes any wait for build-slot to start the script.
     if [ "$time_limited" = true ] && { [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; } \
@@ -1510,10 +1602,18 @@ It failed with exit status $status$timeout_note.${hook_note:-  }File $step_outpu
 holds its output.")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
-  # The failed steps whose scripts this reran, for Claude Code.
-  local rerun_steps_text="each failed step"
-  if [ -n "$formatting_steps" ]; then
-    rerun_steps_text="each failed step of each job whose formatting check did not fail"
+  # The scripts that this reran, for Claude Code.
+  local rerun_steps_text="the script of each failed step"
+  local tasks_text="\`./gradlew $formatting_tasks\` (the Gradle tasks that failed in the \
+formatting checks, as the script of step \"formatting check\")"
+  if [ -n "$formatting_tasks" ] && [ "$formatting_tasks_failed" = true ]; then
+    rerun_steps_text="$tasks_text, and the script of each failed step of each job whose \
+formatting check did not fail"
+  elif [ -n "$formatting_tasks" ]; then
+    rerun_steps_text="$tasks_text, and then the script of each failed step"
+  elif [ -n "$formatting_steps" ]; then
+    rerun_steps_text="the script of each failed step of each job whose formatting check \
+did not fail"
   fi
   # Text for Claude Code about the rerun scripts, or the empty string if none failed.
   local failure=""
@@ -1572,7 +1672,7 @@ $(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$e
 
 Each other script that \`fix-ci\` reran succeeded on HEAD."
     fi
-    failure="  Then \`fix-ci\` reran on HEAD the script of $rerun_steps_text, in the \
+    failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
 failed.${failures}${others}
 
@@ -1583,9 +1683,15 @@ whether the CI failure recurs on HEAD some other way, such as by running the com
 that failed in CI."
   fi
   # Text for Claude Code about the steps of the jobs whose formatting check failed, or the
-  # empty string if there are none.
+  # empty string if there are none or if this reran them.
   local formatting_note=""
-  if [ -n "$formatting_steps" ]; then
+  if [ -n "$formatting_tasks" ] && [ "$formatting_tasks_failed" = true ]; then
+    formatting_note="  \`fix-ci\` did not rerun these failed steps, because a formatting \
+check of each one's job failed, and the Gradle tasks that failed in those formatting \
+checks failed on HEAD too:
+
+$formatting_steps"
+  elif [ -n "$formatting_steps" ] && [ -z "$formatting_tasks" ]; then
     formatting_note="  \`fix-ci\` did not rerun these failed steps, because a formatting \
 check of each one's job failed, which a merge does not fix:
 
@@ -1593,8 +1699,7 @@ $formatting_steps"
   fi
   if [ -n "$failure$formatting_note" ]; then
     if [ -z "$failure" ] && [ -s "$distinct_steps_file" ]; then
-      failure="  Then \`fix-ci\` reran on HEAD the script of $rerun_steps_text, and each \
-succeeded."
+      failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, and each succeeded."
     fi
     rerun_steps_context="
 
@@ -1603,13 +1708,12 @@ $pushed${failure}${formatting_note}
 Fix each failure that recurs, commit, and push.  If no failure recurs, change no code."
     return 0
   fi
-  echo "$PROGRAM: the script of each failed step succeeded on HEAD." >&2
+  echo "$PROGRAM: this reran on HEAD $rerun_steps_text, and each succeeded." >&2
   # Claude Code runs anyway if git-pull-upstream failed, to handle that failure.
   if [ -n "$pull_upstream_context" ]; then
     rerun_steps_context="
 
-$pushed  Then \`fix-ci\` reran on HEAD the script of each failed step, and each \
-succeeded."
+$pushed  Then \`fix-ci\` reran on HEAD $rerun_steps_text, and each succeeded."
     return 0
   fi
   echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
