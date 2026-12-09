@@ -123,6 +123,15 @@ DOI_RE = re.compile(
     r"|(?<=\.)\s+(?=[a-z])"
     r")+)"
 )
+# Matches the text that a DOI might span: a DOI's first whitespace-free token
+# and up to two more tokens that follow it, unless a token begins another DOI.
+# DOI_RE's guess is wrong for some text, such as a line break between two
+# letters ("10.1109/TS E.2019.2900193") or a year after a DOI
+# ("10.1145/3368089.3409741 2020."), so doi_variants() also tries the prefixes
+# of this text that end at a whitespace.
+DOI_EXTENT_RE = re.compile(
+    r"\b10\.\d{4,9}/[-._;()/:a-zA-Z0-9]*(?:\s+(?!10\.\d)[-._;()/:a-zA-Z0-9]+){0,2}"
+)
 ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5})(?:v\d+)?", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s,;)\]]+")
 # github.com/OWNER/REPO, optionally followed by /issues/N, /pull/N, or
@@ -149,27 +158,38 @@ def strip_doi(raw):
     return doi.rstrip(".,;)")
 
 
-def doi_variants(raw):
-    """Return the DOIs that `raw` might be, most likely first.
+def doi_variants(extent):
+    """Return the DOIs that `extent` might contain, most likely first.
 
-    PDF text extraction sometimes drops an underscore from a DOI suffix and
-    leaves a space in its place, so Springer's "10.1007/3-540-45937-5_13" is
-    extracted as "10.1007/3-540-45937-5 13".  Simply deleting the space yields a
-    DOI that resolves to nothing, which makes a real reference look fabricated,
-    so a space is also tried as an underscore.  Deletion is tried first, because
-    a space more often comes from a line break inside a suffix that has no
-    underscore at all ("10.1109/ASE6 3991.2025.00119").
+    The first candidate is DOI_RE's guess, if DOI_RE matches.  PDF text
+    extraction sometimes drops an underscore from a DOI suffix and leaves a
+    space in its place, so Springer's "10.1007/3-540-45937-5_13" is extracted as
+    "10.1007/3-540-45937-5 13".  Simply deleting the space yields a DOI that
+    resolves to nothing, which makes a real reference look fabricated, so the
+    second candidate replaces each space in that guess by an underscore.
+    Deletion is tried first, because a space more often comes from a line break
+    inside a suffix that has no underscore at all ("10.1109/ASE6
+    3991.2025.00119").  The remaining candidates are the prefixes of `extent`
+    that end at a whitespace or at the end of `extent`, shortest first, in case
+    DOI_RE's guess joined the next word to the DOI or ended the DOI at a line
+    break.  No candidate has an empty suffix.
+
+    Args:
+        extent: a match of DOI_EXTENT_RE, such as "10.1109/TS E.2019.2900193"
 
     Returns:
         The candidate DOIs, without duplicates.
     """
-    variants = [strip_doi(raw)]
-    raw = raw.strip()
-    if re.search(r"\S\s+\S", raw):
-        underscored = re.sub(r"\s+", "_", raw).rstrip(".,;)")
-        if underscored not in variants:
-            variants.append(underscored)
-    return variants
+    candidates = []
+    guess_match = DOI_RE.match(extent)
+    if guess_match:
+        guess = guess_match.group(1).strip()
+        candidates.append(strip_doi(guess))
+        if re.search(r"\S\s+\S", guess):
+            candidates.append(re.sub(r"\s+", "_", guess).rstrip(".,;)"))
+    tokens = extent.split()
+    candidates.extend(strip_doi("".join(tokens[:end])) for end in range(1, len(tokens) + 1))
+    return [doi for doi in dict.fromkeys(candidates) if not doi.endswith("/")]
 
 
 # PDF text extraction joins a word that was hyphenated across a line break into
@@ -962,8 +982,8 @@ def check_reference(num, text, out):
         emit(out, "TITLE?", "could not extract a title; judge from the URLs below")
 
     seen, resolved = set(), False
-    for raw in DOI_RE.findall(text):
-        for doi in doi_variants(raw):
+    for extent in DOI_EXTENT_RE.findall(text):
+        for doi in doi_variants(extent):
             if doi in seen:
                 continue
             seen.add(doi)
