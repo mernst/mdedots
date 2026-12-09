@@ -1,7 +1,8 @@
 #!/bin/sh
-# Assign the GitHub pull request whose head is the current branch to the user
-# that gh is logged in as, and print the pull request's URL.
+# Assign the open GitHub pull request whose head is the current branch to the
+# user that gh is logged in as, and print the pull request's URL.
 # See `pr-number` (in plume-lib/git-scripts) for how the pull request is found.
+# Exits with status 1, assigning nobody, if that pull request is closed or merged.
 
 set -eu
 
@@ -13,6 +14,14 @@ fi
 # `pr-number --url` finds the same URL that `pr-url` prints, but it does not
 # open a web browser.
 url=$(pr-number --url)
+# `pr-number` falls back to a closed or merged pull request when the branch has
+# no open one.
+state=$(gh pr view "$url" --json state --jq .state)
+if [ "$state" != "OPEN" ]; then
+  echo "pr-assign-me: the pull request of this branch is $state, not open: $url" >&2
+  exit 1
+fi
 # A URL, unlike a number, identifies the repository, which can be the parent of
 # a fork rather than the repository that gh would guess.
-gh pr edit "$url" --add-assignee @me
+gh pr edit "$url" --add-assignee @me > /dev/null
+echo "$url"
