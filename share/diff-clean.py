@@ -702,16 +702,19 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
         diff, with the runs merged
     """
     escaped = re.escape(indicator)
+    # For "-", the first character after the second run cannot be "\":  a "\ No newline at end
+    # of file" line describes the line before it, and the merge would insert added lines before
+    # the "\" line.  For "+", the merge inserts lines before the first run, so the "\" line still
+    # follows the last added line.
+    cannot_follow = escaped + ("\\\\" if indicator == "-" else "")
     regexp = re.compile(
         # The line before the first run, which can be empty.
         rf"^(?!{escaped}).*\n"
         rf"((?:{escaped}.*\n)+)"
         r"(?: [\]\[(){}* \t\n\r]*\n)+"
         rf"((?:{escaped}.*\n)+)"
-        # The first character after the second run.  It is not "\\":  a "\\ No newline at end
-        # of file" line describes the line before it, and for "-", the merge inserts lines
-        # before the "\\" line.
-        rf"[^{escaped}\\]",
+        # The first character after the second run.
+        rf"[^{cannot_follow}]",
         re.MULTILINE,
     )
     # Each merge rebuilds the text that it is applied to, which takes time proportional to the

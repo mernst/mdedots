@@ -578,12 +578,24 @@ class ConcatenateTest(unittest.TestCase):
         self.assertEqual(diff_clean.concatenate_hunks(diff), diff)
 
     def test_no_newline_marker(self):
-        r"""Two runs are not merged if a "\ No newline at end of file" line follows them.
+        r"""Two runs of removed lines are not merged if a "\ No newline" line follows them.
 
-        Merging two runs of removed lines would insert added lines before the marker.
+        Merging the runs would insert added lines before the "\ No newline at end of file" line.
         """
         diff = lines(" a", "-b", " )", "-c", "\\ No newline at end of file", "+d")
         self.assertEqual(diff_clean.concatenate_hunks(diff), diff)
+
+    def test_no_newline_marker_added_lines(self):
+        r"""Two runs of added lines are merged even if a "\ No newline" line follows them.
+
+        The merge inserts removed lines before the first run, so the "\ No newline at end of
+        file" line still follows the last added line.
+        """
+        diff = lines(" a", "+b", " )", "+c", "\\ No newline at end of file")
+        self.assertEqual(
+            diff_clean.concatenate_hunks(diff),
+            lines(" a", "-)", "+b", "+)", "+c", "\\ No newline at end of file"),
+        )
 
     def test_segments(self):
         """Merging within short segments of a diff has the same result as within all of it."""
