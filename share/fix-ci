@@ -81,18 +81,25 @@
 #    failure status, without running Claude Code, so that you can inspect the change.
 #    It first lists each script that failed before the script that made the change ran.
 #  * A GitHub Actions step that ran the action `j178/prek-action` or `pre-commit/action`
-#    runs the hooks of a git hook framework, prek or pre-commit, on every file of the
-#    repository.  This reruns such a step as the script `prek run --all-files
-#    --show-diff-on-failure` (or `pre-commit run ...` for `pre-commit/action`, if
-#    `pre-commit` is on the PATH), with the shell `bash -e {0}`, under the same
-#    conditions as any other script.  It recognizes such a step only by the name that
-#    GitHub Actions gives a step that the workflow does not name, such as "Run
-#    j178/prek-action@v3.1.2".  It does not rerun such a step if the framework's command
-#    is not on the PATH, if the top-level directory of the working copy has no
-#    configuration file for it (`prek.toml`, `.pre-commit-config.yaml`, or
-#    `.pre-commit-config.yml`; pre-commit reads only the last two), or if a workflow in
-#    `.github/workflows` at HEAD passes such an action the input `extra-args` or
-#    `extra_args`, which can select other hooks or files than every hook on every file.
+#    runs the hooks of a git hook framework, prek or pre-commit.  This recognizes such a
+#    step only by the name that GitHub Actions gives a step that the workflow does not
+#    name, such as "Run j178/prek-action@v3.1.2".
+#    - `j178/prek-action` runs no script that its log shows, so this reruns its step as
+#      the script `prek run --all-files --show-diff-on-failure`, which runs every hook on
+#      every file, with the shell `bash -e {0}`, under the same conditions as any other
+#      script.  It does not rerun such a step if `prek` is not on the PATH, if the
+#      top-level directory of the working copy has no configuration file for prek
+#      (`prek.toml`, `.pre-commit-config.yaml`, or `.pre-commit-config.yml`), or if a
+#      workflow in `.github/workflows` at HEAD contains the key `extra-args`,
+#      `extra_args`, or `install-only`, for any action and with any value.  Those inputs
+#      of `j178/prek-action` can select other hooks or files than every hook on every
+#      file, or run no hooks at all.
+#    - `pre-commit/action` runs a script that its log shows, such as `pre-commit run
+#      --show-diff-on-failure --color=always --all-files`, so this reruns that script like
+#      any other.  If `pre-commit` is not on the PATH, this runs `prek` in its place.  It
+#      does not rerun such a step if neither `pre-commit` nor `prek` is on the PATH, or if
+#      the top-level directory of the working copy has no `.pre-commit-config.yaml` or
+#      `.pre-commit-config.yml`.
 #    A hook that fixes files, such as a formatter, changes files as its way to fail.  So
 #    if such a script changes only tracked files, and not HEAD, the branch that HEAD
 #    names, or the repository's configuration file, then this restores those files to
@@ -902,28 +909,42 @@ unrunnable_steps_jq='
     else empty end;
   .[] | reason as $reason | "\(.job): \(.step // "unnamed step") (\($reason))"'
 
-# A jq program that reads failed steps, as unrunnable_steps_jq describes them, and gives
-# a script to each step that ran a GitHub Actions action that runs git hooks, such as
-# the step "Run j178/prek-action@v3.1.2", whose "shell" and "script" are null.  The jq
-# variable $hook_runners is a JSON object, which hook_runners prints, that maps the name
-# of each such action, such as "j178/prek-action", to an object with either the key
-# "command", the command that runs the hooks, such as "prek", or the key "reason", why
-# fix-ci does not run them, such as "`prek` is not on the PATH".  To such a step, if its
-# action has a command, this adds a POSIX "shell", a "script" that runs every hook on
-# every file, and "hook": true; otherwise, it adds "hook_reason", which says why fix-ci
-# does not rerun the step.  It leaves each other step unchanged.
+# A jq program that reads failed steps, as unrunnable_steps_jq describes them, and
+# marks each step that ran a GitHub Actions action that runs git hooks, such as the
+# step "Run j178/prek-action@v3.1.2".  The jq variable $hook_runners is a JSON object,
+# which hook_runners prints, that maps the name of each such action, such as
+# "j178/prek-action", to an object with either the key "command", the command that
+# runs the hooks, such as "prek", or the key "reason", why fix-ci does not run them,
+# such as "`prek` is not on the PATH".
+#  * A step of `j178/prek-action` has a null "shell" and "script".  If its action has a
+#    command, this adds a POSIX "shell", a "script" that runs every hook on every file,
+#    and "hook": true.
+#  * A step of `pre-commit/action`, a composite action, has the shell and script of the
+#    action's step that failed.  If that script runs `pre-commit run`, and its action
+#    has a command, this replaces `pre-commit` in the script by the command and adds
+#    "hook": true.
+# To such a step whose action has no command, this adds "hook_reason", which says why
+# fix-ci does not rerun the step.  It leaves each other step unchanged.
 # shellcheck disable=SC2016 # The $ and backquotes are jq's, not the shell's.
 hook_steps_jq='
   map(((.step // "") | capture("^Run (?<action>[^@\\s]+)@\\S+$").action // null) as $action
-      | if .shell != null or .script != null or .timed_out == true or $action == null
-           or $hook_runners[$action] == null then .
-        elif $hook_runners[$action].command != null then
-          .shell = "bash -e {0}"
-          | .script = "\($hook_runners[$action].command) run --all-files --show-diff-on-failure"
-          | .hook = true
-        else
-          .hook_reason = "it ran the action `\($action)`, which fix-ci reruns as `prek run` or `pre-commit run`, but \($hook_runners[$action].reason)"
-        end)'
+      | ($hook_runners[$action // ""]) as $runner
+      | if .timed_out == true or $runner == null then .
+        elif $action == "j178/prek-action" and .shell == null and .script == null then
+          if $runner.command == null then .hook_reason = $runner.reason
+          else .shell = "bash -e {0}"
+            | .script = "\($runner.command) run --all-files --show-diff-on-failure"
+            | .hook = true
+          end
+        elif $action == "pre-commit/action" and .shell != null
+             and (.script // "" | test("^pre-commit run(\\s|$)")) then
+          if $runner.command == null then .hook_reason = $runner.reason
+          else .script |= "\($runner.command)\(.[("pre-commit" | length):])" | .hook = true
+          end
+        else . end
+      | if .hook_reason != null then
+          .hook_reason = "it ran the action `\($action)`, which fix-ci reruns with `prek run` or `pre-commit run`, but \(.hook_reason)"
+        else . end)'
 
 # Prints the JSON object $hook_runners that hook_steps_jq describes, such as
 # {"j178/prek-action": {"command": "prek"}, "pre-commit/action": {"reason": "`pre-commit`
@@ -935,24 +956,22 @@ hook_runners() {
   if [ -f "$toplevel/.pre-commit-config.yaml" ] || [ -f "$toplevel/.pre-commit-config.yml" ]; then
     pre_commit_config=true
   fi
-  if git grep -q -E '^([^#]*[^#[:alnum:]_-])?extra[-_]args[[:space:]]*:' HEAD -- .github/workflows 2> /dev/null; then
-    prek_reason="a workflow in \`.github/workflows\` passes an action the input \`extra-args\` or \`extra_args\`, which fix-ci does not read"
-    pre_commit_reason=$prek_reason
+  if git -C "$toplevel" grep -q -E '^([^#]*[^#[:alnum:]_-])?(extra[-_]args|install-only)[[:space:]]*:' \
+    HEAD -- .github/workflows 2> /dev/null; then
+    prek_reason="a workflow in \`.github/workflows\` contains the key \`extra-args\`, \`extra_args\`, or \`install-only\`, which can make \`j178/prek-action\` run other hooks or files than every hook on every file, or no hooks"
+  elif [ ! -f "$toplevel/prek.toml" ] && [ "$pre_commit_config" = false ]; then
+    prek_reason="the top-level directory of the working copy has no \`prek.toml\`, \`.pre-commit-config.yaml\`, or \`.pre-commit-config.yml\`"
+  elif ! command -v prek > /dev/null; then
+    prek_reason="\`prek\` is not on the PATH"
+  fi
+  if [ "$pre_commit_config" = false ]; then
+    pre_commit_reason="the top-level directory of the working copy has no \`.pre-commit-config.yaml\` or \`.pre-commit-config.yml\`"
+  elif command -v pre-commit > /dev/null; then
+    pre_commit_command=pre-commit
+  elif command -v prek > /dev/null; then
+    pre_commit_command=prek
   else
-    if [ ! -f "$toplevel/prek.toml" ] && [ "$pre_commit_config" = false ]; then
-      prek_reason="the top-level directory of the working copy has no \`prek.toml\`, \`.pre-commit-config.yaml\`, or \`.pre-commit-config.yml\`"
-    elif ! command -v prek > /dev/null; then
-      prek_reason="\`prek\` is not on the PATH"
-    fi
-    if [ "$pre_commit_config" = false ]; then
-      pre_commit_reason="the top-level directory of the working copy has no \`.pre-commit-config.yaml\` or \`.pre-commit-config.yml\`"
-    elif command -v pre-commit > /dev/null; then
-      pre_commit_command=pre-commit
-    elif command -v prek > /dev/null; then
-      pre_commit_command=prek
-    else
-      pre_commit_reason="\`pre-commit\` and \`prek\` are not on the PATH"
-    fi
+    pre_commit_reason="\`pre-commit\` and \`prek\` are not on the PATH"
   fi
   jq -n -c --arg prek_reason "$prek_reason" --arg pre_commit_reason "$pre_commit_reason" \
     --arg pre_commit_command "$pre_commit_command" '
@@ -1029,10 +1048,12 @@ $changed"
   # not report the directory in which CI ran it.  A CircleCI job's `working_directory`
   # is usually where the job checks out the repository, which is harmless, but this does
   # not distinguish it from a step's `working_directory`.
+  local toplevel runners
+  toplevel=$(git rev-parse --show-toplevel) || exit 1
   local working_directory_keys='{' separator=''
   local service key pathspec
   while read -r service key pathspec; do
-    if git grep -q -E "^([^#]*[^#[:alnum:]_-])?${key}[[:space:]]*:" HEAD -- "$pathspec" 2> /dev/null; then
+    if git -C "$toplevel" grep -q -E "^([^#]*[^#[:alnum:]_-])?${key}[[:space:]]*:" HEAD -- "$pathspec" 2> /dev/null; then
       working_directory_keys+="$separator\"$service\": \"$key\""
       separator=', '
     fi
@@ -1040,8 +1061,6 @@ $changed"
 azure workingDirectory :(glob)**/*.y*ml
 circleci working_directory .circleci'
   working_directory_keys+='}'
-  local toplevel runners
-  toplevel=$(git rev-parse --show-toplevel) || exit 1
   # The JSON object $hook_runners that hook_steps_jq describes.
   runners=$(hook_runners "$toplevel") || exit 1
   # The failed steps in $failed_steps_file, with the key "formatting" that formatting_jq
@@ -1167,8 +1186,11 @@ made in an earlier step) by \`./gradlew\`,"
     if [ "$hook" = true ] && [ "$(repository_state)" = "$state_before" ] \
       && [ -n "$(git status --porcelain)" ] && ! git status --porcelain | grep -q '^??'; then
       changed_files=$(git diff --name-only HEAD | sed 's/^/  /')
-      if ! git restore --source=HEAD --staged --worktree -- :/; then
-        echo "$PROGRAM: the script of failed step \"$step\" of $jobs (exit status $status) changed these files, and \`git restore\` could not restore them to HEAD:" >&2
+      if ! git restore --source=HEAD --staged --worktree -- :/ \
+        || [ -n "$(git status --porcelain)" ]; then
+        echo "$PROGRAM: the script of failed step \"$step\" of $jobs (exit status $status) changed these files:" >&2
+        echo "$changed_files" >&2
+        echo "\`git restore\` could not restore all of them to HEAD, as for a change inside a submodule:" >&2
         git status --short --branch >&2
         echo "Inspect the changes, as with \`git status\` and \`git diff\`, undo them, and run $PROGRAM again." >&2
         exit 1
