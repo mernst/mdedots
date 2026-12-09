@@ -59,11 +59,12 @@ In a TMPDIR, this script deletes:
    its projects.
 It never deletes the scratchpad directory or the session directory of a running
 Claude Code session.  A session is running if a file ~/.claude*/sessions/PID.json
-or $CLAUDE_CONFIG_DIR/sessions/PID.json records its id and PID is the process id
-of a running process.  If a Claude Code process is running but no running session
-has a session directory in a given sessions directory, then the script cannot tell
-which of that directory's session directories belong to running sessions, so it
-deletes none of them.
+or $CLAUDE_CONFIG_DIR/sessions/PID.json records its id, and either PID is the
+process id of a running process that started when the file says, or the file
+says that the process runs on another machine or in another PID namespace.  If a
+Claude Code process is running but no running session has a session directory in a
+given sessions directory, then the script cannot tell which of that directory's
+session directories belong to running sessions, so it deletes none of them.
 It never deletes a jdtls workspace that a running process uses, that is, one
 that a running process's command line names after "-data".
 It does not touch the TMPDIR's other files or directories.
@@ -528,6 +529,75 @@ def process_exists(pid: int) -> bool:
     return True
 
 
+def process_start_time(pid: int) -> str | None:
+    """Return the start time of the process whose process id is `pid`.
+
+    Args:
+        pid: a process id.
+
+    Returns:
+        The process's start time, in clock ticks since the machine booted, such as
+        "362627740", as field 22 of /proc/PID/stat gives it; or None if /proc does not
+        describe the process.
+    """
+    try:
+        stat_line = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    # Field 2, the program name, is in parentheses and can contain spaces.
+    fields = stat_line[stat_line.rfind(")") + 2 :].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+@functools.cache
+def local_pid_domain() -> str | None:
+    """Return the PID domain of this process, in the form that Claude Code records.
+
+    A PID domain names the machine and the PID namespace in which a process id is
+    meaningful.
+
+    Returns:
+        A string such as "linux:dc8bd02f695348be842fbbffa6b9efde:pid:[4026531836]",
+        made of this machine's id (from /etc/machine-id) and this process's PID
+        namespace; or None if either cannot be read.
+    """
+    try:
+        machine_id = pathlib.Path("/etc/machine-id").read_text().strip()
+        namespace = str(pathlib.Path("/proc/self/ns/pid").readlink())
+    except OSError:
+        return None
+    return f"linux:{machine_id}:{namespace}"
+
+
+def session_process_running(session: dict[str, object], pid: int) -> bool:
+    """Return true if the Claude Code process of a session record might be running.
+
+    Args:
+        session: a session record, as a dict parsed from Claude Code's JSON, with keys
+            such as "pid", "pidDomain", and "procStart".
+        pid: the process id that the record gives.
+
+    Returns:
+        False if the record's process is known not to be running:  its PID domain is
+        this process's (or is not recorded), and either no process has id `pid`, or
+        that process started at a time other than the record's "procStart".  True
+        otherwise, including when the process runs on another machine or in another PID
+        namespace.
+    """
+    pid_domain = session.get("pidDomain")
+    local = local_pid_domain()
+    if isinstance(pid_domain, str) and local is not None and pid_domain != local:
+        return True
+    if not process_exists(pid):
+        return False
+    recorded_start = session.get("procStart")
+    if isinstance(recorded_start, (str, int)):
+        actual_start = process_start_time(pid)
+        if actual_start is not None and actual_start != str(recorded_start):
+            return False
+    return True
+
+
 @functools.cache
 def running_claude_sessions() -> frozenset[str]:
     """Return the ids of the running Claude Code sessions.
@@ -535,8 +605,8 @@ def running_claude_sessions() -> frozenset[str]:
     Claude Code records each running session in a file CONFIG/sessions/PID.json, where
     CONFIG is its configuration directory, as a JSON object with keys such as "pid",
     the process id of the Claude Code process, and "sessionId", the session id.  This
-    procedure ignores a file whose process does not exist, and a file that cannot be
-    read or parsed.
+    procedure ignores a file whose process is known not to be running (see
+    session_process_running), and a file that cannot be read or parsed.
 
     Returns:
         The session ids, each a UUID such as "7aa8b709-8c91-4d9f-99bf-11f3d62bfe4a".
@@ -552,7 +622,11 @@ def running_claude_sessions() -> frozenset[str]:
                 continue
             pid = session.get("pid")
             session_id = session.get("sessionId")
-            if isinstance(pid, int) and isinstance(session_id, str) and process_exists(pid):
+            if (
+                isinstance(pid, int)
+                and isinstance(session_id, str)
+                and session_process_running(session, pid)
+            ):
                 result.add(session_id)
     return frozenset(result)
 

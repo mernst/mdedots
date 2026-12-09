@@ -29,7 +29,7 @@ def make_file(path: Path, content: str = "x") -> Path:
     """Create a file, and the directories that contain it.
 
     Args:
-        path: the file to create.
+        path: a file to create.
         content: the file's content.
 
     Returns:
@@ -98,6 +98,33 @@ class RunningClaudeSessionsTest(TempDirTestCase):
         with mock.patch.object(clean_disk_space, "claude_config_dirs", return_value=[config]):
             self.assertEqual(clean_disk_space.running_claude_sessions(), {"running"})
 
+    def test_pid_domain_and_start_time(self) -> None:
+        """A record from another PID domain is running; one with a reused PID is not."""
+        config = self.tmp / "config"
+        local = "linux:local-machine:pid:[1]"
+        start = clean_disk_space.process_start_time(os.getpid())
+        records = {
+            "same-start": {"pid": os.getpid(), "pidDomain": local, "procStart": start},
+            "other-start": {"pid": os.getpid(), "pidDomain": local, "procStart": "1"},
+            "other-machine": {
+                "pid": dead_pid(),
+                "pidDomain": "linux:other-machine:pid:[1]",
+                "procStart": "1",
+            },
+            "same-machine-exited": {"pid": dead_pid(), "pidDomain": local},
+        }
+        for i, (session_id, record) in enumerate(records.items()):
+            make_file(
+                config / "sessions" / f"{i}.json", json.dumps({**record, "sessionId": session_id})
+            )
+        with (
+            mock.patch.object(clean_disk_space, "claude_config_dirs", return_value=[config]),
+            mock.patch.object(clean_disk_space, "local_pid_domain", return_value=local),
+        ):
+            self.assertEqual(
+                clean_disk_space.running_claude_sessions(), {"same-start", "other-machine"}
+            )
+
     def test_no_config_dir(self) -> None:
         """A configuration directory that does not exist records no sessions."""
         with mock.patch.object(
@@ -132,7 +159,7 @@ class CleanClaudeSessionsTest(TempDirTestCase):
         """Run clean_tmpdir on `self.tmpdir`.
 
         Args:
-            running_sessions: the ids of the sessions that are running.
+            running_sessions: ids of the sessions that are running.
             claude_running: true if a Claude Code process is running.
             dry_run: true if the directories should be reported, but not deleted.
 
