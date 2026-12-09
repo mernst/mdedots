@@ -67,6 +67,7 @@ DISCOVERY_FAILURE = (
     "Google browser-account discovery no longer works; mail_review.py must be rewritten"
 )
 NETWORK_FAILURE = "network failure; check the network connection and try again"
+TEMPORARY_FAILURE = "Google is temporarily unavailable; try again later"
 # Delay after opening a browser tab, to avoid overwhelming the browser.
 TAB_DELAY_SECONDS = 0.1
 
@@ -349,8 +350,10 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
         Usable credentials, or None if the user must authorize the account again.
 
     Raises:
-        RuntimeError: if the refresh request cannot reach Google, as when the
-            computer is offline.
+        RuntimeError: if a Google client library is missing; if the refresh
+            request cannot reach Google, as when the computer is offline; or if
+            Google's token endpoint keeps failing with an error that Google
+            marks as temporary, such as HTTP status 503.
     """
     if not config.token_path.exists():
         return None
@@ -373,9 +376,21 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
         # Authorizing the account again would need the network too.
         message = f"{NETWORK_FAILURE}: cannot refresh credentials in {config.token_path}: {error}"
         raise RuntimeError(message) from error
-    except (GoogleAuthError, OSError, ValueError) as error:
-        # The cache is unreadable or malformed, or its refresh token has
-        # expired or been revoked.  Authorizing the account again fixes it.
+    except GoogleAuthError as error:
+        if getattr(error, "retryable", False):
+            # Google failed temporarily, as with HTTP status 503, so the cache
+            # might be fine.
+            message = (
+                f"{TEMPORARY_FAILURE}: cannot refresh credentials in {config.token_path}: {error}"
+            )
+            raise RuntimeError(message) from error
+        # The refresh token has expired or been revoked.  Authorizing the
+        # account again fixes it.
+        warn(f"ignoring unusable cached credentials in {config.token_path}: {error}")
+        return None
+    except (OSError, ValueError) as error:
+        # The cache is unreadable or malformed.  Authorizing the account again
+        # fixes it.
         warn(f"ignoring unusable cached credentials in {config.token_path}: {error}")
         return None
     return credentials if credentials.valid else None
@@ -461,7 +476,14 @@ def gmail_service(
     except RuntimeError:
         raise
     except Exception as error:
-        msg = f"cannot authorize {config.email}: {error}"
+        if is_transient_api_error(error):
+            # An HTTP status means that Google answered; otherwise the request
+            # did not reach Google.
+            has_status = getattr(getattr(error, "resp", None), "status", None) is not None
+            failure = TEMPORARY_FAILURE if has_status else NETWORK_FAILURE
+            msg = f"{failure}: cannot reach Gmail for {config.email}: {error}"
+        else:
+            msg = f"cannot authorize {config.email}: {error}"
         raise RuntimeError(msg) from error
 
 

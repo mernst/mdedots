@@ -125,10 +125,10 @@ REQUESTS_TIMEOUT = type("Timeout", (OSError,), {})
 
 
 def fake_requests_module(post):
-    """Return a module that stands in for the requests library.
+    """Return a stand-in for the requests library whose post is `post`.
 
     Args:
-        post: the function that replaces `requests.post`
+        post: a function that replaces `requests.post`
     """
     return types.SimpleNamespace(
         post=post, ConnectionError=REQUESTS_CONNECTION_ERROR, Timeout=REQUESTS_TIMEOUT
@@ -513,6 +513,43 @@ class CachedCredentialsTest(unittest.TestCase):
         ):
             mail_review.gmail_service(config, Path(client_secret.name))
         installed_app_flow.from_client_secrets_file.assert_not_called()
+
+    def test_temporary_refresh_failure_does_not_start_authorization(self):
+        class Unavailable:
+            valid = False
+            expired = True
+            refresh_token = "refresh"
+
+            def refresh(self, _request):
+                refresh_error = type("RefreshError", (GOOGLE_AUTH_ERROR,), {"retryable": True})
+                raise refresh_error("503 Service Unavailable")
+
+        with (
+            self.cached_token(lambda _path, _scopes: Unavailable()) as config,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            self.assertRaisesRegex(RuntimeError, "^Google is temporarily unavailable"),
+        ):
+            mail_review.cached_credentials(config)
+        self.assertNotIn("unusable cached credentials", stderr.getvalue())
+
+    def test_offline_profile_request_reports_network_failure(self):
+        credentials = types.SimpleNamespace(valid=True, expired=False, refresh_token=None)
+        service = mock.Mock()
+        service.users().getProfile().execute.side_effect = ConnectionResetError("reset")
+        flow_modules = {
+            "google_auth_oauthlib": types.SimpleNamespace(),
+            "google_auth_oauthlib.flow": types.SimpleNamespace(InstalledAppFlow=mock.Mock()),
+            "googleapiclient": types.SimpleNamespace(),
+            "googleapiclient.discovery": types.SimpleNamespace(
+                build=mock.Mock(return_value=service)
+            ),
+        }
+        with (
+            self.cached_token(lambda _path, _scopes: credentials) as config,
+            mock.patch.dict(sys.modules, flow_modules),
+            self.assertRaisesRegex(RuntimeError, "^network failure"),
+        ):
+            mail_review.gmail_service(config)
 
     def test_malformed_cache_requires_authorization(self):
         def malformed(_path, _scopes):
