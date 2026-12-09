@@ -53,7 +53,7 @@ else
   cronic make -C ~/bin/src/mdedots
 fi
 
-## Commit some projects without examination or a log message.
+## Commit and push some projects without examination or a log message.
 ## Omit ~/public_html because it is publicly-visible and I should examine changes.
 for dir in ~/bib ~/bin/src/mdedots ~/research/notes ~/wisdom; do
   if [ -d $dir ]; then
