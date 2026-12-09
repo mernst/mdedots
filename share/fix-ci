@@ -112,12 +112,16 @@
 #    its script, or a step of a job that ran longer than its time limit.  This does not
 #    rerun a step whose shell is not a POSIX shell such as bash or sh, as on Windows.  It
 #    does not rerun a step of a job whose name is that of a job whose formatting check
-#    failed, if more than one failed job has that name, because `rerun-failed-ci` does
-#    not say which of them failed its formatting check.  It does not rerun any step of a
-#    CI service, such as GitHub Actions, whose configuration in the repository sets the
-#    directory in which some step runs, such as with `working-directory`,
-#    `workingDirectory`, or `working_directory`, because `rerun-failed-ci` does not
-#    report that directory.  Nor
+#    failed, if more than one failed job has that name, because `rerun-failed-ci` names a
+#    job but does not give its URL, so it does not say which of them failed its
+#    formatting check.  But if `rerun-failed-ci` reports, for each failed job of that
+#    name, that its formatting check failed, such as for a job of the same name on each
+#    of two CI services, then this treats the step like any other step of a job whose
+#    formatting check failed:  it does not rerun the step, but it still reruns the other
+#    failed steps (as described above).  It does not rerun any step of a CI service, such
+#    as GitHub Actions, whose configuration in the repository sets the directory in which
+#    some step runs, such as with `working-directory`, `workingDirectory`, or
+#    `working_directory`, because `rerun-failed-ci` does not report that directory.  Nor
 #    does it rerun a step whose script, written for a throwaway CI machine, contains a
 #    common command that changes this machine's configuration, the repository's hooks or
 #    ignored files, a remote repository, or a package registry, such as `sudo`, `pip
@@ -746,9 +750,10 @@ pull_upstream() {
 # the script failed.  This also keeps each line of a unified diff, even one that starts
 # like nested shell tracing, such as the header "+++ b/README.md" or the added line
 # "++ item" (whose content is "+ item").  This reads file $1 as bytes, so a NUL byte or
-# a byte sequence that is not valid UTF-8 does not change which lines it prints.
+# a byte sequence that is not valid UTF-8 does not change which lines it prints.  If $3 is
+# nonempty, this precedes each line by its line number in file $1 and a tab.
 output_end_without_nested_trace() {
-  LC_ALL=C awk -v keep_last=10 '
+  LC_ALL=C awk -v keep_last=10 -v number="${3:-}" '
     # Returns 1 if the current line is a line of nested shell tracing, and 0 otherwise.
     # Updates the state of the unified diff that the current line belongs to, if any:
     # old_left and new_left are the numbers of lines of the old file and the new file
@@ -779,8 +784,82 @@ output_end_without_nested_trace() {
     NR == FNR { trace_count += is_nested_trace(); next }
     FNR == 1 { old_left = new_left = after_minus = 0 }
     is_nested_trace() && ++trace_seen <= trace_count - keep_last { next }
-    { print }
+    { print (number != "" ? FNR "\t" : "") $0 }
   ' "$1" "$1" | tail -n "$2"
+}
+
+# Prints the line number in file $1 of the first line that the end of its output shows
+# completely, where the end of its output is the last $3 bytes of what
+# output_end_without_nested_trace prints for its last $2 lines.  If the end of its output
+# shows no line completely, as when its last line is longer than $3 bytes, this prints one
+# more than the number of the last line that output_end_without_nested_trace prints, or 1
+# if output_end_without_nested_trace prints no line.
+end_first_complete_line() {
+  output_end_without_nested_trace "$1" "$2" number | LC_ALL=C awk -v budget="$3" '
+    # number[i] is the line number in the file of the ith line, and size[i] is the
+    # number of bytes that output_end_without_nested_trace prints for it, counting its
+    # newline.
+    {
+      tab = index($0, "\t")
+      number[NR] = substr($0, 1, tab - 1)
+      size[NR] = length($0) - tab + 1
+    }
+    END {
+      first = (NR > 0) ? number[NR] + 1 : 1
+      for (i = NR; i >= 1; i--) {
+        bytes += size[i]
+        if (bytes > budget) { break }
+        first = number[i]
+      }
+      print first
+    }
+  '
+}
+
+# Matches a line of a script's output that looks like a report of a failure, such as
+# "FAILED: test-foo.sh", "test-foo.sh: FAILURE: ...", "Tests: 3 failed", "error: ...",
+# "java.lang.AssertionError: ...", "Traceback (most recent call last):", or "not ok 3 -
+# ...".  A word such as "FAILED", "Failed", or "error" matches only as a whole word, and
+# not as part of a file name, so "Build FAILED." and "Error: Process x" match, but "0
+# errors", "error_handling", "rerun-failed-ci", and "error.log" do not match.
+FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|error|failed)([^[:alnum:]_./-]|\.([[:space:]]|$)|$)|[[:alnum:]_](Error|Exception):|^Traceback \(most recent call last\)|^not ok([^[:alnum:]_]|$)'
+
+# Prints the lines of file $1 before its line number $2 that FAILURE_LINE_RE matches, each
+# preceded by its line number and a colon, as in "35:FAILED: test-foo.sh".  If more than
+# 2 * $3 lines match, this prints only the first $3 and the last $3 of them.  This
+# truncates each printed line to at most $4 bytes, omitting a UTF-8 character that the
+# truncation would split.  This removes each ANSI escape sequence, such as the one
+# that sets a color, from each line, and it omits each line of shell tracing, which starts
+# with "+".  This reads file $1 as bytes, so a NUL byte does not hide its matching lines.
+# A test runner can print such a line far from the end of its output, as when it prints a
+# summary that names each failed test before the output of each test, so the end of the
+# output can omit it.
+failure_lines_before_end() {
+  if [ "$2" -le 1 ]; then
+    return
+  fi
+  head -n "$(($2 - 1))" "$1" | LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g' \
+    | LC_ALL=C grep -a -n -E "$FAILURE_LINE_RE" \
+    | LC_ALL=C grep -v -E '^[0-9]+:\+' \
+    | LC_ALL=C awk -v keep="$3" -v width="$4" '
+      function show(line) {
+        if (length(line) > width) {
+          # Omit the bytes of a final UTF-8 character that the truncation split:  a lead
+          # byte of a 2-, 3-, or 4-byte character followed by too few continuation bytes.
+          line = substr(line, 1, width)
+          sub(/([\300-\377]|[\340-\377][\200-\277]|[\360-\377][\200-\277][\200-\277])$/, "", line)
+        }
+        print line
+      }
+      NR <= keep { show($0); next }
+      # last[j] is the most recent line whose number modulo keep is j.
+      { last[NR % keep] = $0 }
+      END {
+        for (i = (NR > 2 * keep ? NR - keep + 1 : keep + 1); i <= NR; i++) {
+          show(last[i % keep])
+        }
+      }
+    '
 }
 
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
@@ -895,7 +974,7 @@ unrunnable_steps_jq='
        | if $service == null then . else with_entries(select(.key == $service)) end
        | [.[]] | first) as $working_directory_key
     | if .formatting == "unknown" then
-      "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, so fix-ci cannot tell whether this step'"'"'s job is that one"
+      "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, and rerun-failed-ci does not report that the formatting check of each of them failed, so fix-ci cannot tell whether this step'"'"'s job is one whose formatting check failed"
     elif .hook_reason != null then .hook_reason
     elif .shell == null or .script == null then
       "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
@@ -1023,25 +1102,37 @@ $changed"
     exit 0
   fi
   local pushed="$changed  That commit is HEAD."
-  # Each job whose formatting check failed, one per line, from lines of the output of
-  # `rerun-failed-ci` such as "  build: not transient; formatting check failed: ...".
-  # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local formatting_jobs
-  formatting_jobs=$(sed -n -E 's/^ +(.*): (timed out, )?not transient; formatting check failed: .*/\1/p' \
-    <<< "$rerun_output")
-  # A jq program that reads the failed steps in $failed_steps_file and adds to each the
-  # key "formatting":  "failed" if the formatting check of its job failed, "unknown" if
-  # the formatting check of a failed job of the same name failed but more than one
-  # failed job (as their URLs distinguish them) has that name, or null otherwise.  The
-  # output of `rerun-failed-ci` names a job whose formatting check failed, but not the
-  # job's URL.
+  # A jq program that reads the failed steps in $failed_steps_file and the output of
+  # `rerun-failed-ci` in $rerun_output, and adds to each step the key "formatting":
+  #  * null if `rerun-failed-ci` reports no failed job of the step's job name whose
+  #    formatting check failed;
+  #  * "failed" if it reports some, and either exactly one failed job (as their URLs
+  #    distinguish them) has that name, or it reports, for each failed job of that name,
+  #    that its formatting check failed;
+  #  * "unknown" otherwise:  it reports some, more than one failed job has that name, and
+  #    it does not report, for each of them, that its formatting check failed.
+  # The output of `rerun-failed-ci` names each job that it examined on a line of its own,
+  # under the line that names the job's workflow, but it does not give the job's URL.  The
+  # failed jobs, whose steps $failed_steps_file holds, are those whose line starts with
+  # "  JOB: not transient" or "  JOB: timed out, not transient", and a job whose
+  # formatting check failed has a line such as "  build: not transient; formatting check
+  # failed: ...".  Every other line about a job, such as a line of its run history like
+  # "    run 1: not transient; ...", starts with some other text.
   # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
   local formatting_jq='. as $steps
-    | ($formatting_jobs | split("\n")) as $formatting_job_names
+    | ($rerun_output | split("\n")) as $rerun_lines
     | map(.job as $job
-          | .formatting = if any($formatting_job_names[]; . == $job) | not then null
-              elif ([$steps[] | select(.job == $job) | .url] | unique | length) > 1 then "unknown"
-              else "failed" end)'
+          | ([$steps[] | select(.job == $job) | .url] | unique | length) as $job_count
+          | [$rerun_lines[] | select(startswith("  \($job): ")) | ltrimstr("  \($job): ")
+              | select(test("^(timed out, )?not transient"))] as $failed_results
+          | ([$failed_results[]
+              | select(test("^(timed out, )?not transient; formatting check failed: "))]
+              | length) as $formatting_count
+          | .formatting = if $formatting_count == 0 then null
+              elif $job_count <= 1 then "failed"
+              elif ($failed_results | length) == $job_count
+                and $formatting_count == $job_count then "failed"
+              else "unknown" end)'
   # The JSON object $working_directory_keys that unrunnable_steps_jq describes, from the
   # configuration at HEAD, such as {"github": "working-directory"}.  `fix-ci` runs each
   # script in the top-level directory of the working copy, but `rerun-failed-ci` does
@@ -1091,7 +1182,10 @@ rerun any failed step on HEAD."
     unrunnable="The working copy has uncommitted changes, or untracked files that \
 \`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
 because a script could change those files."
-  elif ! jq --arg formatting_jobs "$formatting_jobs" --argjson hook_runners "$runners" \
+  # output_file, which holds the output of `rerun-failed-ci`, is set by the code that runs
+  # `rerun-failed-ci`.  jq reads that file, because the output can exceed the length
+  # limit of a command-line argument.
+  elif ! jq --rawfile rerun_output "$output_file" --argjson hook_runners "$runners" \
     "($formatting_jq) | ($hook_steps_jq)" "$failed_steps_file" > "$classified_steps_file" \
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
@@ -1244,17 +1338,52 @@ holds its output.")
   local failure=""
   if [ "$failure_count" -gt 0 ]; then
     # Claude Code receives the prompt as one argument, whose length Linux limits to 128
-    # KiB (MAX_ARG_STRLEN), so the ends of the outputs of the failed scripts together
-    # take at most 64 KiB of it.
-    local output_bytes=$((65536 / failure_count)) failures="" i
+    # KiB (MAX_ARG_STRLEN), so the text about the outputs of the failed scripts takes at
+    # most 64 KiB of it:  output_bytes for each failed script.  Of those bytes, the lines
+    # that look like reports of failures before the end of the output take at most
+    # report_bytes, which is enough for their introduction and for 20 lines of
+    # line_bytes bytes each, and the end of the output takes the rest.  If line_bytes is
+    # too small for a useful line, as when 14 or more scripts failed, the prompt omits
+    # such lines.
+    local output_bytes=$((65536 / failure_count)) failures="" i failure_lines
+    local report_bytes=$((output_bytes / 4))
+    local line_bytes=$(((report_bytes - 400) / 20 - 1))
+    if [ "$line_bytes" -gt 300 ]; then
+      line_bytes=300
+    fi
+    local end_bytes first_end_line
     for i in "${!failure_texts[@]}"; do
+      # Text about the lines that look like reports of failures before the end of the
+      # output, followed by the separator before the text about the end of the output.
+      failure_lines=""
+      end_bytes=$((output_bytes - report_bytes))
+      if [ "$line_bytes" -ge 40 ]; then
+        first_end_line=$(end_first_complete_line "${failure_output_files[i]}" 100 "$end_bytes")
+        failure_lines=$(failure_lines_before_end "${failure_output_files[i]}" \
+          "$first_end_line" 10 "$line_bytes")
+      fi
+      if [ -n "$failure_lines" ]; then
+        failure_lines="  These lines of its output, which precede the end of its output \
+below, look like reports of failures.  \`fix-ci\` precedes each line by its line number \
+and truncates it to $line_bytes bytes, and if more than 20 such lines precede the end of \
+its output, \`fix-ci\` shows only the first 10 and the last 10 of them:
+
+$failure_lines
+
+"
+      else
+        # The end of the output takes all output_bytes bytes, so it shows at least the
+        # lines that end_first_complete_line counted.
+        failure_lines="  "
+        end_bytes=$output_bytes
+      fi
       failures+="
 
-${failure_texts[i]}  The end of its output (at most 100 lines and $output_bytes bytes), \
+${failure_texts[i]}${failure_lines}The end of its output (at most 100 lines and $end_bytes bytes), \
 omitting each line of nested shell tracing (which starts with \"++ \", \"+++ \", and so \
 on) except the last 10 and except each line of a unified diff, was:
 
-$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$output_bytes")"
+$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$end_bytes")"
     done
     local others=""
     if [ "$failure_count" -lt "$n" ]; then
@@ -1383,8 +1512,13 @@ if command -v rerun-failed-ci > /dev/null; then
     # Exit status 4 means that `rerun-failed-ci` examined some job, possibly one of a
     # build that is still running, that did not fail transiently.
     if [ "$status" -ne 4 ]; then
-      echo "$PROGRAM: rerun-failed-ci reran nothing, and some CI checks are still running." >&2
-      echo "Run $PROGRAM again after the CI finishes." >&2
+      if [ "$status" -ne 0 ]; then
+        echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci failed (exit status $status), so it might have missed a job that failed for a non-transient reason." >&2
+        echo "Fix the problem that rerun-failed-ci's output above shows, then run $PROGRAM again." >&2
+        exit 1
+      fi
+      echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci reran nothing and found no job that failed for a non-transient reason." >&2
+      echo "Run $PROGRAM again after the CI finishes, to handle the checks that are still running." >&2
       exit 0
     fi
     echo "$PROGRAM: some CI checks are still running, but some job failed for a non-transient reason." >&2

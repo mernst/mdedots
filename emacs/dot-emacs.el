@@ -1142,10 +1142,26 @@ After running this, run from the shell:  print-mail bulk." t)
 (setq shadows-compare-text-p t)
 
 ;; (This can't go in files loaded later, I think; it needs to come early.)
-;; Don't ask whether to set local variables as specified at end of file.
-;; This is dangerous (especially `enable-local-evalf)' but convenient.
+;; Apply a file's local variables without asking if all of them are safe.
+;; Ask before applying them if any of them is unsafe or risky, or if the file
+;; has an `eval:' form that Emacs does not already consider safe.  Emacs
+;; considers an `eval:' form safe if the form is in `safe-local-eval-forms' or
+;; `safe-local-variable-values', or if the form calls a function whose
+;; `safe-local-eval-function' property is non-nil, such as `c-set-style'.  An
+;; `eval:' form can run arbitrary code, and a file that I did not write, such
+;; as a clone of someone else's repository, a download, or a mail attachment,
+;; can contain one.  The prompt accepts or rejects the file's whole list of local
+;; variables, including the safe ones.  At the prompt, "!" saves the values
+;; marked "*" (unsafe variables and `eval:' forms) in
+;; `safe-local-variable-values' so that Emacs does not ask about them again.
+;; Emacs never saves a value marked "**" (a risky variable, such as a hook or
+;; a function variable), so Emacs asks about it at every visit.  Only a prompt
+;; about a .dir-locals.el file offers "+", which saves that file's directory
+;; in `safe-local-variable-directories' so that Emacs applies the directory's
+;; .dir-locals.el settings without asking.  "+" does not affect the file-local
+;; variables or `eval:' forms of the files in the directory.
 (setq enable-local-variables t
-      enable-local-eval t)
+      enable-local-eval 'maybe)
 ;; Some of these should already be done automatically by Emacs
 (mapc (function (lambda (sym) (put sym 'safe-local-variable 'stringp)))
       '(inleft-string tex-main-file
@@ -1155,6 +1171,11 @@ After running this, run from the shell:  print-mail bulk." t)
       '(time-stamp-count time-stamp-line-limit))
 ;; Watch out; forms automatically added in ~/.emacs could override this.
 (add-to-list 'safe-local-variable-values '(auto-fill-function . nil) t)
+;; The `eval:' form of rmail-addresses-mde.el.
+(add-to-list 'safe-local-variable-values
+             '(eval . (add-hook 'after-save-hook #'(lambda () (eval-buffer))
+                                nil 'local))
+             t)
 
 (setq version-control t)                ; turn on numeric backups
 (setq kept-new-versions 3)              ; default 2
