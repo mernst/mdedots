@@ -147,10 +147,28 @@
 #    install`, `npm install -g`, `pre-commit install`, `git push`, `git clean`,
 #    `./gradlew publish`, `mvn deploy`, `gh release`, a redirection into the home
 #    directory, or an option `--global` or `--system`.  These are only common cases;
-#    this does not recognize every such command.  This reruns no step if `rerun-failed-ci` did not
-#    write the failed steps or reported none, if `jq` cannot read the failed steps, or if
-#    the working copy has uncommitted changes or untracked files that `.gitignore` does
-#    not ignore, because a script could change those files.
+#    this does not recognize every such command.
+#    However, if each failed step that this cannot rerun belongs to a quick GitHub
+#    Actions job, such as a job whose step runs the prek action, then this first waits up
+#    to 10 minutes for each such job to finish in the new CI run, polling every 30
+#    seconds.  A job is quick if it ran for at most 5 minutes before it failed, and if,
+#    in the latest successful run of its workflow (if there is one), the job of the same
+#    name passed in at most 5 minutes.  This waits only for a job whose run a push or a
+#    pull request started, because a push does not start a new run of a workflow that,
+#    for example, a schedule started.  It matches each job by its name, its workflow, and
+#    the kind of event that started its run.  If each such job passes in the new CI run,
+#    this disregards those jobs, and reruns the failed steps of the other jobs as
+#    described above, so that if those scripts succeed too, this exits without running
+#    Claude Code.  This stops waiting, runs Claude Code, and tells it why, if such a job
+#    fails or is skipped in the new CI run, if no run of its workflow starts within 2
+#    minutes (as when the workflow's `paths` filter excludes every changed file), or if
+#    it does not finish within 10 minutes.  It also runs Claude Code without rerunning
+#    any step if, while it waits, HEAD changes or the working copy comes to have
+#    uncommitted changes or untracked files that `.gitignore` does not ignore.
+#    This reruns no step if `rerun-failed-ci` did not write the failed steps or reported
+#    none, if `jq` cannot read the failed steps, or if the working copy has uncommitted
+#    changes or untracked files that `.gitignore` does not ignore, because a script could
+#    change those files.
 #  * If `rerun-failed-ci` is not on the PATH or does not support `--failed-steps-file`,
 #    or if HEAD is not the commit that the pull request's branch now holds, as when
 #    someone else pushed to the branch, this exits, and you can run this command again
@@ -1141,7 +1159,9 @@ run_step() {
 # "shell", and "script" can be null, and to which formatting_jq has added the key
 # "formatting" and hook_steps_jq has added the keys "hook" and "hook_reason" to some
 # steps.  It prints, as "JOB: STEP (REASON)", each failed step that
-# rerun_failed_steps does not rerun.  A step's shell is runnable if it is a POSIX shell
+# rerun_failed_steps does not rerun.  unrunnable_urls_jq reads the same input and prints
+# the URL of the job of each such step, once for each distinct job, or an empty line for
+# a step whose URL is null.  A step's shell is runnable if it is a POSIX shell
 # such as "/usr/bin/bash -e {0}" or "/usr/bin/env sh {0}", and it contains no quote or
 # backslash, which `read -a` would not parse as a shell does.  The regular expression
 # `risky` matches some common commands that change this machine's configuration, the
@@ -1185,8 +1205,166 @@ unrunnable_steps_jq='
       "the CI configuration sets `\($working_directory_key)`, so the step might have run in a directory other than the top-level directory of the working copy"
     elif .script | test(risky) then
       "its script contains `\(.script | match(risky).string)`, which could change this machine'"'"'s configuration, the repository'"'"'s hooks or ignored files, a remote repository, or a package registry"
-    else empty end;
+    else empty end;'
+unrunnable_urls_jq="$unrunnable_steps_jq"'
+  [.[] | select([reason] | length > 0) | .url // ""] | unique | .[]'
+# shellcheck disable=SC2016 # The $ are jq's, not the shell's.
+unrunnable_steps_jq+='
   .[] | reason as $reason | "\(.job): \(.step // "unnamed step") (\($reason))"'
+
+# A failed GitHub Actions job is quick if it ran for at most this many seconds before it
+# failed, and if, in the latest successful run of its workflow (if there is one), the job
+# of the same name passed in at most this many seconds.  wait_for_quick_jobs waits for a
+# quick job in the new CI run.
+quick_job_seconds=300
+# How long, in seconds, wait_for_quick_jobs waits for the quick jobs in the new CI run.
+quick_job_wait_seconds=600
+# How long, in seconds, wait_for_quick_jobs waits for a run of each quick job's workflow
+# to start on the new commit, before it concludes that none will, as when the workflow's
+# `paths` filter excludes every changed file.
+quick_run_start_seconds=120
+
+# Text for Claude Code that tells what wait_for_quick_jobs learned about the quick jobs in
+# the new CI run, or the empty string if it did not wait for them.
+quick_jobs_note=""
+
+# Waits until each of the failed jobs whose URLs are $2, $3, and so on, such as
+# https://github.com/ORG/REPO/actions/runs/123/job/456, has finished on commit $1, the
+# head commit of the pull request's branch, in the new CI run, if each of them is a
+# quick GitHub Actions job (as quick_job_seconds describes it) of a run that a push or a
+# pull request started.  The job on commit $1 is the latest job of the same name, in the
+# latest run of the same workflow, started by the same kind of event ("push" or
+# "pull_request"), for that commit.  Returns 0 if each such job passed on commit $1.
+# Returns 1, without waiting, if some URL is empty or is not that of a GitHub Actions
+# job, if some job was not quick or its duration cannot be read, or if some job's run was
+# started by another kind of event, such as "schedule" or "workflow_dispatch", which a
+# push does not repeat.  Returns 2 if some job did not pass on commit $1 (it failed, it
+# was skipped, or its run has no job of that name), if no run of some job's workflow
+# started on commit $1 within $quick_run_start_seconds seconds, or if some job did not
+# finish within $quick_job_wait_seconds seconds; then it stops waiting at once.  While
+# GitHub cannot be read, it treats each job as unfinished.  Sets quick_jobs_note when it
+# returns 0 or 2.
+wait_for_quick_jobs() {
+  local head_commit=$1
+  shift
+  # For each job:  its GitHub slug, such as ORG/REPO; its name; its workflow's id, such as
+  # 323327770; and the kind of event that started its run, such as "pull_request".
+  local slugs=() names=() workflows=() events=()
+  local url slug run_id job_id name seconds workflow event success_run
+  quick_jobs_note=""
+  for url in "$@"; do
+    if [[ ! $url =~ ^https://github\.com/([^/]+/[^/]+)/actions/runs/([0-9]+)/job/([0-9]+)([?#]|$) ]]; then
+      return 1
+    fi
+    slug=${BASH_REMATCH[1]} run_id=${BASH_REMATCH[2]} job_id=${BASH_REMATCH[3]}
+    IFS=$'\t' read -r name seconds < <(gh api "repos/$slug/actions/jobs/$job_id" --jq \
+      '[.name, ((.completed_at | fromdate) - (.started_at | fromdate))] | @tsv' 2> /dev/null)
+    if [ -z "$name" ] || [[ ! $seconds =~ ^[0-9]+$ ]] || [ "$seconds" -gt "$quick_job_seconds" ]; then
+      return 1
+    fi
+    IFS=$'\t' read -r workflow event < <(gh api "repos/$slug/actions/runs/$run_id" \
+      --jq '[.workflow_id, .event] | @tsv' 2> /dev/null)
+    if [ -z "$workflow" ] || [[ ! $event =~ ^(push|pull_request)$ ]]; then
+      return 1
+    fi
+    # A job can fail quickly, as when its setup fails, yet take long to pass.
+    success_run=$(gh api "repos/$slug/actions/workflows/$workflow/runs?status=success&event=$event&per_page=1" \
+      --jq '.workflow_runs[0].id // empty' 2> /dev/null)
+    if [ -n "$success_run" ]; then
+      seconds=$(gh api --paginate "repos/$slug/actions/runs/$success_run/jobs?per_page=100" 2> /dev/null \
+        | jq -r -s --arg name "$name" '
+          [.[].jobs[] | select(.name == $name and .conclusion == "success")] | max_by(.id)
+          | select(. != null) | (.completed_at | fromdate) - (.started_at | fromdate)' 2> /dev/null)
+      if [[ $seconds =~ ^[0-9]+$ ]] && [ "$seconds" -gt "$quick_job_seconds" ]; then
+        return 1
+      fi
+    fi
+    slugs+=("$slug") names+=("$name") workflows+=("$workflow") events+=("$event")
+  done
+  if [ "${#names[@]}" -eq 0 ]; then
+    return 1
+  fi
+  local job_list
+  job_list=$(printf ', %s' "${names[@]}")
+  job_list=${job_list:2}
+  local wait_text="$((quick_job_wait_seconds / 60)) minutes"
+  local start_text="$((quick_run_start_seconds / 60)) minutes"
+  local waited="  \`fix-ci\` waited for the new CI run's jobs of the same names as these \
+jobs, because each one's failure took at most $((quick_job_seconds / 60)) minutes:  \
+$job_list."
+  echo "$PROGRAM: waiting up to $wait_text for these jobs, whose failed steps this cannot rerun but whose failures took at most $((quick_job_seconds / 60)) minutes, to finish on ${head_commit:0:12} in the new CI run:  $job_list" >&2
+  local start_seconds=$SECONDS
+  local deadline=$((start_seconds + quick_job_wait_seconds))
+  local i run jobs_json state result list pending not_started
+  while true; do
+    # The jobs that have not finished, and among them the jobs of whose workflow no run
+    # has started on the commit.
+    pending=() not_started=()
+    for i in "${!names[@]}"; do
+      # The latest run of the job's workflow for the commit, as "ID STATUS", or empty.
+      if ! run=$(gh api "repos/${slugs[i]}/actions/workflows/${workflows[i]}/runs?head_sha=$head_commit&event=${events[i]}" \
+        --jq '.workflow_runs | max_by(.id) | select(. != null) | "\(.id) \(.status)"' 2> /dev/null); then
+        pending+=("${names[i]}")
+        continue
+      fi
+      if [ -z "$run" ]; then
+        pending+=("${names[i]}") not_started+=("${names[i]}")
+        continue
+      fi
+      if ! jobs_json=$(gh api --paginate "repos/${slugs[i]}/actions/runs/${run%% *}/jobs?per_page=100" 2> /dev/null) \
+        || [ -z "$jobs_json" ]; then
+        pending+=("${names[i]}")
+        continue
+      fi
+      # "passed", "pending", "missing", or the conclusion of a job that did not pass, such
+      # as "failure" or "skipped".
+      state=$(jq -r -s --arg name "${names[i]}" --arg run_status "${run#* }" '
+          [.[].jobs[] | select(.name == $name)] | max_by(.id)
+          | if . == null then (if $run_status == "completed" then "missing" else "pending" end)
+            elif .status != "completed" then "pending"
+            elif .conclusion == "success" then "passed"
+            else .conclusion end' <<< "$jobs_json" 2> /dev/null)
+      case $state in
+        passed) ;;
+        pending | "") pending+=("${names[i]}") ;;
+        *)
+          case $state in
+            missing) result="did not run:  the new CI run of its workflow finished without a job of that name" ;;
+            skipped) result="was skipped in the new CI run, so whether it passes on HEAD is unknown" ;;
+            *) result="did not pass; its result is \"${state}\"" ;;
+          esac
+          echo "$PROGRAM: on ${head_commit:0:12}, job ${names[i]} $result." >&2
+          quick_jobs_note="${waited}  On HEAD, job ${names[i]} $result."
+          return 2
+          ;;
+      esac
+    done
+    if [ "${#pending[@]}" -eq 0 ]; then
+      echo "$PROGRAM: each of these jobs passed on ${head_commit:0:12} in the new CI run:  $job_list" >&2
+      quick_jobs_note="  Each of these CI jobs, whose failed steps \`fix-ci\` could not \
+rerun, passed on HEAD in the new CI run:  $job_list."
+      return 0
+    fi
+    if [ "${#not_started[@]}" -gt 0 ] && [ $((SECONDS - start_seconds)) -ge "$quick_run_start_seconds" ]; then
+      list=$(printf ', %s' "${not_started[@]}")
+      list=${list:2}
+      echo "$PROGRAM: within $start_text, no run of the workflow of these jobs started on ${head_commit:0:12}:  $list" >&2
+      quick_jobs_note="${waited}  But within $start_text, no run of the workflow of \
+these jobs started on HEAD, as when a workflow's \`paths\` filter excludes every changed \
+file:  $list."
+      return 2
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      list=$(printf ', %s' "${pending[@]}")
+      list=${list:2}
+      echo "$PROGRAM: these jobs did not finish on ${head_commit:0:12} in the new CI run within $wait_text:  $list" >&2
+      quick_jobs_note="${waited}  But these jobs did not finish on HEAD within \
+$wait_text:  $list."
+      return 2
+    fi
+    sleep 30
+  done
+}
 
 # A jq program that reads failed steps, as unrunnable_steps_jq describes them, and
 # marks each step that ran a GitHub Actions action that runs git hooks, such as the
@@ -1266,21 +1444,25 @@ hook_runners() {
 rerun_steps_context=""
 
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
-# $failed_steps_file (a JSON list of objects with keys "job", "step", "shell", and
+# $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
 # "script", as unrunnable_steps_jq describes it), after the pull request's branch changed
 # to commit $1 while `git-pull-upstream` ran.  For the jobs whose formatting check
 # failed, runs first the Gradle formatting tasks that failed in those formatting checks,
 # if `rerun-failed-ci` names them, and reruns the failed steps of those jobs only if
-# those tasks succeed.  If every script succeeds, and either no job's formatting check
-# failed or this ran those Gradle tasks, or if this cannot learn the failed steps, exits
-# with status 0, because the new CI run will show whether the failures recur; but if
-# `git-pull-upstream` failed (pull_upstream_context is set), sets rerun_steps_context
-# instead, so that Claude Code runs.  If some script fails, if some job's formatting
-# check failed and this did not run those Gradle tasks, or if this does not rerun some
-# failed step for another reason, sets rerun_steps_context.  If a script changes the
-# working copy, HEAD, the branch that HEAD names, or the repository's configuration file,
-# exits with status 1.  "Rerunning the failed steps" in the header comment of this file
-# gives the details.
+# those tasks succeed.  If this cannot rerun the failed steps of some jobs, and each of
+# those jobs is quick, it first waits up to $quick_job_wait_seconds seconds (by calling
+# wait_for_quick_jobs) for those jobs to finish in the new CI run, and if each of them
+# passes, it disregards them.  If every script that it reruns succeeds, either no job's
+# formatting check failed or this ran those Gradle tasks, and each job whose failed
+# steps it does not rerun passed in the new CI run, or if this cannot learn the failed
+# steps, exits with status 0, because the new CI run will show whether the failures
+# recur; but if `git-pull-upstream` failed (pull_upstream_context is set), sets
+# rerun_steps_context instead, so that Claude Code runs.  If some script fails, if some
+# job's formatting check failed and this did not run those Gradle tasks, or if this does
+# not rerun some failed step for another reason, sets rerun_steps_context.  If a script
+# changes the working copy, HEAD, the branch that HEAD names, or the repository's
+# configuration file, exits with status 1.  "Rerunning the failed steps" in the header
+# comment of this file gives the details.
 rerun_failed_steps() {
   local branch_commit=$1
   local changed="Before you started, the pull request's branch changed to commit \
@@ -1306,6 +1488,8 @@ $changed"
     exit 0
   fi
   local pushed="$changed  That commit is HEAD."
+  # quick_jobs_note is set only by wait_for_quick_jobs, below.
+  quick_jobs_note=""
   # Each job whose formatting check failed, one per line, from lines of the output of
   # `rerun-failed-ci` such as "  build: not transient; formatting check failed: ...".
   # It omits the lines of a job's run history, such as "    run 1: not transient; ...",
@@ -1413,6 +1597,32 @@ circleci working_directory .circleci'
   # Each failed step of a job whose formatting check failed, and each failed step that
   # this does not rerun for another reason, as "JOB: STEP" and "JOB: STEP (REASON)".
   local formatting_steps unknown_steps
+  # The URL of the job of each failed step that this does not rerun, one per line, as
+  # unrunnable_urls_jq prints them.
+  local unknown_urls
+  # A jq program that reads a list of failed steps and prints each distinct pair of a
+  # shell and a script among them, as described above.  The jq variable $tasks is
+  # formatting_tasks.
+  # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
+  local distinct_jq='
+      def shell_key: if type == "string" then sub("^\\S*/"; "") else . end;
+      (if $tasks == "" then []
+       else [.[] | select(.formatting == "failed") | .job] | unique
+         | map({job: ., step: "formatting check", shell: "bash -e {0}",
+                script: ("./gradlew " + $tasks), kind: "task"})
+       end)
+      + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
+      | reduce .[] as $s ([];
+        (map((.shell | shell_key) == ($s.shell | shell_key) and .script == $s.script)
+         | index(true)) as $i
+        | if $i == null
+          then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
+          else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
+                              elif . == "formatting" and $s.kind == "formatting" then "formatting"
+                              else null end)
+            | if any(.[$i].jobs[]; . == $s.job) then . else .[$i].jobs += [$s.job] end
+          end)
+      | .[]'
   # Why this cannot rerun the failed steps, or the empty string if it can.
   local unrunnable=""
   if [ ! -f "$failed_steps_file" ]; then
@@ -1441,32 +1651,47 @@ because a script could change those files."
       "$classified_steps_file" > "$rerun_steps_file" \
     || ! unknown_steps=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
       "$unrunnable_steps_jq" "$rerun_steps_file") \
-    || ! jq -c --arg tasks "$formatting_tasks" '
-      def shell_key: if type == "string" then sub("^\\S*/"; "") else . end;
-      (if $tasks == "" then []
-       else [.[] | select(.formatting == "failed") | .job] | unique
-         | map({job: ., step: "formatting check", shell: "bash -e {0}",
-                script: ("./gradlew " + $tasks), kind: "task"})
-       end)
-      + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
-      | reduce .[] as $s ([];
-        (map((.shell | shell_key) == ($s.shell | shell_key) and .script == $s.script)
-         | index(true)) as $i
-        | if $i == null
-          then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
-          else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
-                              elif . == "formatting" and $s.kind == "formatting" then "formatting"
-                              else null end)
-            | if any(.[$i].jobs[]; . == $s.job) then . else .[$i].jobs += [$s.job] end
-          end)
-      | .[]' "$rerun_steps_file" > "$distinct_steps_file"; then
+    || ! unknown_urls=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
+      "$unrunnable_urls_jq" "$rerun_steps_file") \
+    || ! jq -c --arg tasks "$formatting_tasks" "$distinct_jq" "$rerun_steps_file" \
+      > "$distinct_steps_file"; then
     unrunnable="\`jq\` could not read the failed steps that \`rerun-failed-ci\` wrote, \
 so \`fix-ci\` could not rerun any failed step on HEAD."
   elif [ -n "$unknown_steps" ]; then
-    unrunnable="\`fix-ci\` did not rerun these failed steps on HEAD, for the reason in \
+    # If each job of the steps that this cannot rerun is quick and passes in the new CI
+    # run, this reruns the other jobs' steps and disregards those jobs.
+    local urls=() quick_status=0
+    mapfile -t urls <<< "$unknown_urls"
+    wait_for_quick_jobs "$branch_commit" "${urls[@]}" || quick_status=$?
+    if [ "$quick_status" -ne 0 ]; then
+      unrunnable="\`fix-ci\` did not rerun these failed steps on HEAD, for the reason in \
 parentheses after each:
 
 $unknown_steps"
+      if [ -n "$quick_jobs_note" ]; then
+        unrunnable+="
+
+${quick_jobs_note#  }"
+      fi
+    # The wait gives someone time to change the working copy or HEAD.
+    elif [ "$(git rev-parse HEAD)" != "$branch_commit" ]; then
+      pushed="$changed  That commit was HEAD when \`fix-ci\` began to rerun the failed \
+steps."
+      unrunnable="While \`fix-ci\` waited for the new CI run, HEAD changed to commit \
+$(git rev-parse --short=12 HEAD), so \`fix-ci\` did not rerun the failed \
+steps.${quick_jobs_note}"
+    elif [ -n "$(git status --porcelain)" ]; then
+      unrunnable="While \`fix-ci\` waited for the new CI run, the working copy came to \
+have uncommitted changes, or untracked files that \`.gitignore\` does not ignore, so \
+\`fix-ci\` did not rerun the failed steps on HEAD, because a script could change those \
+files.${quick_jobs_note}"
+    elif ! jq -c --args 'map(select(.url | IN($ARGS.positional[]) | not))' \
+      "${urls[@]}" < "$rerun_steps_file" > "$rerun_steps_file.rest" \
+      || ! jq -c --arg tasks "$formatting_tasks" "$distinct_jq" "$rerun_steps_file.rest" \
+        > "$distinct_steps_file"; then
+      unrunnable="\`jq\` could not read the failed steps that \`rerun-failed-ci\` wrote, \
+so \`fix-ci\` could not rerun any failed step on HEAD."
+    fi
   fi
   if [ -n "$unrunnable" ]; then
     echo "$PROGRAM: this cannot rerun the failed steps on HEAD.  $unrunnable" >&2
@@ -1602,18 +1827,26 @@ It failed with exit status $status$timeout_note.${hook_note:-  }File $step_outpu
 holds its output.")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
-  # The scripts that this reran, for Claude Code.
-  local rerun_steps_text="the script of each failed step"
+  # The scripts that this reran, for Claude Code.  If quick_jobs_note is set, this
+  # disregarded the quick jobs, which passed in the new CI run, and reran the failed
+  # steps of the other jobs.
+  local other_text="" other_jobs_text=""
+  if [ -n "$quick_jobs_note" ]; then
+    other_text="other "
+    other_jobs_text=" of each other job"
+  fi
+  local rerun_steps_text="the script of each failed step$other_jobs_text"
   local tasks_text="\`./gradlew $formatting_tasks\` (the Gradle tasks that failed in the \
 formatting checks, as the script of step \"formatting check\")"
   if [ -n "$formatting_tasks" ] && [ "$formatting_tasks_failed" = true ]; then
-    rerun_steps_text="$tasks_text, and the script of each failed step of each job whose \
-formatting check did not fail"
+    rerun_steps_text="$tasks_text, and the script of each failed step of each \
+${other_text}job whose formatting check did not fail"
   elif [ -n "$formatting_tasks" ]; then
-    rerun_steps_text="$tasks_text, and then the script of each failed step"
+    rerun_steps_text="$tasks_text, and then the script of each failed \
+step$other_jobs_text"
   elif [ -n "$formatting_steps" ]; then
-    rerun_steps_text="the script of each failed step of each job whose formatting check \
-did not fail"
+    rerun_steps_text="the script of each failed step of each ${other_text}job whose \
+formatting check did not fail"
   fi
   # Text for Claude Code about the rerun scripts, or the empty string if none failed.
   local failure=""
@@ -1703,17 +1936,25 @@ $formatting_steps"
     fi
     rerun_steps_context="
 
-$pushed${failure}${formatting_note}
+$pushed${quick_jobs_note}${failure}${formatting_note}
 
 Fix each failure that recurs, commit, and push.  If no failure recurs, change no code."
     return 0
   fi
-  echo "$PROGRAM: this reran on HEAD $rerun_steps_text, and each succeeded." >&2
+  # Text for Claude Code about the scripts that this reran, all of which succeeded.
+  local succeeded="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, and each succeeded."
+  # The steps are empty if each failed job passed in the new CI run.
+  if [ ! -s "$distinct_steps_file" ]; then
+    succeeded=""
+    echo "$PROGRAM: each failed job passed on HEAD in the new CI run." >&2
+  else
+    echo "$PROGRAM: this reran on HEAD $rerun_steps_text, and each succeeded." >&2
+  fi
   # Claude Code runs anyway if git-pull-upstream failed, to handle that failure.
   if [ -n "$pull_upstream_context" ]; then
     rerun_steps_context="
 
-$pushed  Then \`fix-ci\` reran on HEAD $rerun_steps_text, and each succeeded."
+$pushed${quick_jobs_note}${succeeded}"
     return 0
   fi
   echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
@@ -1758,8 +1999,8 @@ cleanup() {
 trap cleanup EXIT
 
 # The file to which `rerun-failed-ci` writes the failed steps, as a JSON list of objects
-# with keys "job", "step", "shell", and "script" (unrunnable_steps_jq describes them), or
-# the empty string if `rerun-failed-ci` does not write them.
+# with keys "job", "url", "step", "shell", and "script" (unrunnable_steps_jq describes
+# them), or the empty string if `rerun-failed-ci` does not write them.
 failed_steps_file=""
 if command -v rerun-failed-ci > /dev/null; then
   rerun_help=$(rerun-failed-ci --help 2> /dev/null)
