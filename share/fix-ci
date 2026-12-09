@@ -247,6 +247,12 @@
 # formatting check, such as `./gradlew spotlessCheck`, can hide another failure, as when
 # a CI job stops at its first failed step; the new CI run reveals the hidden failure, and
 # you can run this command again after the new CI run finishes.
+# If the current branch is then at the commit of the formatter's changes, every line of
+# the output of `rerun-failed-ci` that reports a failed job (one that starts with two
+# spaces and a job name, other than a line that starts with "  Not run") contains
+# "not transient; formatting check failed: ", `git-pull-upstream` did not fail, and no
+# failed step that this reran failed, then this exits without running Claude Code:  the
+# push fixes every failure that `rerun-failed-ci` reported.
 # This does not reformat if any of the following holds:
 #  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
 #    a version of it that does not recognize formatting checks does.
@@ -410,6 +416,10 @@ discard_formatter_changes() {
 # Text for Claude Code that describes the commit of the formatter's changes that
 # reformat_and_push made, or the empty string if reformat_and_push made no such commit.
 reformat_context=""
+
+# True if reformat_and_push pushed a commit of the formatter's changes and the current
+# branch is at that commit.
+reformat_pushed_to_current_branch=false
 
 # Reformats the project with `compile-project --format`.  If that changes a tracked
 # file, commits the changes with the message "Reformat", pushes them to the pull
@@ -582,6 +592,7 @@ commit $reformat_commit, and pushed that commit, which started a new CI run.  So
 job.  Fix each failure that the reformatting does not fix, commit, and push.  If the \
 reformatting fixes every failure that is not transient, then change no code."
   if [ "$in_worktree" = false ]; then
+    reformat_pushed_to_current_branch=true
     return 0
   fi
   remove_reformat_worktree
@@ -593,6 +604,7 @@ reformatting fixes every failure that is not transient, then change no code."
   local merge_output
   if merge_output=$(git merge --ff-only --no-autostash --quiet "$reformat_hash" 2>&1); then
     echo "$PROGRAM: fast-forwarded the current branch to commit $reformat_commit, leaving the uncommitted changes in place." >&2
+    reformat_pushed_to_current_branch=true
     return 0
   fi
   printf '%s\n' "$merge_output" >&2
@@ -2240,8 +2252,28 @@ if command -v working-tree-lock > /dev/null; then
   trap 'exit 143' TERM
 fi
 
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one
+# failed job and reports that the formatting check of each failed job failed:  if each
+# line that starts with two spaces and a job name, as in "  build: not transient; ...",
+# other than a line that starts with "  Not run", contains "not transient; formatting
+# check failed: ".  Returns 1 otherwise.
+only_formatting_failures() {
+  local job_lines
+  job_lines=$(grep -E -e '^  [^ ]' <<< "$rerun_output" | grep -v -E -e '^  Not run[,:]')
+  [ -n "$job_lines" ] \
+    && ! grep -q -v -E -e '^  [^ ].*: (timed out, )?not transient; formatting check failed: ' <<< "$job_lines"
+}
+
 pull_upstream
 reformat_and_push
+if [ "$reformat_pushed_to_current_branch" = true ] \
+  && [ -z "$pull_upstream_context" ] \
+  && [ -z "$rerun_steps_context" ] \
+  && only_formatting_failures; then
+  echo "$PROGRAM: the formatting check of each failed job failed, and the push of the formatter's changes fixes that, so this does not run Claude." >&2
+  echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that the formatting failures hid." >&2
+  exit 0
+fi
 set_merged_context
 set_lint_diff_context
 echo "$PROGRAM: running Claude." >&2
