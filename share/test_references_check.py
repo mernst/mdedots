@@ -1,0 +1,113 @@
+"""Tests for references-check.py that do not access the network."""
+
+import sys
+import unittest
+from pathlib import Path
+
+SCRIPT_DIRECTORY = Path(__file__).parent
+if str(SCRIPT_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIRECTORY))
+
+from script_loader import load_script  # ruff: ignore[module-import-not-at-top-of-file]
+
+references_check = load_script("references-check.py")
+
+
+def candidate_dois(text: str) -> list[list[str]]:
+    """Return the DOIs that references-check.py would look up for a reference.
+
+    Args:
+        text: the text of a reference
+
+    Returns:
+        for each DOI that occurs in `text`, the candidate DOIs that it might be, most likely first
+    """
+    return [references_check.doi_variants(raw) for raw in references_check.DOI_RE.findall(text)]
+
+
+def likeliest_dois(text: str) -> list[str]:
+    """Return the DOIs that references-check.py would look up first for a reference.
+
+    Args:
+        text: the text of a reference
+
+    Returns:
+        for each DOI that occurs in `text`, the likeliest DOI that it might be
+    """
+    return [candidates[0] for candidates in candidate_dois(text)]
+
+
+class DoiTest(unittest.TestCase):
+    """Tests of finding the DOIs in a reference."""
+
+    def test_period_then_word(self):
+        """A DOI ends at a period that a capitalized word follows."""
+        self.assertEqual(
+            likeliest_dois("doi: 10.1145/3368089.3409741. Available: https://dl.acm.org/"),
+            ["10.1145/3368089.3409741"],
+        )
+
+    def test_capitalized_word_without_period(self):
+        """A DOI ends at a space that a capitalized word or a bracket follows."""
+        self.assertEqual(
+            likeliest_dois("doi: 10.1145/3368089.3409741 [Online]. Available: somewhere"),
+            ["10.1145/3368089.3409741"],
+        )
+        self.assertEqual(
+            likeliest_dois("doi: 10.1145/3368089.3409741 Accessed: 2024-01-01."),
+            ["10.1145/3368089.3409741"],
+        )
+
+    def test_lowercase_word_without_period(self):
+        """A DOI ends at a space between a digit and a lowercase word."""
+        self.assertEqual(
+            likeliest_dois("doi: 10.1145/3368089.3409741 and arXiv:2001.12345."),
+            ["10.1145/3368089.3409741"],
+        )
+
+    def test_trailing_period(self):
+        """A DOI omits the period that ends the reference."""
+        self.assertEqual(
+            likeliest_dois("Springer, 2002. doi: 10.1007/3-540-45937-5_13."),
+            ["10.1007/3-540-45937-5_13"],
+        )
+
+    def test_line_break_before_digit(self):
+        """A DOI continues across a space that a digit follows."""
+        self.assertEqual(
+            likeliest_dois("In ASE, 2025. doi: 10.1109/ASE6 3991.2025.00119."),
+            ["10.1109/ASE63991.2025.00119"],
+        )
+        self.assertEqual(
+            likeliest_dois("In ESEC/FSE, 2020. doi: 10.1145/3368089. 3409741."),
+            ["10.1145/3368089.3409741"],
+        )
+
+    def test_dropped_underscore(self):
+        """A space in a DOI is tried as nothing, then as an underscore."""
+        self.assertEqual(
+            candidate_dois("Springer, 2002. doi: 10.1007/3-540-45937-5 13."),
+            [["10.1007/3-540-45937-513", "10.1007/3-540-45937-5_13"]],
+        )
+
+    def test_line_break_after_hyphen_or_slash(self):
+        """A DOI continues across a space that follows "-" or "/"."""
+        self.assertEqual(
+            likeliest_dois("In ICSE-SEIP, 2021. doi: 10.1109/ICSE- SEIP52600.2021.00012."),
+            ["10.1109/ICSE-SEIP52600.2021.00012"],
+        )
+        self.assertEqual(
+            likeliest_dois("In ASE, 2025. doi: 10.1109/ ASE63991.2025.00119."),
+            ["10.1109/ASE63991.2025.00119"],
+        )
+
+    def test_line_break_after_period_before_lowercase(self):
+        """A DOI continues across a space between a period and a lowercase letter."""
+        self.assertEqual(
+            likeliest_dois("Sci. Comput. Program., 2020. doi: 10.1016/j. scico.2020.102345."),
+            ["10.1016/j.scico.2020.102345"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

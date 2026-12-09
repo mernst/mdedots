@@ -103,10 +103,26 @@ UA = f"ref-checker/1.0 (mailto:{MAILTO})"
 # of UnicodeDecodeError).
 FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
-# A DOI is "10." followed by a registrant code and a suffix.  PDF text
-# extraction often injects spaces and hyphens-plus-newlines into the suffix, so
-# the pattern tolerates whitespace, which strip_doi() then removes.
-DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:a-zA-Z0-9\s]+)")
+# Matches a DOI, which is "10." followed by a registrant code, "/", and a suffix.
+# PDF text extraction often breaks a suffix across lines, which leaves a space
+# in it once the lines are joined, as in "10.1109/ASE6 3991.2025.00119".  But a
+# space also separates a DOI from the next word, as in "10.1145/3368089.3409741.
+# Available: https://...", and treating that space as a line break yields a DOI
+# that resolves to nothing, which makes a real reference look fabricated.  So
+# the pattern continues a DOI across whitespace only when the text after the
+# whitespace is unlikely to be a word: when it starts with a digit, when the
+# whitespace follows "-" or "/" (after which a DOI cannot end), or when the
+# whitespace follows "." and precedes a lowercase letter, as in Elsevier's
+# "10.1016/j. scico.2020.102345".  strip_doi() removes the whitespace and the
+# trailing punctuation.
+DOI_RE = re.compile(
+    r"\b(10\.\d{4,9}/"
+    r"(?:[-._;()/:a-zA-Z0-9]"
+    r"|\s+(?=\d)"
+    r"|(?<=[-/])\s+(?=[-._;()/:a-zA-Z0-9])"
+    r"|(?<=\.)\s+(?=[a-z])"
+    r")+)"
+)
 ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5})(?:v\d+)?", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s,;)\]]+")
 # github.com/OWNER/REPO, optionally followed by /issues/N, /pull/N, or
