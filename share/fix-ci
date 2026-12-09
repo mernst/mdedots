@@ -1407,7 +1407,8 @@ fi
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
 
-claude "$@" "Fix the CI failure, commit, and push.  If some failure is not \
+# The session runs unattended, so it must not stop to ask for permissions.
+claude --model opus --dangerously-skip-permissions "$@" "Fix the CI failure, commit, and push.  If some failure is not \
 transient, fix it, commit, and push, and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.  If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
