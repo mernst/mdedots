@@ -80,17 +80,37 @@
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
 #    It first lists each script that failed before the script that made the change ran.
+#  * A GitHub Actions step that ran the action `j178/prek-action` or `pre-commit/action`
+#    runs the hooks of a git hook framework, prek or pre-commit, on every file of the
+#    repository.  This reruns such a step as the script `prek run --all-files
+#    --show-diff-on-failure` (or `pre-commit run ...` for `pre-commit/action`, if
+#    `pre-commit` is on the PATH), with the shell `bash -e {0}`, under the same
+#    conditions as any other script.  It recognizes such a step only by the name that
+#    GitHub Actions gives a step that the workflow does not name, such as "Run
+#    j178/prek-action@v3.1.2".  It does not rerun such a step if the framework's command
+#    is not on the PATH, if the top-level directory of the working copy has no
+#    configuration file for it (`prek.toml`, `.pre-commit-config.yaml`, or
+#    `.pre-commit-config.yml`; pre-commit reads only the last two), or if a workflow in
+#    `.github/workflows` at HEAD passes such an action the input `extra-args` or
+#    `extra_args`, which can select other hooks or files than every hook on every file.
+#    A hook that fixes files, such as a formatter, changes files as its way to fail.  So
+#    if such a script changes only tracked files, and not HEAD, the branch that HEAD
+#    names, or the repository's configuration file, then this restores those files to
+#    HEAD, with `git restore --source=HEAD --staged --worktree`, and reports the script
+#    as failed, rather than exiting as described above.  The script's output shows the
+#    changes, because of `--show-diff-on-failure`.
 #  * If this cannot rerun some failed step, this runs Claude Code, and tells it to
 #    determine whether the failures recur.  This cannot rerun a step that ran an action
-#    rather than a script, a step whose log does not show its script, or a step of a
-#    job that ran longer than its time limit.  This does not rerun a step whose shell is
-#    not a POSIX shell such as bash or sh, as on Windows.  It does not rerun a step of a
-#    job whose name is that of a job whose formatting check failed, if more than one
-#    failed job has that name, because `rerun-failed-ci` does not say which of them
-#    failed its formatting check.  It does not rerun any step of a CI service, such as
-#    GitHub Actions, whose configuration in the repository sets the directory in which
-#    some step runs, such as with `working-directory`, `workingDirectory`, or
-#    `working_directory`, because `rerun-failed-ci` does not report that directory.  Nor
+#    rather than a script (except as described above), a step whose log does not show
+#    its script, or a step of a job that ran longer than its time limit.  This does not
+#    rerun a step whose shell is not a POSIX shell such as bash or sh, as on Windows.  It
+#    does not rerun a step of a job whose name is that of a job whose formatting check
+#    failed, if more than one failed job has that name, because `rerun-failed-ci` does
+#    not say which of them failed its formatting check.  It does not rerun any step of a
+#    CI service, such as GitHub Actions, whose configuration in the repository sets the
+#    directory in which some step runs, such as with `working-directory`,
+#    `workingDirectory`, or `working_directory`, because `rerun-failed-ci` does not
+#    report that directory.  Nor
 #    does it rerun a step whose script, written for a throwaway CI machine, contains a
 #    common command that changes this machine's configuration, the repository's hooks or
 #    ignored files, a remote repository, or a package registry, such as `sudo`, `pip
@@ -833,7 +853,8 @@ run_step() {
 # "url": "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew
 # build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build"}, in which "step",
 # "shell", and "script" can be null, and to which formatting_jq has added the key
-# "formatting".  It prints, as "JOB: STEP (REASON)", each failed step that
+# "formatting" and hook_steps_jq has added the keys "hook" and "hook_reason" to some
+# steps.  It prints, as "JOB: STEP (REASON)", each failed step that
 # rerun_failed_steps does not rerun.  A step's shell is runnable if it is a POSIX shell
 # such as "/usr/bin/bash -e {0}" or "/usr/bin/env sh {0}", and it contains no quote or
 # backslash, which `read -a` would not parse as a shell does.  The regular expression
@@ -868,6 +889,7 @@ unrunnable_steps_jq='
        | [.[]] | first) as $working_directory_key
     | if .formatting == "unknown" then
       "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, so fix-ci cannot tell whether this step'"'"'s job is that one"
+    elif .hook_reason != null then .hook_reason
     elif .shell == null or .script == null then
       "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
     elif (.shell | test("^(\\S*/)?(env\\s+(\\S*/)?)?(ba|da|k)?sh(\\s|$)")
@@ -879,6 +901,66 @@ unrunnable_steps_jq='
       "its script contains `\(.script | match(risky).string)`, which could change this machine'"'"'s configuration, the repository'"'"'s hooks or ignored files, a remote repository, or a package registry"
     else empty end;
   .[] | reason as $reason | "\(.job): \(.step // "unnamed step") (\($reason))"'
+
+# A jq program that reads failed steps, as unrunnable_steps_jq describes them, and gives
+# a script to each step that ran a GitHub Actions action that runs git hooks, such as
+# the step "Run j178/prek-action@v3.1.2", whose "shell" and "script" are null.  The jq
+# variable $hook_runners is a JSON object, which hook_runners prints, that maps the name
+# of each such action, such as "j178/prek-action", to an object with either the key
+# "command", the command that runs the hooks, such as "prek", or the key "reason", why
+# fix-ci does not run them, such as "`prek` is not on the PATH".  To such a step, if its
+# action has a command, this adds a POSIX "shell", a "script" that runs every hook on
+# every file, and "hook": true; otherwise, it adds "hook_reason", which says why fix-ci
+# does not rerun the step.  It leaves each other step unchanged.
+# shellcheck disable=SC2016 # The $ and backquotes are jq's, not the shell's.
+hook_steps_jq='
+  map(((.step // "") | capture("^Run (?<action>[^@\\s]+)@\\S+$").action // null) as $action
+      | if .shell != null or .script != null or .timed_out == true or $action == null
+           or $hook_runners[$action] == null then .
+        elif $hook_runners[$action].command != null then
+          .shell = "bash -e {0}"
+          | .script = "\($hook_runners[$action].command) run --all-files --show-diff-on-failure"
+          | .hook = true
+        else
+          .hook_reason = "it ran the action `\($action)`, which fix-ci reruns as `prek run` or `pre-commit run`, but \($hook_runners[$action].reason)"
+        end)'
+
+# Prints the JSON object $hook_runners that hook_steps_jq describes, such as
+# {"j178/prek-action": {"command": "prek"}, "pre-commit/action": {"reason": "`pre-commit`
+# and `prek` are not on the PATH"}}, for the working copy, whose top-level directory is
+# $1, at HEAD.
+hook_runners() {
+  local toplevel=$1 prek_reason="" pre_commit_reason="" pre_commit_command=""
+  local pre_commit_config=false
+  if [ -f "$toplevel/.pre-commit-config.yaml" ] || [ -f "$toplevel/.pre-commit-config.yml" ]; then
+    pre_commit_config=true
+  fi
+  if git grep -q -E '^([^#]*[^#[:alnum:]_-])?extra[-_]args[[:space:]]*:' HEAD -- .github/workflows 2> /dev/null; then
+    prek_reason="a workflow in \`.github/workflows\` passes an action the input \`extra-args\` or \`extra_args\`, which fix-ci does not read"
+    pre_commit_reason=$prek_reason
+  else
+    if [ ! -f "$toplevel/prek.toml" ] && [ "$pre_commit_config" = false ]; then
+      prek_reason="the top-level directory of the working copy has no \`prek.toml\`, \`.pre-commit-config.yaml\`, or \`.pre-commit-config.yml\`"
+    elif ! command -v prek > /dev/null; then
+      prek_reason="\`prek\` is not on the PATH"
+    fi
+    if [ "$pre_commit_config" = false ]; then
+      pre_commit_reason="the top-level directory of the working copy has no \`.pre-commit-config.yaml\` or \`.pre-commit-config.yml\`"
+    elif command -v pre-commit > /dev/null; then
+      pre_commit_command=pre-commit
+    elif command -v prek > /dev/null; then
+      pre_commit_command=prek
+    else
+      pre_commit_reason="\`pre-commit\` and \`prek\` are not on the PATH"
+    fi
+  fi
+  jq -n -c --arg prek_reason "$prek_reason" --arg pre_commit_reason "$pre_commit_reason" \
+    --arg pre_commit_command "$pre_commit_command" '
+    def runner($command; $reason):
+      if $reason == "" then {command: $command} else {reason: $reason} end;
+    {"j178/prek-action": runner("prek"; $prek_reason),
+     "pre-commit/action": runner($pre_commit_command; $pre_commit_reason)}'
+}
 
 # Text for Claude Code that says that the pull request's branch changed while
 # `git-pull-upstream` ran and describes the rerun of the failed steps, or the empty
@@ -958,12 +1040,18 @@ $changed"
 azure workingDirectory :(glob)**/*.y*ml
 circleci working_directory .circleci'
   working_directory_keys+='}'
+  local toplevel runners
+  toplevel=$(git rev-parse --show-toplevel) || exit 1
+  # The JSON object $hook_runners that hook_steps_jq describes.
+  runners=$(hook_runners "$toplevel") || exit 1
   # The failed steps in $failed_steps_file, with the key "formatting" that formatting_jq
-  # adds; the failed steps that this reruns, which are the same but without the steps
-  # whose "formatting" is "failed"; and each distinct pair of a shell and a script
-  # among them, one JSON object per line, in the order that rerun-failed-ci wrote them,
-  # with the names of the jobs that ran it, such as {"jobs": ["build"], "step": "Run
-  # ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build"}.
+  # adds and the keys that hook_steps_jq adds; the failed steps that this reruns, which
+  # are the same but without the steps whose "formatting" is "failed"; and each distinct
+  # pair of a shell and a script among them, one JSON object per line, in the order that
+  # rerun-failed-ci wrote them, with the names of the jobs that ran it, such as {"jobs":
+  # ["build"], "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script":
+  # "./gradlew build", "hook": null}, in which "hook" is true if hook_steps_jq gave the
+  # step its script.
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
@@ -984,8 +1072,8 @@ rerun any failed step on HEAD."
     unrunnable="The working copy has uncommitted changes, or untracked files that \
 \`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
 because a script could change those files."
-  elif ! jq --arg formatting_jobs "$formatting_jobs" "$formatting_jq" \
-    "$failed_steps_file" > "$classified_steps_file" \
+  elif ! jq --arg formatting_jobs "$formatting_jobs" --argjson hook_runners "$runners" \
+    "($formatting_jq) | ($hook_steps_jq)" "$failed_steps_file" > "$classified_steps_file" \
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
       "$classified_steps_file") \
@@ -995,7 +1083,7 @@ because a script could change those files."
       "$unrunnable_steps_jq" "$rerun_steps_file") \
     || ! jq -c 'reduce .[] as $s ([];
         (map(.shell == $s.shell and .script == $s.script) | index(true)) as $i
-        | if $i == null then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script}]
+        | if $i == null then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, hook: $s.hook}]
           else .[$i].jobs += [$s.job] end)
       | .[]' "$rerun_steps_file" > "$distinct_steps_file"; then
     unrunnable="\`jq\` could not read the failed steps that \`rerun-failed-ci\` wrote, \
@@ -1021,13 +1109,12 @@ If no failure recurs, change no code."
     echo "$PROGRAM: a formatting check of these jobs failed, so this does not rerun these steps:" >&2
     printf '%s\n' "$formatting_steps" >&2
   fi
-  local toplevel runner=() placeholder='{0}' n=0 step_json state_before
+  local runner=() placeholder='{0}' n=0 step_json state_before
   local time_limit_seconds=7200 time_limit_text="2 hours" time_limited=false
   # For each script that failed:  text for Claude Code that describes it, the file that
   # holds its output, and a one-line summary such as '"Run ./gradlew build" of build (exit
   # status 1)'.
   local failure_texts=() failure_output_files=() failure_summaries=()
-  toplevel=$(git rev-parse --show-toplevel) || exit 1
   if command -v build-slot > /dev/null; then
     runner=(build-slot)
   fi
@@ -1039,8 +1126,9 @@ If no failure recurs, change no code."
   while IFS= read -r step_json; do
     n=$((n + 1))
     local jobs step shell script_file step_output_file words word command=() status
-    local script_note="" timeout_note="" start_seconds
+    local script_note="" timeout_note="" hook_note="" hook changed_files start_seconds
     jobs=$(jq -r '.jobs | join(", ")' <<< "$step_json")
+    hook=$(jq -r '.hook // false' <<< "$step_json")
     step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
     shell=$(jq -r '.shell' <<< "$step_json")
     script_file=$tmp_dir/step-$n.sh
@@ -1073,6 +1161,26 @@ made in an earlier step) by \`./gradlew\`,"
     start_seconds=$SECONDS
     run_step "$step_output_file" "$toplevel" "${runner[@]}" "${command[@]}"
     status=$?
+    # A hook that fixes files, such as a formatter, changes them as its way to fail.  If
+    # the hooks changed only tracked files, this restores them; the working copy was
+    # clean before the script ran.
+    if [ "$hook" = true ] && [ "$(repository_state)" = "$state_before" ] \
+      && [ -n "$(git status --porcelain)" ] && ! git status --porcelain | grep -q '^??'; then
+      changed_files=$(git diff --name-only HEAD | sed 's/^/  /')
+      if ! git restore --source=HEAD --staged --worktree -- :/; then
+        echo "$PROGRAM: the script of failed step \"$step\" of $jobs (exit status $status) changed these files, and \`git restore\` could not restore them to HEAD:" >&2
+        git status --short --branch >&2
+        echo "Inspect the changes, as with \`git status\` and \`git diff\`, undo them, and run $PROGRAM again." >&2
+        exit 1
+      fi
+      echo "$PROGRAM: the script of failed step \"$step\" of $jobs changed these files, which this restored to HEAD:" >&2
+      echo "$changed_files" >&2
+      hook_note="  It also changed these files, which \`fix-ci\` then restored to HEAD:
+
+$changed_files
+
+"
+    fi
     if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
       echo "$PROGRAM: the script of failed step \"$step\" of $jobs (exit status $status) changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
       git status --short --branch >&2
@@ -1083,7 +1191,7 @@ made in an earlier step) by \`./gradlew\`,"
       echo "This left the changes in place.  Inspect them, as with \`git status\`, \`git log\`, and \`git diff\`, undo them, and run $PROGRAM again." >&2
       exit 1
     fi
-    if [ "$status" -eq 0 ]; then
+    if [ "$status" -eq 0 ] && [ -z "$hook_note" ]; then
       continue
     fi
     # `timeout` exits with status 124 when it stops the script, or 137 when it then has to
@@ -1101,8 +1209,8 @@ script${script_note} was:
 
 $(< "$script_file")
 
-It failed with exit status $status$timeout_note.  File $step_output_file holds its \
-output.")
+It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
+holds its output.")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
   # The failed steps whose scripts this reran, for Claude Code.
