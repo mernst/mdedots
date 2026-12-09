@@ -100,13 +100,15 @@
 #    sources, and such lines can fill the whole end of the output and push the error
 #    message out of it.  The end of the output keeps each line of a unified diff.  For
 #    each script that failed, this also gives Claude Code the lines of the CI log of the
-#    failed steps of one of the GitHub Actions jobs that ran the script that look like
-#    reports of failures, from `gh run view --log-failed`, because the failures in CI
-#    can differ from those on this machine, as when a test fails only on the CI's
-#    operating system or a flaky test fails only on this machine.  A script can depend
-#    on the CI service's environment, such as an environment variable or a file that an
-#    earlier step made, so it can fail on this machine even where the CI failure does
-#    not recur; this tells Claude Code so.
+#    failed step of one of the GitHub Actions jobs that ran the script that look like
+#    reports of failures, from `gh run view --log-failed`, and the file that holds that
+#    log, because the failures in CI can differ from those on this machine, as when a
+#    test fails only on the CI's operating system or a flaky test fails only on this
+#    machine.  It gives such lines only if `gh` can read the log of such a job, if that
+#    log has such lines, and if at most 13 scripts failed, so that the prompt has room
+#    for them.  A script can depend on the CI service's environment, such as an
+#    environment variable or a file that an earlier step made, so it can fail on this
+#    machine even where the CI failure does not recur; this tells Claude Code so.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -1129,23 +1131,37 @@ failure_lines_before_end() {
 # GitHub slug, such as "ORG/REPO", and the job's id, such as 456.
 GITHUB_JOB_URL_RE='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
 
-# Prints the lines of the log of the failed steps of the GitHub Actions job whose URL is
-# $1, such as https://github.com/ORG/REPO/actions/runs/123/job/456, that
-# FAILURE_LINE_RE matches, as failure_lines_before_end prints the lines of a whole file
-# with $2 and $3 as its $3 and $4.  Each line number is that of the line in the log that
-# `gh run view --log-failed` prints, and each line omits the job's name, the step's
-# name, and the time with which that log begins the line.  Prints nothing if $1 is not the
-# URL of a GitHub Actions job or if `gh` cannot read its log.
+# Writes to file $5 the log of failed step $2 of the GitHub Actions job whose URL is $1,
+# such as https://github.com/ORG/REPO/actions/runs/123/job/456, and prints the lines of
+# file $5 that FAILURE_LINE_RE matches, as failure_lines_before_end prints the lines of a
+# whole file with $3 and $4 as its $3 and $4.  If that log names no step $2, as when $2
+# is "formatting check" or when `gh` cannot name the step of a line, file $5 holds the
+# log of all the failed steps of the job instead.  The log is the one that `gh run view
+# --log-failed` prints, without the job's name, the step's name, and the byte order mark
+# and the time with which that log begins a line.  This omits the line
+# "##[error]Process completed with exit code N." with which GitHub ends the log of each
+# failed step, because it reports no failure beyond the step's failure itself.  Returns
+# 0 if file $5 holds the log of step $2 only, and 1 otherwise.  Prints nothing if $1 is
+# not the URL of a GitHub Actions job or if `gh` cannot read its log.
 ci_failure_lines() {
   if ! [[ $1 =~ $GITHUB_JOB_URL_RE ]]; then
-    return 0
+    return 1
   fi
-  local log_file=$tmp_dir/ci-log-${BASH_REMATCH[2]}.txt
-  gh run view --log-failed --job "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" 2> /dev/null \
-    | LC_ALL=C awk 'BEGIN { FS = OFS = "\t" }
-      { $1 = ""; $2 = ""; sub(/^\t\t/, ""); sub(/^[0-9][-0-9T:.]*Z ?/, ""); print }' \
-      > "$log_file"
-  failure_lines_before_end "$log_file" "$(($(wc -l < "$log_file") + 1))" "$2" "$3"
+  local raw_log_file=$5.raw status
+  gh run view --log-failed --job "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" \
+    > "$raw_log_file" 2> /dev/null
+  # The first pass over the log sets "found" if a line belongs to step $2.
+  LC_ALL=C awk -v step="$2" 'BEGIN { FS = OFS = "\t" }
+    NR == FNR { if ($2 == step) { found = 1 }; next }
+    !found || $2 == step {
+      $1 = ""; $2 = ""; sub(/^\t\t/, ""); sub(/^\357\273\277/, "")
+      sub(/^[0-9][-0-9T:.]*Z ?/, ""); print
+    }
+    END { exit !found }' "$raw_log_file" "$raw_log_file" > "$5"
+  status=$?
+  failure_lines_before_end "$5" "$(($(wc -l < "$5") + 1))" "$3" "$4" \
+    | LC_ALL=C grep -v -E '^[0-9]+:##\[error\]Process completed with exit code [0-9]+\.$'
+  return "$status"
 }
 
 # Returns 0 if a CI job that ran the script of step $1 ran on macOS, and 1 otherwise.  $1
@@ -1699,8 +1715,8 @@ circleci working_directory .circleci'
   local distinct_jq='
       def shell_key: if type == "string" then sub("^\\S*/"; "") else . end;
       (if $tasks == "" then []
-       else [.[] | select(.formatting == "failed") | .job] | unique
-         | map({job: ., step: "formatting check", shell: "bash -e {0}",
+       else [.[] | select(.formatting == "failed")] | unique_by([.job, .url])
+         | map({job: .job, url: .url, step: "formatting check", shell: "bash -e {0}",
                 script: ("./gradlew " + $tasks), kind: "task"})
        end)
       + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
@@ -1811,7 +1827,7 @@ If no failure recurs, change no code."
   # For each script that failed:  text for Claude Code that describes it, the file that
   # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
   # status 1)', and the known URLs of the CI jobs that ran it, separated by spaces.
-  local failure_texts=() failure_output_files=() failure_summaries=() failure_job_urls=()
+  local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
   if command -v build-slot > /dev/null; then
     runner=(build-slot)
   fi
@@ -1922,6 +1938,7 @@ $changed_files
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("$step_output_file")
+    failure_steps+=("$step")
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 \`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
@@ -1971,25 +1988,34 @@ formatting check did not fail"
     if [ "$line_bytes" -gt 300 ]; then
       line_bytes=300
     fi
-    local end_bytes first_end_line job_urls job_url ci_lines ci_text
+    local end_bytes first_end_line job_urls job_url ci_lines ci_text ci_log_file ci_log_text
     for i in "${!failure_texts[@]}"; do
-      # Text about the lines of the CI log of the first job that ran the script, among
-      # those whose log has lines that look like reports of failures, preceded by the
-      # separator after the text about the end of the output, or the empty string if
-      # there is no such job.  Those lines take report_bytes of output_bytes.
+      # Text about the lines of the CI log of the failed step of the first job that ran
+      # the script, among those whose log has lines that look like reports of failures,
+      # preceded by the separator after the text about the end of the output, or the
+      # empty string if there is no such job.  Those lines take report_bytes of
+      # output_bytes.
       ci_text=""
       end_bytes=$output_bytes
       if [ "$line_bytes" -ge 40 ]; then
         read -r -a job_urls <<< "${failure_job_urls[i]}"
         for job_url in "${job_urls[@]}"; do
-          ci_lines=$(ci_failure_lines "$job_url" 10 "$line_bytes")
+          ci_log_file=$tmp_dir/ci-log-$((i + 1))-${job_url##*/}.txt
+          if ci_lines=$(ci_failure_lines "$job_url" "${failure_steps[i]}" 10 "$line_bytes" \
+            "$ci_log_file"); then
+            ci_log_text="failed step \"${failure_steps[i]}\" of job $job_url"
+          else
+            ci_log_text="the failed steps of job $job_url"
+          fi
           if [ -n "$ci_lines" ]; then
             ci_text="
 
-These lines of the CI log of the failed steps of job $job_url look like reports of \
-failures.  \`fix-ci\` precedes each line by its line number in the output of \`gh run \
-view --log-failed\` and truncates it to $line_bytes bytes, and if more than 20 such lines \
-match, \`fix-ci\` shows only the first 10 and the last 10 of them:
+These lines of the CI log of $ci_log_text look like reports of failures.  File \
+$ci_log_file holds that log, as \`gh run view --log-failed\` prints it but without the \
+job's name, the step's name, and the time at the start of each line.  \`fix-ci\` \
+precedes each line by its line number in that file and truncates it to $line_bytes \
+bytes, and if more than 20 such lines match, \`fix-ci\` shows only the first 10 and the \
+last 10 of them:
 
 $ci_lines
 
