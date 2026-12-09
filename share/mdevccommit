@@ -1,7 +1,13 @@
 #!/bin/sh
 
-# Commit selected private projects without examination or a log message.
-# Other projects, including all public ones, should be committed by hand.
+# Commit selected projects without examination or a log message, and push
+# them.  Other projects should be committed by hand.
+#
+# Two of the selected projects, ~/bin/src/mdedots and ~/wisdom, are public, so
+# this script publishes every change to a tracked file in them, straight to
+# the default branch.  In mdedots, the gitleaks pre-commit hook, which runs on
+# these commits too, guards against publishing a credential; ~/wisdom has no
+# such hook.
 
 # Die on any error.  Don't do this (yet?), because there are some commands
 # that have non-zero status that should not cause an abort.
@@ -47,7 +53,7 @@ else
   cronic make -C ~/bin/src/mdedots
 fi
 
-## Commit some private projects without examination or a log message.
+## Commit some projects without examination or a log message.
 ## Omit ~/public_html because it is publicly-visible and I should examine changes.
 for dir in ~/bib ~/bin/src/mdedots ~/research/notes ~/wisdom; do
   if [ -d $dir ]; then
