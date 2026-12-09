@@ -32,6 +32,11 @@ pl=${pl:-$HOME/research/plume-lib}
 t=${t:-$HOME/research/types}
 test=${test:-$HOME/research/testing}
 
+# 1 if a per-directory step failed.  Such a failure does not stop mdevc,
+# which continues with the other directories and exits with status 1 at
+# the end.
+failed=0
+
 ## Remove unneeded directories.
 
 # Start removing orphaned branch directories as early as possible,
@@ -87,12 +92,20 @@ fi
 
 ## Resolve conflicts and CodeRabbitAI comments.
 
+# Run resolve-conflicts and then crreview-resolve-all in each argument, which
+# is a directory.  A failure in one directory does not stop the others; it
+# sets `failed`.
+resolve_in_dirs() {
+  for dir in "$@"; do
+    if ! (cd "$dir" && resolve-conflicts && crreview-resolve-all); then
+      echo "mdevc: resolve-conflicts or crreview-resolve-all failed in $dir" >&2
+      failed=1
+    fi
+  done
+}
+
 # Use resolve-conflicts instead of just pr-status.
-for dir in $inv $t $test $h $pl ~/bin/src; do
-  cd "$dir" && \
-  resolve-conflicts && \
-  crreview-resolve-all
-done
+resolve_in_dirs "$inv" "$t" "$test" "$h" "$pl" ~/bin/src
 
 ## Run `git prune` where needed.
 
@@ -100,18 +113,18 @@ done
 # that no longer exist or are no longer git clones.
 for dir in $(locate .git/gc.log | sed 's:/.git/gc.log$::'); do
   [ -e "$dir/.git" ] || continue
-  git -C "$dir" prune
-  rm -f "$dir"/.git/gc.log
+  if git -C "$dir" prune; then
+    rm -f "$dir"/.git/gc.log
+  else
+    echo "mdevc: git prune failed in $dir" >&2
+    failed=1
+  fi
 done
 
 # shellcheck disable=SC2086
 cronic $HOME/private/mdevcpushto ${DEBUG}
 
-for dir in $h $inv $pl $t $test ~/bin/src; do
-  cd "$dir" && \
-  resolve-conflicts && \
-  crreview-resolve-all
-done
+resolve_in_dirs "$h" "$inv" "$pl" "$t" "$test" ~/bin/src
 
 ## Notify about files that require attention
 
@@ -120,5 +133,10 @@ if [ -d /scratch/mernst/clones ]; then
   find /scratch/mernst/clones -name checker-framework-fork-opprop -prune -o \( -name AGENT-TODO.md -o -name AGENTS-TODO.md -o -name SKIP-REQUIRE-JAVADOC \) -print
 fi
 for dir in ~/sync ~/private ~/public_html/tmp72112; do
-  find "${dir}" -name '*.sync-conflict-*'
+  # Not every machine has every directory.
+  if [ -d "$dir" ]; then
+    find "${dir}" -name '*.sync-conflict-*'
+  fi
 done
+
+exit "$failed"
