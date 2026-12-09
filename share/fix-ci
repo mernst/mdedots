@@ -265,32 +265,38 @@
 # Annotation @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same
 # as the default at this location".  Removing the annotation changes no type, so this
 # removes it, if every one of the following holds:
-#  * This ran the command that writes each FILE, as described above, and `lint-diff.py`
-#    succeeded on the output of each command.
+#  * This ran the command that writes each FILE, as described above, each command
+#    finished within the time limit, and `lint-diff.py` succeeded on the output of each
+#    command.
 #  * Each diagnostic that `lint-diff.py` selected reports a redundant annotation.  A
 #    diagnostic is a line that contains ": warning: " or ": error: ", and a diagnostic
 #    that reports a redundant annotation is a warning whose message key is
-#    "redundant.anno", as in the example above.
+#    "redundant.anno", with or without a checker's prefix such as "nullness:", as in the
+#    example above.
 #  * For each such diagnostic, the line that it names is in a file that git tracks; the
 #    line contains exactly one "@", which starts the annotation, as in "@Nullable" or
 #    "@org.checkerframework.checker.nullness.qual.Nullable"; the annotation is followed
-#    by a space, not by arguments; the diagnostic's message names the annotation by its
-#    simple name, as "@Nullable" in the example above; and the annotation is not the
-#    last use of its simple name in the file, so that its import remains used.
-# This removes the annotation and the space after it.  Then it runs each command again,
-# and runs `lint-diff.py` on its output and on the output of `git diff --merge-base
-# BASE`, which now includes the removals.  If `lint-diff.py` selects no line, this
-# commits the removals with the message "Remove redundant annotations".  If the pull
-# request is not blocked by an open prerequisite, and the pull request's branch, in the
-# remote that `git push` pushes to, is at the commit before that commit, this pushes the
-# commit, which starts a new CI run.  If the push succeeds, every failure that
+#    by a space, not by arguments; and the diagnostic's message names the annotation by
+#    its simple name, as "@Nullable" in the example above.
+# This removes the annotation and the space after it.  Then, if a file imports an
+# annotation that this removed, and no line of the file outside a comment still uses
+# that annotation by its simple name, this restores the files to HEAD, because the
+# import would be unused.  Otherwise, it runs each command again, and runs `lint-diff.py`
+# on its output and on the output of `git diff --merge-base BASE`, which now includes
+# the removals.  If no command ran longer than the time limit or failed without
+# reporting a diagnostic, and `lint-diff.py` selects no line, this commits the removals
+# with the message "Remove redundant annotations".  If the pull request is not blocked
+# by an open prerequisite, the commit before that commit is the head commit of the pull
+# request, and the pull request's branch, in the remote that `git push` pushes to, is at
+# that head commit, this pushes the commit, which starts a new CI run.  If the push succeeds, every failure that
 # `rerun-failed-ci` reports as not transient is an error that `ci-lint-diff` reported
 # from a file that this ran the command of, and neither `git-pull-upstream` nor the
 # rerunning of the failed steps left something for Claude Code to do, then this exits
 # without running Claude Code, and you can run this command again after the new CI run
 # finishes.  Otherwise, this tells Claude Code what it did, and runs Claude Code.  If any
-# of the conditions above fails, this removes no annotation; if `lint-diff.py` selects
-# some line after the removal, or the commit fails, this restores the files to HEAD.
+# of the conditions above fails, this removes no annotation; if a command fails or
+# `lint-diff.py` selects some line after the removal, or the commit fails, this restores
+# the files to HEAD.
 #
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
@@ -1037,9 +1043,11 @@ command."
   # The text of each line that this ran as a command, and the file of diagnostics that
   # the line writes, such as "/tmp/warnings.txt", in the same order.
   local ran_texts=() ran_paths=()
-  # Each line that `lint-diff.py` selected from the output of any command, and false if
-  # `lint-diff.py` failed on the output of some command.
-  local all_selected="" all_selected_ok=true
+  # Each line that `lint-diff.py` selected from the output of any command.
+  local all_selected=""
+  # True if every command finished within the time limit, and `lint-diff.py` succeeded on
+  # the output of every command.
+  local all_selected_ok=true
   state_before=$(repository_state)
   while IFS= read -r path; do
     writers=$(lint_diff_writer_lines "$path")
@@ -1101,6 +1109,7 @@ of \`$path\`; its exit status was $status:
 File $log_file holds the rest of the command's output, which the command did not write \
 to $output_file.  "
     if step_timed_out "$status" "$start_seconds"; then
+      all_selected_ok=false
       lint_diff_run_context+="The command ran longer than $step_time_limit_text, so \
 \`fix-ci\` stopped it.  "
     fi
@@ -1159,11 +1168,14 @@ To check your fix, run each command again after your edits, as described above."
 # default at this location", and $2 is the top-level directory of the working copy.
 redundant_annotation_fix() {
   local diagnostic=$1 toplevel=$2
-  if ! [[ $diagnostic =~ ^(.+):([0-9]+):\ warning:\ \[[A-Za-z_]+:redundant\.anno\]\ Annotation\ (.+)\ is\ redundant ]]; then
+  # The message key has a checker's prefix, such as "nullness:", only if the checker
+  # ran with -AshowPrefixInWarningMessages or -ArequirePrefixInWarningSuppressions.
+  local diagnostic_re='^(.+):([0-9]+): warning: \[([A-Za-z0-9_]+:)?redundant\.anno\] Annotation (.+) is redundant'
+  if ! [[ $diagnostic =~ $diagnostic_re ]]; then
     echo "it does not report a redundant annotation"
     return 1
   fi
-  local file=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]} type=${BASH_REMATCH[3]}
+  local file=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]} type=${BASH_REMATCH[4]}
   if [[ $file != /* ]]; then
     file=$toplevel/$file
   fi
@@ -1190,26 +1202,14 @@ redundant_annotation_fix() {
     echo "it does not name annotation @$simple of line $line"
     return 1
   fi
-  # The number of lines of the file that use the simple name as an annotation.  An
-  # import contains no "@", so it does not count.
-  if [ "$(grep -c -E "@([A-Za-z_][A-Za-z0-9_]*\\.)*$simple([^A-Za-z0-9_]|\$)" "$file")" -le 1 ]; then
-    echo "line $line is the last use of @$simple in $file"
-    return 1
-  fi
   printf '%s\t%s\t%s\n' "$file" "$line" "$simple"
 }
-
-# Text for Claude Code that reports the redundant annotations that
-# remove_redundant_annotations removed, or why it did not keep them removed, or the
-# empty string if it did not try to remove any.
-redundant_annotations_context=""
 
 # Removes each annotation that a diagnostic of $3 reports as redundant, checks the
 # removal by running the commands of run_lint_diff_writers again, commits the removals,
 # and pushes the commit, as the header comment of this file describes.  Then exits with
-# status 0 if no other failure needs Claude Code; otherwise sets
-# redundant_annotations_context to report what this did, and appends that to
-# lint_diff_run_context.  $1 is the head commit of the pull request's base branch, $2 is
+# status 0 if no other failure needs Claude Code; otherwise, if this removed some
+# annotation, appends text to lint_diff_run_context that reports what this did.  $1 is the head commit of the pull request's base branch, $2 is
 # the top-level directory of the working copy, $3 is the lines that `lint-diff.py`
 # selected from the output of the commands, and $4 is the number of commands, as in the
 # arrays ran_texts and ran_paths of run_lint_diff_writers.  Exits with status 1 if a
@@ -1217,7 +1217,6 @@ redundant_annotations_context=""
 # names, or the repository's configuration file.
 remove_redundant_annotations() {
   local base=$1 toplevel=$2 selected=$3 count=$4
-  redundant_annotations_context=""
   # The diagnostics among the selected lines, each once, such as
   # "/src/Foo.java:12: warning: [nullness:redundant.anno] Annotation ...".
   local diagnostics
@@ -1256,11 +1255,25 @@ remove_redundant_annotations() {
     fi
     echo "$PROGRAM: removed @$name, which a diagnostic reports as redundant, from $file:$line." >&2
   done <<< "$fixes"
+  # An import of a removed annotation must still be used, outside a comment.  This
+  # treats a line that starts with "/*" or "*" as a comment, and deletes the text after
+  # "//", so it can miss a use, but never counts a use in a comment.
+  while IFS=$'\t' read -r file name; do
+    if grep -q -E "^[[:space:]]*import[[:space:]]+[A-Za-z0-9_.]+\\.${name}[[:space:]]*;" "$file" \
+      && ! sed -E -e '/^[[:space:]]*(\/\*|\*)/d' -e 's://.*$::' "$file" \
+        | grep -q -E "@$name([^A-Za-z0-9_]|\$)"; then
+      echo "$PROGRAM: after the removal of the redundant annotations, $file would not use its import of $name, so this restores the files." >&2
+      git restore --source=HEAD --worktree -- "${edited[@]}"
+      return 0
+    fi
+  done < <(cut -f 1,3 <<< "$fixes" | sort -u)
   # Check that no diagnostic remains on a changed line.
   local diff_file=$tmp_dir/lint-diff-fixed.diff state_before status_before i
-  local output_file log_file errors_file command remaining=""
+  local output_file log_file errors_file command status start_seconds remaining=""
   state_before=$(repository_state)
-  status_before=$(git status --porcelain)
+  # The status and a hash of the changes, because the status of a file that this edited
+  # stays " M" when a command changes the file further.
+  status_before=$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)
   if ! git diff --merge-base "$base" > "$diff_file"; then
     remaining="\`git diff --merge-base ${base:0:12}\` failed"
   fi
@@ -1271,15 +1284,24 @@ remove_redundant_annotations() {
     command=${ran_texts[i]//"${ran_paths[i]}"/"$(printf '%q' "$output_file")"}
     echo "$PROGRAM: running this command again, after removing the redundant annotations:" >&2
     echo "  $command" >&2
+    start_seconds=$SECONDS
     run_step "$log_file" "$toplevel" "${step_runner[@]}" bash -c "$command"
-    if [ "$(repository_state)" != "$state_before" ] || [ "$(git status --porcelain)" != "$status_before" ]; then
+    status=$?
+    if [ "$(repository_state)" != "$state_before" ] \
+      || [ "$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" != "$status_before" ]; then
       echo "$PROGRAM: this command changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
       echo "  $command" >&2
       git status --short --branch >&2
       echo "Inspect the change, undo it, and run $PROGRAM again." >&2
       exit 1
     fi
-    if ! lint-diff.py --guess-strip "$diff_file" "$output_file" > "$output_file.selected" 2> "$errors_file"; then
+    # A command that reports no diagnostic, such as one that fails because it cannot
+    # download a dependency, would make `lint-diff.py` select no line.
+    if step_timed_out "$status" "$start_seconds"; then
+      remaining="\`$command\` ran longer than $step_time_limit_text"
+    elif [ "$status" -ne 0 ] && ! grep -q -E ': (warning|error): ' "$output_file" 2> /dev/null; then
+      remaining="\`$command\` failed (exit status $status) without reporting any diagnostic"
+    elif ! lint-diff.py --guess-strip "$diff_file" "$output_file" > "$output_file.selected" 2> "$errors_file"; then
       remaining="\`lint-diff.py --guess-strip $diff_file $output_file\` selected some \
 lines or failed"
     fi
@@ -1287,51 +1309,55 @@ lines or failed"
   if [ -n "$remaining" ]; then
     echo "$PROGRAM: after the removal of the redundant annotations, $remaining, so this restores the files." >&2
     git restore --source=HEAD --worktree -- "${edited[@]}"
-    redundant_annotations_context="
+    lint_diff_run_context+="
 
 \`fix-ci\` removed the annotations that the diagnostics above report as redundant, but \
 after that, $remaining.  So \`fix-ci\` restored the files to HEAD."
-    lint_diff_run_context+=$redundant_annotations_context
     return 0
   fi
   if ! git commit -q -m "Remove redundant annotations" -- "${edited[@]}"; then
     echo "$PROGRAM: could not commit the removal of the redundant annotations, so this restores the files." >&2
     git restore --source=HEAD --staged --worktree -- "${edited[@]}"
+    lint_diff_run_context+="
+
+\`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
+each command again, and \`lint-diff.py\` selected no line from its output, but \
+\`git commit\` failed.  So \`fix-ci\` restored the files to HEAD."
     return 0
   fi
   local commit
   commit=$(git rev-parse --short=12 HEAD)
   echo "$PROGRAM: committed the removal of the redundant annotations as commit $commit." >&2
   # Why this did not push the commit, or the empty string if it pushed it.
-  local not_pushed="" branch_ref push_remote push_branch push_output
+  local not_pushed="" pr_head pr_branch branch_ref push_remote push_output
   if [ -n "$blocked_context" ]; then
     not_pushed="the pull request is blocked by an open prerequisite"
+  elif ! read -r pr_head pr_branch < <(gh pr view --json headRefOid,headRefName \
+    --jq '.headRefOid + " " + .headRefName' 2> /dev/null) \
+    || [ -z "$pr_branch" ]; then
+    not_pushed="the pull request could not be read"
+  elif [ "$(git rev-parse HEAD~1)" != "$pr_head" ]; then
+    not_pushed="the commit before it is not the head commit of the pull request"
   elif ! branch_ref=$(git symbolic-ref -q HEAD) \
     || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
-    || [ -z "$push_remote" ] \
-    || ! push_branch=$(git rev-parse --abbrev-ref '@{push}' 2> /dev/null) \
-    || [[ $push_branch != "$push_remote"/* ]]; then
-    not_pushed="\`git push\` has no remote branch to push to"
-  else
-    push_branch=${push_branch#"$push_remote"/}
-    if [ "$(remote_branch_commit "$push_remote" "$push_branch")" != "$(git rev-parse HEAD~1)" ]; then
-      not_pushed="branch $push_branch in remote $push_remote is not at the commit before \
-it, or that remote could not be read"
-    elif ! push_output=$(git push -q "$push_remote" "HEAD:refs/heads/$push_branch" 2>&1); then
-      printf '%s\n' "$push_output" >&2
-      not_pushed="\`git push $push_remote HEAD:$push_branch\` failed"
-    fi
+    || [ -z "$push_remote" ]; then
+    not_pushed="\`git push\` has no remote to push to"
+  elif [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
+    not_pushed="branch $pr_branch in remote $push_remote is not at the commit before it, \
+or that remote could not be read"
+  elif ! push_output=$(git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
+    printf '%s\n' "$push_output" >&2
+    not_pushed="\`git push $push_remote HEAD:$pr_branch\` failed"
   fi
   if [ -n "$not_pushed" ]; then
     echo "$PROGRAM: did not push commit $commit, because $not_pushed." >&2
-    redundant_annotations_context="
+    lint_diff_run_context+="
 
 \`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
 each command again, and \`lint-diff.py\` selected no line from its output.  \`fix-ci\` \
 committed the removal as commit $commit, but did not push that commit, because \
 $not_pushed.  So the diagnostics above no longer need a fix, but the commit does need \
 to be pushed."
-    lint_diff_run_context+=$redundant_annotations_context
     return 0
   fi
   echo "$PROGRAM: pushed commit $commit, which removes the redundant annotations." >&2
@@ -1347,14 +1373,13 @@ to be pushed."
     echo "Run $PROGRAM again after the CI finishes." >&2
     exit 0
   fi
-  redundant_annotations_context="
+  lint_diff_run_context+="
 
 \`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
 each command again, and \`lint-diff.py\` selected no line from its output.  \`fix-ci\` \
 committed the removal as commit $commit, and pushed that commit, which started a new CI \
 run.  So rerun no job, and do not fix the diagnostics above again.  Fix each other \
 failure that is not transient, commit, and push."
-  lint_diff_run_context+=$redundant_annotations_context
 }
 
 # Text for Claude Code that describes the failure of `git-pull-upstream`, or the empty
