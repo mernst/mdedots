@@ -86,8 +86,13 @@
 #    job that ran longer than its time limit.  This does not rerun a step whose shell is
 #    not a POSIX shell such as bash or sh, as on Windows.  It does not rerun a step of a
 #    job whose name is that of a job whose formatting check failed, if more than one
-#    failed job has that name, because `rerun-failed-ci` does not say which of them
-#    failed its formatting check.  It does not rerun any step of a CI service, such as
+#    failed job has that name, because `rerun-failed-ci` names a job but does not give
+#    its URL, so it does not say which of them failed its formatting check.  But if
+#    `rerun-failed-ci` reports, for each failed job of that name, that its formatting
+#    check failed, such as for a job of the same name on each of two CI services, then
+#    this treats the step like any other step of a job whose formatting check failed:
+#    it does not rerun the step, but it still reruns the other failed steps (as
+#    described above).  It does not rerun any step of a CI service, such as
 #    GitHub Actions, whose configuration in the repository sets the directory in which
 #    some step runs, such as with `working-directory`, `workingDirectory`, or
 #    `working_directory`, because `rerun-failed-ci` does not report that directory.  Nor
@@ -867,7 +872,7 @@ unrunnable_steps_jq='
        | if $service == null then . else with_entries(select(.key == $service)) end
        | [.[]] | first) as $working_directory_key
     | if .formatting == "unknown" then
-      "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, so fix-ci cannot tell whether this step'"'"'s job is that one"
+      "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, and rerun-failed-ci does not report that the formatting check of each of them failed, so fix-ci cannot tell whether this step'"'"'s job is one whose formatting check failed"
     elif .shell == null or .script == null then
       "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
     elif (.shell | test("^(\\S*/)?(env\\s+(\\S*/)?)?(ba|da|k)?sh(\\s|$)")
@@ -922,25 +927,37 @@ $changed"
     exit 0
   fi
   local pushed="$changed  That commit is HEAD."
-  # Each job whose formatting check failed, one per line, from lines of the output of
-  # `rerun-failed-ci` such as "  build: not transient; formatting check failed: ...".
-  # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local formatting_jobs
-  formatting_jobs=$(sed -n -E 's/^ +(.*): (timed out, )?not transient; formatting check failed: .*/\1/p' \
-    <<< "$rerun_output")
-  # A jq program that reads the failed steps in $failed_steps_file and adds to each the
-  # key "formatting":  "failed" if the formatting check of its job failed, "unknown" if
-  # the formatting check of a failed job of the same name failed but more than one
-  # failed job (as their URLs distinguish them) has that name, or null otherwise.  The
-  # output of `rerun-failed-ci` names a job whose formatting check failed, but not the
-  # job's URL.
+  # A jq program that reads the failed steps in $failed_steps_file and the output of
+  # `rerun-failed-ci` in $rerun_output, and adds to each step the key "formatting":
+  #  * null if `rerun-failed-ci` reports no failed job of the step's job name whose
+  #    formatting check failed;
+  #  * "failed" if it reports some, and either exactly one failed job (as their URLs
+  #    distinguish them) has that name, or it reports, for each failed job of that name,
+  #    that its formatting check failed;
+  #  * "unknown" otherwise:  it reports some, more than one failed job has that name, and
+  #    it does not report, for each of them, that its formatting check failed.
+  # The output of `rerun-failed-ci` names each job that it examined on a line of its own,
+  # under the line that names the job's workflow, but it does not give the job's URL.  The
+  # failed jobs, whose steps $failed_steps_file holds, are those whose line starts with
+  # "  JOB: not transient" or "  JOB: timed out, not transient", and a job whose
+  # formatting check failed has a line such as "  build: not transient; formatting check
+  # failed: ...".  Every other line about a job, such as a line of its run history like
+  # "    run 1: not transient; ...", starts with some other text.
   # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
   local formatting_jq='. as $steps
-    | ($formatting_jobs | split("\n")) as $formatting_job_names
+    | ($rerun_output | split("\n")) as $rerun_lines
     | map(.job as $job
-          | .formatting = if any($formatting_job_names[]; . == $job) | not then null
-              elif ([$steps[] | select(.job == $job) | .url] | unique | length) > 1 then "unknown"
-              else "failed" end)'
+          | ([$steps[] | select(.job == $job) | .url] | unique | length) as $job_count
+          | [$rerun_lines[] | select(startswith("  \($job): ")) | ltrimstr("  \($job): ")
+              | select(test("^(timed out, )?not transient"))] as $failed_results
+          | ([$failed_results[]
+              | select(test("^(timed out, )?not transient; formatting check failed: "))]
+              | length) as $formatting_count
+          | .formatting = if $formatting_count == 0 then null
+              elif $job_count <= 1 then "failed"
+              elif ($failed_results | length) == $job_count
+                and $formatting_count == $job_count then "failed"
+              else "unknown" end)'
   # The JSON object $working_directory_keys that unrunnable_steps_jq describes, from the
   # configuration at HEAD, such as {"github": "working-directory"}.  `fix-ci` runs each
   # script in the top-level directory of the working copy, but `rerun-failed-ci` does
@@ -984,7 +1001,10 @@ rerun any failed step on HEAD."
     unrunnable="The working copy has uncommitted changes, or untracked files that \
 \`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
 because a script could change those files."
-  elif ! jq --arg formatting_jobs "$formatting_jobs" "$formatting_jq" \
+  # output_file, which holds the output of `rerun-failed-ci`, is set by the code that runs
+  # `rerun-failed-ci`.  jq reads that file, because the output can exceed the length
+  # limit of a command-line argument.
+  elif ! jq --rawfile rerun_output "$output_file" "$formatting_jq" \
     "$failed_steps_file" > "$classified_steps_file" \
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
