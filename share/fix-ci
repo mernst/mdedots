@@ -157,13 +157,13 @@
 # that are not yet pushed, such as a "Reformat" commit that GitHub has not yet processed.
 # Let BASE be the head commit of the pull request's base branch, as `git ls-remote`
 # reports it for the pull request's base repository (which `gh repo view` names) after
-# `git-pull-upstream` runs; this fetches BASE if the repository lacks it.  The pull
-# request's own commits are the commits of `git rev-list --first-parent HEAD ^BASE`, and
-# the files that the pull request changes are those of `git diff --name-only
-# BASE...HEAD`.  A merged commit is one, other than a merge commit, that HEAD contains,
-# that the parent of the oldest of the pull request's own commits does not contain, and
-# that is not one of the pull request's own commits.  If this cannot compute the merged
-# commits, it says why on standard error.
+# this runs `git-pull-upstream` or decides not to; this fetches BASE if the repository
+# lacks it.  The pull request's own commits are the commits of `git rev-list
+# --first-parent HEAD ^BASE`, and the files that the pull request changes are those of
+# `git diff --name-only BASE...HEAD`.  A merged commit is one, other than a merge
+# commit, that HEAD contains, that the parent of the oldest of the pull request's own
+# commits does not contain, and that is not one of the pull request's own commits.  If
+# this cannot compute the merged commits, it says why on standard error.
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
@@ -186,9 +186,11 @@
 # on each file that Claude Code creates, because the diff otherwise omits each untracked
 # file.  It tells Claude Code not to use a remote-tracking branch such as
 # `origin/master` instead, which can lag behind BASE, as when `origin` is a fork, so
-# that the diff includes changes that the pull request does not make.  If
-# this cannot read the pull request or fetch BASE, it tells Claude Code to diff from the
-# merge base of HEAD and the pull request's base branch.
+# that the diff includes changes that the pull request does not make.  If this cannot
+# fetch BASE, it gives Claude Code the same command and tells Claude Code to fetch BASE
+# from the pull request's base repository first.  If this cannot read BASE, it tells
+# Claude Code to diff from the merge base of HEAD and the head of the pull request's
+# base branch in that repository, without naming either.
 #
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
@@ -582,9 +584,11 @@ committing the uncommitted changes and then running \`git merge $reformat_commit
 }
 
 # Prints the commit of branch $2 in remote $1, as `git ls-remote` reports it, or nothing
-# if the remote has no such branch or cannot be read.
+# if the remote has no such branch or cannot be read.  If reading the remote requires a
+# credential that no credential helper supplies, this prints nothing rather than asking
+# for the credential on the terminal.
 remote_branch_commit() {
-  git ls-remote "$1" "refs/heads/$2" 2> /dev/null | awk -v ref="refs/heads/$2" '$2 == ref { print $1 }'
+  GIT_TERMINAL_PROMPT=0 git ls-remote "$1" "refs/heads/$2" 2> /dev/null | awk -v ref="refs/heads/$2" '$2 == ref { print $1 }'
 }
 
 # The head commit of the pull request's base branch, as `git ls-remote` reports it for
@@ -605,6 +609,7 @@ pr_base_status=""
 # this repository lacks commit $pr_base_oid, this fetches it from the base repository.
 # Returns 0 if this repository now has the commit, 1 if the pull request, the base
 # repository, or the base branch cannot be read, and 2 if the commit cannot be fetched.
+# Neither the read nor the fetch asks for a credential on the terminal.
 # After its first call, it returns the same status without reading the pull request
 # again.  Call it only after pull_upstream, because `git-pull-upstream` can merge into
 # HEAD commits of the base branch that are newer than a head commit read earlier, and
@@ -626,7 +631,7 @@ set_pr_base() {
   fi
   pr_base_status=2
   if ! git cat-file -e "$pr_base_oid^{commit}" 2> /dev/null \
-    && { ! git fetch -q --no-write-fetch-head "$base_url" "$pr_base_oid" 2> /dev/null \
+    && { ! GIT_TERMINAL_PROMPT=0 git fetch -q --no-write-fetch-head "$base_url" "$pr_base_oid" 2> /dev/null \
       || ! git cat-file -e "$pr_base_oid^{commit}" 2> /dev/null; }; then
     return "$pr_base_status"
   fi
@@ -733,8 +738,8 @@ print_lint_diff_writers() {
   local pathspecs=(':(top,glob).circleci/**' ':(top,glob).github/**' ':(top,glob)**/.azure*/**'
     ':(top,glob)**/azure-pipelines*.yml' ':(top,glob)**/*.sh' ':(top,glob)**/*.bash')
   while IFS= read -r path; do
-    # The path, with a backslash before each character that is special in an extended
-    # regular expression.
+    # Matches the path literally:  the path, with a backslash before each character that
+    # is special in an extended regular expression.
     pattern=$(printf '%s\n' "$path" | sed -e 's/[]\.*^$+?(){}|[]/\\&/g')
     matches=$(git grep -n -I --full-name -E \
       -e "(>>?|(^|[^[:alnum:]_-])tee([[:space:]]+-[[:alnum:]-]+)*)[[:space:]]*[\"']?$pattern([^[:alnum:]_./-]|\$)" \
@@ -791,7 +796,7 @@ set_lint_diff_context() {
   if [ -z "$lint_diff_paths" ]; then
     return 0
   fi
-  local lint_diff_files lint_diff_writers lint_diff_base
+  local lint_diff_files lint_diff_writers lint_diff_base lint_diff_stale base_status
   # The same files, as in "`/tmp/warnings.txt`, `/tmp/warnings-rjp.txt`".
   # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
   lint_diff_files=$(paste -s -d , - <<< "$lint_diff_paths" | sed -e 's/,/`, `/g' -e 's/.*/`&`/')
@@ -799,19 +804,34 @@ set_lint_diff_context() {
   lint_diff_writers=${lint_diff_writers%x}
   lint_diff_base="run \`git add -N\` on each file that you created, because \`git diff\` \
 omits an untracked file, and"
-  if set_pr_base; then
-    lint_diff_base+=" write the output of \`git diff --merge-base $pr_base_oid\` to another \
-file (this diff includes your uncommitted edits).  Commit ${pr_base_oid:0:12} is the \
-head of the pull request's base branch, \`$pr_base_name\`, and \`fix-ci\` made sure \
-that this repository has it.  Do not use a remote-tracking branch such as \
-\`origin/$pr_base_name\` instead:  it can lag behind the base branch, as when \`origin\` \
-is a fork, and then the diff includes changes that the pull request does not make, and \
-\`lint-diff.py\` prints diagnostics that CI did not.  Then run"
-  else
-    lint_diff_base+=" write \`git diff\` from the merge base of HEAD and the pull \
-request's base branch to another file (this diff includes your uncommitted edits).  \
-Then run"
-  fi
+  set_pr_base
+  base_status=$?
+  # If set_pr_base returned 1, then pr_base_name is empty, and the text names no branch.
+  lint_diff_stale="Do not use a remote-tracking branch${pr_base_name:+ such as \
+\`origin/$pr_base_name\`} instead:  it can lag behind the base branch, as when \
+\`origin\` is a fork, and then the diff includes changes that the pull request does not \
+make, and \`lint-diff.py\` prints diagnostics that CI did not."
+  case $base_status in
+    0)
+      lint_diff_base+=" write the output of \`git diff --merge-base $pr_base_oid\` to \
+another file (this diff includes your uncommitted edits).  Commit ${pr_base_oid:0:12} is \
+the head of the pull request's base branch, \`$pr_base_name\`, and \`fix-ci\` made sure \
+that this repository has it.  $lint_diff_stale  Then run"
+      ;;
+    2)
+      lint_diff_base+=" write the output of \`git diff --merge-base $pr_base_oid\` to \
+another file (this diff includes your uncommitted edits).  Commit $pr_base_oid is the \
+head of the pull request's base branch, \`$pr_base_name\`, but \`fix-ci\` could not \
+fetch it, so first fetch it from the pull request's base repository, which \
+\`gh repo view --json url\` names.  $lint_diff_stale  Then run"
+      ;;
+    *)
+      lint_diff_base+=" write \`git diff\` from the merge base of HEAD and the head of the \
+pull request's base branch, in the pull request's base repository (which \
+\`gh repo view --json url\` names), to another file (this diff includes your \
+uncommitted edits).  $lint_diff_stale  Then run"
+      ;;
+  esac
   lint_diff_context="
 
 \`rerun-failed-ci\` reports that \`ci-lint-diff\` reported an error.  In each CI job \
