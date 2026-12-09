@@ -1,8 +1,12 @@
 """Tests for references-check.py that do not access the network."""
 
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
@@ -107,6 +111,31 @@ class DoiTest(unittest.TestCase):
             likeliest_dois("Sci. Comput. Program., 2020. doi: 10.1016/j. scico.2020.102345."),
             ["10.1016/j.scico.2020.102345"],
         )
+
+
+class NoReferencesTest(unittest.TestCase):
+    """Tests of a file in which the script finds no reference."""
+
+    def test_no_bracketed_labels(self):
+        """The script reports that it found no reference, and exits with a failure status."""
+        inputs = {
+            "numbered": '1. A. Smith, "A paper," in ICSE, 2020.\n2. B. Jones, "Another," 2021.\n',
+            "unlabeled": 'A. Smith, "A paper," in ICSE, 2020.\nB. Jones, "Another," 2021.\n',
+        }
+        for name, text in inputs.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "refs.txt"
+                path.write_text(text, encoding="utf-8")
+                stdout = io.StringIO()
+                with (
+                    mock.patch.object(sys, "argv", ["references-check.py", str(path)]),
+                    mock.patch.object(references_check, "fetch", side_effect=AssertionError),
+                    contextlib.redirect_stdout(stdout),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    references_check.main()
+                self.assertIn("found no references", str(raised.exception.code))
+                self.assertNotIn("confirmed", stdout.getvalue())
 
 
 if __name__ == "__main__":

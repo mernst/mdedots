@@ -5,7 +5,9 @@ Usage:  python3 references-check.py refs.txt [output.txt]
 
 The input file contains one reference per entry, each entry starting with a
 bracketed number such as "[12]" at the beginning of a line.  Entries may wrap
-across several lines, as happens when text is extracted from a PDF.
+across several lines, as happens when text is extracted from a PDF.  If the
+file contains no such entry, the script writes an error message to standard
+error and exits with status 1, as it does when the command line names no file.
 
 For each reference the script gathers independent evidence that the cited work
 exists, and prints it so that a human (or an LLM) can compare the evidence
@@ -1102,6 +1104,14 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     refs = parse_refs(sys.argv[1])
+    if not refs:
+        # Without this check, the summary would read "0 of 0 references
+        # confirmed" and "Every reference was confirmed", as if the file had
+        # passed.
+        sys.exit(
+            f"{pathlib.Path(sys.argv[0]).name}: found no references in {sys.argv[1]}.\n"
+            'Each reference must start with a label such as "[12]" at the beginning of a line.'
+        )
     if len(sys.argv) > 2:
         with pathlib.Path(sys.argv[2]).open("w", encoding="utf-8") as out:
             check_all(refs, sys.argv[1], out)
