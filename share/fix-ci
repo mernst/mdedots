@@ -79,7 +79,14 @@
 # earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.  This
 # runs each distinct pair of a shell and a script only once.  Two shells that differ
 # only in the directory of their program, such as "/usr/bin/bash -e {0}" and the shell
-# "bash -e {0}" of step "formatting check", count as the same shell.
+# "bash -e {0}" of step "formatting check", count as the same shell.  Any two shells
+# count as the same shell for a script that is one simple command whose words contain
+# only letters, digits, and the characters "_./:=,+@%-", such as
+# "./checker/bin-devel/test-typecheck-part2.sh", because every POSIX shell runs such a
+# script in the same way, whatever its options, such as "-e" and "-o pipefail".  For
+# example, a GitHub Actions job that runs that script with the shell "sh -e {0}" and a
+# CircleCI job that runs it with the shell "/bin/bash -eo pipefail {0}" run it only
+# once, with the shell of the step that `rerun-failed-ci` reported first.
 #  * If every script succeeds, and either no job's formatting check failed or this ran
 #    the Gradle tasks of the formatting checks, this exits, and you can run this command
 #    again after the new CI run finishes.  But if `git-pull-upstream` failed, this runs
@@ -1622,8 +1629,10 @@ circleci working_directory .circleci'
   # which is true if hook_steps_jq gave the step its script, as in {"jobs": ["build"],
   # "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew
   # build", "kind": null, "hook": null}.  Two pairs are the same if their scripts are the
-  # same and their shells are the same except for the directory of the shell's program,
-  # as in "/usr/bin/bash -e {0}" and "bash -e {0}".
+  # same and either their shells are the same except for the directory of the shell's
+  # program, as in "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple
+  # command, as `simple_script` tests, which every POSIX shell runs in the same way.  Of
+  # two pairs that are the same, the object has the shell of the first.
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
@@ -1638,6 +1647,11 @@ circleci working_directory .circleci'
   # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
   local distinct_jq='
       def shell_key: if type == "string" then sub("^\\S*/"; "") else . end;
+      # True if the script is one simple command:  words separated by spaces or tabs,
+      # each of only characters that are not special to any POSIX shell, as in
+      # "./gradlew build -PcfNullness".
+      def simple_script:
+        type == "string" and test("^\\s*[A-Za-z0-9_./:=,+@%-]+([ \\t]+[A-Za-z0-9_./:=,+@%-]+)*\\s*$");
       (if $tasks == "" then []
        else [.[] | select(.formatting == "failed") | .job] | unique
          | map({job: ., step: "formatting check", shell: "bash -e {0}",
@@ -1645,7 +1659,8 @@ circleci working_directory .circleci'
        end)
       + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
       | reduce .[] as $s ([];
-        (map((.shell | shell_key) == ($s.shell | shell_key) and .script == $s.script)
+        (map(.script == $s.script
+             and (($s.script | simple_script) or (.shell | shell_key) == ($s.shell | shell_key)))
          | index(true)) as $i
         | if $i == null
           then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
