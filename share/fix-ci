@@ -654,6 +654,7 @@ reformatting fixes every failure that is not transient, then change no code."
   # another reason, such as an untracked file that the commit would overwrite.
   if apply_commit_under_uncommitted_changes "$reformat_hash"; then
     echo "$PROGRAM: applied the changes of commit $reformat_commit to the uncommitted changes and moved the current branch to commit $reformat_commit." >&2
+    reformat_pushed_to_current_branch=true
     return 0
   fi
   printf '%s\n' "$merge_output" >&2
