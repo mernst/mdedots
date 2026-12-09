@@ -88,7 +88,9 @@ export CLAUDE_CODE_TMPDIR="$HOME"/.cache/claude-tmp
 ### Shell
 ###
 
-# Ensure that aliases, etc. get set in subshells (important for Emacs)
+# Make each noninteractive bash read .bashrc.  Then `bash -c', which Emacs's
+# `shell-command' runs, gets the aliases and functions of .aliases.  A bash
+# script reads .bashrc too, but .bashrc gives a script no alias or function.
 export BASH_ENV="$HOME"/.bashrc
 
 export CVS_RSH=ssh
