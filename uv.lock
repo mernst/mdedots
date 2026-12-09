@@ -79,7 +79,7 @@ dev = [
 dev = [
     { name = "pymarkdownlnt", specifier = ">=0.9.33" },
     { name = "pytest", specifier = ">=9.2.0" },
-    { name = "ty", specifier = ">=0.0.1a31" },
+    { name = "ty", specifier = ">=1.0.0" },
 ]
 
 [[package]]

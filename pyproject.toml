@@ -10,7 +10,7 @@ dependencies = []
 dev = [
     "pymarkdownlnt>=0.9.33",
     "pytest>=9.2.0",
-    "ty>=0.0.1a31",
+    "ty>=1.0.0",
 ]
 
 [tool.pytest.ini_options]
