@@ -1192,11 +1192,16 @@ repository_state() {
 # exits, this stops showing the output, leaves that process running, and says so.
 #
 # The command runs in the background, because bash runs a signal's trap only after the
-# foreground command exits.  run_step must signal the command explicitly, because the
-# terminal's SIGINT does not reach it:  bash starts a background command with SIGINT
-# ignored, and `timeout`, which the command can start with, moves itself to a new process
-# group.  run_step sends SIGTERM rather than SIGINT, because `build-slot` keeps ignoring a
-# signal that was ignored when it started.
+# foreground command exits.  bash starts a background command with SIGINT and SIGQUIT
+# ignored, and a shell cannot trap or reset a signal that was ignored when it started.
+# So the background subshell resets those signals to their default dispositions before
+# it runs the command, as CI starts the command:  otherwise a test that sends SIGINT to a
+# shell script and expects the script's trap to run would fail on this machine only.
+# run_step must signal the command explicitly, because the terminal's SIGINT does not
+# reach a command that `timeout`, which the command can start with, moved to a new
+# process group.  run_step sends SIGTERM rather than SIGINT, because `build-slot` passes
+# a signal only to the command that it runs, and GNU make, for example, passes SIGTERM
+# on to the commands that it runs but not SIGINT.
 run_step() {
   local output_file=$1 dir=$2
   shift 2
@@ -1208,7 +1213,10 @@ run_step() {
     exec tee "$output_file" >&2
   )
   tee_pid=$!
-  (cd "$dir" && exec "$@") < /dev/null >&"$output_fd" 2>&1 &
+  (
+    trap - INT QUIT
+    cd "$dir" && exec "$@"
+  ) < /dev/null >&"$output_fd" 2>&1 &
   step_pid=$!
   local saved_traps
   saved_traps=$(trap -p INT TERM HUP)
