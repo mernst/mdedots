@@ -184,8 +184,7 @@ alias claude-build=claude-fix-build
 alias claude-uncommitted-changes='claude-unless-agent-working "Assess the uncommitted changes; commit and push them if worthwhile."'
 #
 # A function rather than an alias, so that it can return a failure status
-# without exiting the interactive shell.  This must follow the definition of
-# the claude function.
+# without exiting the interactive shell.
 unalias claude-agent-todo 2> /dev/null
 function claude-agent-todo {
   local todo_file
@@ -221,15 +220,17 @@ function claude {
 # session, is working in the current directory's working tree, or might be.
 # `is-agent-working`, from https://github.com/plume-lib/manage-git-branches , tells
 # without starting an agent; if it cannot tell at all (status 4), or the directory is
-# not in a git working tree (status 3), this starts the session.  To start a session
-# anyway, run `claude` directly.
+# not in a git working tree (status 3), this starts the session.  If it fails with any
+# other status, this does not.  To start a session anyway, run `claude` directly.
 function claude-unless-agent-working {
   if ! command -v is-agent-working > /dev/null; then
     echo "is-agent-working is not on the PATH, so whether an AI agent is working here is unknown." >&2
   else
-    local agents
+    local agents agents_status
     agents=$(is-agent-working)
-    case $? in
+    agents_status=$?
+    case $agents_status in
+      1 | 3 | 4) ;;
       0)
         echo "Not starting claude, because an AI agent is working here (process id and command):" >&2
         printf '%s\n' "$agents" >&2
@@ -237,6 +238,10 @@ function claude-unless-agent-working {
         ;;
       2)
         echo "Not starting claude, because an AI agent might be working here." >&2
+        return 1
+        ;;
+      *)
+        echo "Not starting claude, because is-agent-working failed with status $agents_status." >&2
         return 1
         ;;
     esac
