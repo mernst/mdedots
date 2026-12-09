@@ -1142,10 +1142,16 @@ After running this, run from the shell:  print-mail bulk." t)
 (setq shadows-compare-text-p t)
 
 ;; (This can't go in files loaded later, I think; it needs to come early.)
-;; Don't ask whether to set local variables as specified at end of file.
-;; This is dangerous (especially `enable-local-evalf)' but convenient.
+;; Set each safe local variable that a file specifies, and ask before setting
+;; an unsafe one or evaluating an `eval:' form.  An `eval:' form can run
+;; arbitrary code, and a file that I did not write, such as a clone of someone
+;; else's repository, a download, or a mail attachment, can contain one.  At
+;; the prompt, "!" saves the variables and forms in
+;; `safe-local-variable-values' so that Emacs does not ask about them again,
+;; and "+" saves the file's directory in `safe-local-variable-directories' so
+;; that Emacs trusts every local variable of every file under it.
 (setq enable-local-variables t
-      enable-local-eval t)
+      enable-local-eval 'maybe)
 ;; Some of these should already be done automatically by Emacs
 (mapc (function (lambda (sym) (put sym 'safe-local-variable 'stringp)))
       '(inleft-string tex-main-file
