@@ -295,9 +295,12 @@
 # a line such as "  build: not transient; ...") is a failed formatting check that the
 # formatter fixes, then this exits without running Claude Code:  the push fixes every
 # such failure, and the new CI run that it starts reruns each other failed or cancelled
-# job.  A failed formatting check that the formatter fixes is one that is not a
-# pre-commit or prek hook (whose line ends with "; formatting check failed: hook HOOK-ID
-# modified files"), on a line that reports no compiler error ("; error: "), no failed
+# job.  A failed formatting check that the formatter fixes is one that reports
+# Spotless's message ("; formatting check failed: The following files had format
+# violations:"), not another formatter's message, such as Black's "would reformat", nor
+# a pre-commit or prek hook ("; formatting check failed: hook HOOK-ID modified files"),
+# because the formatter that `compile-project --format` runs need not be the one whose
+# check failed.  The line must also report no compiler error ("; error: "), no failed
 # test ("; failed tests: "), no failed Gradle build ("; Gradle build failed"), and no
 # failed Gradle task other than a formatting task, as described above.
 # This does not reformat if any of the following holds:
@@ -714,12 +717,6 @@ reformatting fixes every failure that is not transient, then change no code."
   if apply_commit_under_uncommitted_changes "$reformat_hash"; then
     echo "$PROGRAM: applied the changes of commit $reformat_commit to the uncommitted changes and moved the current branch to commit $reformat_commit." >&2
     reformat_pushed_to_current_branch=true
-    return 0
-  fi
-  # Git refused because a file that the commit changes has uncommitted changes, or for
-  # another reason, such as an untracked file that the commit would overwrite.
-  if apply_commit_under_uncommitted_changes "$reformat_hash"; then
-    echo "$PROGRAM: applied the changes of commit $reformat_commit to the uncommitted changes and moved the current branch to commit $reformat_commit." >&2
     return 0
   fi
   printf '%s\n' "$merge_output" >&2
@@ -2618,11 +2615,12 @@ fi
 # that a rerun does not fix, and reports for each such job only a failure that
 # `compile-project --format` fixes.  That is, each line that not_transient_line_re
 # matches, and there is at least one:
-#  * matches formatting_line_re, as in "  build: not transient; formatting check failed:
-#    The following files had format violations:", but does not report a pre-commit or
-#    prek hook, as in "; formatting check failed: hook ruff-format modified files",
-#    because `compile-project --format` runs only the formatter that the buildfile
-#    configures;
+#  * matches formatting_line_re and reports Spotless's message, as in "  build: not
+#    transient; formatting check failed: The following files had format violations:".
+#    A line that reports another formatter, such as Black's "would reformat src/a.py",
+#    or a pre-commit or prek hook, as in "; formatting check failed: hook ruff-format
+#    modified files", does not qualify, because `compile-project --format` runs only
+#    the formatter that the buildfile configures, which need not be that formatter;
 #  * contains none of "; error: ", "; failed tests: ", and "; Gradle build failed",
 #    which report a compiler error, a failed test, and a failed Gradle build; and
 #  * names no failed Gradle task, or names a Gradle formatting task, as in "; Gradle task
@@ -2635,7 +2633,7 @@ only_formatting_failures() {
   local line found=false
   while IFS= read -r line; do
     if ! [[ $line =~ $formatting_line_re ]] \
-      || [[ $line == *"; formatting check failed: hook "* ]] \
+      || [[ $line != *"; formatting check failed: "*"had format violations"* ]] \
       || [[ $line == *"; error: "* ]] \
       || [[ $line == *"; failed tests: "* ]] \
       || [[ $line == *"; Gradle build failed"* ]]; then
