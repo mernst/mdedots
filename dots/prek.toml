@@ -56,6 +56,8 @@ hooks = [
   { id = "check-merge-conflict" },
   { id = "check-shebang-scripts-are-executable" },
   { id = "check-symlinks", exclude = { glob = [
+    "**/.ssh/authorized_keys",
+    "**/.ssh/config-mahmood",
     "**/.subversion/auth",
   ] } },
   { id = "check-toml" },
