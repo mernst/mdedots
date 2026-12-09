@@ -179,7 +179,9 @@ alias claude-fix-todo='claude "Follow the instructions in the AGENT-TODO.md file
 alias claude-todo=claude-fix-todo
 #
 alias claude-fix-build='claude "Fix the build failure, then commit and push."'
-alias claude--build=claude-fix-build
+alias claude-build=claude-fix-build
+#
+alias claude-uncommitted-changes='Claude "Is another session working here?  If not, assess the uncommitted changes; commit and push them if worthwhile."'
 
 
 alias claudemax='claudetrustdir && command claude --model fable --effort max'
