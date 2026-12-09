@@ -756,6 +756,30 @@ output_end_without_nested_trace() {
   ' "$1" "$1" | tail -n "$2"
 }
 
+# Matches a line of a script's output that looks like a report of a failure, such as
+# "FAILED: test-foo.sh", "test-foo.sh: FAILURE: ...", "Tests: 3 failed", "error: ...",
+# "java.lang.AssertionError: ...", "Traceback (most recent call last):", or "not ok 3 -
+# ...".  A word such as "FAILED" or "error" matches only as a whole word, and not as part
+# of a file name, so "0 errors", "error_handling", "rerun-failed-ci", and "error.log" do
+# not match.
+FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|ERROR|error|failed)([^[:alnum:]_./-]|$)|[[:alnum:]_](Error|Exception):|^Traceback \(most recent call last\)|^not ok([^[:alnum:]_]|$)'
+
+# Prints the first $3 lines of file $1, excluding its last $2 lines, that FAILURE_LINE_RE
+# matches, each preceded by its line number and a colon, as in "35:FAILED: test-foo.sh",
+# and truncated to 300 bytes.  This omits each line of shell tracing, which starts with
+# "+".  A test runner can print such a line far from the end of its output, as when it
+# prints a summary that names each failed test before the output of each test, so the end
+# of the output can omit it.
+failure_lines_before_end() {
+  local total
+  total=$(wc -l < "$1")
+  if [ "$total" -le "$2" ]; then
+    return
+  fi
+  head -n "$((total - $2))" "$1" | LC_ALL=C grep -n -E "$FAILURE_LINE_RE" \
+    | LC_ALL=C grep -v -E '^[0-9]+:\+' | head -n "$3" | cut -b 1-300
+}
+
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
 # change:  HEAD, the branch that HEAD names, and a hash of the repository's configuration
 # file.
@@ -1116,11 +1140,25 @@ output.")
     # Claude Code receives the prompt as one argument, whose length Linux limits to 128
     # KiB (MAX_ARG_STRLEN), so the ends of the outputs of the failed scripts together
     # take at most 64 KiB of it.
-    local output_bytes=$((65536 / failure_count)) failures="" i
+    local output_bytes=$((65536 / failure_count)) failures="" i failure_lines
     for i in "${!failure_texts[@]}"; do
+      # Text about the lines that look like reports of failures before the end of the
+      # output, followed by the separator before the text about the end of the output.
+      failure_lines=$(failure_lines_before_end "${failure_output_files[i]}" 100 20)
+      if [ -n "$failure_lines" ]; then
+        failure_lines="  These lines before the last 100 lines of its output look like reports \
+of failures (at most 20 of them, each preceded by its line number and truncated to 300 \
+bytes):
+
+$failure_lines
+
+"
+      else
+        failure_lines="  "
+      fi
       failures+="
 
-${failure_texts[i]}  The end of its output (at most 100 lines and $output_bytes bytes), \
+${failure_texts[i]}${failure_lines}The end of its output (at most 100 lines and $output_bytes bytes), \
 omitting each line of nested shell tracing (which starts with \"++ \", \"+++ \", and so \
 on) except the last 10 and except each line of a unified diff, was:
 
