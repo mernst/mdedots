@@ -86,8 +86,12 @@
 #    job that ran longer than its time limit.  This does not rerun a step whose shell is
 #    not a POSIX shell such as bash or sh, as on Windows.  It does not rerun a step of a
 #    job whose name is that of a job whose formatting check failed, if more than one
-#    failed job has that name, because `rerun-failed-ci` does not say which of them
-#    failed its formatting check.  It does not rerun any step of a CI service, such as
+#    failed job has that name, because `rerun-failed-ci` names a job but does not give
+#    its URL, so it does not say which of them failed its formatting check.  But if
+#    `rerun-failed-ci` reports, for each failed job of that name, that its formatting
+#    check failed, as for a job of the same name on each of two CI services, then the
+#    step is a step of a job whose formatting check failed, which this does not rerun
+#    either (as described above).  It does not rerun any step of a CI service, such as
 #    GitHub Actions, whose configuration in the repository sets the directory in which
 #    some step runs, such as with `working-directory`, `workingDirectory`, or
 #    `working_directory`, because `rerun-failed-ci` does not report that directory.  Nor
@@ -867,7 +871,7 @@ unrunnable_steps_jq='
        | if $service == null then . else with_entries(select(.key == $service)) end
        | [.[]] | first) as $working_directory_key
     | if .formatting == "unknown" then
-      "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, so fix-ci cannot tell whether this step'"'"'s job is that one"
+      "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, and rerun-failed-ci does not report that the formatting check of each of them failed, so fix-ci cannot tell whether this step'"'"'s job is one whose formatting check failed"
     elif .shell == null or .script == null then
       "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
     elif (.shell | test("^(\\S*/)?(env\\s+(\\S*/)?)?(ba|da|k)?sh(\\s|$)")
@@ -933,14 +937,25 @@ $changed"
   # the formatting check of a failed job of the same name failed but more than one
   # failed job (as their URLs distinguish them) has that name, or null otherwise.  The
   # output of `rerun-failed-ci` names a job whose formatting check failed, but not the
-  # job's URL.
+  # job's URL.  It names each failed job on a line of its own, such as "  build: not
+  # transient; formatting check failed: ...", under the line that names the job's
+  # workflow.  So if `rerun-failed-ci` names a job on at least as many lines as there are
+  # failed jobs of that name, and each of these lines reports that the job's formatting
+  # check failed, then the formatting check of each failed job of that name failed, and
+  # "formatting" is "failed", not "unknown".
   # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
   local formatting_jq='. as $steps
     | ($formatting_jobs | split("\n")) as $formatting_job_names
+    | ($rerun_output | split("\n")) as $rerun_lines
     | map(.job as $job
+          | ([$steps[] | select(.job == $job) | .url] | unique | length) as $job_count
+          | [$rerun_lines[] | select(startswith("  \($job): "))] as $job_lines
           | .formatting = if any($formatting_job_names[]; . == $job) | not then null
-              elif ([$steps[] | select(.job == $job) | .url] | unique | length) > 1 then "unknown"
-              else "failed" end)'
+              elif $job_count <= 1 then "failed"
+              elif ($job_lines | length) >= $job_count
+                and all($job_lines[]; test("^  .*: (timed out, )?not transient; formatting check failed: "))
+                then "failed"
+              else "unknown" end)'
   # The JSON object $working_directory_keys that unrunnable_steps_jq describes, from the
   # configuration at HEAD, such as {"github": "working-directory"}.  `fix-ci` runs each
   # script in the top-level directory of the working copy, but `rerun-failed-ci` does
@@ -984,7 +999,8 @@ rerun any failed step on HEAD."
     unrunnable="The working copy has uncommitted changes, or untracked files that \
 \`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
 because a script could change those files."
-  elif ! jq --arg formatting_jobs "$formatting_jobs" "$formatting_jq" \
+  elif ! jq --arg formatting_jobs "$formatting_jobs" --arg rerun_output "$rerun_output" \
+    "$formatting_jq" \
     "$failed_steps_file" > "$classified_steps_file" \
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
