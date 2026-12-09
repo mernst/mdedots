@@ -227,6 +227,32 @@
 # this cannot read the pull request or fetch BASE, it tells Claude Code to diff from the
 # merge base of HEAD and the pull request's base branch.
 #
+# So that Claude Code learns the diagnostics on changed lines without running the
+# command that writes FILE, this runs that command on HEAD before it runs Claude Code.
+# It runs the command only if all of the following hold:
+#  * `lint-diff.py` is on the PATH, and this fetched BASE.
+#  * The working copy has no uncommitted changes and no untracked files that
+#    `.gitignore` does not ignore, and no merge, rebase, cherry-pick, or revert is in
+#    progress.
+#  * Exactly one line of the repository's CI configuration and shell scripts redirects
+#    output to FILE (as described above), and that line is in a shell script.
+#  * The line is a simple command:  one program and its arguments, each of which
+#    contains only characters that are not special to the shell, that redirects its
+#    standard output (and optionally its standard error) to FILE, optionally inside
+#    parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
+#    > /tmp/warnings-nullness.txt 2>&1) || true".  No backslash at the end of the
+#    previous line continues a command onto the line.
+#  * The command contains none of the commands that make this refuse to rerun a failed
+#    step (as described above), such as `./gradlew publish`.
+# It runs the command in the top-level directory of the working copy, with FILE replaced
+# by a file in a temporary directory, under `build-slot` and `timeout` as it reruns a
+# failed step.  Then it runs `lint-diff.py --guess-strip` on the output of `git diff
+# --merge-base BASE` and on the command's output, and it gives Claude Code the command,
+# its exit status, the file that holds its output, and the first 50 lines that
+# `lint-diff.py` selected, such as a diagnostic and the source line that it quotes.  If the command changes the working copy, HEAD, the branch
+# that HEAD names, or the repository's configuration file, this leaves the change in
+# place and exits with a failure status, without running Claude Code.
+#
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
 # would automate more of the work of fixing the CI or improve it.
@@ -751,6 +777,27 @@ which the pull request changes a file, most recent first:
 $(head -n 20 <<< "$related")"
 }
 
+# Prints each line of the repository's CI configuration and shell scripts that redirects
+# output to file $1, such as "/tmp/warnings.txt", as "  PATH:LINE: TEXT" (with two
+# leading spaces), such as "  checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew
+# checkNullness > /tmp/warnings-checkNullness.txt 2>&1) || true", where PATH is relative
+# to the top-level directory of the working copy and TEXT omits the line's leading
+# blanks.  print_lint_diff_writers says which lines redirect output to a file.
+lint_diff_writer_lines() {
+  # The CI configuration files and shell scripts.
+  local pathspecs=(':(top,glob).circleci/**' ':(top,glob).github/**' ':(top,glob)**/.azure*/**'
+    ':(top,glob)**/azure-pipelines*.yml' ':(top,glob)**/*.sh' ':(top,glob)**/*.bash')
+  # The path, with a backslash before each character that is special in an extended
+  # regular expression.
+  local pattern
+  pattern=$(printf '%s\n' "$1" | sed -e 's/[]\.*^$+?(){}|[]/\\&/g')
+  git grep -n -I --full-name -E \
+    -e "(>>?|(^|[^[:alnum:]_-])tee([[:space:]]+-[[:alnum:]-]+)*)[[:space:]]*[\"']?$pattern([^[:alnum:]_./-]|\$)" \
+    -- "${pathspecs[@]}" 2> /dev/null \
+    | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' \
+    | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/  \1 /'
+}
+
 # Prints text for Claude Code that quotes each line of the repository's CI configuration
 # and shell scripts that redirects output to a file of diagnostics, as "PATH:LINE: TEXT",
 # such as "checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew checkNullness >
@@ -765,19 +812,9 @@ $(head -n 20 <<< "$related")"
 # writes the file.  If no line redirects output to any of the files, this prints
 # "  The job's script shows the command.  ".
 print_lint_diff_writers() {
-  local path pattern matches count found="" text=""
-  # The CI configuration files and shell scripts.
-  local pathspecs=(':(top,glob).circleci/**' ':(top,glob).github/**' ':(top,glob)**/.azure*/**'
-    ':(top,glob)**/azure-pipelines*.yml' ':(top,glob)**/*.sh' ':(top,glob)**/*.bash')
+  local path matches count found="" text=""
   while IFS= read -r path; do
-    # The path, with a backslash before each character that is special in an extended
-    # regular expression.
-    pattern=$(printf '%s\n' "$path" | sed -e 's/[]\.*^$+?(){}|[]/\\&/g')
-    matches=$(git grep -n -I --full-name -E \
-      -e "(>>?|(^|[^[:alnum:]_-])tee([[:space:]]+-[[:alnum:]-]+)*)[[:space:]]*[\"']?$pattern([^[:alnum:]_./-]|\$)" \
-      -- "${pathspecs[@]}" 2> /dev/null \
-      | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' \
-      | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/  \1 /')
+    matches=$(lint_diff_writer_lines "$path")
     count=$(grep -c . <<< "$matches")
     matches=$(head -n 10 <<< "$matches")
     if [ "$count" -eq 0 ]; then
@@ -828,7 +865,7 @@ set_lint_diff_context() {
   if [ -z "$lint_diff_paths" ]; then
     return 0
   fi
-  local lint_diff_files lint_diff_writers lint_diff_base
+  local lint_diff_files lint_diff_writers lint_diff_base have_base=false
   # The same files, as in "`/tmp/warnings.txt`, `/tmp/warnings-rjp.txt`".
   # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
   lint_diff_files=$(paste -s -d , - <<< "$lint_diff_paths" | sed -e 's/,/`, `/g' -e 's/.*/`&`/')
@@ -837,6 +874,7 @@ set_lint_diff_context() {
   lint_diff_base="run \`git add -N\` on each file that you created, because \`git diff\` \
 omits an untracked file, and"
   if set_pr_base; then
+    have_base=true
     lint_diff_base+=" write the output of \`git diff --merge-base $pr_base_oid\` to another \
 file (this diff includes your uncommitted edits).  Commit ${pr_base_oid:0:12} is the \
 head of the pull request's base branch, \`$pr_base_name\`, and \`fix-ci\` made sure \
@@ -869,6 +907,134 @@ changed lines.  If the command runs a Gradle task for every subproject, as \
 \`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
 file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
 less time."
+  if [ "$have_base" = true ]; then
+    run_lint_diff_writers "$pr_base_oid"
+    lint_diff_context+=$lint_diff_run_context
+  fi
+}
+
+# Text for Claude Code that reports what run_lint_diff_writers learned, or the empty
+# string if it ran no command.
+lint_diff_run_context=""
+
+# Runs on HEAD the command that writes each file of lint_diff_paths, uses `lint-diff.py`
+# to select the diagnostics that the command printed on lines that the pull request
+# changes, and sets lint_diff_run_context to report them, as the header comment of this
+# file describes.  $1 is the head commit of the pull request's base branch, such as
+# "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".  Exits with status 1 if a command changes
+# the working copy, HEAD, the branch that HEAD names, or the repository's configuration
+# file.
+run_lint_diff_writers() {
+  local base=$1
+  lint_diff_run_context=""
+  if ! command -v lint-diff.py > /dev/null; then
+    echo "$PROGRAM: lint-diff.py is not on the PATH, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
+    return 0
+  fi
+  if git_operation_in_progress || [ -n "$(git status --porcelain)" ]; then
+    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, or a merge is in progress, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
+    return 0
+  fi
+  local toplevel diff_file
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  diff_file=$tmp_dir/lint-diff.diff
+  if ! git diff --merge-base "$base" > "$diff_file"; then
+    echo "$PROGRAM: \`git diff --merge-base ${base:0:12}\` failed, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
+    return 0
+  fi
+  local runner=()
+  if command -v build-slot > /dev/null; then
+    runner=(build-slot)
+  fi
+  if command -v timeout > /dev/null; then
+    runner+=(timeout --kill-after=1m 7200s)
+  fi
+  # A command that this runs consists of one program and its arguments, each of which
+  # contains only characters that are not special to the shell, optionally inside
+  # parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
+  # > /tmp/warnings-nullness.txt 2>&1) || true".  It redirects its standard output to
+  # the file, and optionally its standard error too.
+  local word='[A-Za-z0-9_./:=,+@%-]+'
+  local path writers count file line text pattern command_re command
+  local output_file log_file status selected selected_count n=0 state_before
+  state_before=$(repository_state)
+  while IFS= read -r path; do
+    writers=$(lint_diff_writer_lines "$path")
+    count=$(grep -c . <<< "$writers")
+    if [ "$count" -ne 1 ]; then
+      echo "$PROGRAM: $count lines of the repository write $path, so this does not run any of them." >&2
+      continue
+    fi
+    [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]] || continue
+    file=${BASH_REMATCH[1]}
+    line=${BASH_REMATCH[2]}
+    text=${BASH_REMATCH[3]}
+    pattern=$(printf '%s\n' "$path" | sed -e 's/[]\.*^$+?(){}|[]/\\&/g')
+    command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*true)?[[:space:]]*$"
+    # A line of a CI configuration file, such as "run: ./gradlew build > /tmp/w.txt",
+    # is not a command, and a backslash at the end of the previous line would make the
+    # line part of a longer command.  `risky` matches a command that could change this
+    # machine's configuration, a remote repository, or a package registry.
+    if [[ $file != *.sh && $file != *.bash ]] || ! [[ $text =~ $command_re ]] \
+      || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[4]:+(}" ] \
+      || { [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$toplevel/$file" | grep -q '\\$'; } \
+      || [ "$(jq -n --arg script "$text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
+      echo "$PROGRAM: $file:$line, which writes $path, is not a simple command, so this does not run it:" >&2
+      echo "  $text" >&2
+      continue
+    fi
+    n=$((n + 1))
+    output_file=$tmp_dir/lint-diff-$n.txt
+    log_file=$tmp_dir/lint-diff-$n.log
+    command=${text//"$path"/"$output_file"}
+    echo "$PROGRAM: running the command of $file:$line, which writes the diagnostics in $path, with its output in $output_file:" >&2
+    echo "  $command" >&2
+    run_step "$log_file" "$toplevel" "${runner[@]}" bash -c "$command"
+    status=$?
+    if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
+      echo "$PROGRAM: the command of $file:$line changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+      git status --short --branch >&2
+      echo "Inspect the change, undo it, and run $PROGRAM again." >&2
+      exit 1
+    fi
+    selected=$(lint-diff.py --guess-strip "$diff_file" "$output_file" 2> /dev/null)
+    selected_count=$(grep -c . <<< "$selected")
+    lint_diff_run_context+="
+
+\`fix-ci\` ran this command of $file:$line on HEAD (commit $(git rev-parse --short=12 HEAD)), \
+in the top-level directory of the working copy, with its output in $output_file instead \
+of \`$path\`; its exit status was $status:
+
+  $command
+
+"
+    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+      lint_diff_run_context+="The command ran longer than its time limit of 2 hours, so \
+\`timeout\` stopped it.  "
+    fi
+    if [ "$selected_count" -eq 0 ]; then
+      lint_diff_run_context+="Of the diagnostics in $output_file, \`lint-diff.py \
+--guess-strip\` selected none on lines that the pull request changes, using the output \
+of \`git diff --merge-base ${base:0:12}\` (in $diff_file).  So the failure might not \
+recur on HEAD, or the command might depend on the CI service's environment, or it might \
+have failed before it reported any diagnostic."
+    else
+      lint_diff_run_context+="Of the diagnostics in $output_file, \`lint-diff.py \
+--guess-strip\` selected these $selected_count lines, which report diagnostics on \
+lines that the pull request changes, using the output of \`git diff --merge-base ${base:0:12}\` (in $diff_file)"
+      if [ "$selected_count" -gt 50 ]; then
+        lint_diff_run_context+="; these are the first 50 lines"
+      fi
+      lint_diff_run_context+=":
+
+$(head -n 50 <<< "$selected")"
+    fi
+  done <<< "$lint_diff_paths"
+  if [ "$n" -gt 0 ]; then
+    lint_diff_run_context+="
+
+To check your fix, run each command again after your edits, as described above."
+  fi
 }
 
 # Text for Claude Code that describes the failure of `git-pull-upstream`, or the empty
@@ -1167,21 +1333,24 @@ run_step() {
 # `risky` matches some common commands that change this machine's configuration, the
 # repository's hooks or ignored files, a remote repository, or a package registry, such
 # as `sudo`, `pre-commit install`, `git -C DIR push`, `git clean`, and `./gradlew
-# publish`.  The jq variable $working_directory_keys is a JSON object that maps the name
+# publish`; risky_jq defines it.  The jq variable $working_directory_keys is a JSON object that maps the name
 # of a CI service, "github", "azure", or "circleci", to the key, such as
 # "working-directory", with which the repository's configuration for that CI service
 # sets the directory in which a step runs; it omits a CI service whose configuration sets
 # no such directory.  `service` gives the CI service of a step's job, from its URL, or
 # null if the URL is null or is not that of a CI service that it knows.
+# The jq definition of `risky`, which the comment above describes.
 # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
-unrunnable_steps_jq='
+risky_jq='
   def risky:
     "\\bsudo\\b|\\bdoas\\b|--(global|system)(\\s|=|$)|\\b(npm|pnpm|yarn)\\b[^\\n]*\\s-g\\b"
     + "|\\bpip3?\\s+install\\b|\\b(pre-commit|prek)\\s+install\\b"
     + "|\\bgit(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*\\s+(push|clean)\\b"
     + "|\\bgradlew?\\b[^\\n]*\\spublish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
     + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
-    + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";
+    + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";'
+# shellcheck disable=SC2016 # The $ are jq's, not the shell's.
+unrunnable_steps_jq="$risky_jq"'
   def service:
     (.url // "") as $url
     | if $url | test("^https://github\\.com/[^/]+/[^/]+/actions/") then "github"
