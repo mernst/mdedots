@@ -93,10 +93,12 @@ fi
 ## Resolve conflicts and CodeRabbitAI comments.
 
 # Run resolve-conflicts and then crreview-resolve-all in each argument, which
-# is a directory.  A failure in one directory does not stop the others; it
-# sets `failed`.
+# is a directory.  Skip each argument that is not a directory, because not
+# every machine has every directory.  A failure in one directory does not
+# stop the others; it sets `failed`.
 resolve_in_dirs() {
   for dir in "$@"; do
+    [ -d "$dir" ] || continue
     if ! (cd "$dir" && resolve-conflicts && crreview-resolve-all); then
       echo "mdevc: resolve-conflicts or crreview-resolve-all failed in $dir" >&2
       failed=1
@@ -106,6 +108,11 @@ resolve_in_dirs() {
 
 # Use resolve-conflicts instead of just pr-status.
 resolve_in_dirs "$inv" "$t" "$test" "$h" "$pl" ~/bin/src
+
+# Run the remaining commands in a directory that exists.  The starting
+# directory might be a branch directory that `git-orphaned-branches --remove`
+# deleted.
+cd ~/bin/src
 
 ## Run `git prune` where needed.
 
@@ -122,7 +129,10 @@ for dir in $(locate .git/gc.log | sed 's:/.git/gc.log$::'); do
 done
 
 # shellcheck disable=SC2086
-cronic $HOME/private/mdevcpushto ${DEBUG}
+if ! cronic $HOME/private/mdevcpushto ${DEBUG}; then
+  echo "mdevc: mdevcpushto failed" >&2
+  failed=1
+fi
 
 resolve_in_dirs "$h" "$inv" "$pl" "$t" "$test" ~/bin/src
 
