@@ -164,7 +164,7 @@
   },
   "modelSettings": {
     "claude-opus-5-5": {
-      "effortLevel": "high"
+      "effortLevel": "medium"
     }
   },
   "tui": "fullscreen",
@@ -205,5 +205,6 @@
       "routine under mernst/ prefix: fork and branch directories named `randoop-fork-mernst*`, `<reponame>-fork-mernst-branch-*` are the user's normal working pattern per global CLAUDE.md"
     ]
   },
-  "voiceEnabled": true
+  "voiceEnabled": true,
+  "model": "opus"
 }
