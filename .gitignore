@@ -25,6 +25,9 @@ dots/.ssh/id_rsa.keystore
 dots/.ssh/id_rsa.pub
 dots/.ssh/identity
 dots/.ssh/identity.pub
+dots/.ssh/known_hosts
+dots/.ssh/known_hosts.old
+dots/.ssh/known_hosts2
 dots/.ssh/mernst_mpi_id_rsa
 dots/.ssh/mernst_mpi_id_rsa.pub
 dots/.unison/ar[0-9a-f][0-9a-f][0-9a-f]*
