@@ -10,7 +10,20 @@ export SUBJECT="Checkdates"
 # setenv MAILCOMMAND /usr/bin/mail
 export MAILE="$HOME/bin/src/plume-scripts/mail-e"
 
-# The recipients are written with the "@" separated out, to hinder address harvesters.
+# My address is written with the "@" separated out, to hinder address harvesters.
 at="@"
+set -- "mernst${at}alum.mit.edu"
 
-${COMMAND} 2>&1 | "${MAILE}" -s "${SUBJECT}" "mernst${at}alum.mit.edu" "scath${at}alumni.duke.edu"
+# Each line of this file is another recipient.  The file is not in the public
+# mdedots repository, because it names people.  Environment variable
+# MAIL_CHECKDATES_RECIPIENTS_FILE, if set, names a different file.
+RECIPIENTS_FILE="${MAIL_CHECKDATES_RECIPIENTS_FILE:-$HOME/private/mdedots/mail-checkdates-recipients}"
+if [ -f "${RECIPIENTS_FILE}" ]; then
+  while IFS= read -r recipient; do
+    if [ -n "${recipient}" ]; then
+      set -- "$@" "${recipient}"
+    fi
+  done < "${RECIPIENTS_FILE}"
+fi
+
+${COMMAND} 2>&1 | "${MAILE}" -s "${SUBJECT}" "$@"

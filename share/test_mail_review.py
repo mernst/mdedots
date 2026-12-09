@@ -345,6 +345,26 @@ class MailReviewTest(unittest.TestCase):
         self.assertIn("no browser accepted", stderr.getvalue())
 
 
+class PrivateSearchesTest(unittest.TestCase):
+    """Test the search terms that come from the private searches file."""
+
+    def test_present_file_supplies_searches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "searches.json"
+            path.write_text('{"senders": ["from:alice@example.org"]}', encoding="utf-8")
+            with mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path):
+                self.assertEqual(
+                    mail_review.private_searches("senders"), ("from:alice@example.org",)
+                )
+                self.assertEqual(mail_review.private_searches("other"), ())
+
+    def test_absent_file_supplies_no_searches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "absent.json"
+            with mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path):
+                self.assertEqual(mail_review.private_searches("senders"), ())
+
+
 class MissingLibraryMessageTest(unittest.TestCase):
     """Test the explanation of a missing library."""
 
