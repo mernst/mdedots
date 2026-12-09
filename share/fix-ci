@@ -247,12 +247,17 @@
 # formatting check, such as `./gradlew spotlessCheck`, can hide another failure, as when
 # a CI job stops at its first failed step; the new CI run reveals the hidden failure, and
 # you can run this command again after the new CI run finishes.
-# If the current branch is then at the commit of the formatter's changes, every line of
-# the output of `rerun-failed-ci` that reports a failed job (one that starts with two
-# spaces and a job name, other than a line that starts with "  Not run") contains
-# "not transient; formatting check failed: ", `git-pull-upstream` did not fail, and no
-# failed step that this reran failed, then this exits without running Claude Code:  the
-# push fixes every failure that `rerun-failed-ci` reported.
+# If the current branch is then at the commit of the formatter's changes,
+# `git-pull-upstream` did not fail, no failed step that this reran failed, and the only
+# failure that `rerun-failed-ci` reports for each job that a rerun does not fix (one with
+# a line such as "  build: not transient; ...") is a failed formatting check that the
+# formatter fixes, then this exits without running Claude Code:  the push fixes every
+# such failure, and the new CI run that it starts reruns each other failed or cancelled
+# job.  A failed formatting check that the formatter fixes is one that is not a
+# pre-commit or prek hook (whose line ends with "; formatting check failed: hook HOOK-ID
+# modified files"), on a line that reports no compiler error ("; error: "), no failed
+# test ("; failed tests: "), no failed Gradle build ("; Gradle build failed"), and no
+# failed Gradle task other than a formatting task, as described above.
 # This does not reformat if any of the following holds:
 #  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
 #    a version of it that does not recognize formatting checks does.
@@ -1594,6 +1599,26 @@ hook_runners() {
      "pre-commit/action": runner($pre_commit_command; $pre_commit_reason)}'
 }
 
+# Matches a line of the output of `rerun-failed-ci` that reports a job that a rerun does
+# not fix, as in "  build: not transient; error: src/A.java:12: error: cannot find symbol"
+# or "  build: timed out, not transient".  It does not match a line of a job's run
+# history, such as "    run 1: not transient; ...", which names a run rather than a job.
+not_transient_line_re='^  [^ ].*: (timed out, )?not transient'
+
+# Matches a line of the output of `rerun-failed-ci` that reports that a job's formatting
+# check failed, as in "  build: not transient; formatting check failed: The following
+# files had format violations:".
+formatting_line_re="$not_transient_line_re; formatting check failed: "
+
+# Matches the suffix of a line of the output of `rerun-failed-ci` that names the Gradle
+# task that failed first in a job, as in "; Gradle task :framework:spotlessJavaCheck
+# failed", and captures the task, as in ":framework:spotlessJavaCheck".
+gradle_task_re='; Gradle task (:?[A-Za-z0-9_][A-Za-z0-9_:.-]*) failed'
+
+# Matches the last component of the name of a Gradle formatting task, as in
+# "spotlessJavaCheck" or "checkFormat".
+formatting_task_re='[Ss]potless|[Ff]ormat'
+
 # Text for Claude Code that says that the pull request's branch changed while
 # `git-pull-upstream` ran and describes the rerun of the failed steps, or the empty
 # string if rerun_failed_steps did not run.
@@ -1646,15 +1671,6 @@ $changed"
   local pushed="$changed  That commit is HEAD."
   # quick_jobs_note is set only by wait_for_quick_jobs, below.
   quick_jobs_note=""
-  # Each job whose formatting check failed, one per line, from lines of the output of
-  # `rerun-failed-ci` such as "  build: not transient; formatting check failed: ...".
-  # It omits the lines of a job's run history, such as "    run 1: not transient; ...",
-  # which name a run rather than a job.  rerun_output is set by the code that runs
-  # `rerun-failed-ci`.
-  local formatting_jobs
-  formatting_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' \
-    -e 's/^ +(.*): (timed out, )?not transient; formatting check failed: .*/\1/p' \
-    <<< "$rerun_output")
   local toplevel
   toplevel=$(git rev-parse --show-toplevel) || exit 1
   # The Gradle formatting tasks that failed in the formatting checks, as in
@@ -1663,13 +1679,13 @@ $changed"
   # failed Gradle formatting task for each job whose formatting check failed, and each of
   # those names contains only characters that are safe in a shell script.  The header
   # comment of this file says which tasks are formatting tasks.
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
   local formatting_tasks=""
-  if [ -n "$formatting_jobs" ] && [ -x "$toplevel/gradlew" ]; then
-    local line task formatting_line_re='^  [^ ].*: (timed out, )?not transient; formatting check failed: '
-    local task_re='; Gradle task (:?[A-Za-z0-9_][A-Za-z0-9_:.-]*) failed'
-    local formatting_task_re='[Ss]potless|[Ff]ormat'
+  if grep -q -E -e "$formatting_line_re" <<< "$rerun_output" \
+    && [ -x "$toplevel/gradlew" ]; then
+    local line task
     while IFS= read -r line; do
-      if ! [[ $line =~ $task_re ]]; then
+      if ! [[ $line =~ $gradle_task_re ]]; then
         formatting_tasks=""
         break
       fi
@@ -2303,16 +2319,40 @@ if command -v working-tree-lock > /dev/null; then
   trap 'exit 143' TERM
 fi
 
-# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one
-# failed job and reports that the formatting check of each failed job failed:  if each
-# line that starts with two spaces and a job name, as in "  build: not transient; ...",
-# other than a line that starts with "  Not run", contains "not transient; formatting
-# check failed: ".  Returns 1 otherwise.
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
+# that a rerun does not fix, and reports for each such job only a failure that
+# `compile-project --format` fixes.  That is, each line that not_transient_line_re
+# matches, and there is at least one:
+#  * matches formatting_line_re, as in "  build: not transient; formatting check failed:
+#    The following files had format violations:", but does not report a pre-commit or
+#    prek hook, as in "; formatting check failed: hook ruff-format modified files",
+#    because `compile-project --format` runs only the formatter that the buildfile
+#    configures;
+#  * contains none of "; error: ", "; failed tests: ", and "; Gradle build failed",
+#    which report a compiler error, a failed test, and a failed Gradle build; and
+#  * names no failed Gradle task, or names a Gradle formatting task, as in "; Gradle task
+#    :spotlessJavaCheck failed" (formatting_task_re matches the last component of its
+#    name).
+# Returns 1 otherwise.  Other lines, such as "  build: transient", "  build: cancelled,
+# not rerun", and "  Its conclusion is success.", report jobs that the new CI run that
+# the push of the formatter's changes starts reruns, or report no job.
 only_formatting_failures() {
-  local job_lines
-  job_lines=$(grep -E -e '^  [^ ]' <<< "$rerun_output" | grep -v -E -e '^  Not run[,:]')
-  [ -n "$job_lines" ] \
-    && ! grep -q -v -E -e '^  [^ ].*: (timed out, )?not transient; formatting check failed: ' <<< "$job_lines"
+  local line found=false
+  while IFS= read -r line; do
+    if ! [[ $line =~ $formatting_line_re ]] \
+      || [[ $line == *"; formatting check failed: hook "* ]] \
+      || [[ $line == *"; error: "* ]] \
+      || [[ $line == *"; failed tests: "* ]] \
+      || [[ $line == *"; Gradle build failed"* ]]; then
+      return 1
+    fi
+    if [[ $line =~ $gradle_task_re ]] \
+      && ! [[ ${BASH_REMATCH[1]##*:} =~ $formatting_task_re ]]; then
+      return 1
+    fi
+    found=true
+  done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
+  [ "$found" = true ]
 }
 
 pull_upstream
