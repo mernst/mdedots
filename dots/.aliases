@@ -183,7 +183,21 @@ alias claude-build=claude-fix-build
 #
 alias claude-uncommitted-changes='claude-unless-agent-working "Assess the uncommitted changes; commit and push them if worthwhile."'
 #
-alias claude-agent-todo='if [ -f AGENT-TODO.md ] ; then claude-unless-agent-working "See @AGENT-TODO.md .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."; else echo "No AGENT-TODO.md file exists."; false; fi'
+# A function rather than an alias, so that it can return a failure status
+# without exiting the interactive shell.  This must follow the definition of
+# the claude function.
+unalias claude-agent-todo 2> /dev/null
+function claude-agent-todo {
+  local todo_file
+  for todo_file in AGENT-TODO.md AGENTS-TODO.md; do
+    if [ -f "$todo_file" ]; then
+      claude-unless-agent-working "See @$todo_file .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."
+      return
+    fi
+  done
+  echo "No AGENT-TODO.md or AGENTS-TODO.md file exists." >&2
+  return 1
+}
 
 
 alias claudemax='claudetrustdir && command claude --model fable --effort max'
