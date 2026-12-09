@@ -1327,8 +1327,9 @@ error if another \`--tests\` option of the command selects a test.  That happens
 the test belongs to a task other than the one in the command, because \
 \`rerun-failed-ci\` names only the first task that failed but the failed tests of every \
 task, or when the name after the class is a test's display name rather than its method \
-name.  So check, as in the test reports under the task's \`build/test-results\` \
-directory, that the command ran each test that it names.  For each test that it did not \
+name.  So check, as in the test reports under the project's \
+\`build/test-results/TASKNAME\` directory (such as \`framework/build/test-results/test\` \
+for \`:framework:test\`), that the command ran each test that it names.  For each test that it did not \
 run, run the test's class in the task that contains the test, or run that whole task.  \
 After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
