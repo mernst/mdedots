@@ -504,6 +504,17 @@ class CollapseTest(unittest.TestCase):
         """A last line without a line terminator is not collapsed."""
         self.assertEqual(collapse("-a\n+a"), "-a\n+a")
 
+    def test_no_newline_marker(self):
+        r"""A line before a "\ No newline at end of file" line is not collapsed.
+
+        The removed line has a line terminator in the old file, and the added line has none in
+        the new file, so the two lines differ.
+        """
+        diff = lines("@@ -1,2 +1,2 @@", " a", "-x", "+x", "\\ No newline at end of file")
+        self.assertEqual(collapse(diff), diff)
+        self.assertEqual(clean(FOO_HEADER + diff), FOO_HEADER + diff)
+        self.assertEqual(remove_imports(FOO_HEADER + diff), FOO_HEADER + diff)
+
 
 class RealignTest(unittest.TestCase):
     """Tests for realign_hunks."""
@@ -525,6 +536,14 @@ class RealignTest(unittest.TestCase):
     def test_different_context(self):
         """A run stays where it is if its lines after the blank line differ from the context."""
         diff = lines("@@ -1,2 +1,4 @@", " a", " b", "+", "+a", "+x", " c")
+        self.assertEqual(diff_clean.realign_hunks(diff), diff)
+
+    def test_no_newline_marker(self):
+        r"""A run stays where it is if a "\ No newline at end of file" line follows it.
+
+        Shifting the run would make the marker follow a context line.
+        """
+        diff = lines("@@ -1,2 +1,5 @@", " a", " x", "+a", "+", "+x", "\\ No newline at end of file")
         self.assertEqual(diff_clean.realign_hunks(diff), diff)
 
 
@@ -556,6 +575,14 @@ class ConcatenateTest(unittest.TestCase):
     def test_not_punctuation(self):
         """Two runs separated by a context line that has a letter are not merged."""
         diff = lines(" a", "+b", " x", "+c", " d")
+        self.assertEqual(diff_clean.concatenate_hunks(diff), diff)
+
+    def test_no_newline_marker(self):
+        r"""Two runs are not merged if a "\ No newline at end of file" line follows them.
+
+        Merging two runs of removed lines would insert added lines before the marker.
+        """
+        diff = lines(" a", "-b", " )", "-c", "\\ No newline at end of file", "+d")
         self.assertEqual(diff_clean.concatenate_hunks(diff), diff)
 
     def test_segments(self):
