@@ -703,7 +703,7 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
         # The line before the first run, which can be empty.
         rf"^(?!{escaped}).*\n"
         rf"((?:{escaped}.*\n)+)"
-        r"(?:(?: [\]\[(){}* \t\r]*)?\n)+"
+        r"(?:(?: [\]\[(){}* \t\r]*)?\r?\n)+"
         rf"((?:{escaped}.*\n)+)"
         rf"[^{escaped}]",
         re.MULTILINE,
