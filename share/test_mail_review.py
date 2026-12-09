@@ -119,6 +119,31 @@ def browser_payload(*accounts):
 
 
 GOOGLE_AUTH_ERROR = type("GoogleAuthError", (Exception,), {})
+TRANSPORT_ERROR = type("TransportError", (GOOGLE_AUTH_ERROR,), {})
+REQUESTS_CONNECTION_ERROR = type("ConnectionError", (OSError,), {})
+REQUESTS_TIMEOUT = type("Timeout", (OSError,), {})
+
+
+def fake_requests_module(post):
+    """Return a module that stands in for the requests library.
+
+    Args:
+        post: the function that replaces `requests.post`
+    """
+    return types.SimpleNamespace(
+        post=post, ConnectionError=REQUESTS_CONNECTION_ERROR, Timeout=REQUESTS_TIMEOUT
+    )
+
+
+class OfflineCredentials:
+    """Expired credentials whose refresh request cannot reach Google."""
+
+    valid = False
+    expired = True
+    refresh_token = "refresh"
+
+    def refresh(self, _request):
+        raise TRANSPORT_ERROR("Max retries exceeded with url: /token")
 
 
 def fake_google_modules(from_authorized_user_file):
@@ -126,7 +151,9 @@ def fake_google_modules(from_authorized_user_file):
     return {
         "google": types.SimpleNamespace(),
         "google.auth": types.SimpleNamespace(),
-        "google.auth.exceptions": types.SimpleNamespace(GoogleAuthError=GOOGLE_AUTH_ERROR),
+        "google.auth.exceptions": types.SimpleNamespace(
+            GoogleAuthError=GOOGLE_AUTH_ERROR, TransportError=TRANSPORT_ERROR
+        ),
         "google.auth.transport": types.SimpleNamespace(),
         "google.auth.transport.requests": types.SimpleNamespace(Request=lambda: "request"),
         "google.oauth2": types.SimpleNamespace(),
@@ -254,7 +281,7 @@ class MailReviewTest(unittest.TestCase):
                 pass
 
         fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: object())
-        fake_requests = types.SimpleNamespace(post=lambda *_args, **_arguments: FakeResponse())
+        fake_requests = fake_requests_module(lambda *_args, **_arguments: FakeResponse())
         with (
             mock.patch.dict(
                 sys.modules,
@@ -263,6 +290,21 @@ class MailReviewTest(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "must be rewritten"),
         ):
             mail_review.discover_browser_slots(("expected@example.com",))
+
+    def test_unreachable_browser_account_server_reports_network_failure(self):
+        def post(*_args, **_arguments):
+            raise REQUESTS_CONNECTION_ERROR("Failed to resolve 'accounts.google.com'")
+
+        fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: object())
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {"browser_cookie3": fake_browser_cookie3, "requests": fake_requests_module(post)},
+            ),
+            self.assertRaisesRegex(RuntimeError, "^network failure") as context,
+        ):
+            mail_review.discover_browser_slots(("expected@example.com",))
+        self.assertNotIn("must be rewritten", str(context.exception))
 
     def test_browser_account_request_matches_chromium(self):
         cookie_jar = object()
@@ -279,7 +321,7 @@ class MailReviewTest(unittest.TestCase):
             return FakeResponse()
 
         fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: cookie_jar)
-        fake_requests = types.SimpleNamespace(post=post)
+        fake_requests = fake_requests_module(post)
         with mock.patch.dict(
             sys.modules,
             {"browser_cookie3": fake_browser_cookie3, "requests": fake_requests},
@@ -443,6 +485,34 @@ class CachedCredentialsTest(unittest.TestCase):
         ):
             self.assertIsNone(mail_review.cached_credentials(config))
         self.assertIn("unusable cached credentials", stderr.getvalue())
+
+    def test_offline_refresh_reports_network_failure(self):
+        with (
+            self.cached_token(lambda _path, _scopes: OfflineCredentials()) as config,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            self.assertRaisesRegex(RuntimeError, "^network failure"),
+        ):
+            mail_review.cached_credentials(config)
+        self.assertNotIn("unusable cached credentials", stderr.getvalue())
+
+    def test_offline_refresh_does_not_start_authorization(self):
+        installed_app_flow = mock.Mock()
+        flow_modules = {
+            "google_auth_oauthlib": types.SimpleNamespace(),
+            "google_auth_oauthlib.flow": types.SimpleNamespace(InstalledAppFlow=installed_app_flow),
+            "googleapiclient": types.SimpleNamespace(),
+            "googleapiclient.discovery": types.SimpleNamespace(build=mock.Mock()),
+        }
+        with (
+            self.cached_token(lambda _path, _scopes: OfflineCredentials()) as config,
+            mock.patch.dict(sys.modules, flow_modules),
+            tempfile.NamedTemporaryFile() as client_secret,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "^network failure"),
+        ):
+            mail_review.gmail_service(config, Path(client_secret.name))
+        installed_app_flow.from_client_secrets_file.assert_not_called()
 
     def test_malformed_cache_requires_authorization(self):
         def malformed(_path, _scopes):

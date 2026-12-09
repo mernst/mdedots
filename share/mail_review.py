@@ -66,6 +66,7 @@ LIST_ACCOUNTS_URL = (
 DISCOVERY_FAILURE = (
     "Google browser-account discovery no longer works; mail_review.py must be rewritten"
 )
+NETWORK_FAILURE = "network failure; check the network connection and try again"
 # Delay after opening a browser tab, to avoid overwhelming the browser.
 TAB_DELAY_SECONDS = 0.1
 
@@ -297,6 +298,9 @@ def discover_browser_slots(expected_emails: tuple[str, ...]) -> dict[str, str]:
                 raise ValueError(message)  # ruff: ignore[raise-within-try]
             slots[email.casefold()] = slot
         return slots
+    except (requests.ConnectionError, requests.Timeout) as error:
+        message = f"{NETWORK_FAILURE}: cannot reach {LIST_ACCOUNTS_URL}: {error}"
+        raise RuntimeError(message) from error
     except Exception as error:
         message = f"{DISCOVERY_FAILURE}: {error}"
         raise RuntimeError(message) from error
@@ -343,11 +347,18 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
 
     Returns:
         Usable credentials, or None if the user must authorize the account again.
+
+    Raises:
+        RuntimeError: if the refresh request cannot reach Google, as when the
+            computer is offline.
     """
     if not config.token_path.exists():
         return None
     try:
-        from google.auth.exceptions import GoogleAuthError  # ty: ignore[unresolved-import]
+        from google.auth.exceptions import (  # ty: ignore[unresolved-import]
+            GoogleAuthError,
+            TransportError,
+        )
         from google.auth.transport.requests import Request  # ty: ignore[unresolved-import]
         from google.oauth2.credentials import Credentials  # ty: ignore[unresolved-import]
     except ImportError as error:
@@ -357,6 +368,11 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
         credentials = Credentials.from_authorized_user_file(str(config.token_path), [scope])
         if not credentials.valid and credentials.expired and credentials.refresh_token:
             credentials.refresh(Request())
+    except TransportError as error:
+        # The refresh request did not reach Google, so the cache might be fine.
+        # Authorizing the account again would need the network too.
+        message = f"{NETWORK_FAILURE}: cannot refresh credentials in {config.token_path}: {error}"
+        raise RuntimeError(message) from error
     except (GoogleAuthError, OSError, ValueError) as error:
         # The cache is unreadable or malformed, or its refresh token has
         # expired or been revoked.  Authorizing the account again fixes it.
