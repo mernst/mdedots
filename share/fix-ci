@@ -1558,4 +1558,5 @@ When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_f
 in https://github.com/plume-lib/manage-git-branches ), that would automate more of this \
 work or improve it.  For example, \`rerun-failed-ci\` could recognize a transient \
 failure, or \`fix-ci\` could rerun a failed step that it could not rerun, or could fix a \
-kind of failure without your help.  Suggest only; do not make these changes."
+kind of failure without your help.  Suggest only; do not make these changes.  Suggest \
+only changes that you recommend."
