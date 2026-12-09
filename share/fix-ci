@@ -95,12 +95,13 @@
 #    each script that failed, this also gives Claude Code the lines of the CI log of the
 #    failed step of one of the GitHub Actions jobs that ran the script that look like
 #    reports of failures, from `gh run view --log-failed`, and the file that holds that
-#    log, because the failures in CI
-#    can differ from those on this machine, as when a test fails only on the CI's
-#    operating system or a flaky test fails only on this machine.  A script can depend
-#    on the CI service's environment, such as an environment variable or a file that an
-#    earlier step made, so it can fail on this machine even where the CI failure does
-#    not recur; this tells Claude Code so.
+#    log, because the failures in CI can differ from those on this machine, as when a
+#    test fails only on the CI's operating system or a flaky test fails only on this
+#    machine.  It gives such lines only if `gh` can read the log of such a job, if that
+#    log has such lines, and if at most 13 scripts failed, so that the prompt has room
+#    for them.  A script can depend on the CI service's environment, such as an
+#    environment variable or a file that an earlier step made, so it can fail on this
+#    machine even where the CI failure does not recur; this tells Claude Code so.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -1124,12 +1125,12 @@ failure_lines_before_end() {
 # whole file with $3 and $4 as its $3 and $4.  If that log names no step $2, as when $2
 # is "formatting check" or when `gh` cannot name the step of a line, file $5 holds the
 # log of all the failed steps of the job instead.  The log is the one that `gh run view
-# --log-failed` prints, without the job's name, the step's name, and the time with which
-# that log begins each line.  This omits the line "##[error]Process completed with exit
-# code N." with which GitHub ends the log of each failed step, because it reports no
-# failure beyond the step's failure itself.  Returns 0 if file $5 holds the log of step
-# $2 only, and 1 otherwise.  Prints nothing if $1 is not the URL of a GitHub Actions job
-# or if `gh` cannot read its log.
+# --log-failed` prints, without the job's name, the step's name, and the byte order mark
+# and the time with which that log begins a line.  This omits the line
+# "##[error]Process completed with exit code N." with which GitHub ends the log of each
+# failed step, because it reports no failure beyond the step's failure itself.  Returns
+# 0 if file $5 holds the log of step $2 only, and 1 otherwise.  Prints nothing if $1 is
+# not the URL of a GitHub Actions job or if `gh` cannot read its log.
 ci_failure_lines() {
   local github_job_url_re='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
   if ! [[ $1 =~ $github_job_url_re ]]; then
@@ -1142,7 +1143,8 @@ ci_failure_lines() {
   LC_ALL=C awk -v step="$2" 'BEGIN { FS = OFS = "\t" }
     NR == FNR { if ($2 == step) { found = 1 }; next }
     !found || $2 == step {
-      $1 = ""; $2 = ""; sub(/^\t\t/, ""); sub(/^[0-9][-0-9T:.]*Z ?/, ""); print
+      $1 = ""; $2 = ""; sub(/^\t\t/, ""); sub(/^\357\273\277/, "")
+      sub(/^[0-9][-0-9T:.]*Z ?/, ""); print
     }
     END { exit !found }' "$raw_log_file" "$raw_log_file" > "$5"
   status=$?
@@ -1680,7 +1682,7 @@ circleci working_directory .circleci'
   local distinct_jq='
       def shell_key: if type == "string" then sub("^\\S*/"; "") else . end;
       (if $tasks == "" then []
-       else [.[] | select(.formatting == "failed")] | unique_by(.job)
+       else [.[] | select(.formatting == "failed")] | unique_by([.job, .url])
          | map({job: .job, url: .url, step: "formatting check", shell: "bash -e {0}",
                 script: ("./gradlew " + $tasks), kind: "task"})
        end)
