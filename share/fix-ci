@@ -124,8 +124,9 @@
 # pull request's changes fail, as when it changes a diagnostic that a test of the pull
 # request expects.  This computes these commits locally, so that they reflect commits
 # that are not yet pushed, such as a "Reformat" commit that GitHub has not yet processed.
-# Let BASE be the head commit of the pull request's base branch (as `gh pr view --json
-# baseRefOid` reports it; this fetches it if the repository lacks it).  The pull
+# Let BASE be the head commit of the pull request's base branch, as `git ls-remote`
+# reports it for the pull request's base repository (which `gh repo view` names) after
+# `git-pull-upstream` runs; this fetches BASE if the repository lacks it.  The pull
 # request's own commits are the commits of `git rev-list --first-parent HEAD ^BASE`, and
 # the files that the pull request changes are those of `git diff --name-only
 # BASE...HEAD`.  A merged commit is one, other than a merge commit, that HEAD contains,
@@ -146,12 +147,15 @@
 # `*.bash`) that redirects output to FILE, with ">", ">>", or "tee", such as
 # "checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew checkNullness >
 # /tmp/warnings-checkNullness.txt 2>&1) || true".  If no line redirects output to FILE,
-# it tells Claude Code that the job's script shows the command.  It gives Claude Code
-# the command that writes the diff to pass to `lint-diff.py`, `git diff $(git merge-base
-# HEAD BASE)`, where BASE is the head commit of the pull request's base branch, which
-# the preceding paragraph defines.  It tells Claude Code not to use a remote-tracking
-# branch such as `origin/master` instead, which can lag behind BASE, as when `origin` is
-# a fork, so that the diff includes changes that the pull request does not make.  If
+# it tells Claude Code that the job's script shows the command.  It does not quote a
+# line whose first non-blank character is "#", such as a commented-out command.  It
+# gives Claude Code the command that writes the diff to pass to `lint-diff.py`, `git diff
+# --merge-base BASE`, where BASE is the head commit of the pull request's base branch,
+# which the preceding paragraph defines.  It tells Claude Code to first run `git add -N`
+# on each file that Claude Code creates, because the diff otherwise omits each untracked
+# file.  It tells Claude Code not to use a remote-tracking branch such as
+# `origin/master` instead, which can lag behind BASE, as when `origin` is a fork, so
+# that the diff includes changes that the pull request does not make.  If
 # this cannot read the pull request or fetch BASE, it tells Claude Code to diff from the
 # merge base of HEAD and the pull request's base branch.
 #
@@ -552,43 +556,48 @@ remote_branch_commit() {
   git ls-remote "$1" "refs/heads/$2" 2> /dev/null | awk -v ref="refs/heads/$2" '$2 == ref { print $1 }'
 }
 
-# The head commit of the pull request's base branch, as `gh pr view --json baseRefOid`
-# reports it, such as 0d3b3a3643f2c5b6e9a1d8c7b4e3f2a1d0c9b8a7, or the empty string if
-# the pull request cannot be read.  set_pr_base sets it.
+# The head commit of the pull request's base branch, as `git ls-remote` reports it for
+# the pull request's base repository, such as
+# 0d3b3a3643f2c5b6e9a1d8c7b4e3f2a1d0c9b8a7.  It is meaningful only after set_pr_base
+# returns 0:  it is the empty string before set_pr_base runs and after set_pr_base
+# returns 1, and after set_pr_base returns 2 it names a commit that this repository
+# lacks.
 pr_base_oid=""
-# The name of the pull request's base branch, such as "master", or the empty string if
-# the pull request cannot be read.  set_pr_base sets it.
+# The name of the pull request's base branch, such as "master", or the empty string
+# before set_pr_base runs or after set_pr_base returns 1.
 pr_base_name=""
 # The status that set_pr_base returned, or the empty string if set_pr_base has not run.
 pr_base_status=""
 
-# Sets pr_base_oid and pr_base_name.  If this repository lacks commit $pr_base_oid, this
-# fetches it from the pull request's base repository (as `gh repo view` reports it),
-# which can differ from every remote, as when `origin` is a fork.  Returns 0 if this
-# repository now has the commit, 1 if the pull request cannot be read, and 2 if the
-# commit cannot be fetched.  After its first call, it returns the same status without
-# reading the pull request again.
+# Sets pr_base_oid and pr_base_name, from the pull request's base repository (which `gh
+# repo view` names), which can differ from every remote, as when `origin` is a fork.  If
+# this repository lacks commit $pr_base_oid, this fetches it from the base repository.
+# Returns 0 if this repository now has the commit, 1 if the pull request, the base
+# repository, or the base branch cannot be read, and 2 if the commit cannot be fetched.
+# After its first call, it returns the same status without reading the pull request
+# again.  Call it only after pull_upstream, because `git-pull-upstream` can merge into
+# HEAD commits of the base branch that are newer than a head commit read earlier, and
+# then the merge base of HEAD and that earlier commit is that earlier commit.
 set_pr_base() {
   if [ -n "$pr_base_status" ]; then
     return "$pr_base_status"
   fi
   local base_url
   pr_base_status=1
-  if ! read -r pr_base_oid pr_base_name < <(gh pr view --json baseRefOid,baseRefName \
-    --jq '.baseRefOid + " " + .baseRefName' 2> /dev/null) \
-    || [ -z "$pr_base_name" ]; then
-    pr_base_oid=""
+  pr_base_name=$(gh pr view --json baseRefName --jq .baseRefName 2> /dev/null)
+  base_url=$(gh repo view --json url --jq .url 2> /dev/null)
+  if [ -n "$pr_base_name" ] && [ -n "$base_url" ]; then
+    pr_base_oid=$(remote_branch_commit "$base_url" "$pr_base_name")
+  fi
+  if [ -z "$pr_base_oid" ]; then
     pr_base_name=""
     return "$pr_base_status"
   fi
   pr_base_status=2
-  if ! git cat-file -e "$pr_base_oid^{commit}" 2> /dev/null; then
-    base_url=$(gh repo view --json url --jq .url 2> /dev/null)
-    if [ -z "$base_url" ] \
-      || ! git fetch -q --no-write-fetch-head "$base_url" "$pr_base_oid" 2> /dev/null \
-      || ! git cat-file -e "$pr_base_oid^{commit}" 2> /dev/null; then
-      return "$pr_base_status"
-    fi
+  if ! git cat-file -e "$pr_base_oid^{commit}" 2> /dev/null \
+    && { ! git fetch -q --no-write-fetch-head "$base_url" "$pr_base_oid" 2> /dev/null \
+      || ! git cat-file -e "$pr_base_oid^{commit}" 2> /dev/null; }; then
+    return "$pr_base_status"
   fi
   pr_base_status=0
 }
@@ -608,7 +617,7 @@ set_merged_context() {
   set_pr_base
   case $? in
     1)
-      echo "$PROGRAM: the pull request could not be read, $skipped" >&2
+      echo "$PROGRAM: the pull request's base branch could not be read, $skipped" >&2
       return 0
       ;;
     2)
@@ -677,9 +686,10 @@ $(head -n 20 <<< "$related")"
 # Prints text for Claude Code that quotes each line of the repository's CI configuration
 # and shell scripts that redirects output to a file of diagnostics, as "PATH:LINE: TEXT",
 # such as "checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew checkNullness >
-# /tmp/warnings-checkNullness.txt 2>&1) || true".  $1 is the files of diagnostics, one
-# path per line, such as "/tmp/warnings.txt".  A line redirects output to a file if it
-# contains ">", ">>", or "tee" (and options), then the file's path.  The text quotes at
+# /tmp/warnings-checkNullness.txt 2>&1) || true".  $1 is a list of files of
+# diagnostics, one path per line, such as "/tmp/warnings.txt".  A line redirects output
+# to a file if it contains ">", ">>", or "tee" (and options), then the file's path, and
+# its first non-blank character is not "#", which starts a comment.  The text quotes at
 # most 10 lines for each file, and it begins and ends with a blank line.  For a file to
 # which no line redirects output, the text says that the job's script shows the command
 # that writes the file.  If no line redirects output to any of the files, this prints
@@ -696,6 +706,7 @@ print_lint_diff_writers() {
     matches=$(git grep -n -I --full-name -E \
       -e "(>>?|(^|[^[:alnum:]_-])tee([[:space:]]+-[[:alnum:]-]+)*)[[:space:]]*[\"']?$pattern([^[:alnum:]_./-]|\$)" \
       -- "${pathspecs[@]}" 2> /dev/null \
+      | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' \
       | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/  \1 /' | head -n 10)
     count=$(grep -c . <<< "$matches")
     if [ "$count" -eq 0 ]; then
@@ -723,6 +734,64 @@ $matches"
   else
     printf '%s\n\n' "$text"
   fi
+}
+
+# Each file of diagnostics from which `ci-lint-diff` reported an error, one path per
+# line, such as "/tmp/warnings.txt", or the empty string if there is none.  The code that
+# runs `rerun-failed-ci` sets it.
+lint_diff_paths=""
+
+# Text for Claude Code that tells it how to reproduce the errors that `ci-lint-diff`
+# reported, as the header comment of this file describes, or the empty string if
+# `ci-lint-diff` reported no error.
+lint_diff_context=""
+
+# Sets lint_diff_context, from lint_diff_paths.
+set_lint_diff_context() {
+  if [ -z "$lint_diff_paths" ]; then
+    return 0
+  fi
+  local lint_diff_files lint_diff_writers lint_diff_base
+  # The same files, as in "`/tmp/warnings.txt`, `/tmp/warnings-rjp.txt`".
+  # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
+  lint_diff_files=$(paste -s -d , - <<< "$lint_diff_paths" | sed -e 's/,/`, `/g' -e 's/.*/`&`/')
+  lint_diff_writers=$(print_lint_diff_writers "$lint_diff_paths"; printf x)
+  lint_diff_writers=${lint_diff_writers%x}
+  lint_diff_base="run \`git add -N\` on each file that you created, because \`git diff\` \
+omits an untracked file, and"
+  if set_pr_base; then
+    lint_diff_base+=" write the output of \`git diff --merge-base $pr_base_oid\` to another \
+file (this diff includes your uncommitted edits).  Commit ${pr_base_oid:0:12} is the \
+head of the pull request's base branch, \`$pr_base_name\`, and \`fix-ci\` made sure \
+that this repository has it.  Do not use a remote-tracking branch such as \
+\`origin/$pr_base_name\` instead:  it can lag behind the base branch, as when \`origin\` \
+is a fork, and then the diff includes changes that the pull request does not make, and \
+\`lint-diff.py\` prints diagnostics that CI did not.  Then run"
+  else
+    lint_diff_base+=" write \`git diff\` from the merge base of HEAD and the pull \
+request's base branch to another file (this diff includes your uncommitted edits).  \
+Then run"
+  fi
+  lint_diff_context="
+
+\`rerun-failed-ci\` reports that \`ci-lint-diff\` reported an error.  In each CI job \
+with such an error, a command wrote its diagnostics to a file on the CI runner \
+($lint_diff_files), and then \`ci-lint-diff\` printed only the diagnostics on lines \
+that the pull request changes.  That file is not on this machine:  a local file at the \
+same path is unrelated, unless you write it by running the command.${lint_diff_writers}\
+When you run that command, its output also includes diagnostics \
+on lines that the pull request does not change; they did not cause the failure, so \
+ignore them.  However, \`ci-lint-diff\` treats as changed each line that the pull \
+request's diff changes, and each line near one, and after you push, that diff includes \
+your own edits.  So do not ignore a diagnostic on a line that you edit, or the next CI \
+run fails again.  To select the diagnostics on changed lines, write the command's output \
+to a file in a scratch directory, $lint_diff_base \
+\`lint-diff.py --guess-strip DIFF-FILE OUTPUT-FILE\`, from \
+https://github.com/plume-lib/plume-scripts , which prints only the diagnostics on \
+changed lines.  If the command runs a Gradle task for every subproject, as \
+\`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
+file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
+less time."
 }
 
 # Text for Claude Code that describes the failure of `git-pull-upstream`, or the empty
@@ -1421,54 +1490,12 @@ Gradle reports \"No tests found for given includes\", run the task without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task."
   fi
-  # Each file of diagnostics from which `ci-lint-diff` reported an error, one per line,
-  # from lines of the output of `rerun-failed-ci` such as "  build: not transient; error:
-  # ...; ci-lint-diff reported it, from the diagnostics in /tmp/warnings.txt", as in
-  # "/tmp/warnings.txt", or the empty string if there is none.  Like `gradle_commands`,
-  # it omits the lines of a job's run history.
+  # Set lint_diff_paths from lines of the output of `rerun-failed-ci` such as "  build:
+  # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
+  # /tmp/warnings.txt".  Like `gradle_commands`, it omits the lines of a job's run
+  # history.
   lint_diff_paths=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+).*/\2/p' \
     <<< "$rerun_output" | sort -u)
-  lint_diff_context=""
-  if [ -n "$lint_diff_paths" ]; then
-    # The same files, as in "`/tmp/warnings.txt`, `/tmp/warnings-rjp.txt`".
-    # shellcheck disable=SC2016 # The backquotes are Markdown's, not the shell's.
-    lint_diff_files=$(paste -s -d , - <<< "$lint_diff_paths" | sed -e 's/,/`, `/g' -e 's/.*/`&`/')
-    lint_diff_writers=$(print_lint_diff_writers "$lint_diff_paths"; printf x)
-    lint_diff_writers=${lint_diff_writers%x}
-    if set_pr_base; then
-      lint_diff_base="write the output of \`git diff \$(git merge-base HEAD $pr_base_oid)\` \
-to another file (this diff includes your uncommitted edits).  Commit \
-${pr_base_oid:0:12} is the head of the pull request's base branch, \`$pr_base_name\`, \
-and \`fix-ci\` made sure that this repository has it.  Do not use a remote-tracking \
-branch such as \`origin/$pr_base_name\` instead:  it can lag behind the base branch, as \
-when \`origin\` is a fork, and then the diff includes changes that the pull request \
-does not make, and \`lint-diff.py\` prints diagnostics that CI did not.  Then run"
-    else
-      lint_diff_base="write \`git diff\` from the merge base of HEAD and the pull \
-request's base branch to another file (this diff includes your uncommitted edits), and \
-run"
-    fi
-    lint_diff_context="
-
-\`rerun-failed-ci\` reports that \`ci-lint-diff\` reported an error.  In each CI job \
-with such an error, a command wrote its diagnostics to a file on the CI runner \
-($lint_diff_files), and then \`ci-lint-diff\` printed only the diagnostics on lines \
-that the pull request changes.  That file is not on this machine:  a local file at the \
-same path is unrelated, unless you write it by running the command.${lint_diff_writers}\
-When you run that command, its output also includes diagnostics \
-on lines that the pull request does not change; they did not cause the failure, so \
-ignore them.  However, \`ci-lint-diff\` treats as changed each line that the pull \
-request's diff changes, and each line near one, and after you push, that diff includes \
-your own edits.  So do not ignore a diagnostic on a line that you edit, or the next CI \
-run fails again.  To select the diagnostics on changed lines, write the command's output \
-to a file in a scratch directory, $lint_diff_base \
-\`lint-diff.py --guess-strip DIFF-FILE OUTPUT-FILE\`, from \
-https://github.com/plume-lib/plume-scripts , which prints only the diagnostics on \
-changed lines.  If the command runs a Gradle task for every subproject, as \
-\`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
-file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
-less time."
-  fi
   rerun_context="
 
 Before you started, \`rerun-failed-ci --only-if-all-transient\` ran and reran no CI \
@@ -1481,7 +1508,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${pending_context}${gradle_context}${lint_diff_context}"
+to recognize it.${blocked_context}${pending_context}${gradle_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
@@ -1505,6 +1532,7 @@ fi
 pull_upstream
 reformat_and_push
 set_merged_context
+set_lint_diff_context
 echo "$PROGRAM: running Claude." >&2
 
 # Mark the current directory as trusted, so that Claude Code does not ask whether to
@@ -1530,8 +1558,8 @@ claude "$@" "Fix the CI failure, commit, and push.  If some failure is not \
 transient, fix it, commit, and push, and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.  If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
-jobs rather than changing the code.${rerun_context}${pull_upstream_context}\
-${rerun_steps_context}${reformat_context}${merged_context}
+jobs rather than changing the code.${rerun_context}${lint_diff_context}\
+${pull_upstream_context}${rerun_steps_context}${reformat_context}${merged_context}
 
 When you have finished, suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \
