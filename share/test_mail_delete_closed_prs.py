@@ -10,7 +10,7 @@ import io
 import sys
 import unittest
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
@@ -626,7 +626,7 @@ def gmail_thread(thread_id, subject, message_ids, sender="notifications@github.c
     """Return a thread, as a dict like one parsed from the Gmail API's JSON for threads.get.
 
     The dict has the keys "id" and "messages".  Every message of the thread has
-    the given subject and sender.
+    subject `subject` and sender `sender`.
     """
     headers = [{"name": "Subject", "value": subject}, {"name": "From", "value": sender}]
     return {
@@ -710,6 +710,17 @@ class CandidatesTest(unittest.TestCase):
         self.assertEqual(search.failures, {"t2": not_found})
 
 
+class MainResult(NamedTuple):
+    """The outcome of a call to main()."""
+
+    status: int
+    """main()'s exit status."""
+    stdout: str
+    """What main() printed to standard output."""
+    stderr: str
+    """What main() printed to standard error."""
+
+
 class MainTest(unittest.TestCase):
     """Test the whole script, with fake Gmail and GitHub services."""
 
@@ -748,10 +759,14 @@ class MainTest(unittest.TestCase):
         return {ref: self.STATES[ref] for ref in refs}
 
     def run_main(self, service, *arguments):
-        """Run main() with the given command-line arguments.
+        """Return the outcome of main() on `arguments`, with Gmail service `service`.
+
+        Args:
+            service: a fake Gmail service
+            arguments: the command line, without the program name
 
         Returns:
-            main()'s result, and what main() printed to standard output and to
+            main()'s exit status and what main() printed to standard output and to
             standard error.
         """
         with (
@@ -763,48 +778,48 @@ class MainTest(unittest.TestCase):
         ):
             status = mdcp.main()
         self.assertEqual(gmail_service.call_args.args[2], mdcp.GMAIL_MODIFY_SCOPE)
-        return status, stdout.getvalue(), stderr.getvalue()
+        return MainResult(status, stdout.getvalue(), stderr.getvalue())
 
     def test_without_delete_trashes_nothing(self):
         service = self.service()
-        status, stdout, _stderr = self.run_main(service)
-        self.assertEqual(status, 0)
+        result = self.run_main(service)
+        self.assertEqual(result.status, 0)
         self.assertEqual(service.trashed, [])
-        self.assertIn("Kept 1 threads: 1 not closed.", stdout)
-        self.assertIn("Would trash 3 threads; pass --delete to trash them.", stdout)
+        self.assertIn("Kept 1 threads: 1 not closed.", result.stdout)
+        self.assertIn("Would trash 3 threads; pass --delete to trash them.", result.stdout)
 
     def test_delete_trashes_messages_of_closed_threads(self):
         service = self.service()
-        status, stdout, _stderr = self.run_main(service, "--delete")
-        self.assertEqual(status, 0)
+        result = self.run_main(service, "--delete")
+        self.assertEqual(result.status, 0)
         self.assertEqual(service.trashed, ["m1a", "m1b", "m3", "m4"])
-        self.assertIn("Trashed 3 threads.", stdout)
+        self.assertIn("Trashed 3 threads.", result.stdout)
 
     def test_failed_trash_fails(self):
         service = self.service({"m1b": http_error(404, "not found")})
-        status, stdout, stderr = self.run_main(service, "--delete")
-        self.assertEqual(status, 1)
+        result = self.run_main(service, "--delete")
+        self.assertEqual(result.status, 1)
         self.assertEqual(service.trashed, ["m1a", "m3", "m4"])
-        self.assertIn("Trashed 2 threads.", stdout)
-        self.assertIn("cannot trash message m1b: not found", stderr)
+        self.assertIn("Trashed 2 threads.", result.stdout)
+        self.assertIn("cannot trash message m1b: not found", result.stderr)
 
     def test_failed_fetch_fails_but_trashes_the_rest(self):
         service = self.service({"t3": http_error(404, "not found")})
-        status, stdout, stderr = self.run_main(service, "--delete")
-        self.assertEqual(status, 1)
+        result = self.run_main(service, "--delete")
+        self.assertEqual(result.status, 1)
         self.assertEqual(service.trashed, ["m1a", "m1b", "m4"])
-        self.assertIn("Trashed 2 threads.", stdout)
-        self.assertIn("cannot fetch thread t3: not found", stderr)
+        self.assertIn("Trashed 2 threads.", result.stdout)
+        self.assertIn("cannot fetch thread t3: not found", result.stderr)
 
     def test_query_restricts_every_search(self):
         service = FakeGmail({}, {})
-        status, stdout, _stderr = self.run_main(service, "--query", "in:inbox")
-        self.assertEqual(status, 0)
+        result = self.run_main(service, "--query", "in:inbox")
+        self.assertEqual(result.status, 0)
         self.assertEqual(
             [arguments["q"] for arguments in service.list_arguments],
             [f"{source.query} in:inbox {mdcp.DEFAULT_WINDOW}" for source in mdcp.SOURCES],
         )
-        self.assertIn("No threads to trash.", stdout)
+        self.assertIn("No threads to trash.", result.stdout)
 
 
 if __name__ == "__main__":

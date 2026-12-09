@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
@@ -21,6 +21,15 @@ if str(SCRIPT_DIRECTORY) not in sys.path:
 from script_loader import load_script  # ruff: ignore[module-import-not-at-top-of-file]
 
 wgs = load_script("with-gradle-secrets")
+
+
+class MainResult(NamedTuple):
+    """The outcome of a call to main(), which does not run Gradle."""
+
+    execvpe: mock.Mock
+    """A mock of os.execvpe, which main() calls instead of running Gradle."""
+    stderr: str
+    """What main() printed to standard error."""
 
 
 def which_finds_only_secret_tool(command):
@@ -184,16 +193,15 @@ class MainTest(unittest.TestCase):
     }
 
     def run_main(self, *arguments, home=None, environ=None):
-        """Run main() with the given command-line arguments and the keyring values in VALUES.
+        """Return the outcome of main() on `arguments`, with the keyring values in VALUES.
 
         Args:
-            arguments: the command-line arguments
-            home: the home directory, or None for a fresh empty directory
+            arguments: a command line, without the program name
+            home: a home directory, or None for a fresh empty directory
             environ: the environment variables of the process, or None for none
 
         Returns:
-            A mock of os.execvpe, which main() calls instead of running Gradle, and
-            what main() printed to standard error.
+            The mock of os.execvpe and what main() printed to standard error.
         """
         with contextlib.ExitStack() as stack:
             if home is None:
@@ -210,10 +218,10 @@ class MainTest(unittest.TestCase):
             execvpe = stack.enter_context(mock.patch.object(wgs.os, "execvpe"))
             stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             wgs.main()
-            return execvpe, stderr.getvalue()
+            return MainResult(execvpe, stderr.getvalue())
 
     def test_credentials_are_in_the_environment_not_the_command_line(self):
-        execvpe, _stderr = self.run_main("gradle", "publish", environ={"HOME": "/home/user"})
+        execvpe = self.run_main("gradle", "publish", environ={"HOME": "/home/user"}).execvpe
         file, args, env = execvpe.call_args.args
         self.assertEqual((file, args), ("gradle", ["gradle", "publish"]))
         self.assertEqual(env["HOME"], "/home/user")
@@ -230,35 +238,36 @@ class MainTest(unittest.TestCase):
             secring = Path(home) / ".gnupg" / "secring.gpg"
             secring.parent.mkdir()
             secring.write_bytes(b"")
-            execvpe, _stderr = self.run_main("gradle", "publish", home=home)
+            execvpe = self.run_main("gradle", "publish", home=home).execvpe
             self.assertEqual(execvpe.call_args.args[2][variable], str(secring))
-            execvpe, _stderr = self.run_main(
+            execvpe = self.run_main(
                 "gradle", "publish", home=home, environ={variable: "/elsewhere/secring.gpg"}
-            )
+            ).execvpe
             self.assertEqual(execvpe.call_args.args[2][variable], "/elsewhere/secring.gpg")
 
     def test_verbose_lists_missing_properties(self):
-        _execvpe, stderr = self.run_main("--verbose", "gradle", "build")
+        result = self.run_main("--verbose", "gradle", "build")
         self.assertEqual(
-            stderr,
+            result.stderr,
             "with-gradle-secrets: the GNOME keyring holds no value for: mavenCentralPassword"
             " SONATYPE_NEXUS_USERNAME SONATYPE_NEXUS_PASSWORD gradle.publish.key"
             " gradle.publish.secret\n",
         )
 
     def test_quiet_lists_nothing(self):
-        _execvpe, stderr = self.run_main("gradle", "build")
-        self.assertEqual(stderr, "")
+        self.assertEqual(self.run_main("gradle", "build").stderr, "")
 
     def test_properties_task_is_refused_before_reading_the_keyring(self):
         keyring_value = mock.Mock(side_effect=AssertionError("read the keyring"))
         with (
             mock.patch.object(sys, "argv", ["with-gradle-secrets", "./gradlew", "properties"]),
+            mock.patch.object(wgs.shutil, "which", which_finds_only_secret_tool),
             mock.patch.object(wgs, "keyring_value", keyring_value),
             mock.patch.object(wgs.os, "execvpe") as execvpe,
-            self.assertRaises(SystemExit),
+            self.assertRaises(SystemExit) as context,
         ):
             wgs.main()
+        self.assertIn("refusing to run the properties task", str(context.exception.code))
         keyring_value.assert_not_called()
         execvpe.assert_not_called()
 
