@@ -293,8 +293,9 @@
 # branch to the commit with `git merge --ff-only --no-autostash`, which leaves the
 # uncommitted changes and the untracked files in place.  Git refuses the fast-forward if
 # a file that the commit changes has uncommitted changes.  Then, if the commit's changes
-# apply cleanly both to the index and to the files in the working copy, as when the
-# formatter changed lines of a file other than the lines with uncommitted changes, this
+# apply cleanly both to the index and to the files in the working copy, as when each
+# line that the formatter changed is more than 3 lines away from each line with
+# uncommitted changes (`git apply` matches the 3 lines around each change), this
 # applies them to both with `git apply` and moves the current branch to the commit with
 # `git reset --soft`, which leaves the uncommitted changes in place.  Otherwise, this
 # leaves the current branch where it is, one commit behind the pull request's branch in
@@ -427,32 +428,41 @@ discard_formatter_changes() {
 # $1 to the index and to the files in the working copy, with `git apply`, then runs
 # `git reset --soft $1`.  Unlike `git merge --ff-only`, this succeeds when a file that
 # commit $1 changes has uncommitted changes, so long as the changes of commit $1 apply
-# cleanly to both the index and the files.  Returns 0 on success.  Returns 1, and changes
+# cleanly to both the index and the files.  Each change of commit $1 applies cleanly only
+# if the 3 lines before it and the 3 lines after it are unchanged.  This runs `git apply`
+# in the top-level directory, because from a subdirectory `git apply` skips each path
+# outside that subdirectory, and it applies the added lines exactly as commit $1 has
+# them, whatever the setting of `apply.whitespace`.  Returns 0 on success.  Returns 1, and changes
 # nothing, if the parent of commit $1 is not HEAD or the changes do not apply cleanly to
 # both.  If a step fails after the checks pass, this undoes the earlier steps and
 # returns 1; if the undoing fails, this exits with status 1.
 apply_commit_under_uncommitted_changes() {
-  local patch=$tmp_dir/apply-commit.diff head parent
+  local patch=$tmp_dir/apply-commit.diff head parent toplevel
   head=$(git rev-parse -q --verify HEAD)
   parent=$(git rev-parse -q --verify "$1^")
   if [ -z "$head" ] || [ "$head" != "$parent" ] \
-    || ! git diff --binary HEAD "$1" > "$patch" \
-    || ! git apply --check --cached "$patch" 2> /dev/null \
-    || ! git apply --check "$patch" 2> /dev/null; then
+    || ! toplevel=$(git rev-parse --show-toplevel); then
     return 1
   fi
-  if ! git apply --cached "$patch"; then
+  # The command that applies a patch, followed by its options.
+  local -a apply=(git -C "$toplevel" apply --whitespace=nowarn)
+  if ! git diff-tree -p --binary HEAD "$1" > "$patch" \
+    || ! "${apply[@]}" --check --cached "$patch" 2> /dev/null \
+    || ! "${apply[@]}" --check "$patch" 2> /dev/null; then
     return 1
   fi
-  if ! git apply "$patch"; then
-    if ! git apply --cached -R "$patch"; then
+  if ! "${apply[@]}" --cached "$patch"; then
+    return 1
+  fi
+  if ! "${apply[@]}" "$patch"; then
+    if ! "${apply[@]}" --cached -R "$patch"; then
       echo "$PROGRAM: could not undo the application of commit $1's changes to the index; run \`git diff --cached\` to inspect it." >&2
       exit 1
     fi
     return 1
   fi
   if ! git reset -q --soft "$1"; then
-    if ! git apply -R "$patch" || ! git apply --cached -R "$patch"; then
+    if ! "${apply[@]}" -R "$patch" || ! "${apply[@]}" --cached -R "$patch"; then
       echo "$PROGRAM: could not undo the application of commit $1's changes to the index and the working copy; run \`git diff HEAD $1\` to see them." >&2
       exit 1
     fi
