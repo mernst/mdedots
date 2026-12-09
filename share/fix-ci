@@ -196,7 +196,10 @@
 # `.github/`, `.azure*/`, and `azure-pipelines*.yml`) and shell scripts (`*.sh` and
 # `*.bash`) that redirects output to FILE, with ">", ">>", or "tee", such as
 # "checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew checkNullness >
-# /tmp/warnings-checkNullness.txt 2>&1) || true".  If no line redirects output to FILE,
+# /tmp/warnings-checkNullness.txt 2>&1) || true".  If such a line is part of a command
+# that a backslash at the end of a line continues onto other lines, it quotes the whole
+# command, as "PATH:FIRST-LAST:" followed by the command's lines.  If no line redirects
+# output to FILE,
 # it tells Claude Code that the job's script shows the command.  It does not quote a
 # line whose first non-blank character is "#", such as a commented-out command.  It
 # gives Claude Code the command that writes the diff to pass to `lint-diff.py`, `git diff
@@ -733,16 +736,61 @@ which the pull request changes a file, most recent first:
 $(head -n 20 <<< "$related")"
 }
 
+# Prints the lines of $1, each of which quotes a line of a file as "  PATH:LINE: TEXT",
+# such as "  test-misc.sh:52: ./gradlew javadoc > /tmp/warnings.txt 2>&1 \", with each
+# such line replaced by the whole shell command that contains it, if the command spans
+# several lines.  A command spans several lines if a backslash at the end of a line
+# continues it onto the next line.  A replaced line becomes "  PATH:FIRST-LAST:", where
+# FIRST and LAST are the numbers of the command's first and last lines, followed by each
+# line of the command, without its leading blanks, after four spaces.  PATH is relative
+# to the top-level directory of the repository of the current directory.  A line whose
+# file cannot be read is printed unchanged.
+print_whole_commands() {
+  local top quoted path line
+  top=$(git rev-parse --show-toplevel 2> /dev/null)
+  while IFS= read -r quoted; do
+    if [[ $quoted =~ ^\ \ ([^:]+):([0-9]+): ]] && [ -r "$top/${BASH_REMATCH[1]}" ]; then
+      path=${BASH_REMATCH[1]}
+      line=${BASH_REMATCH[2]}
+      # A line continues onto the next one if it ends with an odd number of backslashes.
+      # The environment, unlike `awk -v`, passes a backslash unchanged.
+      TARGET=$line QUOTED_PATH=$path QUOTED=$quoted awk '
+        function continues(text) { return text ~ /(^|[^\\])(\\\\)*\\$/ }
+        { text[NR] = $0 }
+        END {
+          target = ENVIRON["TARGET"] + 0
+          first = target
+          while (first > 1 && continues(text[first - 1])) { first-- }
+          last = target
+          while (last < NR && continues(text[last])) { last++ }
+          if (first == last) {
+            print ENVIRON["QUOTED"]
+            exit
+          }
+          print "  " ENVIRON["QUOTED_PATH"] ":" first "-" last ":"
+          for (i = first; i <= last; i++) {
+            command_line = text[i]
+            sub(/^[[:space:]]+/, "", command_line)
+            print "    " command_line
+          }
+        }' "$top/$path"
+    else
+      printf '%s\n' "$quoted"
+    fi
+  done <<< "$1"
+}
+
 # Prints text for Claude Code that quotes each line of the repository's CI configuration
 # and shell scripts that redirects output to a file of diagnostics, as "PATH:LINE: TEXT",
 # such as "checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew checkNullness >
-# /tmp/warnings-checkNullness.txt 2>&1) || true".  $1 is a list of files of
-# diagnostics, one path per line, such as "/tmp/warnings.txt".  A line redirects output
-# to a file if it contains ">", ">>", or "tee" (and options), then the file's path, and
-# its first non-blank character is not "#", which starts a comment.  The text quotes at
-# most 10 lines for each file; if more lines redirect output to the file, the text says
-# how many do, as in "15 lines of the repository write `/tmp/warnings.txt`, and these
-# are the first 10".  The text begins and ends with a blank line.  For a file to which
+# /tmp/warnings-checkNullness.txt 2>&1) || true", or the whole command that contains the
+# line, as print_whole_commands prints it.  $1 is a list of files of diagnostics, one
+# path per line, such as "/tmp/warnings.txt".  A line redirects output to a file if it
+# contains ">", ">>", or "tee" (and options), then the file's path, and its first
+# non-blank character is not "#", which starts a comment.  The text quotes at most 10
+# such lines for each file; if more lines redirect output to the file, the text says how
+# many do, as in "15 commands in the repository write `/tmp/warnings.txt`, and these are
+# the first 10".  The text begins and ends with a blank line.  For a file to which
 # no line redirects output, the text says that the job's script shows the command that
 # writes the file.  If no line redirects output to any of the files, this prints
 # "  The job's script shows the command.  ".
@@ -761,7 +809,7 @@ print_lint_diff_writers() {
       | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' \
       | sed -E 's/^([^:]*:[0-9]+:)[[:space:]]*/  \1 /')
     count=$(grep -c . <<< "$matches")
-    matches=$(head -n 10 <<< "$matches")
+    matches=$(print_whole_commands "$(head -n 10 <<< "$matches")")
     if [ "$count" -eq 0 ]; then
       text+="
 
@@ -772,18 +820,18 @@ The job's script shows the command that writes \`$path\`."
     if [ "$count" -eq 1 ]; then
       text+="
 
-This line of the repository writes \`$path\`:
+This command in the repository writes \`$path\`:
 $matches"
     elif [ "$count" -le 10 ]; then
       text+="
 
-These lines of the repository write \`$path\`; the job's script shows which of them \
-the job ran:
+These commands in the repository write \`$path\`; the job's script shows which of \
+them the job ran:
 $matches"
     else
       text+="
 
-$count lines of the repository write \`$path\`, and these are the first 10; the \
+$count commands in the repository write \`$path\`, and these are the first 10; the \
 job's script shows which of them the job ran:
 $matches"
     fi
