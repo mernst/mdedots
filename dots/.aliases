@@ -181,7 +181,7 @@ alias claude-todo=claude-fix-todo
 alias claude-fix-build='claude "Fix the build failure, then commit and push."'
 alias claude-build=claude-fix-build
 #
-alias claude-uncommitted-changes='Claude "Is another session working here?  If not, assess the uncommitted changes; commit and push them if worthwhile."'
+alias claude-uncommitted-changes='claude "Is another session working here?  If not, assess the uncommitted changes; commit and push them if worthwhile."'
 #
 alias claude-agent-todo='if [ -f @AGENT-TODO.md ] ; then claude "See @AGENT-TODO.md .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."; else echo "No AGENT-TODO.md file exists."; exit 1; fi'
 
