@@ -281,8 +281,12 @@
 # This removes the annotation and the space after it.  Then, if a file imports an
 # annotation that this removed, and no line of the file outside a comment still uses
 # that annotation by its simple name, this restores the files to HEAD, because the
-# import would be unused.  Otherwise, it runs each command again, and runs `lint-diff.py`
-# on its output and on the output of `git diff --merge-base BASE`, which now includes
+# import would be unused.  Otherwise, if `compile-project` is on the PATH, this
+# reformats the project with `compile-project --format`, because the removal can let the
+# formatter join lines, as google-java-format does for a parameter list that now fits on
+# one line; it keeps the formatter's changes to the files that it edited, and discards
+# the formatter's changes to other files.  If the formatter fails, this restores the
+# files to HEAD.  Then it runs each command again, and runs `lint-diff.py` on its output and on the output of `git diff --merge-base BASE`, which now includes
 # the removals.  If no command ran longer than the time limit or failed without
 # reporting a diagnostic, and `lint-diff.py` selects no line, this commits the removals
 # with the message "Remove redundant annotations".  If the pull request is not blocked
@@ -1267,6 +1271,29 @@ remove_redundant_annotations() {
       return 0
     fi
   done < <(cut -f 1,3 <<< "$fixes" | sort -u)
+  # The working copy had no uncommitted change before the removals, because
+  # run_lint_diff_writers checked that, so every change to a tracked file is either a
+  # removal or the formatter's.
+  if command -v compile-project > /dev/null; then
+    echo "$PROGRAM: reformatting, after removing the redundant annotations." >&2
+    if ! compile-project --format "$toplevel"; then
+      echo "$PROGRAM: the formatter failed, so this restores the files." >&2
+      git -C "$toplevel" restore --source=HEAD --staged --worktree -- .
+      return 0
+    fi
+    # The files that the formatter changed and that this did not edit.
+    local changed reformatted_others=()
+    while IFS= read -r changed; do
+      if [[ " ${edited[*]} " != *" $toplevel/$changed "* ]]; then
+        reformatted_others+=("$toplevel/$changed")
+      fi
+    done < <(git -C "$toplevel" diff --name-only HEAD)
+    if [ ${#reformatted_others[@]} -gt 0 ]; then
+      echo "$PROGRAM: the formatter also changed these files, which do not belong in the commit of the removals, so this discards their changes:" >&2
+      printf '  %s\n' "${reformatted_others[@]}" >&2
+      git restore --source=HEAD --staged --worktree -- "${reformatted_others[@]}"
+    fi
+  fi
   # Check that no diagnostic remains on a changed line.
   local diff_file=$tmp_dir/lint-diff-fixed.diff state_before status_before i
   local output_file log_file errors_file command status start_seconds remaining=""
