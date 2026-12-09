@@ -118,6 +118,10 @@
 # classes' tests, as in `./gradlew :framework:test --tests ValueTest --tests
 # ValueUncheckedDefaultsTest`.
 #
+# This tells Claude Code where Azure Pipelines, CircleCI, and GitHub Actions serve the
+# logs of a public repository's jobs without credentials, so that Claude Code does not
+# read a file that holds a token in order to read a log.
+#
 # This tells Claude Code which commits that the pull request's branch merged from other
 # branches, such as the upstream repository's default branch, change a file in a
 # directory in which the pull request changes a file, because such a commit can make the
@@ -1362,7 +1366,18 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${pending_context}${gradle_context}${lint_diff_context}"
+to recognize it.
+
+To read the log of a failed job of a public repository, you need no credentials, so do \
+not read a file that holds a token.  Azure Pipelines serves a build's records, each with \
+the URL of its log in \"log.url\", at \
+https://dev.azure.com/ORG/PROJECT/_apis/build/builds/BUILD/timeline?api-version=7.0 . \
+CircleCI serves a job's steps, each with the URL of its output in \"output_url\", at \
+https://circleci.com/api/v1.1/project/gh/ORG/REPO/JOB , and a workflow's jobs, with \
+their statuses, at https://circleci.com/api/v2/workflow/WORKFLOW/job . \
+\`gh run view --log-failed --job JOB\` prints the log of a GitHub Actions job.  Write \
+a long log to a file in a scratch directory and search it, rather than printing it \
+whole.${blocked_context}${pending_context}${gradle_context}${lint_diff_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
