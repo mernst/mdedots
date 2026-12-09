@@ -324,7 +324,8 @@
 # working copy, or might be, this exits with status 1, without changing the working copy
 # and without running Claude Code, which would change the working copy under that agent.
 # `is-agent-working`, from https://github.com/plume-lib/manage-git-branches , tells
-# without starting an agent; if it is not on the PATH, this does not check.
+# without starting an agent.  If it is not on the PATH, if it cannot tell at all, or if
+# the working copy is not a git working tree, this runs Claude Code anyway.
 
 PROGRAM=fix-ci
 
@@ -2187,7 +2188,8 @@ fi
 
 # Do nothing where an AI agent is working (see the comment at the top).
 # `is-agent-working` does not report the agent that runs this command, if one does.  It
-# prints a line such as "4242 claude" for each agent that it finds.
+# prints a line such as "4242 claude" for each agent that it finds.  Its statuses 3 (not
+# in a working tree) and 4 (cannot tell at all) let Claude Code run.
 if command -v is-agent-working > /dev/null; then
   agents=$(is-agent-working "$PWD")
   case $? in

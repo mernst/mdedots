@@ -183,7 +183,7 @@ alias claude-build=claude-fix-build
 #
 alias claude-uncommitted-changes='claude-unless-agent-working "Assess the uncommitted changes; commit and push them if worthwhile."'
 #
-alias claude-agent-todo='if [ -f @AGENT-TODO.md ] ; then claude-unless-agent-working "See @AGENT-TODO.md .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."; else echo "No AGENT-TODO.md file exists."; exit 1; fi'
+alias claude-agent-todo='if [ -f AGENT-TODO.md ] ; then claude-unless-agent-working "See @AGENT-TODO.md .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."; else echo "No AGENT-TODO.md file exists."; false; fi'
 
 
 alias claudemax='claudetrustdir && command claude --model fable --effort max'
@@ -206,7 +206,9 @@ function claude {
 # Run `claude` with the arguments, unless an AI agent, such as another Claude Code
 # session, is working in the current directory's working tree, or might be.
 # `is-agent-working`, from https://github.com/plume-lib/manage-git-branches , tells
-# without starting an agent.  To start a session anyway, run `claude` directly.
+# without starting an agent; if it cannot tell at all (status 4), or the directory is
+# not in a git working tree (status 3), this starts the session.  To start a session
+# anyway, run `claude` directly.
 function claude-unless-agent-working {
   if ! command -v is-agent-working > /dev/null; then
     echo "is-agent-working is not on the PATH, so whether an AI agent is working here is unknown." >&2
