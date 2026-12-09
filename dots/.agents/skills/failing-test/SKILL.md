@@ -1,6 +1,6 @@
 ---
 name: failing-test
-description: Create a test that fails without the current pull request's change and that belongs in this pull request.
+description: For the current pull request, create a test that fails without the pull request's change, and add any important test that the pull request lacks.
 ---
 
 # Create a failing test
