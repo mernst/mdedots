@@ -1253,8 +1253,12 @@ if command -v rerun-failed-ci > /dev/null; then
     # Exit status 4 means that `rerun-failed-ci` examined some job, possibly one of a
     # build that is still running, that did not fail transiently.
     if [ "$status" -ne 4 ]; then
-      echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci reported no job that needs a fix." >&2
-      echo "Run $PROGRAM again after the CI finishes, to rerun the jobs that failed transiently or to fix the others." >&2
+      if [ "$status" -eq 0 ]; then
+        echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci reran nothing and found no job that failed for a non-transient reason." >&2
+      else
+        echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci failed (exit status $status), so some job might have failed for a non-transient reason." >&2
+      fi
+      echo "Run $PROGRAM again after the CI finishes, to handle the checks that are still running." >&2
       exit 0
     fi
     echo "$PROGRAM: some CI checks are still running, but some job failed for a non-transient reason." >&2
