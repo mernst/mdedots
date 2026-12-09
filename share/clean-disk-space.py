@@ -31,12 +31,18 @@ if the directory or command that it needs does not exist:
    can prompt for a password.  If sudo needs a password and standard input is
    not a terminal, the script skips these commands and exits with status 1.
 
-The script cleans two kinds of subdirectory of a TMPDIR:
+The script cleans three kinds of subdirectory of a TMPDIR:
  * A Claude Code project subdirectory, whose name is the absolute path of a
    project directory with every non-alphanumeric character replaced by "-".
    For example, /home/mernst/.emacs.d becomes -home-mernst--emacs-d.  A project
    subdirectory corresponds to its project directory.  It contains one
-   subdirectory per session, which can contain a scratchpad directory.
+   subdirectory per session, named by the session id (a UUID such as
+   7aa8b709-8c91-4d9f-99bf-11f3d62bfe4a), which can contain a scratchpad
+   directory.
+ * Claude Code's sessions directory, named "s".  It contains one session
+   directory per session, named by 12 decimal digits that Claude Code computes
+   from the session id, such as s/228851375607.  A session directory contains
+   the session's scratchpad directory, and sometimes other files.
  * A jdtls workspace, whose name starts with "jdtls-".  jdtls creates one
    workspace per basename of a directory in which jdtls was started, so
    directories with the same basename share a workspace.  A workspace corresponds
@@ -46,11 +52,18 @@ The script cleans two kinds of subdirectory of a TMPDIR:
 In a TMPDIR, this script deletes:
  * each project subdirectory and each jdtls workspace that corresponds to no
    existing file or directory, and
- * each session's scratchpad directory in which nothing has changed for DAYS
-   days (default 7), and
+ * each scratchpad directory in a project subdirectory, and each session
+   directory, in which nothing has changed for DAYS days (default 7), and
  * each jdtls workspace in which nothing has changed for JDTLS-DAYS days
    (default 2).  A deleted workspace is rebuilt when an editor next opens one of
    its projects.
+It never deletes the scratchpad directory or the session directory of a running
+Claude Code session.  A session is running if a file ~/.claude*/sessions/PID.json
+or $CLAUDE_CONFIG_DIR/sessions/PID.json records its id and PID is the process id
+of a running process.  If a Claude Code process is running but no running session
+has a session directory in a given sessions directory, then the script cannot tell
+which of that directory's session directories belong to running sessions, so it
+deletes none of them.
 It never deletes a jdtls workspace that a running process uses, that is, one
 that a running process's command line names after "-data".
 It does not touch the TMPDIR's other files or directories.
@@ -63,8 +76,8 @@ name.
 Options:
   --dry-run, -n           report what would be deleted and the commands that
                           would be run, but do not delete or run anything
-  --days DAYS             delete scratchpads in which nothing has changed for
-                          this many days
+  --days DAYS             delete scratchpads and session directories in which
+                          nothing has changed for this many days
   --jdtls-days DAYS       delete jdtls workspaces in which nothing has changed
                           for this many days
   --unused-days DAYS      delete cache files that have not been read, and build
@@ -76,7 +89,9 @@ import argparse
 import collections
 import contextlib
 import functools
+import hashlib
 import itertools
+import json
 import os
 import pathlib
 import platform
@@ -133,6 +148,13 @@ MAX_BUILD_DIR_DEPTH = 3
 # The names of directories in which this script looks for neither working copy
 # directories nor build output.
 UNSEARCHED_DIR_NAMES = {".git", "node_modules", ".venv"}
+
+# The name of Claude Code's sessions directory, the subdirectory of a TMPDIR in which
+# Claude Code puts one session directory per session.
+CLAUDE_SESSIONS_DIR_NAME = "s"
+
+# Matches the name of a session directory:  12 decimal digits, such as "228851375607".
+SESSION_DIR_NAME = re.compile(r"[0-9]{12}")
 
 
 def encode(name: str) -> str:
@@ -363,8 +385,8 @@ def clean_claude_project(project: pathlib.Path, cutoff: float, dry_run: bool) ->
     Args:
         project: a Claude Code project subdirectory, such as
             /tmp/claude-1000/-home-mernst--emacs-d.
-        cutoff: a time, in seconds since the epoch; a scratchpad in which nothing has
-            changed since the cutoff is stale.
+        cutoff: a time, in seconds since the epoch; a scratchpad of a session that is
+            not running, in which nothing has changed since the cutoff, is stale.
         dry_run: true if the directories should be reported, but not deleted.
 
     Returns:
@@ -373,8 +395,13 @@ def clean_claude_project(project: pathlib.Path, cutoff: float, dry_run: bool) ->
     if not corresponds_to_directory(project.name):
         return delete(project, dry_run)
     ok = True
+    running = running_claude_sessions()
     for scratchpad in sorted(project.glob("*/scratchpad")):
-        if scratchpad.is_dir() and not scratchpad.is_symlink():
+        if (
+            scratchpad.is_dir()
+            and not scratchpad.is_symlink()
+            and scratchpad.parent.name not in running
+        ):
             size = size_if_unchanged_since(scratchpad, cutoff)
             if size is not None:
                 ok &= delete(scratchpad, dry_run, size)
@@ -454,14 +481,156 @@ def clean_jdtls_workspace(workspace: pathlib.Path, cutoff: float, dry_run: bool)
     return True
 
 
+def program_running(programs: set[str]) -> bool:
+    """Return true if a running process's program has a name in `programs`.
+
+    Args:
+        programs: names of programs, such as {"claude"}.
+
+    Returns:
+        True if the name of a running process's program, without its directory, is
+        in `programs`, or if the running processes cannot be listed.
+    """
+    command_lines = process_command_lines()
+    if command_lines is None:
+        return True
+    return any(args and pathlib.Path(args[0]).name in programs for args in command_lines)
+
+
+def claude_config_dirs() -> list[pathlib.Path]:
+    """Return the directories that can be Claude Code configuration directories.
+
+    Returns:
+        Each directory in the home directory whose name starts with ".claude", such as
+        ~/.claude and ~/.claude-personal, and $CLAUDE_CONFIG_DIR if it is set.
+    """
+    result = [path for path in sorted(pathlib.Path.home().glob(".claude*")) if path.is_dir()]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        result.append(pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]))
+    return result
+
+
+def process_exists(pid: int) -> bool:
+    """Return true if a process whose process id is `pid` exists.
+
+    Returns:
+        True if a process whose process id is `pid` exists, or if that cannot be
+        determined.
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+@functools.cache
+def running_claude_sessions() -> frozenset[str]:
+    """Return the ids of the running Claude Code sessions.
+
+    Claude Code records each running session in a file CONFIG/sessions/PID.json, where
+    CONFIG is its configuration directory, as a JSON object with keys such as "pid",
+    the process id of the Claude Code process, and "sessionId", the session id.  This
+    procedure ignores a file whose process does not exist, and a file that cannot be
+    read or parsed.
+
+    Returns:
+        The session ids, each a UUID such as "7aa8b709-8c91-4d9f-99bf-11f3d62bfe4a".
+    """
+    result = set()
+    for config_dir in claude_config_dirs():
+        for record in config_dir.glob("sessions/*.json"):
+            try:
+                session = json.loads(record.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(session, dict):
+                continue
+            pid = session.get("pid")
+            session_id = session.get("sessionId")
+            if isinstance(pid, int) and isinstance(session_id, str) and process_exists(pid):
+                result.add(session_id)
+    return frozenset(result)
+
+
+def session_dir_name(session_id: str) -> str:
+    """Return the name of the session directory of the session whose id is `session_id`.
+
+    A session directory is a subdirectory of Claude Code's sessions directory.  Claude
+    Code computes its name from the SHA-256 hash of the session id:  it reads the hash's
+    first 8 bytes as a big-endian integer, and it writes that integer modulo 10**12 as
+    12 decimal digits.
+
+    Args:
+        session_id: a Claude Code session id, a UUID such as
+            "7aa8b709-8c91-4d9f-99bf-11f3d62bfe4a".
+
+    Returns:
+        The session directory's name, such as "228851375607".
+    """
+    digest = hashlib.sha256(session_id.encode()).digest()
+    return f"{int.from_bytes(digest[:8]) % 10**12:012d}"
+
+
+def clean_claude_sessions(sessions_dir: pathlib.Path, cutoff: float, dry_run: bool) -> bool:
+    """Delete, or with `dry_run` report, the stale session directories in `sessions_dir`.
+
+    If a Claude Code process is running but no running session has a session directory
+    in `sessions_dir`, then this procedure cannot tell which session directories
+    belong to running sessions.  It prints a message to standard error and deletes
+    nothing.
+
+    Args:
+        sessions_dir: Claude Code's sessions directory, such as /tmp/claude-1000/s.
+        cutoff: a time, in seconds since the epoch; a session directory of a session
+            that is not running, in which nothing has changed since the cutoff, is
+            stale.
+        dry_run: true if the directories should be reported, but not deleted.
+
+    Returns:
+        False if a deletion failed.
+    """
+    running = {session_dir_name(session_id) for session_id in running_claude_sessions()}
+    session_dirs = [
+        child
+        for child in sorted(sessions_dir.iterdir())
+        if SESSION_DIR_NAME.fullmatch(child.name) and child.is_dir() and not child.is_symlink()
+    ]
+    if (
+        session_dirs
+        and program_running({"claude"})
+        and not any(session_dir.name in running for session_dir in session_dirs)
+    ):
+        print(
+            f"Not cleaning {sessions_dir}:  cannot tell which of its directories belong to"
+            " running Claude Code sessions.",
+            file=sys.stderr,
+        )
+        return True
+    ok = True
+    for session_dir in session_dirs:
+        if session_dir.name in running:
+            continue
+        size = size_if_unchanged_since(session_dir, cutoff)
+        if size is not None:
+            ok &= delete(session_dir, dry_run, size)
+    return ok
+
+
 def clean_tmpdir(tmpdir: pathlib.Path, cutoff: float, jdtls_cutoff: float, dry_run: bool) -> bool:
     """Delete, or with `dry_run` report, the stale subdirectories of the given TMPDIR.
 
     Args:
-        tmpdir: a directory that contains Claude Code project subdirectories or jdtls
-            workspaces, such as /tmp/claude-1000 or ~/.cache/jdtls.
-        cutoff: a time, in seconds since the epoch; a scratchpad in which nothing has
-            changed since the cutoff is stale.
+        tmpdir: a directory that contains Claude Code project subdirectories, Claude
+            Code's sessions directory, or jdtls workspaces, such as
+            /tmp/claude-1000 or ~/.cache/jdtls.
+        cutoff: a time, in seconds since the epoch; a scratchpad or session directory
+            of a session that is not running, in which nothing has changed since the
+            cutoff, is stale.
         jdtls_cutoff: a time, in seconds since the epoch; a jdtls workspace in which
             nothing has changed since the cutoff is stale.
         dry_run: true if the directories should be reported, but not deleted.
@@ -475,6 +644,8 @@ def clean_tmpdir(tmpdir: pathlib.Path, cutoff: float, jdtls_cutoff: float, dry_r
             continue
         if child.name.startswith("-"):
             ok &= clean_claude_project(child, cutoff, dry_run)
+        elif child.name == CLAUDE_SESSIONS_DIR_NAME:
+            ok &= clean_claude_sessions(child, cutoff, dry_run)
         elif child.name.startswith("jdtls-"):
             ok &= clean_jdtls_workspace(child, jdtls_cutoff, dry_run)
     return ok
@@ -577,21 +748,6 @@ def delete_unread_files(directory: pathlib.Path, cutoff: float, dry_run: bool) -
     return ok
 
 
-def file_indexer_running() -> bool:
-    """Return true if GNOME's file indexer is running.
-
-    Returns:
-        True if a running process's program is in FILE_INDEXER_PROGRAMS, or if the
-        running processes cannot be listed.
-    """
-    command_lines = process_command_lines()
-    if command_lines is None:
-        return True
-    return any(
-        args and pathlib.Path(args[0]).name in FILE_INDEXER_PROGRAMS for args in command_lines
-    )
-
-
 def clean_tool_caches(unused_cutoff: float, dry_run: bool) -> bool:
     """Delete, or with `dry_run` report, the stale contents of tools' caches.
 
@@ -605,7 +761,7 @@ def clean_tool_caches(unused_cutoff: float, dry_run: bool) -> bool:
     """
     ok = True
     tracker3 = XDG_CACHE_HOME / "tracker3"
-    if tracker3.is_dir() and not file_indexer_running():
+    if tracker3.is_dir() and not program_running(FILE_INDEXER_PROGRAMS):
         ok &= delete(tracker3, dry_run)
     ok &= run(["uv", "cache", "prune"], dry_run)
     ok &= run(["prek", "cache", "gc"], dry_run)
@@ -799,8 +955,8 @@ def main() -> None:
         type=float,
         default=7,
         metavar="DAYS",
-        help="delete scratchpads in which nothing has changed for this many days"
-        " (default: %(default)s)",
+        help="delete scratchpads and session directories in which nothing has changed"
+        " for this many days (default: %(default)s)",
     )
     parser.add_argument(
         "--jdtls-days",
@@ -828,8 +984,9 @@ def main() -> None:
         nargs="*",
         type=pathlib.Path,
         metavar="TMPDIR",
-        help="a directory that contains Claude Code project subdirectories or jdtls"
-        " workspaces; if any is given, clean only these directories",
+        help="a directory that contains Claude Code project subdirectories, Claude Code's"
+        " sessions directory, or jdtls workspaces; if any is given, clean only these"
+        " directories",
     )
     args = parser.parse_args()
 
