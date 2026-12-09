@@ -233,6 +233,8 @@
 # command that writes FILE, this runs that command on HEAD before it runs Claude Code.
 # It runs the command only if all of the following hold:
 #  * `lint-diff.py` is on the PATH, and this fetched BASE.
+#  * This did not rerun the failed steps on HEAD (as "Rerunning the failed steps"
+#    describes), because their scripts might have run the command already.
 #  * The working copy has no uncommitted changes and no untracked files that
 #    `.gitignore` does not ignore, and no merge, rebase, cherry-pick, or revert is in
 #    progress.
@@ -250,11 +252,13 @@
 # by a file in a temporary directory, under `build-slot` and `timeout` as it reruns a
 # failed step.  Then it runs `lint-diff.py --guess-strip` on the output of `git diff
 # --merge-base BASE` and on the command's output, and it gives Claude Code the command,
-# its exit status, the file that holds its output, and the first 50 lines that
-# `lint-diff.py` selected, such as a diagnostic and the source line that it quotes.  If
-# the command changes the working copy, HEAD, the branch that HEAD names, or the
-# repository's configuration file, this leaves the change in place and exits with a
-# failure status, without running Claude Code.
+# its exit status, the file that holds its output, the file that holds the rest of what
+# it printed, and the first 50 lines that `lint-diff.py` selected, such as a diagnostic
+# and the source line that it quotes.  If `lint-diff.py` fails, this tells Claude Code
+# so, and gives it the end of the error output of `lint-diff.py`.  If the command
+# changes the working copy, HEAD, the branch that HEAD names, or the repository's
+# configuration file, this leaves the change in place and exits with a failure status,
+# without running Claude Code.
 #
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
@@ -790,6 +794,13 @@ which the pull request changes a file, most recent first:
 $(head -n 20 <<< "$related")"
 }
 
+# Prints an extended regular expression that matches $1 literally:  $1, with a backslash
+# before each character that is special in an extended regular expression, as in
+# "/tmp/warnings\.txt" for "/tmp/warnings.txt".
+ere_escape() {
+  printf '%s\n' "$1" | sed -e 's/[]\.*^$+?(){}|[]/\\&/g'
+}
+
 # Prints each line of the repository's CI configuration and shell scripts that redirects
 # output to file $1, such as "/tmp/warnings.txt", as "  PATH:LINE: TEXT" (with two
 # leading spaces), such as "  checker/bin-devel/test-typecheck-part2.sh:24: (./gradlew
@@ -800,10 +811,9 @@ lint_diff_writer_lines() {
   # The CI configuration files and shell scripts.
   local pathspecs=(':(top,glob).circleci/**' ':(top,glob).github/**' ':(top,glob)**/.azure*/**'
     ':(top,glob)**/azure-pipelines*.yml' ':(top,glob)**/*.sh' ':(top,glob)**/*.bash')
-  # Matches the path literally:  the path, with a backslash before each character that
-  # is special in an extended regular expression.
+  # Matches the path literally.
   local pattern
-  pattern=$(printf '%s\n' "$1" | sed -e 's/[]\.*^$+?(){}|[]/\\&/g')
+  pattern=$(ere_escape "$1")
   git grep -n -I --full-name -E \
     -e "(>>?|(^|[^[:alnum:]_-])tee([[:space:]]+-[[:alnum:]-]+)*)[[:space:]]*[\"']?$pattern([^[:alnum:]_./-]|\$)" \
     -- "${pathspecs[@]}" 2> /dev/null \
@@ -963,6 +973,15 @@ run_lint_diff_writers() {
     echo "$PROGRAM: lint-diff.py is not on the PATH, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
     return 0
   fi
+  if [ -n "$reran_steps_commit" ] && [ "$reran_steps_commit" = "$(git rev-parse HEAD)" ]; then
+    echo "$PROGRAM: this reran the failed steps on HEAD, and their scripts might have run the commands that write the diagnostics from which ci-lint-diff reported errors, so this does not run those commands again." >&2
+    lint_diff_run_context="
+
+\`fix-ci\` did not run the command that writes each of these files, because it reran \
+the failed steps on HEAD (as described below), and their scripts might have run that \
+command."
+    return 0
+  fi
   if git_operation_in_progress || [ -n "$(git status --porcelain)" ]; then
     echo "$PROGRAM: the working copy has uncommitted changes or untracked files, or a merge is in progress, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
     return 0
@@ -974,13 +993,6 @@ run_lint_diff_writers() {
     echo "$PROGRAM: \`git diff --merge-base ${base:0:12}\` failed, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
     return 0
   fi
-  local runner=()
-  if command -v build-slot > /dev/null; then
-    runner=(build-slot)
-  fi
-  if command -v timeout > /dev/null; then
-    runner+=(timeout --kill-after=1m 7200s)
-  fi
   # A command that this runs consists of one program and its arguments, each of which
   # contains only characters that are not special to the shell, optionally inside
   # parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
@@ -988,7 +1000,8 @@ run_lint_diff_writers() {
   # the file, and optionally its standard error too.
   local word='[A-Za-z0-9_./:=,+@%-]+'
   local path writers count file line text pattern command_re command
-  local output_file log_file status selected selected_count n=0 state_before
+  local output_file log_file errors_file status start_seconds selected selected_status
+  local selected_count n=0 state_before
   state_before=$(repository_state)
   while IFS= read -r path; do
     writers=$(lint_diff_writer_lines "$path")
@@ -1001,7 +1014,7 @@ run_lint_diff_writers() {
     file=${BASH_REMATCH[1]}
     line=${BASH_REMATCH[2]}
     text=${BASH_REMATCH[3]}
-    pattern=$(printf '%s\n' "$path" | sed -e 's/[]\.*^$+?(){}|[]/\\&/g')
+    pattern=$(ere_escape "$path")
     command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*true)?[[:space:]]*$"
     # A line of a CI configuration file, such as "run: ./gradlew build > /tmp/w.txt",
     # is not a command, and a backslash at the end of the previous line would make the
@@ -1018,10 +1031,13 @@ run_lint_diff_writers() {
     n=$((n + 1))
     output_file=$tmp_dir/lint-diff-$n.txt
     log_file=$tmp_dir/lint-diff-$n.log
-    command=${text//"$path"/"$output_file"}
+    errors_file=$tmp_dir/lint-diff-$n.errors
+    # The command is shell text, so the path of output_file in it must be quoted.
+    command=${text//"$path"/"$(printf '%q' "$output_file")"}
     echo "$PROGRAM: running the command of $file:$line, which writes the diagnostics in $path, with its output in $output_file:" >&2
     echo "  $command" >&2
-    run_step "$log_file" "$toplevel" "${runner[@]}" bash -c "$command"
+    start_seconds=$SECONDS
+    run_step "$log_file" "$toplevel" "${step_runner[@]}" bash -c "$command"
     status=$?
     if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
       echo "$PROGRAM: the command of $file:$line changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
@@ -1029,7 +1045,10 @@ run_lint_diff_writers() {
       echo "Inspect the change, undo it, and run $PROGRAM again." >&2
       exit 1
     fi
-    selected=$(lint-diff.py --guess-strip "$diff_file" "$output_file" 2> /dev/null)
+    # lint-diff.py exits with status 0 if it selects no line, 1 if it selects some, and 2
+    # on an error; an uncaught Python exception also makes it exit with status 1.
+    selected=$(lint-diff.py --guess-strip "$diff_file" "$output_file" 2> "$errors_file")
+    selected_status=$?
     selected_count=$(grep -c . <<< "$selected")
     lint_diff_run_context+="
 
@@ -1039,12 +1058,28 @@ of \`$path\`; its exit status was $status:
 
   $command
 
-"
-    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-      lint_diff_run_context+="The command ran longer than its time limit of 2 hours, so \
-\`timeout\` stopped it.  "
+File $log_file holds the rest of the command's output, which the command did not write \
+to $output_file.  "
+    if step_timed_out "$status" "$start_seconds"; then
+      lint_diff_run_context+="The command ran longer than $step_time_limit_text, so \
+\`fix-ci\` stopped it.  "
     fi
-    if [ "$selected_count" -eq 0 ]; then
+    if [ "$selected_status" -ge 2 ] || { [ "$selected_status" -ne 0 ] && [ "$selected_count" -eq 0 ]; }; then
+      echo "$PROGRAM: lint-diff.py failed (exit status $selected_status) on the output of the command of $file:$line:" >&2
+      cat "$errors_file" >&2
+      lint_diff_run_context+="\`lint-diff.py --guess-strip\` failed (exit status \
+$selected_status) on the output of \`git diff --merge-base ${base:0:12}\` (in \
+$diff_file) and the diagnostics in $output_file, so \`fix-ci\` does not know which of \
+the diagnostics are on lines that the pull request changes.  File $errors_file holds \
+the error output of \`lint-diff.py\`"
+      if [ -s "$errors_file" ]; then
+        lint_diff_run_context+=", which ends with:
+
+$(tail -n 20 "$errors_file")"
+      else
+        lint_diff_run_context+=", which is empty."
+      fi
+    elif [ "$selected_count" -eq 0 ]; then
       lint_diff_run_context+="Of the diagnostics in $output_file, \`lint-diff.py \
 --guess-strip\` selected none on lines that the pull request changes, using the output \
 of \`git diff --merge-base ${base:0:12}\` (in $diff_file).  So the failure might not \
@@ -1287,6 +1322,36 @@ repository_state() {
   sha256sum < "$(git rev-parse --git-path config)"
 }
 
+# The time limit of a command that starts with step_runner, in seconds and in words.
+step_time_limit_seconds=7200
+step_time_limit_text="2 hours"
+# The words with which a failed step's script, or another long command such as a build,
+# starts, such as "build-slot timeout --kill-after=1m 7200s":  `build-slot`, if it is on
+# the PATH, so that the command waits until this machine has memory for another build,
+# and `timeout`, if it is on the PATH, so that the command runs at most
+# $step_time_limit_seconds seconds.
+step_runner=()
+# True if step_runner includes `timeout`.
+step_time_limited=false
+if command -v build-slot > /dev/null; then
+  step_runner=(build-slot)
+fi
+if command -v timeout > /dev/null; then
+  step_runner+=(timeout --kill-after=1m "${step_time_limit_seconds}s")
+  step_time_limited=true
+fi
+
+# Returns status 0 if `timeout` stopped a command that started with step_runner, because
+# it ran longer than $step_time_limit_seconds seconds, and status 1 otherwise.  $1 is the
+# command's exit status, such as 124, and $2 is the value of $SECONDS when the command
+# started, such as 37.
+step_timed_out() {
+  # `timeout` exits with status 124 when it stops the command, or 137 when it then has to
+  # kill it.  The elapsed time includes any wait for build-slot to start the command.
+  [ "$step_time_limited" = true ] && { [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; } \
+    && [ $((SECONDS - $2)) -ge "$step_time_limit_seconds" ]
+}
+
 # Runs the command $3... in directory $2, with standard input from /dev/null, shows its
 # output on standard error, and writes its output to file $1.  Returns the command's exit
 # status.  If this shell receives SIGINT (as on Ctrl-C), SIGTERM, or SIGHUP meanwhile,
@@ -1350,6 +1415,19 @@ run_step() {
   return "$status"
 }
 
+# A jq program that defines the regular expression `risky`, which matches some common
+# commands that change this machine's configuration, the repository's hooks or ignored
+# files, a remote repository, or a package registry, such as `sudo`, `pre-commit
+# install`, `git -C DIR push`, `git clean`, and `./gradlew publish`.
+# shellcheck disable=SC2016 # The $ are jq's, not the shell's.
+risky_jq='
+  def risky:
+    "\\bsudo\\b|\\bdoas\\b|--(global|system)(\\s|=|$)|\\b(npm|pnpm|yarn)\\b[^\\n]*\\s-g\\b"
+    + "|\\bpip3?\\s+install\\b|\\b(pre-commit|prek)\\s+install\\b"
+    + "|\\bgit(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*\\s+(push|clean)\\b"
+    + "|\\bgradlew?\\b[^\\n]*\\spublish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
+    + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
+    + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";'
 # A jq program that reads the failed steps that `rerun-failed-ci` wrote, a JSON list of
 # objects with keys "job", "url", "step", "shell", and "script", such as {"job": "build",
 # "url": "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew
@@ -1361,26 +1439,14 @@ run_step() {
 # the URL of the job of each such step, once for each distinct job, or an empty line for
 # a step whose URL is null.  A step's shell is runnable if it is a POSIX shell
 # such as "/usr/bin/bash -e {0}" or "/usr/bin/env sh {0}", and it contains no quote or
-# backslash, which `read -a` would not parse as a shell does.  The regular expression
-# `risky` matches some common commands that change this machine's configuration, the
-# repository's hooks or ignored files, a remote repository, or a package registry, such
-# as `sudo`, `pre-commit install`, `git -C DIR push`, `git clean`, and `./gradlew
-# publish`; risky_jq defines it.  The jq variable $working_directory_keys is a JSON object that maps the name
-# of a CI service, "github", "azure", or "circleci", to the key, such as
-# "working-directory", with which the repository's configuration for that CI service
-# sets the directory in which a step runs; it omits a CI service whose configuration sets
-# no such directory.  `service` gives the CI service of a step's job, from its URL, or
-# null if the URL is null or is not that of a CI service that it knows.
-# The jq definition of `risky`, which the comment above describes.
-# shellcheck disable=SC2016 # The $ are jq's, not the shell's.
-risky_jq='
-  def risky:
-    "\\bsudo\\b|\\bdoas\\b|--(global|system)(\\s|=|$)|\\b(npm|pnpm|yarn)\\b[^\\n]*\\s-g\\b"
-    + "|\\bpip3?\\s+install\\b|\\b(pre-commit|prek)\\s+install\\b"
-    + "|\\bgit(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*\\s+(push|clean)\\b"
-    + "|\\bgradlew?\\b[^\\n]*\\spublish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
-    + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
-    + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";'
+# backslash, which `read -a` would not parse as a shell does.  A step whose script
+# matches `risky`, which risky_jq defines, is not runnable.  The jq variable
+# $working_directory_keys is a JSON object that maps the name of a CI service, "github",
+# "azure", or "circleci", to the key, such as "working-directory", with which the
+# repository's configuration for that CI service sets the directory in which a step
+# runs; it omits a CI service whose configuration sets no such directory.  `service`
+# gives the CI service of a step's job, from its URL, or null if the URL is null or is
+# not that of a CI service that it knows.
 # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
 unrunnable_steps_jq="$risky_jq"'
   def service:
@@ -1643,6 +1709,11 @@ hook_runners() {
 # `git-pull-upstream` ran and describes the rerun of the failed steps, or the empty
 # string if rerun_failed_steps did not run.
 rerun_steps_context=""
+
+# The commit on which rerun_failed_steps reran the script of some failed step, such as
+# "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d", or the empty string if it reran none.  A
+# run of the Gradle formatting tasks does not count as a rerun of a failed step.
+reran_steps_commit=""
 
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
@@ -1912,21 +1983,13 @@ If no failure recurs, change no code."
     echo "$PROGRAM: a formatting check of these jobs failed, so this does not rerun these steps:" >&2
     printf '%s\n' "$formatting_steps" >&2
   fi
-  local runner=() placeholder='{0}' n=0 step_json state_before
-  local time_limit_seconds=7200 time_limit_text="2 hours" time_limited=false
+  local placeholder='{0}' n=0 step_json state_before
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
   # holds its output, and a one-line summary such as '"Run ./gradlew build" of build (exit
   # status 1)'.
   local failure_texts=() failure_output_files=() failure_summaries=()
-  if command -v build-slot > /dev/null; then
-    runner=(build-slot)
-  fi
-  if command -v timeout > /dev/null; then
-    runner+=(timeout --kill-after=1m "${time_limit_seconds}s")
-    time_limited=true
-  fi
   state_before=$(repository_state)
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file words word command=() status
@@ -1968,7 +2031,10 @@ made in an earlier step) by \`./gradlew\`,"
     cat "$script_file" >&2
     echo >&2
     start_seconds=$SECONDS
-    run_step "$step_output_file" "$toplevel" "${runner[@]}" "${command[@]}"
+    if [ "$kind" != task ]; then
+      reran_steps_commit=$branch_commit
+    fi
+    run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${command[@]}"
     status=$?
     # A hook that fixes files, such as a formatter, changes them as its way to fail.  If
     # the hooks changed only tracked files, this restores them; the working copy was
@@ -2009,11 +2075,8 @@ $changed_files
     if [ "$kind" = task ]; then
       formatting_tasks_failed=true
     fi
-    # `timeout` exits with status 124 when it stops the script, or 137 when it then has to
-    # kill it.  The elapsed time includes any wait for build-slot to start the script.
-    if [ "$time_limited" = true ] && { [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; } \
-      && [ $((SECONDS - start_seconds)) -ge "$time_limit_seconds" ]; then
-      timeout_note=", because it ran longer than $time_limit_text and \`fix-ci\` stopped it"
+    if step_timed_out "$status" "$start_seconds"; then
+      timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` stopped it"
     fi
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
