@@ -14,7 +14,7 @@ caches in ~/private.
 # Each script's uv header supplies the third-party libraries, which this file
 # imports where they are used, so that running a script without them explains
 # how to supply them.  They are not installed in this project's environment,
-# which is why every such import also suppresses ty's unresolved-import error.
+# which is why every such import also suppresses ty's import-not-found error.
 # ruff: file-ignore[import-outside-top-level]
 
 from __future__ import annotations
@@ -270,8 +270,8 @@ def discover_browser_slots(expected_emails: tuple[str, ...]) -> dict[str, str]:
         A mapping from each expected email address to its current numeric slot.
     """
     try:
-        import browser_cookie3  # ty: ignore[unresolved-import]
-        import requests  # ty: ignore[unresolved-import]
+        import browser_cookie3  # ty: ignore[import-not-found]
+        import requests  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -347,9 +347,9 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
     if not config.token_path.exists():
         return None
     try:
-        from google.auth.exceptions import GoogleAuthError  # ty: ignore[unresolved-import]
-        from google.auth.transport.requests import Request  # ty: ignore[unresolved-import]
-        from google.oauth2.credentials import Credentials  # ty: ignore[unresolved-import]
+        from google.auth.exceptions import GoogleAuthError  # ty: ignore[import-not-found]
+        from google.auth.transport.requests import Request  # ty: ignore[import-not-found]
+        from google.oauth2.credentials import Credentials  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -398,8 +398,8 @@ def gmail_service(
         A Gmail API service, as built by googleapiclient.discovery.build.
     """
     try:
-        from google_auth_oauthlib.flow import InstalledAppFlow  # ty: ignore[unresolved-import]
-        from googleapiclient.discovery import build  # ty: ignore[unresolved-import]
+        from google_auth_oauthlib.flow import InstalledAppFlow  # ty: ignore[import-not-found]
+        from googleapiclient.discovery import build  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -540,11 +540,11 @@ def is_transient_api_error(error: Exception) -> bool:
     # ServerNotFoundError, which is not an OSError.
     transient: list[type[Exception]] = [OSError]
     with contextlib.suppress(ImportError):
-        from google.auth.exceptions import TransportError  # ty: ignore[unresolved-import]
+        from google.auth.exceptions import TransportError  # ty: ignore[import-not-found]
 
         transient.append(TransportError)
     with contextlib.suppress(ImportError):
-        from httplib2 import ServerNotFoundError  # ty: ignore[unresolved-import]
+        from httplib2 import ServerNotFoundError  # ty: ignore[import-not-found]
 
         transient.append(ServerNotFoundError)
     return isinstance(error, tuple(transient))
