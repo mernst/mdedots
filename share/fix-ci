@@ -1196,12 +1196,19 @@ repository_state() {
 # ignored, and a shell cannot trap or reset a signal that was ignored when it started.
 # So the background subshell resets those signals to their default dispositions before
 # it runs the command, as CI starts the command:  otherwise a test that sends SIGINT to a
-# shell script and expects the script's trap to run would fail on this machine only.
-# run_step must signal the command explicitly, because the terminal's SIGINT does not
-# reach a command that `timeout`, which the command can start with, moved to a new
-# process group.  run_step sends SIGTERM rather than SIGINT, because `build-slot` passes
-# a signal only to the command that it runs, and GNU make, for example, passes SIGTERM
-# on to the commands that it runs but not SIGINT.
+# shell script and expects the script's trap to run would fail on this machine only.  The
+# reset has no effect on a signal that was ignored when this shell started, as when a
+# non-interactive script runs `fix-ci &`; the command then runs with that signal ignored.
+#
+# The terminal's SIGINT reaches the command directly if the command starts with neither
+# `build-slot` nor `timeout`.  It reaches the command through `build-slot` if the command
+# starts with `build-slot`, which passes SIGINT on to `timeout` because `timeout` moved
+# itself to a new process group.  It does not reach a command that starts with `timeout`
+# alone.  So run_step must signal the command explicitly, and in the other cases the
+# command gets both the terminal's SIGINT and run_step's signal.  run_step sends SIGTERM
+# rather than SIGINT, because `build-slot` passes a signal only to the command that it
+# runs, and GNU make, for example, passes SIGTERM on to the commands that it runs but not
+# SIGINT.
 run_step() {
   local output_file=$1 dir=$2
   shift 2
