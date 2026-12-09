@@ -83,6 +83,9 @@ export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
 # Claude Code's default temporary directory is under /tmp, which may be a tmpfs (in RAM).
 # Claude Code creates this directory if it does not exist.
 export CLAUDE_CODE_TMPDIR="$HOME"/.cache/claude-tmp
+# The CSE account is the default until the user says otherwise (with the
+# claude-use-personal alias, for example).
+export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude-cse}"
 
 ###
 ### Shell
