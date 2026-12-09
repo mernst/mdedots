@@ -289,11 +289,16 @@
 # worktree, as described above.  After the push succeeds, this fast-forwards the current
 # branch to the commit with `git merge --ff-only --no-autostash`, which leaves the
 # uncommitted changes and the untracked files in place.  Git refuses the fast-forward if
-# a file that the commit changes has uncommitted changes.  Then this leaves the current
-# branch where it is, one commit behind the pull request's branch in the push remote, and
-# tells Claude Code which files have both uncommitted changes and the formatter's
-# changes, and that Claude Code must bring the current branch up to date before it
-# commits anything.
+# a file that the commit changes has uncommitted changes.  Then, if the commit's changes
+# apply cleanly both to the index and to the files in the working copy, as when each
+# line that the formatter changed is more than 3 lines away from each line with
+# uncommitted changes (`git apply` matches the 3 lines around each change), this
+# applies them to both with `git apply` and moves the current branch to the commit with
+# `git reset --soft`, which leaves the uncommitted changes in place.  Otherwise, this
+# leaves the current branch where it is, one commit behind the pull request's branch in
+# the push remote, and tells Claude Code which files have both uncommitted changes and
+# the formatter's changes, and that Claude Code must bring the current branch up to date
+# before it commits anything.
 # If the formatter or the commit fails, this restores the tracked files to HEAD as it was
 # before the formatter ran (or removes the temporary worktree), and runs Claude Code.  If
 # the push fails, this asks the push remote for the pull request's branch.  If the branch
@@ -415,6 +420,53 @@ discard_formatter_changes() {
   fi
 }
 
+# Moves the current branch from HEAD to commit $1, whose parent is HEAD, and keeps the
+# uncommitted changes, both staged and unstaged, in place:  applies the changes of commit
+# $1 to the index and to the files in the working copy, with `git apply`, then runs
+# `git reset --soft $1`.  Unlike `git merge --ff-only`, this succeeds when a file that
+# commit $1 changes has uncommitted changes, so long as the changes of commit $1 apply
+# cleanly to both the index and the files.  Each change of commit $1 applies cleanly only
+# if the 3 lines before it and the 3 lines after it are unchanged.  This runs `git apply`
+# in the top-level directory, because from a subdirectory `git apply` skips each path
+# outside that subdirectory, and it applies the added lines exactly as commit $1 has
+# them, whatever the setting of `apply.whitespace`.  Returns 0 on success.  Returns 1, and changes
+# nothing, if the parent of commit $1 is not HEAD or the changes do not apply cleanly to
+# both.  If a step fails after the checks pass, this undoes the earlier steps and
+# returns 1; if the undoing fails, this exits with status 1.
+apply_commit_under_uncommitted_changes() {
+  local patch=$tmp_dir/apply-commit.diff head parent toplevel
+  head=$(git rev-parse -q --verify HEAD)
+  parent=$(git rev-parse -q --verify "$1^")
+  if [ -z "$head" ] || [ "$head" != "$parent" ] \
+    || ! toplevel=$(git rev-parse --show-toplevel); then
+    return 1
+  fi
+  # The command that applies a patch, followed by its options.
+  local -a apply=(git -C "$toplevel" apply --whitespace=nowarn)
+  if ! git diff-tree -p --binary HEAD "$1" > "$patch" \
+    || ! "${apply[@]}" --check --cached "$patch" 2> /dev/null \
+    || ! "${apply[@]}" --check "$patch" 2> /dev/null; then
+    return 1
+  fi
+  if ! "${apply[@]}" --cached "$patch"; then
+    return 1
+  fi
+  if ! "${apply[@]}" "$patch"; then
+    if ! "${apply[@]}" --cached -R "$patch"; then
+      echo "$PROGRAM: could not undo the application of commit $1's changes to the index; run \`git diff --cached\` to inspect it." >&2
+      exit 1
+    fi
+    return 1
+  fi
+  if ! git reset -q --soft "$1"; then
+    if ! "${apply[@]}" -R "$patch" || ! "${apply[@]}" --cached -R "$patch"; then
+      echo "$PROGRAM: could not undo the application of commit $1's changes to the index and the working copy; run \`git diff HEAD $1\` to see them." >&2
+      exit 1
+    fi
+    return 1
+  fi
+}
+
 # Text for Claude Code that describes the commit of the formatter's changes that
 # reformat_and_push made, or the empty string if reformat_and_push made no such commit.
 reformat_context=""
@@ -423,8 +475,9 @@ reformat_context=""
 # file, commits the changes with the message "Reformat", pushes them to the pull
 # request's branch, and sets reformat_context.  If the working copy has uncommitted
 # changes or untracked files, does all that in a temporary linked worktree at HEAD, and
-# after the push succeeds, fast-forwards the current branch to the commit, or, if git
-# refuses because a file that the commit changes has uncommitted changes, says so in
+# after the push succeeds, fast-forwards the current branch to the commit.  If git
+# refuses, this applies the commit's changes to the uncommitted changes and moves the
+# current branch to the commit, or, if they do not apply cleanly, says so in
 # reformat_context.  The header comment of this file lists the conditions under which
 # this does not reformat.  If the formatter or the commit fails, restores the tracked
 # files to their contents before the formatter ran, or removes the temporary worktree.  If
@@ -603,8 +656,14 @@ reformatting fixes every failure that is not transient, then change no code."
     echo "$PROGRAM: fast-forwarded the current branch to commit $reformat_commit, leaving the uncommitted changes in place." >&2
     return 0
   fi
+  # Git refused because a file that the commit changes has uncommitted changes, or for
+  # another reason, such as an untracked file that the commit would overwrite.
+  if apply_commit_under_uncommitted_changes "$reformat_hash"; then
+    echo "$PROGRAM: applied the changes of commit $reformat_commit to the uncommitted changes and moved the current branch to commit $reformat_commit." >&2
+    return 0
+  fi
   printf '%s\n' "$merge_output" >&2
-  echo "$PROGRAM: could not fast-forward the current branch to commit $reformat_commit, so the current branch is one commit behind branch $pr_branch in remote $push_remote." >&2
+  echo "$PROGRAM: could not fast-forward the current branch to commit $reformat_commit, nor apply its changes to the uncommitted changes, so the current branch is one commit behind branch $pr_branch in remote $push_remote." >&2
   # Each file that has uncommitted changes and that the commit changes, one per line.
   local both_changed reason
   both_changed=$(comm -12 <(git diff --name-only HEAD | sort) \
@@ -622,7 +681,8 @@ $merge_output"
 
 The working copy has uncommitted changes or untracked files, so \`fix-ci\` reformatted, \
 committed, and pushed in a temporary worktree.  Then it could not fast-forward the \
-current branch to commit $reformat_commit, because $reason
+current branch to commit $reformat_commit, nor apply the commit's changes cleanly to \
+the uncommitted changes, because $reason
 
 So the current branch is one commit behind branch $pr_branch in remote $push_remote.  \
 Before you commit anything, bring the current branch up to date with commit \
