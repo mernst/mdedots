@@ -3,6 +3,9 @@
 #
 # Usage:  fix-ci [CLAUDE-OPTION]...
 #
+# If another script that locks working copies is working in this working copy, this
+# exits with status 1 and reports nothing about the CI (see the paragraph about
+# `working-tree-lock` below).
 # If no CI check of the pull request has failed, because every check passed or some
 # are still running, this exits.  Otherwise, this runs `rerun-failed-ci
 # --only-if-all-transient`, which reruns the failed CI jobs if every one failed for a
@@ -1997,8 +2000,8 @@ $pushed${quick_jobs_note}${succeeded}"
 
 # A directory for temporary files, which the EXIT trap removes.
 tmp_dir=$(mktemp -d) || exit 1
-# The directory of the working copy that this command locks, or the empty string while
-# it holds no lock.
+# The directory of the working copy that this command locks, or the empty string before
+# it tries to lock one.
 lock_dir=""
 cleanup() {
   remove_reformat_worktree
@@ -2014,8 +2017,12 @@ trap cleanup EXIT
 # this shell, rather than replacing it, so that the lock, whose owner is this process,
 # lasts until Claude Code exits, and so that the EXIT trap releases it.
 if command -v working-tree-lock > /dev/null; then
-  working-tree-lock lock "$$" "${0##*/}" "$PWD" || exit 1
+  # Setting lock_dir first lets the EXIT trap release the lock even if a signal arrives
+  # just after `working-tree-lock lock` takes it.  If `working-tree-lock lock` fails,
+  # the EXIT trap's unlock does nothing, because `working-tree-lock unlock` removes
+  # only a lock that this process holds.
   lock_dir=$PWD
+  working-tree-lock lock "$$" "${0##*/}" "$PWD" || exit 1
   # A signal that kills bash while it waits for a child, such as Claude Code, would run
   # the EXIT trap and release the lock while the child goes on working.  Bash runs a
   # signal's trap only after the child exits, so these traps keep the lock until then.
