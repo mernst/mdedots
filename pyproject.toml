@@ -7,4 +7,11 @@ requires-python = ">=3.12"
 dependencies = []
 
 [dependency-groups]
-dev = ["pymarkdownlnt>=0.9.33", "ty>=0.0.1a31"]
+dev = [
+    "pymarkdownlnt>=0.9.33",
+    "pytest>=9.2.0",
+    "ty>=0.0.1a31",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["share"]
