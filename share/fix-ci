@@ -264,7 +264,10 @@
 # It runs the command only if all of the following hold:
 #  * `lint-diff.py` is on the PATH, and this fetched BASE.
 #  * This did not rerun the failed steps on HEAD (as "Rerunning the failed steps"
-#    describes), because their scripts might have run the command already.
+#    describes), because their scripts might have run the command already.  If it did
+#    rerun them and their scripts wrote FILE on this machine, this runs `lint-diff.py
+#    --guess-strip` on the output of `git diff --merge-base BASE` and on a copy of FILE,
+#    and gives Claude Code the first 50 lines that `lint-diff.py` selected.
 #  * The working copy has no uncommitted changes and no untracked files that
 #    `.gitignore` does not ignore, and no merge, rebase, cherry-pick, or revert is in
 #    progress.
@@ -1174,6 +1177,60 @@ less time."
 # string if it ran no command.
 lint_diff_run_context=""
 
+# For each file of lint_diff_paths that the rerun of the failed steps on HEAD wrote (that
+# is, that changed after $rerun_steps_marker), copies the file to the temporary
+# directory, uses `lint-diff.py` to select the diagnostics in the copy on lines that the
+# pull request changes, and appends to lint_diff_run_context the lines that
+# `lint-diff.py` selected, or says that it selected none or that it failed.  $1 is the
+# head commit of the pull request's base branch, such as
+# "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".
+report_rerun_lint_diff_files() {
+  local base=$1 path copy errors_file selected selected_status selected_count n=0
+  local diff_file=$tmp_dir/lint-diff-rerun.diff
+  if ! git diff --merge-base "$base" > "$diff_file"; then
+    echo "$PROGRAM: \`git diff --merge-base ${base:0:12}\` failed, so this does not select the diagnostics on changed lines from the files that the rerun of the failed steps wrote." >&2
+    return 0
+  fi
+  while IFS= read -r path; do
+    if [ -z "$path" ] || ! [ "$path" -nt "$rerun_steps_marker" ]; then
+      continue
+    fi
+    n=$((n + 1))
+    copy=$tmp_dir/lint-diff-rerun-$n.txt
+    errors_file=$tmp_dir/lint-diff-rerun-$n.errors
+    cp "$path" "$copy" || continue
+    # lint-diff.py exits with status 0 if it selects no line, 1 if it selects some, and 2
+    # on an error; an uncaught Python exception also makes it exit with status 1.
+    selected=$(lint-diff.py --guess-strip "$diff_file" "$copy" 2> "$errors_file")
+    selected_status=$?
+    selected_count=$(grep -c . <<< "$selected")
+    lint_diff_run_context+="
+
+The rerun of the failed steps on HEAD wrote \`$path\` on this machine, and \`fix-ci\` \
+copied it to $copy.  "
+    if [ "$selected_status" -ge 2 ] || { [ "$selected_status" -ne 0 ] && [ "$selected_count" -eq 0 ]; }; then
+      lint_diff_run_context+="\`lint-diff.py --guess-strip\` failed (exit status \
+$selected_status) on the output of \`git diff --merge-base ${base:0:12}\` (in \
+$diff_file) and $copy; file $errors_file holds its error output."
+    elif [ "$selected_count" -eq 0 ]; then
+      lint_diff_run_context+="Of the diagnostics in $copy, \`lint-diff.py --guess-strip\` \
+selected none on lines that the pull request changes, using the output of \`git diff \
+--merge-base ${base:0:12}\` (in $diff_file)."
+    else
+      lint_diff_run_context+="Of the diagnostics in $copy, \`lint-diff.py --guess-strip\` \
+selected these $selected_count lines, which report diagnostics on lines that the pull \
+request changes, using the output of \`git diff --merge-base ${base:0:12}\` (in \
+$diff_file)"
+      if [ "$selected_count" -gt 50 ]; then
+        lint_diff_run_context+="; these are the first 50 lines"
+      fi
+      lint_diff_run_context+=":
+
+$(head -n 50 <<< "$selected")"
+    fi
+  done <<< "$lint_diff_paths"
+}
+
 # Runs on HEAD the command that writes each file of lint_diff_paths, uses `lint-diff.py`
 # to select the diagnostics that the command printed on lines that the pull request
 # changes, and sets lint_diff_run_context to report them, as the header comment of this
@@ -1195,6 +1252,7 @@ run_lint_diff_writers() {
 \`fix-ci\` did not run the command that writes each of these files, because it reran \
 the failed steps on HEAD (as described below), and their scripts might have run that \
 command."
+    report_rerun_lint_diff_files "$base"
     return 0
   fi
   if git_operation_in_progress || [ -n "$(git status --porcelain)" ]; then
@@ -2307,6 +2365,10 @@ rerun_steps_context=""
 # run of the Gradle formatting tasks does not count as a rerun of a failed step.
 reran_steps_commit=""
 
+# A file that rerun_failed_steps creates just before it reruns the script of the first
+# failed step, so that a file whose modification time is later was written by the rerun.
+rerun_steps_marker=""
+
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
 # "script", as unrunnable_steps_jq describes it), after the pull request's branch changed
@@ -2634,6 +2696,10 @@ made in an earlier step) by \`./gradlew\`,"
     start_seconds=$SECONDS
     if [ "$kind" != task ]; then
       reran_steps_commit=$branch_commit
+      if [ -z "$rerun_steps_marker" ]; then
+        rerun_steps_marker=$tmp_dir/rerun-steps-marker
+        touch "$rerun_steps_marker"
+      fi
     fi
     run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${command[@]}"
     status=$?
