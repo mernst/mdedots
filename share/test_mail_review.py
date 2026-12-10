@@ -387,6 +387,50 @@ class MailReviewTest(unittest.TestCase):
         self.assertIn("no browser accepted", stderr.getvalue())
 
 
+class PrivateSearchesTest(unittest.TestCase):
+    """Test the search terms that come from the private searches file."""
+
+    def test_present_file_supplies_searches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "searches.json"
+            path.write_text('{"senders": ["from:alice@example.org"]}', encoding="utf-8")
+            with mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path):
+                self.assertEqual(
+                    mail_review.private_searches("senders"), ("from:alice@example.org",)
+                )
+                self.assertEqual(mail_review.private_searches("other"), ())
+
+    def test_absent_file_supplies_no_searches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "absent.json"
+            with mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path):
+                self.assertEqual(mail_review.private_searches("senders"), ())
+
+    def assert_unusable(self, contents, key="senders"):
+        """Assert that `private_searches(key)` warns about a file holding `contents`."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "searches.json"
+            path.write_text(contents, encoding="utf-8")
+            with (
+                mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(mail_review.private_searches(key), ())
+            self.assertIn(str(path), stderr.getvalue())
+
+    def test_malformed_json_warns(self):
+        self.assert_unusable('{"senders": ["from:alice@example.org",]}')
+
+    def test_non_object_warns(self):
+        self.assert_unusable('["from:alice@example.org"]')
+
+    def test_string_value_warns(self):
+        self.assert_unusable('{"senders": "from:alice@example.org"}')
+
+    def test_non_string_element_warns(self):
+        self.assert_unusable('{"senders": ["from:alice@example.org", 3]}')
+
+
 class MissingLibraryMessageTest(unittest.TestCase):
     """Test the explanation of a missing library."""
 

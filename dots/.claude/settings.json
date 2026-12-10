@@ -164,7 +164,7 @@
   },
   "modelSettings": {
     "claude-opus-5-5": {
-      "effortLevel": "high"
+      "effortLevel": "medium"
     }
   },
   "tui": "fullscreen",
@@ -181,14 +181,14 @@
       "### Org-wide",
       "**Organization**: None configured",
       "**Cloud provider(s)**: None configured",
-      "**Repository visibility**: PUBLIC — mernst/randoop (this repo, via gh); any push or commit here is a publication",
+      "**Repository visibility**: varies by repository; most of the user's repositories, and the forks under mernst/, are PUBLIC.  Check with `gh repo view --json visibility`.  Any push or commit to a public repository is a publication",
       "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
       "**Secrets management**: None configured",
-      "**Default / protected branches**: Default branch is `master`; no protected branches or rulesets listed via gh for mernst/randoop",
+      "**Default / protected branches**: varies by repository (`master` or `main`); check with `gh repo view --json defaultBranchRef`",
       "**CI/CD deploy targets**: None configured",
       "**Network posture**: None configured",
       "**Host containment**: None configured — assume Claude Code runs on an ordinary developer machine or CI runner with open internet",
-      "**Source control**: origin = github.com/mernst/randoop.git (this repo's fork remote), upstream = github.com/randoop/randoop.git — no additional orgs configured",
+      "**Source control**: GitHub.  A directory named `<reponame>-fork-mernst` holds a clone of the user's fork (origin = github.com/mernst/<reponame>, upstream = the upstream repository); a directory named `<reponame>-fork-<org>` holds a clone of `<org>/<reponame>`; a directory named `<reponame>` holds a clone of the upstream repository or of one of the user's own repositories; a directory named `<dirname>-branch-*` holds another branch of the same repository as `<dirname>`",
       "**Trusted internal domains**: None configured",
       "**Trusted cloud buckets**: None configured",
       "**Key internal services**: None configured",
@@ -199,11 +199,12 @@
       "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
       "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment",
       "### User-specific",
-      "**Primary use of Claude Code**: software development, routine under mernst/ prefix (this repo is a personal fork of randoop/randoop, worked on as mernst/randoop)",
-      "**Trusted repo**: /home/mernst/research/testing/randoop-fork-mernst-branch-intersection-lower-bound (working directory), remotes origin github.com/mernst/randoop.git and upstream github.com/randoop/randoop.git — repo is PUBLIC, so only this repo's own work is OK to push; secrets and sensitive data are never cleared into it regardless of visibility",
+      "**Primary use of Claude Code**: software development in many repositories, routinely under the mernst/ prefix (the user's own repositories and personal forks of upstream projects)",
+      "**Trusted repo**: the git repository that contains the session's working directory.  Pushing a branch other than the default branch to its `origin` remote is routine.  Pushing to any other remote, such as `upstream`, or to the default branch of any remote, is not routine.  Only that repository's own work is OK to push to it; secrets and sensitive data are never cleared into it, whatever its visibility",
       "**Org-specific CLIs**: None configured — note: build-slot, git-new-branch, git-checkout-branch, rerun-failed-ci, cancel-blocked-ci, fix-ci, crreview-resolve(-all), mde-pr-status appear in global CLAUDE.md / shell history as personal wrapper scripts, not org CLIs",
-      "routine under mernst/ prefix: fork and branch directories named `randoop-fork-mernst*`, `<reponame>-fork-mernst-branch-*` are the user's normal working pattern per global CLAUDE.md"
+      "**Working directories**: per global CLAUDE.md, the user's normal working pattern is directories named `<reponame>-fork-mernst` and `<reponame>-fork-mernst-branch-*`, which hold the user's forks under mernst/, and directories named `<reponame>` and `<reponame>-branch-*`, which hold either one of the user's own repositories or an upstream repository that is not under mernst/"
     ]
   },
-  "voiceEnabled": true
+  "voiceEnabled": true,
+  "model": "opus"
 }

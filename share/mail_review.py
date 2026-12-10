@@ -14,7 +14,7 @@ caches in ~/private.
 # Each script's uv header supplies the third-party libraries, which this file
 # imports where they are used, so that running a script without them explains
 # how to supply them.  They are not installed in this project's environment,
-# which is why every such import also suppresses ty's unresolved-import error.
+# which is why every such import also suppresses ty's import-not-found error.
 # ruff: file-ignore[import-outside-top-level]
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import json
 import sys
 import tempfile
 import time
@@ -58,6 +59,11 @@ GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 # This identifies the application; by contrast, the oauth *tokens* identify an account.
 CLIENT_SECRET_PATH = Path.home() / "private/googleusercontent-oauth-client-secret.json"
+# This file holds the searches that name people, so that they are not in this
+# public repository.  It is a JSON object that maps a key, such as
+# "spam_false_positive_senders", to a list of search terms, such as
+# ["from:alice@example.org"].
+PRIVATE_SEARCHES_PATH = Path.home() / "private/mdedots/mail-review-searches.json"
 GMAIL_URL_PREFIX = "https://mail.google.com/mail/u/"
 LIST_ACCOUNTS_URL = (
     "https://accounts.google.com/ListAccounts"
@@ -113,6 +119,36 @@ class Section:
 def warn(message: str) -> None:
     """Print a warning that is not part of the review's ordinary output."""
     print(f"Warning: {message}", file=sys.stderr)
+
+
+def private_searches(key: str) -> tuple[str, ...]:
+    """Return the search terms that file PRIVATE_SEARCHES_PATH lists under `key`.
+
+    Args:
+        key: a key of the JSON object in file PRIVATE_SEARCHES_PATH, such as
+            "spam_false_positive_senders"
+
+    Returns:
+        The search terms, such as ("from:alice@example.org",), or an empty tuple if the
+        file does not exist or does not contain `key`.  If the file is unreadable or
+        malformed, or its value for `key` is not a list of strings, print a warning
+        that names the file and return an empty tuple.
+    """
+    try:
+        searches = json.loads(PRIVATE_SEARCHES_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ()
+    except (OSError, ValueError) as error:
+        warn(f"ignoring unusable file {PRIVATE_SEARCHES_PATH}: {error}")
+        return ()
+    if not isinstance(searches, dict):
+        warn(f"ignoring file {PRIVATE_SEARCHES_PATH}, which does not hold a JSON object")
+        return ()
+    value = searches.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(search, str) for search in value):
+        warn(f'ignoring "{key}" in file {PRIVATE_SEARCHES_PATH}, which is not a list of strings')
+        return ()
+    return tuple(value)
 
 
 def missing_library_message(error: ImportError) -> str:
@@ -272,8 +308,8 @@ def discover_browser_slots(expected_emails: tuple[str, ...]) -> dict[str, str]:
         A mapping from each expected email address to its current numeric slot.
     """
     try:
-        import browser_cookie3  # ty: ignore[unresolved-import]
-        import requests  # ty: ignore[unresolved-import]
+        import browser_cookie3  # ty: ignore[import-not-found]
+        import requests  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -358,12 +394,12 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
     if not config.token_path.exists():
         return None
     try:
-        from google.auth.exceptions import (  # ty: ignore[unresolved-import]
+        from google.auth.exceptions import (  # ty: ignore[import-not-found]
             GoogleAuthError,
             TransportError,
         )
-        from google.auth.transport.requests import Request  # ty: ignore[unresolved-import]
-        from google.oauth2.credentials import Credentials  # ty: ignore[unresolved-import]
+        from google.auth.transport.requests import Request  # ty: ignore[import-not-found]
+        from google.oauth2.credentials import Credentials  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -429,8 +465,8 @@ def gmail_service(
         A Gmail API service, as built by googleapiclient.discovery.build.
     """
     try:
-        from google_auth_oauthlib.flow import InstalledAppFlow  # ty: ignore[unresolved-import]
-        from googleapiclient.discovery import build  # ty: ignore[unresolved-import]
+        from google_auth_oauthlib.flow import InstalledAppFlow  # ty: ignore[import-not-found]
+        from googleapiclient.discovery import build  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -578,11 +614,11 @@ def is_transient_api_error(error: Exception) -> bool:
     # ServerNotFoundError, which is not an OSError.
     transient: list[type[Exception]] = [OSError]
     with contextlib.suppress(ImportError):
-        from google.auth.exceptions import TransportError  # ty: ignore[unresolved-import]
+        from google.auth.exceptions import TransportError  # ty: ignore[import-not-found]
 
         transient.append(TransportError)
     with contextlib.suppress(ImportError):
-        from httplib2 import ServerNotFoundError  # ty: ignore[unresolved-import]
+        from httplib2 import ServerNotFoundError  # ty: ignore[import-not-found]
 
         transient.append(ServerNotFoundError)
     return isinstance(error, tuple(transient))

@@ -21,7 +21,15 @@ and its authorization requirements.
 
 from __future__ import annotations
 
-from mail_review import Review, Section, gmail_folder_url, open_tab, review_sections, start_sessions
+from mail_review import (
+    Review,
+    Section,
+    gmail_folder_url,
+    open_tab,
+    private_searches,
+    review_sections,
+    start_sessions,
+)
 
 # Gmail ignores spam and trash unless a search requests them.
 SPAM_REVIEW = Review(query_prefix="in:spam", include_spam_trash=True)
@@ -96,9 +104,9 @@ SPAM_REVIEW_SECTIONS: tuple[Section, ...] = (
             "from:fredhutch.org",
             "from:hallowelltodaro.com",
             "from:info" + "@" + "mountaineers.org",
-            "from:jsagarin" + "@" + "verizon.net",
             "from:lincolnseattleptsa.org",
             "from:lls.org",
+            *private_searches("spam_false_positive_senders"),
         ),
     ),
     Section(
@@ -131,9 +139,9 @@ SPAM_REVIEW_SECTIONS: tuple[Section, ...] = (
             '"Allen School"',
             "ecoop-info",
             "lombok",
-            "maeveahowell" + "@" + "gmail.com",
             '"plse"',
             "uw-security-research",
+            *private_searches("spam_false_positive_terms"),
         ),
     ),
     Section(

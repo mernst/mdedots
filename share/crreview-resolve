@@ -80,6 +80,29 @@
 # `crreview-resolve-all`, which locks the same working copies, is not
 # refused.
 #
+# Without --print-comments or --resolve-printed, the script also refuses a
+# working copy where an AI agent, such as an interactive Claude Code
+# session, is working, or might be, as `is-agent-working` from
+# https://github.com/plume-lib/manage-git-branches tells without starting an
+# agent, if it is on the PATH.  The session would change the working copy
+# under that agent.  If `is-agent-working` cannot tell at all, or the
+# directory is not in a git working tree, the script runs the agent anyway.
+# If it fails in any other way, the script treats the working copy as one
+# where an agent might be working.
+# The script checks the current directory's working copy after it fetches
+# the comments, so that a run with nothing to address succeeds anyway, and
+# exits with status 1 if an agent is working there.  It treats the working
+# copy of a related pull request where an agent is working as it treats one
+# whose lock another script holds, before it tries to lock it.
+#
+# If a Claude session stops because the user's Claude plan has reached a
+# usage limit, such as the 5-hour limit, the script waits until the limit
+# resets, at the time that the session's log gives, and then resumes the
+# session.  The script keeps its locks while it waits.  If the limit does not
+# reset within 6 hours after the session first stops, as the weekly limit
+# might not, the script does not wait, and the session fails.  (A Codex
+# session that stops because of a usage limit fails.)
+#
 # With --print-comments, the script pulls, prints the comments, and runs no
 # agent; the crreview-resolve skill
 # (dots/.agents/skills/crreview-resolve/SKILL.md) uses it.  It refuses if an
@@ -614,6 +637,44 @@ unlock_working_copies() {
     working-tree-lock unlock "$$" "${0##*/}" "$locked_dir"
   done
 }
+# Return 0, after printing a diagnostic, if an AI agent is working in the
+# working copy of directory $1, or might be (see the comment at the top).
+# Return 1 otherwise.  `is-agent-working` does not report the agent that
+# runs this script, if one does.  It prints a line such as "4242 claude" for
+# each agent that it finds.  Statuses 3 (not in a working tree) and 4
+# (cannot tell at all) let the agent start, as 1 (none is working) does; any
+# other status counts as an agent that might be working.
+agent_working_in_copy() {
+  if ! command -v is-agent-working > /dev/null; then
+    if [ "$warned_no_is_agent_working" != true ]; then
+      echo "${0##*/}: is-agent-working is not on the PATH, so this does not" \
+        "check whether an AI agent is working in a working copy" >&2
+      warned_no_is_agent_working=true
+    fi
+    return 1
+  fi
+  agents=$(is-agent-working "$1")
+  agents_status=$?
+  case $agents_status in
+    1 | 3 | 4) ;;
+    0)
+      printf '%s\n' "$agents" | while read -r agent_pid agent_command; do
+        echo "${0##*/}: $agent_command (process $agent_pid) is working in $1" >&2
+      done
+      return 0
+      ;;
+    2)
+      echo "${0##*/}: an AI agent might be working in $1" >&2
+      return 0
+      ;;
+    *)
+      echo "${0##*/}: is-agent-working failed with status $agents_status" \
+        "for $1, so an AI agent might be working there" >&2
+      return 0
+      ;;
+  esac
+  return 1
+}
 lock_working_copy "$PWD" || exit 1
 trap unlock_working_copies EXIT
 # Some shells do not run the EXIT trap when a signal kills the script.
@@ -959,11 +1020,20 @@ for i in $order; do
       is_dependent=true
     fi
     # The script locked working copy 0 before it fetched the comments.
+    if agent_working_in_copy "$dir"; then
+      [ "$is_dependent" = true ] || exit 1
+      leave_out_dependent "$i" "the AI agent that is working there, or might be"
+      continue
+    fi
     if ! lock_working_copy "$dir"; then
       [ "$is_dependent" = true ] || exit 1
       leave_out_dependent "$i" "the lock that another script holds"
       continue
     fi
+  elif agent_working_in_copy "$dir"; then
+    # Checked after the fetch of the comments (see the comment at the top).
+    echo "${0##*/}: not running an agent where another AI agent is working, or might be" >&2
+    exit 1
   fi
   # The session commits its changes, which must not include unrelated ones.
   if [ -n "$(tracked_changes "$dir")" ]; then
@@ -1121,18 +1191,79 @@ if [ "$agent" = claude ]; then
   if [ -n "$chain_prompt" ]; then
     where=" in each working copy where you make them"
   fi
-  # Restricted mode ignores the user settings file, so set its commit attribution here.
   prompt "Then commit your changes$where, staging only the files that you \
-edit or create.  Do not push." \
-    | claude --restricted --strict-mcp-config --model opus \
+edit or create.  Do not push." > "$tmp/prompt"
+  : > "$log"
+  # Print the time $1, in seconds since the epoch, in the local time zone.
+  # GNU date takes -d; BSD date takes -r.
+  format_time() {
+    date -d "@$1" 2> /dev/null || date -r "$1"
+  }
+  # The session to resume, a UUID such as 7ba7d517-44fa-47d9-b7a7-4613386afb55,
+  # or empty to start a new session.
+  session_id=""
+  # The time after which the script stops waiting for a usage limit to
+  # reset, in seconds since the epoch, or empty before the first stop.
+  deadline=""
+  # When the session stops because the user's Claude plan has reached a
+  # usage limit, wait until the limit resets, then resume the session, which
+  # continues where it stopped.  Do not wait past 6 hours after the first
+  # stop, which is enough for the 5-hour limit to reset.  Each attempt
+  # appends to the log, and $tmp/attempt holds the latest attempt's records.
+  while :; do
+    first_line=$(($(wc -l < "$log") + 1))
+    # Restricted mode ignores the user settings file, so set its commit attribution here.
+    claude --restricted --strict-mcp-config --model opus \
       --settings '{"attribution": {"commit": "", "pr": ""}}' \
       --tools "Bash,Read,Edit,Write,Glob,Grep" --permission-mode acceptEdits \
+      ${session_id:+--resume "$session_id"} \
       --allowedTools "$@" \
       --disallowedTools "Bash(git *--output*)" \
-      --output-format stream-json --verbose -p > "$log"
-  status=$?
-  jq -r 'select(.type == "result") | .result' "$log"
-  check_session Claude "$status" 'any(.[]; .type == "result" and .is_error == false)'
+      --output-format stream-json --verbose -p < "$tmp/prompt" >> "$log"
+    status=$?
+    tail -n +"$first_line" "$log" > "$tmp/attempt"
+    jq -r -s 'last(.[] | select(.type == "result")) | .result // empty' "$tmp/attempt"
+    if ! jq -s -e 'last(.[] | select(.type == "result"))
+        | .is_error == true and .api_error == "usage_limit_reached"' "$tmp/attempt" > /dev/null; then
+      break
+    fi
+    session_id=$(jq -r -s 'last(.[] | select(.type == "result")) | .session_id // empty' "$tmp/attempt")
+    if [ -z "$session_id" ]; then
+      echo "${0##*/}: Claude's usage limit stopped the session, and the log" \
+        "gives no session id to resume" >&2
+      break
+    fi
+    now=$(date +%s)
+    if [ -z "$deadline" ]; then
+      deadline=$((now + 6 * 60 * 60))
+    fi
+    # The time when the limit resets, in seconds since the epoch, from the
+    # attempt's records that rejected a request, or empty if there is none.
+    # When several limits are reached, the latest reset is the one that
+    # matters.  If the log gives no reset time in the future, try again in
+    # 10 minutes.
+    resets_at=$(jq -r -s '[.[] | (select(.type == "rate_limit_event") | .rate_limit_info),
+        .api_error_params?.rate_limit_info? | select(.status? == "rejected") | .resetsAt
+        | numbers | floor] | max // empty' "$tmp/attempt")
+    if [ -n "$resets_at" ] && [ "$resets_at" -gt "$now" ]; then
+      # Wait an extra minute, in case this machine's clock is ahead of the
+      # server's.
+      delay=$((resets_at - now + 60))
+    else
+      delay=600
+    fi
+    if [ $((now + delay)) -gt "$deadline" ]; then
+      echo "${0##*/}: Claude's usage limit does not reset by" \
+        "$(format_time "$deadline"), 6 hours after the session first stopped;" \
+        "not waiting" >&2
+      break
+    fi
+    echo "${0##*/}: waiting until $(format_time $((now + delay))) to resume" \
+      "the Claude session" >&2
+    sleep "$delay"
+    printf '%s\n' "Continue." > "$tmp/prompt"
+  done
+  check_session Claude "$status" 'last(.[] | select(.type == "result")) | .is_error == false'
 else
   # The other working copies, each after "--add-dir".
   set --

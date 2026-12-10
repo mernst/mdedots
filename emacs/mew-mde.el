@@ -272,63 +272,42 @@
 (setq mew-case-guess-when-replied t)	; default t
 
 
+(defvar mew-mde-case-guess-to-body nil
+  "Rules that choose the case (the account) of a message by its To: field.
+Each rule is a list (ADDRESS-REGEXP CASE), such as
+  (\"alice@example\\\\.org\" \"personal\").
+Later rules override earlier ones.
+File `mew-mde-data-file' sets this variable.")
+
+(defvar mew-mde-case-guess-to-and-from-body nil
+  "Rules like those of `mew-mde-case-guess-to-body', for the To: and From: fields.
+For the To: field, these rules come before those of
+`mew-mde-case-guess-to-body'.
+File `mew-mde-data-file' sets this variable.")
+
+(defvar mew-mde-refile-guess-body nil
+  "Rules that choose a folder for refiling a message by its correspondents.
+Each rule is a list (ADDRESS-REGEXP FOLDER), such as
+  (\"alice@example\\\\.org\" \"%alice\").
+The rules apply to the To:, Cc:, From:, Sender:, and Reply-To: fields.
+File `mew-mde-data-file' sets this variable.")
+
+(defvar mew-mde-data-file "~/private/mdedots/mew-mde-data.el"
+  "File that sets the address rules for Mew's case and refile guesses.
+The file sets `mew-mde-case-guess-to-body',
+`mew-mde-case-guess-to-and-from-body', and `mew-mde-refile-guess-body'.
+The file is not in the public mdedots repository, because the rules name
+correspondents.  If the file does not exist, the three lists are empty.")
+
+(load mew-mde-data-file t t t)
+
 ;; mew-case-guess-alist and mew-refile-guess-alist should perhaps be
 ;; generated from a common data structure.
 
 ;; Choosing the identity when sending
 ;; Later values in the list override earlier ones.
-(let ((to-body
-       '(
-	 ;; Personal
-	 ("scath@alumni.duke.edu" "personal")
-	 ("cath@literacy-source.org" "personal")
-	 ("smchowell@charter.net" "personal")
-	 ("noellwilson1@gmail.com" "personal")
-	 ("the-ernsts@earthlink.net" "personal")
-	 ("candpernst@gmail.com" "personal")
-	 ("David.Ernst@trs-rentelco.com" "personal")
-	 (".*@seattleschools.org" "personal")
-	 ("kribs@uta.edu" "personal")
-	 ("cmkz@mathed.uta.edu" "personal")
-	 (".*@wrightangle.com" "personal")
-	 ("rap@cs.ubc.ca" "personal")
-	 ;; ("wolf@cs.ubc.ca" "personal") ;; commented out because of Data Programming
-	 ("rcalhoun@alum.mit.edu" "personal")
-	 (".*@aclu-wa.org" "personal")
-	 ;; Consulting
-	 ("drcox2@super.org" "personal")
-	 (".*@goldfarb-huck.com" "personal")
-	 ("pat.butler@ironmountain.com" "personal")
-
-	 ;; Override CSE defaults
-	 ("hollys@u.washington.edu" "personal")
-	 ("samburns@uw.edu" "personal")
-	 ("acowan@uw.edu" "personal")
-
-	 ;; CSE
-	 (".*@\\(\\(cs\\|u\\).\\)?\\(washington\\|uw\\).edu" "cse")
-	 ("mahmood@notnoop.com" "cse")
-	 ("jsr308-discuss@googlegroups.com" "cse")
-	 ("tschiller@finlingua.com" "cse")
-	 ("pbsfcin@gmail.com" "cse")
-	 ("winglam2@illinois.edu" "cse")
-	 ("wdietl@uwaterloo.ca" "cse")
-	 ("me@pavpanchekha.com" "cse")
-	 ("crenickshinde1996@gmail.com" "cse")
-	 ("alberto.goffi@usi.ch" "cse")
-	 ("a.blasi3@campus.unimib.it" "cse")
-
-	 ;; IMDEA
-	 ;; (".*@\\(software\\.\\)?imdea.org" "imdea")
-	 ))
-      (to-and-from-body
-       '(
-	 ;; Personal
-	 ("scath@alumni.duke.edu" "personal")
-         ("michael.ernst@gmail.com" "personal")
-	 ;; CSE
-	 ;; ... nothing here ...
-	 )))
+(let ((to-body mew-mde-case-guess-to-body)
+      (to-and-from-body mew-mde-case-guess-to-and-from-body))
   (setq mew-case-guess-alist
 	(list (cons "To:" (append to-and-from-body to-body))
 	      (cons "From:" to-and-from-body))))
@@ -337,242 +316,7 @@
 ;; Refiling mail
 ;; To debug use of these variables, debug functions
 ;; mew-refile-guess-by-alist and mew-refile-guess-by-alist1.
-(let ((to-and-from-body
-       '(
-
-         ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-	 ;;; Personal
-	 ;;;
-
-
-	 ("kribs@uta.edu" "%chris-kribs")
-	 ("kribs@mathed.uta.edu" "%chris-kribs")
-	 ("cmkz@mathed.uta.edu" "%chris-kribs")
-
-	 ("candpernst@gmail.com" "%ernsts")
-	 ("cpernst@verizon.net" "%ernsts")
-	 ("lizzie_mcq@hotmail.com" "%ernsts")
-	 ("brenner0492@msn.com" "%ernsts")
-	 ("12069737310.19403918337.8rCcRv73W3@txt.voice.google.com" "%ernsts")
-
-	 ("gwilson@llpf.com" "%cat")
-	 ("smchowell@charter.net" "%cat")
-	 ("smchowell@gmail.com" "%cat")
-	 ("cath@literacy-source.org" "%cat")
-	 ("nrwilson@olemiss.edu" "%cat")
-	 ("noellwilson1@gmail.com" "personal")
-
-	 ("maeveahowell@gmail.com" "%maeve")
-
-	 (".*@seattleschools.org" "%sps")
-	 (".*@inbound.schoology.com" "%sps")
-	 ("mcd-bailey-einmo@googlegroups.com" "%sps")
-	 ("mcd-jarakessi-grutz@googlegroups.com" "%sps")
-	 ("mcd-kayda@googlegroups.com" "%sps")
-	 ("mcd-einmo-vandermeulen@googlegroups.com" "%sps")
-	 ("mcd-vandermeulen-einmo@googlegroups.com" "%sps")
-	 ("mcd-grutz-powers@googlegroups.com" "%sps")
-	 ("mcd-tonda-brooke@googlegroups.com" "%sps")
-	 ("mcd-einmo-shernoff@googlegroups.com" "%sps")
-	 ("mcd-pta-3-spanish-pm@googlegroups.com" "%sps")
-	 ("info@mcdonaldpta.org" "%sps")
-	 ("hims.ptsa.membership@gmail.com" "%sps")
-	 ("HamiltonPTSA@live.com" "%sps")
-	 ("HamiltonWeeklyNews@gmail.com" "%sps")
-	 ("notify@membershiptoolkit.com>" "%sps")
-	 ("andrew@thecertains.com" "%sps")
-
-	 ;; Kids' activities get filed as "sps"
-	 ("parentsupport@creativecoding4kids.com" "%sps")
-	 ("kingcounty@engineeringforkids.net" "%sps")
-	 ("@chess4life.com" "%sps")
-	 ("nealfreeland@outlook.com" "%sps")
-	 ("coopedup4h@googlegroups.com" "%sps")
-
-	 ("rap@cs.ubc.ca" "%rachel-and-steve")
-	 ("wolf@cs.ubc.ca" "%rachel-and-steve")
-	 ("steven.wolfman@gmail.com" "%rachel-and-steve")
-	 ("rachel.pottinger@gmail.com" "%rachel-and-steve")
-
-	 ("sechang2@gmail.com" "%jamey-and-sharon")
-	 ("jamey.hicks@gmail.com" "%jamey-and-sharon")
-	 ("sharon@alum.mit.edu" "%jamey-and-sharon")
-
-	 ("josephmjoy@hotmail.com" "%joseph-and-chandana")
-	 ("josephj@rinworks.com" "%joseph-and-chandana")
-	 ("chandans@exmsft.com" "%joseph-and-chandana")
-	 ("diyajoy@hotmail.com" "%joseph-and-chandana")
-
-	 ("rcalhoun@alum.mit.edu" "%tep")
-	 ("jderoo@eitronix.com" "%tep")
-	 ("drool@mit.edu" "%tep")
-	 ("friedmann2@gmail.com" "%tep")
-
-	 ("markle@alum.mit.edu" "%mark-levine")
-
-	 ("pcrowley@wustl.edu" "%pat-crowley")
-
-	 ("aerokeune@hotmail.com" "%wallingford")
-	 ("jrilling@hotmail.com" "%wallingford")
-
-	 ("hollys@u.washington.edu" "%dance")
-	 ("holly32532@gmail.com" "%dance")
-
-	 ("drcox2@super.org" "%consulting")
-	 ("gary.s.thornton@gmail.com" "%consulting")
-	 ("dburrows@grammatech.com" "%consulting")
-	 ("roth@kdg-law.com" "%consulting")
-	 ("roth@goldfarb-huck.com" "%consulting")
-	 ("pat.butler@ironmountain.com" "%consulting")
-
-	 ("director@childlearning.org" "%clcc")
-
-	 ("auto-confirm@amazon.com" "%commerce")
-	 ("order-update@amazon.com" "%commerce")
-	 ("orders@amazon.com" "%commerce")
-	 ("payments-messages@amazon.com" "%commerce")
-	 ("return@amazon.com" "%commerce")
-	 ("ship-confirm@amazon.com" "%commerce")
-	 (".*@marketplace.amazon.com" "%commerce")
-	 ("orders@jet.com" "%commerce")
-	 ("Fidelity.Investments.email@fidelity.com" "%commerce")
-	 ("Fidelity.Investments.email@workplacedocs.fidelity.com" "%commerce")
-	 ("Fidelity.Investments.email@shareholderdocs.fidelity.com" "%commerce")
-	 ("Fidelity.Investments@mail.fidelity.com" "%commerce")
-	 (".*fiacardservices.com" "%commerce")
-	 ("CityOfSeattleSUEBP-DoNotReply@Seattle.Gov" "%commerce")
-	 ("donotreplyseattleutilities@seattle.gov" "%commerce")
-	 ("online.communications@alerts.comcast.net" "%commerce")
-	 ("kris@damhorsttoys.com" "%commerce")
-	 ("noreply_transactional@abebooks.com" "%commerce")
-	 ("myaccount@pse.com" "%commerce")
-
-	 (".*@aclu-wa.org" "%aclu")
-
-	 (".*@kidscompany.org" "%kidsco")
-
-	 ("info@asiflex.com" "%benefits")
-	 ("notification@naviabenefits.com" "%benefits")
-
-
-	 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-	 ;;; Travel
-	 ;;;
-
-	 ("Alaska.IT@alaskaair.com" "%travel")
-
-
-	 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-	 ;;; Teaching
-	 ;;;
-
-	 ("cse140-staff@cs.washington.edu" "%dp")
-	 ("cse190b_au15@uw.edu" "%da-seminar")
-	 ("cse190p-staff@cs.washington.edu" "%dp")
-	 ("cse331.*@\\(\\(u\\|cs\\).\\)?\\(washington\\|uw\\).edu" "%331")
-	 ("cse403-\\(ta\\|staff\\)@cs.\\(washington\\|uw\\).edu" "%403")
-	 ("cse403a_sp[0-9][0-9]@\\(\\(u\\|cs\\).\\)?\\(washington\\|uw\\).edu" "%403")
-	 ("cse403-18sp-discussion@cs.washington.edu" "%403")
-	 ("cse490e1_wi17@uw.edu" "%490")
-	 ("cse503a_sp17@u.washington.edu" "%503")
-	 ("cse599e1_au16@uw.edu" "%599e1")
-
-
-	 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-	 ;;; Refereeing
-	 ;;;
-
-	 ("icse2016-papers-pc@borbala.com" "%icse-2016")
-	 ("icse2016-papers-webadmin@borbala.com" "%icse-2016")
-	 ("noreply@pldi16.hotcrp.com" "%referee")
-	 ("pldi-2016-dpc@googlegroups.com" "%referee")
-	 ("secdev16oc@ieee.org" "%secdev-2017")
-	 ("secdev17@cse.psu.edu" "%secdev-2017")
-
-
-	 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-	 ;;; Administration
-	 ;;;
-
-	 ("ariba_apps@u.washington.edu" "%admin")
-
-	 ("cardkey@cs.washington.edu" "%space")
-
-	 ("web-redesign@cs.washington.edu" "%bug-webpages")
-	 ("support@cs.washington.edu" "%sysadmin")
-
-	 ("admit-committee@cs.washington.edu" "%prospective-grads-2017")
-
-	 ("cse-maintenance@cs.washington.edu" "%maintenance")
-
-	 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-	 ;;; Research
-	 ;;;
-
-	 ("Jingyue.Li@dnv.com" "%jingyue-li")
-
-	 ("alberto.goffi@usi.ch" "%nlp")
-	 ("toradocu@cs.washington.edu" "%nlp")
-	 ("xilin@cs.washington.edu" "%nlp")
-	 ("tellina@cs.washington.edu" "%nlp")
-
-	 ("slavadon@gmail.com" "%synoptic")
-
-	 ("bagpipe@cs.washington.edu" "%konstantin-weitz")
-
-	 ("daikon-announce@googlegroups.com" "%daikon")
-	 ("daikon-developers@googlegroups.com" "%daikon")
-	 ("daikon-discuss@googlegroups.com" "%daikon")
-
-	 ("annotation-tools@googlecode.com" "%checkers")
-	 ("annotation-tools-discuss@googlegroups.com" "%checkers")
-	 ("checker-framework@googlecode.com" "%checkers")
-	 ("checker-framework-discuss@googlegroups.com" "%checkers")
-	 ("checker-framework-dev@googlegroups.com" "%checkers")
-	 ("checker-framework-gsoc@googlegroups.com" "%grants-google")
-	 ("google-summer-of-code-announce+owners@googlegroups.com" "%grants-google")
-
-	 ("randoop-discuss@googlegroups.com" "%randoop")
-	 ("randoop-developers@googlegroups.com" "%randoop")
-
-	 ("crystalvc@googlegroups.com" "%speculate-validate")
-
-	 ("corgi@cs.washington.edu" "%verdi")
-	 ("verdi@cs.washington.edu" "%verdi")
-	 ("verdi-dev@cs.washington.edu" "%verdi")
-	 ("neutrons@cs.washington.edu" "%neutrons")
-	 ("neutrons-dev@cs.washington.edu" "%neutrons")
-
-	 ("verigames@cs.washington.edu" "%games")
-	 ("dilia.rodriguez@us.af.mil" "%games")
-	 ("Dilia.Rodriguez@rl.af.mil" "%games")
-	 ("Kelly.McLaughlin.ctr@darpa.mil" "%games")
-	 ("notifications@basecamp.com" "%games")
-	 ("mburns@cs.washington.edu" "%games")
-	 ("timothy.pavlik@gmail.com" "%games")
-	 ("team-dean@darpa.mil" "%games")
-	 ("Drew.Dean@darpa.mil" "%games")
-	 ("juliasoft.noreply@gmail.com" "%games")
-	 ("sanna.kallio@juliasoft.com" "%games")
-	 ("info@verigames.com" "%games")
-
-	 ("sparta@cs.washington.edu" "%apac")
-	 ("Julie.Konnor.ctr@darpa.mil" "%apac")
-	 (".*@viaforensics.com" "%apac")
-
-	 ("saidi@csl.sri.com" "%muse")
-	 ("susan.furman@sri.com" "%muse")
-	 ("Tina.Neff.ctr@darpa.mil" "%muse")
-	 ("pascali-team@csl.sri.com" "%muse")
-	 ("muse-users@logicblox.com" "%muse")
-	 ("muse-aas@csl.sri.com" "%muse")
-
-	 ("brass@cs.washington.edu" "%brass")
-
-	 ("jsr-308-eg@jcp.org" "%jsr308")
-	 ("type-annotations-dev@openjdk.java.net" "%jsr308")
-
-	 )))
+(let ((to-and-from-body mew-mde-refile-guess-body))
   (setq mew-refile-guess-alist
 	(append
 	 '(("Subject:"
@@ -1001,7 +745,7 @@
 ;; (add-hook 'mew-message-hook 'fixup-w3m-output)
 
 
-;; ;; From Christophe.Troestler@umons.ac.be, with "if" test added by me.
+;; ;; From Christophe Troestler, with "if" test added by me.
 ;; (defadvice mew-fill-match-adaptive-prefix (after mew-remove-itemize-chars activate)
 ;;   "Remove the symbols commonly used as indicators for itemize lists from
 ;; the prefix used for filling messages."

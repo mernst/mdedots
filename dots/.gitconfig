@@ -157,7 +157,9 @@
 	branch = false
 
 [interactive]
-	diffFilter = diff-highlight
+	# As for the pagers above, fall back to `cat` where diff-highlight is
+	# absent; without the fallback, `git add -p` fails.
+	diffFilter = "command -v diff-highlight > /dev/null && diff-highlight || cat"
 
 [log]
 	follow = true
