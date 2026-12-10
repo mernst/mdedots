@@ -199,10 +199,13 @@
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
 # and to confirm its fix, by running that task, as in `./gradlew
 # :framework:checkInterning`, rather than the CI job's whole script, which can take much
-# longer.  If the line also names the classes of the tests that failed (as in "; failed
-# test classes: ValueTest, ValueUncheckedDefaultsTest"), the command runs only those
-# classes' tests, as in `./gradlew :framework:test --tests ValueTest --tests
-# ValueUncheckedDefaultsTest`.
+# longer.  If the line also names the tests that failed (as in "; failed tests:
+# ValueTest.testFoo, ValueUncheckedDefaultsTest"), the command passes a `--tests`
+# filter for each name, as in `./gradlew :framework:test --tests ValueTest.testFoo
+# --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
+# class named alone selects every test of that class.  A filter can select no test, as
+# when the test belongs to a task other than the one that the line names, so this tells
+# Claude Code to check that the command runs every test that the line names.
 #
 # This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
 # repository's jobs without credentials, and which `gh` commands print the log of a
@@ -2675,26 +2678,30 @@ job that was cancelled; fix only the failures that are not transient."
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test`", or the empty string if no
   # Gradle task failed.  It omits the lines of a job's run history, such as "    run 1:
   # not transient; ...", which describe earlier runs, not the latest failure.  If such a
-  # line ends with the classes of the tests that failed, as in "; failed test classes:
-  # ATest, org.example.BTest", the command runs only those classes' tests, as in
-  # "`./gradlew :test --tests ATest --tests org.example.BTest`".  It runs every test of
-  # the task if `rerun-failed-ci` omits some of the classes (with ", and N more") or if
-  # some class's name is not a plain Java name, such as "Outer$Inner", which the shell
-  # would expand.  It passes no `--tests` option to a task whose name does not end in
-  # "test" or "Test", such as ":framework:checkInterning", because Gradle rejects that
-  # option for a task that does not run tests.  Such a line can name both a task that is
-  # not a test task and the classes of failed tests, because `rerun-failed-ci` names the
-  # first task that failed, but the failed test classes of every task.
+  # line ends with the tests that failed, each named by its class and method or by its
+  # class alone, as in "; failed tests: ATest.testFoo, org.example.BTest", the command
+  # passes a `--tests` filter for each name, as in "`./gradlew :test --tests
+  # ATest.testFoo --tests org.example.BTest`"; the filter of a class named alone selects
+  # every test of that class.  It runs every test of the task if `rerun-failed-ci` omits
+  # some of the tests (with ", and N more") or if some test's name is not made of plain
+  # Java names, such as "Outer$Inner", which the shell would expand.  It passes no `--tests`
+  # option to a task whose name does not end in "test" or "Test", such as
+  # ":framework:checkInterning", because Gradle rejects that option for a task that does
+  # not run tests.  Such a line can name both a task that is not a test task and failed
+  # tests, because `rerun-failed-ci` names the first task that failed, but the failed
+  # tests of every task.  For the same reason, a `--tests` filter can name a test of
+  # another task and select no test, and Gradle reports no error if another filter of
+  # the command selects a test.
   gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\3\t\4/p' \
     <<< "$rerun_output" \
     | while IFS=$'\t' read -r task rest; do
       tests=""
       if [[ $task == *[Tt]est ]] \
-        && [[ $rest =~ \;\ failed\ test\ classes:\ ([A-Za-z0-9_., ]+)$ ]] \
+        && [[ $rest =~ \;\ failed\ tests:\ ([A-Za-z0-9_., ]+)$ ]] \
         && [[ ${BASH_REMATCH[1]} != *" more" ]]; then
-        read -r -a classes <<< "${BASH_REMATCH[1]//,/ }"
-        for class in "${classes[@]}"; do
-          tests+=" --tests $class"
+        read -r -a filters <<< "${BASH_REMATCH[1]//,/ }"
+        for filter in "${filters[@]}"; do
+          tests+=" --tests $filter"
         done
       fi
       echo "\`./gradlew $task$tests\`"
@@ -2705,10 +2712,20 @@ job that was cancelled; fix only the failures that are not transient."
 
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
-Run each of these commands as written:  a \`--tests\` option in it already selects the \
-test classes that failed, and a command without one runs the whole task.  If \
+Run each of these commands as written:  a \`--tests\` option in it selects a test \
+that failed, or every test of a class when \`rerun-failed-ci\` names the class alone, \
+and a command without one runs the whole task.  If \
 Gradle reports \"No tests found for given includes\", run the task without any \
-\`--tests\` option.  After you fix the failure, run the task again without any \
+\`--tests\` option.  A \`--tests\` option can select no test, and Gradle reports no \
+error if another \`--tests\` option of the command selects a test.  That happens when \
+the test belongs to a task other than the one in the command, because \
+\`rerun-failed-ci\` names only the first task that failed but the failed tests of every \
+task, or when the name after the class is a test's display name rather than its method \
+name.  So check, as in the test reports under the project's \
+\`build/test-results/TASKNAME\` directory (such as \`framework/build/test-results/test\` \
+for \`:framework:test\`), that the command ran each test that it names.  For each test that it did not \
+run, run the test's class in the task that contains the test, or run that whole task.  \
+After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task."
   fi
