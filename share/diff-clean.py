@@ -587,7 +587,7 @@ class DiffLines:
 
 
 def realign_hunks(diff: str) -> str:
-    """Return diff with each run of added or removed lines shifted earlier, when possible.
+    r"""Return diff with each run of added or removed lines shifted earlier, when possible.
 
     A run can be shifted when it contains a line that consists of its indicator character alone,
     which is a blank added or removed line, and its lines after the last such line are
@@ -595,8 +595,9 @@ def realign_hunks(diff: str) -> str:
     line, which groups the changed lines more meaningfully.
 
     A run is a maximal run of added lines or of removed lines, each with a line terminator,
-    that is followed by a line that is neither an added nor a removed line.  It is also preceded
-    by such a line.  An empty line, which is a blank context line, does not count as the
+    that is followed by a line that is neither an added line, a removed line, nor a "\ No
+    newline at end of file" line.  It is also preceded by a line that is neither an added nor a
+    removed line.  An empty line, which is a blank context line, does not count as the
     preceding line; the line after it does, even if that line is an added or removed line, and
     then the run starts after it.  So, in the lines "", "+a", "+b", "+c", " d", the run is
     "+b", "+c".
@@ -625,8 +626,10 @@ def realign_hunks(diff: str) -> str:
         while end < terminated and lines[end][:1] == indicator:
             end += 1
         # The run must be followed by a character that is neither "-" nor "+", which can be the
-        # line terminator of an empty line.
-        if lines[end][:1] in ("-", "+") or (end == terminated and lines[end] == ""):
+        # line terminator of an empty line.  It must not be "\" either:  a "\ No newline at end
+        # of file" line describes the last line of the run, which the shift turns into a context
+        # line.
+        if lines[end][:1] in ("-", "+", "\\") or (end == terminated and lines[end] == ""):
             index += 1
             continue
         realign_run(lines, begin, end)
@@ -699,13 +702,19 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
         diff, with the runs merged
     """
     escaped = re.escape(indicator)
+    # For "-", the first character after the second run cannot be "\":  a "\ No newline at end
+    # of file" line describes the line before it, and the merge would insert added lines before
+    # the "\" line.  For "+", the merge inserts lines before the first run, so the "\" line still
+    # follows the last added line.
+    cannot_follow = escaped + ("\\\\" if indicator == "-" else "")
     regexp = re.compile(
         # The line before the first run, which can be empty.
         rf"^(?!{escaped}).*\n"
         rf"((?:{escaped}.*\n)+)"
         r"(?: [\]\[(){}* \t\n\r]*\n)+"
         rf"((?:{escaped}.*\n)+)"
-        rf"[^{escaped}]",
+        # The first character after the second run.
+        rf"[^{cannot_follow}]",
         re.MULTILINE,
     )
     # Each merge rebuilds the text that it is applied to, which takes time proportional to the
@@ -829,7 +838,14 @@ def collapse_identical_lines(lines: DiffLines, keep: Callable[[str], bool] | Non
         while run_end < len(lines.lines) and lines.lines[run_end].indicator in ("-", "+"):
             run_end += 1
         run = lines.lines[index:run_end]
-        run_result = collapse_identical_lines_in_run(run, lines.has_newline(run_end - 1), keep)
+        # A "\ No newline at end of file" line means that the line before it has no line
+        # terminator in the file.
+        final_newline = (
+            lines.lines[run_end].indicator != "\\"
+            if run_end < len(lines.lines)
+            else lines.final_newline
+        )
+        run_result = collapse_identical_lines_in_run(run, final_newline, keep)
         if run_result is None:
             result.extend(run)
         else:
@@ -847,7 +863,8 @@ def collapse_identical_lines_in_run(
 
     Args:
         run: a list of removed and added lines
-        final_newline: true if the last line of run has a line terminator
+        final_newline: true if the last line of run has a line terminator, both in the diff and
+            in the file that it comes from
         keep: as for collapse_identical_lines
 
     Returns:
