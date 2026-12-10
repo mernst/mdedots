@@ -1756,11 +1756,20 @@ end_first_complete_line() {
 
 # Matches a line of a script's output that looks like a report of a failure, such as
 # "FAILED: test-foo.sh", "test-foo.sh: FAILURE: ...", "Tests: 3 failed", "error: ...",
-# "java.lang.AssertionError: ...", "Traceback (most recent call last):", or "not ok 3 -
-# ...".  A word such as "FAILED", "Failed", or "error" matches only as a whole word, and
-# not as part of a file name, so "Build FAILED." and "Error: Process x" match, but "0
-# errors", "error_handling", "rerun-failed-ci", and "error.log" do not match.
-FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|error|failed)([^[:alnum:]_./-]|\.([[:space:]]|$)|$)|[[:alnum:]_](Error|Exception):|^Traceback \(most recent call last\)|^not ok([^[:alnum:]_]|$)'
+# "java.lang.AssertionError: ...", "Traceback (most recent call last):", "not ok 3 -
+# ...", or "lint-diff.py: the warning above is about a changed line.", which
+# `lint-diff.py` (from https://github.com/plume-lib/plume-scripts) prints after a
+# diagnostic that makes `ci-lint-diff` fail.  A word such as "FAILED", "Failed", or
+# "error" matches only as a whole word, and not as part of a file name, so "Build
+# FAILED." and "Error: Process x" match, but "0 errors", "error_handling",
+# "rerun-failed-ci", and "error.log" do not match.
+FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|error|failed)([^[:alnum:]_./-]|\.([[:space:]]|$)|$)|[[:alnum:]_](Error|Exception):|^Traceback \(most recent call last\)|^not ok([^[:alnum:]_]|$)|^lint-diff\.py: the warning above is about a changed line\.'
+
+# Matches a line that FAILURE_LINE_RE matches but that reports no failure:  a Gradle
+# deprecation notice, such as "Implicit lookup of properties in parent projects has been
+# deprecated. This will fail with an error in Gradle 10. ...", which a Gradle build
+# prints whether or not it fails.
+NOT_FAILURE_LINE_RE='has been deprecated\. This will fail with an error in Gradle [0-9]+\.'
 
 # Prints the lines of file $1 before its line number $2 that FAILURE_LINE_RE matches, each
 # preceded by its line number and a colon, as in "35:FAILED: test-foo.sh".  If more than
@@ -1768,7 +1777,8 @@ FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|err
 # truncates each printed line to at most $4 bytes, omitting a UTF-8 character that the
 # truncation would split.  This removes each ANSI escape sequence, such as the one
 # that sets a color, from each line, and it omits each line of shell tracing, which starts
-# with "+".  This reads file $1 as bytes, so a NUL byte does not hide its matching lines.
+# with "+", and each line that NOT_FAILURE_LINE_RE matches.  This reads file $1 as bytes,
+# so a NUL byte does not hide its matching lines.
 # A test runner can print such a line far from the end of its output, as when it prints a
 # summary that names each failed test before the output of each test, so the end of the
 # output can omit it.
@@ -1778,7 +1788,7 @@ failure_lines_before_end() {
   fi
   head -n "$(($2 - 1))" "$1" | LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g' \
     | LC_ALL=C grep -a -n -E "$FAILURE_LINE_RE" \
-    | LC_ALL=C grep -v -E '^[0-9]+:\+' \
+    | LC_ALL=C grep -v -E -e '^[0-9]+:\+' -e "$NOT_FAILURE_LINE_RE" \
     | LC_ALL=C awk -v keep="$3" -v width="$4" '
       function show(line) {
         if (length(line) > width) {
