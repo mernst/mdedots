@@ -1757,18 +1757,21 @@ end_first_complete_line() {
 # Matches a line of a script's output that looks like a report of a failure, such as
 # "FAILED: test-foo.sh", "test-foo.sh: FAILURE: ...", "Tests: 3 failed", "error: ...",
 # "java.lang.AssertionError: ...", "Traceback (most recent call last):", "not ok 3 -
-# ...", or "lint-diff.py: the warning above is about a changed line.", which
-# `lint-diff.py` (from https://github.com/plume-lib/plume-scripts) prints after a
-# diagnostic that makes `ci-lint-diff` fail.  A word such as "FAILED", "Failed", or
-# "error" matches only as a whole word, and not as part of a file name, so "Build
-# FAILED." and "Error: Process x" match, but "0 errors", "error_handling",
-# "rerun-failed-ci", and "error.log" do not match.
-FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|error|failed)([^[:alnum:]_./-]|\.([[:space:]]|$)|$)|[[:alnum:]_](Error|Exception):|^Traceback \(most recent call last\)|^not ok([^[:alnum:]_]|$)|^lint-diff\.py: the warning above is about a changed line\.'
+# ...", "lint-diff.py: the warning above is about a changed line.", or "lint-diff.py:
+# the 2 warnings above are about changed lines.", one of which `lint-diff.py` (from
+# https://github.com/plume-lib/plume-scripts) prints once, after all the warnings about
+# changed lines, when those warnings make `ci-lint-diff` fail.  A word such as
+# "FAILED", "Failed", or "error" matches only as a whole word, and not as part of a file
+# name, so "Build FAILED." and "Error: Process x" match, but "0 errors",
+# "error_handling", "rerun-failed-ci", and "error.log" do not match.
+FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|error|failed)([^[:alnum:]_./-]|\.([[:space:]]|$)|$)|[[:alnum:]_](Error|Exception):|^Traceback \(most recent call last\)|^not ok([^[:alnum:]_]|$)|^lint-diff\.py: the ([0-9]+ warnings above are about changed lines|warning above is about a changed line)\.'
 
 # Matches a line that FAILURE_LINE_RE matches but that reports no failure:  a Gradle
 # deprecation notice, such as "Implicit lookup of properties in parent projects has been
 # deprecated. This will fail with an error in Gradle 10. ...", which a Gradle build
-# prints whether or not it fails.
+# prints whether or not it fails.  Such a notice makes a build fail only under
+# `--warning-mode=fail`, and then Gradle says so at the end of its output, which
+# `fix-ci` shows.
 NOT_FAILURE_LINE_RE='has been deprecated\. This will fail with an error in Gradle [0-9]+\.'
 
 # Prints the lines of file $1 before its line number $2 that FAILURE_LINE_RE matches, each
