@@ -5,7 +5,9 @@ Usage:  python3 references-check.py refs.txt [output.txt]
 
 The input file contains one reference per entry, each entry starting with a
 bracketed number such as "[12]" at the beginning of a line.  Entries may wrap
-across several lines, as happens when text is extracted from a PDF.
+across several lines, as happens when text is extracted from a PDF.  If the
+file contains no such entry, the script writes an error message to standard
+error and exits with status 1, as it does when the command line names no file.
 
 For each reference the script gathers independent evidence that the cited work
 exists, and prints it so that a human (or an LLM) can compare the evidence
@@ -103,10 +105,35 @@ UA = f"ref-checker/1.0 (mailto:{MAILTO})"
 # of UnicodeDecodeError).
 FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
-# A DOI is "10." followed by a registrant code and a suffix.  PDF text
-# extraction often injects spaces and hyphens-plus-newlines into the suffix, so
-# the pattern tolerates whitespace, which strip_doi() then removes.
-DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:a-zA-Z0-9\s]+)")
+# Matches a DOI, which is "10." followed by a registrant code, "/", and a suffix.
+# PDF text extraction often breaks a suffix across lines, which leaves a space
+# in it once the lines are joined, as in "10.1109/ASE6 3991.2025.00119".  But a
+# space also separates a DOI from the next word, as in "10.1145/3368089.3409741.
+# Available: https://...", and treating that space as a line break yields a DOI
+# that resolves to nothing, which makes a real reference look fabricated.  So
+# the pattern continues a DOI across whitespace only when the text after the
+# whitespace is unlikely to be a word: when it starts with a digit, when the
+# whitespace follows "-" or "/" (after which a DOI cannot end), or when the
+# whitespace follows "." and precedes a lowercase letter, as in Elsevier's
+# "10.1016/j. scico.2020.102345".  strip_doi() removes the whitespace and the
+# trailing punctuation.
+DOI_RE = re.compile(
+    r"\b(10\.\d{4,9}/"
+    r"(?:[-._;()/:a-zA-Z0-9]"
+    r"|\s+(?=\d)"
+    r"|(?<=[-/])\s+(?=[-._;()/:a-zA-Z0-9])"
+    r"|(?<=\.)\s+(?=[a-z])"
+    r")+)"
+)
+# Matches the text that a DOI might span: a DOI's first whitespace-free token
+# and up to two more tokens that follow it, unless a token begins another DOI.
+# DOI_RE's guess is wrong for some text, such as a line break between two
+# letters ("10.1109/TS E.2019.2900193") or a year after a DOI
+# ("10.1145/3368089.3409741 2020."), so doi_variants() also tries the prefixes
+# of this text that end at a whitespace.
+DOI_EXTENT_RE = re.compile(
+    r"\b10\.\d{4,9}/[-._;()/:a-zA-Z0-9]*(?:\s+(?!10\.\d)[-._;()/:a-zA-Z0-9]+){0,2}"
+)
 ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5})(?:v\d+)?", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s,;)\]]+")
 # github.com/OWNER/REPO, optionally followed by /issues/N, /pull/N, or
@@ -133,27 +160,38 @@ def strip_doi(raw):
     return doi.rstrip(".,;)")
 
 
-def doi_variants(raw):
-    """Return the DOIs that `raw` might be, most likely first.
+def doi_variants(extent):
+    """Return the DOIs that `extent` might contain, most likely first.
 
-    PDF text extraction sometimes drops an underscore from a DOI suffix and
-    leaves a space in its place, so Springer's "10.1007/3-540-45937-5_13" is
-    extracted as "10.1007/3-540-45937-5 13".  Simply deleting the space yields a
-    DOI that resolves to nothing, which makes a real reference look fabricated,
-    so a space is also tried as an underscore.  Deletion is tried first, because
-    a space more often comes from a line break inside a suffix that has no
-    underscore at all ("10.1109/ASE6 3991.2025.00119").
+    The first candidate is DOI_RE's guess, if DOI_RE matches.  PDF text
+    extraction sometimes drops an underscore from a DOI suffix and leaves a
+    space in its place, so Springer's "10.1007/3-540-45937-5_13" is extracted as
+    "10.1007/3-540-45937-5 13".  Simply deleting the space yields a DOI that
+    resolves to nothing, which makes a real reference look fabricated, so the
+    second candidate replaces each space in that guess by an underscore.
+    Deletion is tried first, because a space more often comes from a line break
+    inside a suffix that has no underscore at all ("10.1109/ASE6
+    3991.2025.00119").  The remaining candidates are the prefixes of `extent`
+    that end at a whitespace or at the end of `extent`, shortest first, in case
+    DOI_RE's guess joined the next word to the DOI or ended the DOI at a line
+    break.  No candidate has an empty suffix.
+
+    Args:
+        extent: a match of DOI_EXTENT_RE, such as "10.1109/TS E.2019.2900193"
 
     Returns:
         The candidate DOIs, without duplicates.
     """
-    variants = [strip_doi(raw)]
-    raw = raw.strip()
-    if re.search(r"\S\s+\S", raw):
-        underscored = re.sub(r"\s+", "_", raw).rstrip(".,;)")
-        if underscored not in variants:
-            variants.append(underscored)
-    return variants
+    candidates = []
+    guess_match = DOI_RE.match(extent)
+    if guess_match:
+        guess = guess_match.group(1).strip()
+        candidates.append(strip_doi(guess))
+        if re.search(r"\S\s+\S", guess):
+            candidates.append(re.sub(r"\s+", "_", guess).rstrip(".,;)"))
+    tokens = extent.split()
+    candidates.extend(strip_doi("".join(tokens[:end])) for end in range(1, len(tokens) + 1))
+    return [doi for doi in dict.fromkeys(candidates) if not doi.endswith("/")]
 
 
 # PDF text extraction joins a word that was hyphenated across a line break into
@@ -946,8 +984,8 @@ def check_reference(num, text, out):
         emit(out, "TITLE?", "could not extract a title; judge from the URLs below")
 
     seen, resolved = set(), False
-    for raw in DOI_RE.findall(text):
-        for doi in doi_variants(raw):
+    for extent in DOI_EXTENT_RE.findall(text):
+        for doi in doi_variants(extent):
             if doi in seen:
                 continue
             seen.add(doi)
@@ -1086,6 +1124,14 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     refs = parse_refs(sys.argv[1])
+    if not refs:
+        # Without this check, the summary would read "0 of 0 references
+        # confirmed" and "Every reference was confirmed", as if the file had
+        # passed.
+        sys.exit(
+            f"{pathlib.Path(sys.argv[0]).name}: found no references in {sys.argv[1]}.\n"
+            'Each reference must start with a label such as "[12]" at the beginning of a line.'
+        )
     if len(sys.argv) > 2:
         with pathlib.Path(sys.argv[2]).open("w", encoding="utf-8") as out:
             check_all(refs, sys.argv[1], out)

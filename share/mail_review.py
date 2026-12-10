@@ -14,7 +14,7 @@ caches in ~/private.
 # Each script's uv header supplies the third-party libraries, which this file
 # imports where they are used, so that running a script without them explains
 # how to supply them.  They are not installed in this project's environment,
-# which is why every such import also suppresses ty's unresolved-import error.
+# which is why every such import also suppresses ty's import-not-found error.
 # ruff: file-ignore[import-outside-top-level]
 
 from __future__ import annotations
@@ -72,6 +72,8 @@ LIST_ACCOUNTS_URL = (
 DISCOVERY_FAILURE = (
     "Google browser-account discovery no longer works; mail_review.py must be rewritten"
 )
+NETWORK_FAILURE = "network failure; check the network connection and try again"
+TEMPORARY_FAILURE = "Google is temporarily unavailable; try again later"
 # Delay after opening a browser tab, to avoid overwhelming the browser.
 TAB_DELAY_SECONDS = 0.1
 
@@ -306,8 +308,8 @@ def discover_browser_slots(expected_emails: tuple[str, ...]) -> dict[str, str]:
         A mapping from each expected email address to its current numeric slot.
     """
     try:
-        import browser_cookie3  # ty: ignore[unresolved-import]
-        import requests  # ty: ignore[unresolved-import]
+        import browser_cookie3  # ty: ignore[import-not-found]
+        import requests  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -333,6 +335,9 @@ def discover_browser_slots(expected_emails: tuple[str, ...]) -> dict[str, str]:
                 raise ValueError(message)  # ruff: ignore[raise-within-try]
             slots[email.casefold()] = slot
         return slots
+    except (requests.ConnectionError, requests.Timeout) as error:
+        message = f"{NETWORK_FAILURE}: cannot reach {LIST_ACCOUNTS_URL}: {error}"
+        raise RuntimeError(message) from error
     except Exception as error:
         message = f"{DISCOVERY_FAILURE}: {error}"
         raise RuntimeError(message) from error
@@ -379,13 +384,22 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
 
     Returns:
         Usable credentials, or None if the user must authorize the account again.
+
+    Raises:
+        RuntimeError: if a Google client library is missing; if the refresh
+            request cannot reach Google, as when the computer is offline; or if
+            Google's token endpoint keeps failing with an error that Google
+            marks as temporary, such as HTTP status 503.
     """
     if not config.token_path.exists():
         return None
     try:
-        from google.auth.exceptions import GoogleAuthError  # ty: ignore[unresolved-import]
-        from google.auth.transport.requests import Request  # ty: ignore[unresolved-import]
-        from google.oauth2.credentials import Credentials  # ty: ignore[unresolved-import]
+        from google.auth.exceptions import (  # ty: ignore[import-not-found]
+            GoogleAuthError,
+            TransportError,
+        )
+        from google.auth.transport.requests import Request  # ty: ignore[import-not-found]
+        from google.oauth2.credentials import Credentials  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -393,9 +407,26 @@ def cached_credentials(config: AccountConfig, scope: str = GMAIL_READONLY_SCOPE)
         credentials = Credentials.from_authorized_user_file(str(config.token_path), [scope])
         if not credentials.valid and credentials.expired and credentials.refresh_token:
             credentials.refresh(Request())
-    except (GoogleAuthError, OSError, ValueError) as error:
-        # The cache is unreadable or malformed, or its refresh token has
-        # expired or been revoked.  Authorizing the account again fixes it.
+    except TransportError as error:
+        # The refresh request did not reach Google, so the cache might be fine.
+        # Authorizing the account again would need the network too.
+        message = f"{NETWORK_FAILURE}: cannot refresh credentials in {config.token_path}: {error}"
+        raise RuntimeError(message) from error
+    except GoogleAuthError as error:
+        if getattr(error, "retryable", False):
+            # Google failed temporarily, as with HTTP status 503, so the cache
+            # might be fine.
+            message = (
+                f"{TEMPORARY_FAILURE}: cannot refresh credentials in {config.token_path}: {error}"
+            )
+            raise RuntimeError(message) from error
+        # The refresh token has expired or been revoked.  Authorizing the
+        # account again fixes it.
+        warn(f"ignoring unusable cached credentials in {config.token_path}: {error}")
+        return None
+    except (OSError, ValueError) as error:
+        # The cache is unreadable or malformed.  Authorizing the account again
+        # fixes it.
         warn(f"ignoring unusable cached credentials in {config.token_path}: {error}")
         return None
     return credentials if credentials.valid else None
@@ -434,8 +465,8 @@ def gmail_service(
         A Gmail API service, as built by googleapiclient.discovery.build.
     """
     try:
-        from google_auth_oauthlib.flow import InstalledAppFlow  # ty: ignore[unresolved-import]
-        from googleapiclient.discovery import build  # ty: ignore[unresolved-import]
+        from google_auth_oauthlib.flow import InstalledAppFlow  # ty: ignore[import-not-found]
+        from googleapiclient.discovery import build  # ty: ignore[import-not-found]
     except ImportError as error:
         raise RuntimeError(missing_library_message(error)) from error
 
@@ -481,7 +512,14 @@ def gmail_service(
     except RuntimeError:
         raise
     except Exception as error:
-        msg = f"cannot authorize {config.email}: {error}"
+        if is_transient_api_error(error):
+            # An HTTP status means that Google answered; otherwise the request
+            # did not reach Google.
+            has_status = getattr(getattr(error, "resp", None), "status", None) is not None
+            failure = TEMPORARY_FAILURE if has_status else NETWORK_FAILURE
+            msg = f"{failure}: cannot reach Gmail for {config.email}: {error}"
+        else:
+            msg = f"cannot authorize {config.email}: {error}"
         raise RuntimeError(msg) from error
 
 
@@ -576,11 +614,11 @@ def is_transient_api_error(error: Exception) -> bool:
     # ServerNotFoundError, which is not an OSError.
     transient: list[type[Exception]] = [OSError]
     with contextlib.suppress(ImportError):
-        from google.auth.exceptions import TransportError  # ty: ignore[unresolved-import]
+        from google.auth.exceptions import TransportError  # ty: ignore[import-not-found]
 
         transient.append(TransportError)
     with contextlib.suppress(ImportError):
-        from httplib2 import ServerNotFoundError  # ty: ignore[unresolved-import]
+        from httplib2 import ServerNotFoundError  # ty: ignore[import-not-found]
 
         transient.append(ServerNotFoundError)
     return isinstance(error, tuple(transient))
