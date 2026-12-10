@@ -452,6 +452,14 @@
 # change that starts a new CI run.  The lock admits a
 # `git-pull-upstream` or `git-push-to` that this command or Claude Code runs, because
 # this command, which holds the lock, is an ancestor of that process.
+#
+# Then, if an AI agent, such as an interactive Claude Code session, is working in the
+# working copy, or might be, this exits with status 1, without changing the working copy
+# and without running Claude Code, which would change the working copy under that agent.
+# `is-agent-working`, from https://github.com/plume-lib/manage-git-branches , tells
+# without starting an agent.  If it is not on the PATH, if it cannot tell at all, or if
+# the working copy is not a git working tree, this runs Claude Code anyway.  If it fails
+# with any other status, this exits with status 1.
 
 PROGRAM=fix-ci
 
@@ -3119,6 +3127,37 @@ else
   rerun_output=""
   blocked_context=""
   rerun_context=""
+fi
+
+# Do nothing where an AI agent is working (see the comment at the top).
+# `is-agent-working` does not report the agent that runs this command, if one does.  It
+# prints a line such as "4242 claude" for each agent that it finds.  Its statuses 3 (not
+# in a working tree) and 4 (cannot tell at all) let Claude Code run, as 1 (none is
+# working) does; any other status stops this command.
+if command -v is-agent-working > /dev/null; then
+  agents=$(is-agent-working "$PWD")
+  agents_status=$?
+  case $agents_status in
+    1 | 3 | 4) ;;
+    0)
+      agent_list=""
+      while read -r agent_pid agent_command; do
+        agent_list+="${agent_list:+, }$agent_command (process $agent_pid)"
+      done <<< "$agents"
+      echo "$PROGRAM: not running Claude Code in $PWD, because an AI agent is working there: $agent_list." >&2
+      exit 1
+      ;;
+    2)
+      echo "$PROGRAM: not running Claude Code in $PWD, because an AI agent might be working there." >&2
+      exit 1
+      ;;
+    *)
+      echo "$PROGRAM: not running Claude Code in $PWD, because is-agent-working failed with status $agents_status." >&2
+      exit 1
+      ;;
+  esac
+else
+  echo "$PROGRAM: is-agent-working is not on the PATH, so this does not check whether an AI agent is working in $PWD." >&2
 fi
 
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
