@@ -18,7 +18,7 @@ references_check = load_script("references-check.py")
 
 
 def candidate_dois(text: str) -> list[list[str]]:
-    """Return the DOIs that references-check.py would look up for a reference.
+    """Return the DOIs that references-check.py would look up for `text`.
 
     Args:
         text: the text of a reference
@@ -26,11 +26,13 @@ def candidate_dois(text: str) -> list[list[str]]:
     Returns:
         for each DOI that occurs in `text`, the candidate DOIs that it might be, most likely first
     """
-    return [references_check.doi_variants(raw) for raw in references_check.DOI_RE.findall(text)]
+    return [
+        references_check.doi_variants(raw) for raw in references_check.DOI_EXTENT_RE.findall(text)
+    ]
 
 
 def likeliest_dois(text: str) -> list[str]:
-    """Return the DOIs that references-check.py would look up first for a reference.
+    """Return the DOIs that references-check.py would look up first for `text`.
 
     Args:
         text: the text of a reference
@@ -91,7 +93,7 @@ class DoiTest(unittest.TestCase):
         """A space in a DOI is tried as nothing, then as an underscore."""
         self.assertEqual(
             candidate_dois("Springer, 2002. doi: 10.1007/3-540-45937-5 13."),
-            [["10.1007/3-540-45937-513", "10.1007/3-540-45937-5_13"]],
+            [["10.1007/3-540-45937-513", "10.1007/3-540-45937-5_13", "10.1007/3-540-45937-5"]],
         )
 
     def test_line_break_after_hyphen_or_slash(self):
@@ -110,6 +112,42 @@ class DoiTest(unittest.TestCase):
         self.assertEqual(
             likeliest_dois("Sci. Comput. Program., 2020. doi: 10.1016/j. scico.2020.102345."),
             ["10.1016/j.scico.2020.102345"],
+        )
+
+    def test_period_then_lowercase_word(self):
+        """A DOI is also tried without a lowercase word that follows its period."""
+        self.assertIn(
+            "10.1145/3368089.3409741",
+            candidate_dois("doi: 10.1145/3368089.3409741. arXiv:2001.12345")[0],
+        )
+        self.assertIn(
+            "10.1145/3368089.3409741",
+            candidate_dois("doi: 10.1145/3368089.3409741. https://doi.org/x")[0],
+        )
+
+    def test_number_after_doi(self):
+        """A DOI is also tried without a number that follows it."""
+        self.assertIn(
+            "10.1145/3368089.3409741",
+            candidate_dois("doi: 10.1145/3368089.3409741 2020.")[0],
+        )
+
+    def test_line_break_between_letters(self):
+        """A DOI is also tried across a space between two letters."""
+        self.assertIn(
+            "10.1016/j.scico.2020.102345",
+            candidate_dois("doi: 10.1016/j.sc ico.2020.102345.")[0],
+        )
+        self.assertIn(
+            "10.1109/TSE.2019.2900193",
+            candidate_dois("doi: 10.1109/TS E.2019.2900193.")[0],
+        )
+
+    def test_two_dois(self):
+        """A DOI does not extend into a DOI that follows it."""
+        self.assertEqual(
+            likeliest_dois("doi: 10.1145/3368089.3409741 10.1109/ASE63991.2025.00119"),
+            ["10.1145/3368089.3409741", "10.1109/ASE63991.2025.00119"],
         )
 
 

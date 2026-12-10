@@ -504,6 +504,17 @@ class CollapseTest(unittest.TestCase):
         """A last line without a line terminator is not collapsed."""
         self.assertEqual(collapse("-a\n+a"), "-a\n+a")
 
+    def test_no_newline_marker(self):
+        r"""A line before a "\ No newline at end of file" line is not collapsed.
+
+        The removed line has a line terminator in the old file, and the added line has none in
+        the new file, so the two lines differ.
+        """
+        diff = lines("@@ -1,2 +1,2 @@", " a", "-x", "+x", "\\ No newline at end of file")
+        self.assertEqual(collapse(diff), diff)
+        self.assertEqual(clean(FOO_HEADER + diff), FOO_HEADER + diff)
+        self.assertEqual(remove_imports(FOO_HEADER + diff), FOO_HEADER + diff)
+
 
 class RealignTest(unittest.TestCase):
     """Tests for realign_hunks."""
@@ -525,6 +536,14 @@ class RealignTest(unittest.TestCase):
     def test_different_context(self):
         """A run stays where it is if its lines after the blank line differ from the context."""
         diff = lines("@@ -1,2 +1,4 @@", " a", " b", "+", "+a", "+x", " c")
+        self.assertEqual(diff_clean.realign_hunks(diff), diff)
+
+    def test_no_newline_marker(self):
+        r"""A run stays where it is if a "\ No newline at end of file" line follows it.
+
+        Shifting the run would make the marker follow a context line.
+        """
+        diff = lines("@@ -1,2 +1,5 @@", " a", " x", "+a", "+", "+x", "\\ No newline at end of file")
         self.assertEqual(diff_clean.realign_hunks(diff), diff)
 
 
@@ -553,10 +572,48 @@ class ConcatenateTest(unittest.TestCase):
             lines(" a", "", "-}", "+b", "+}", "+c", "", "-d", "-)", "-e", "+)", ""),
         )
 
+    def test_empty_line_between(self):
+        """An empty line between the runs, which is a blank context line, is merged once."""
+        self.assertEqual(
+            diff_clean.concatenate_hunks(lines(" x", "+A", " }", "", "+B", " y")),
+            lines(" x", "-}", "-", "+A", "+}", "+", "+B", " y"),
+        )
+        self.assertEqual(
+            diff_clean.concatenate_hunks(lines(" x", "-A", " }", "", "-B", " y")),
+            lines(" x", "-A", "-}", "-", "-B", "+}", "+", " y"),
+        )
+
+    def test_empty_crlf_line_between(self):
+        """An empty line with a CRLF terminator between the runs is merged once."""
+        self.assertEqual(
+            diff_clean.concatenate_hunks(" x\r\n+A\r\n\r\n+B\r\n y\r\n"),
+            " x\r\n-\r\n+A\r\n+\r\n+B\r\n y\r\n",
+        )
+
     def test_not_punctuation(self):
         """Two runs separated by a context line that has a letter are not merged."""
         diff = lines(" a", "+b", " x", "+c", " d")
         self.assertEqual(diff_clean.concatenate_hunks(diff), diff)
+
+    def test_no_newline_marker(self):
+        r"""Two runs of removed lines are not merged if a "\ No newline" line follows them.
+
+        Merging the runs would insert added lines before the "\ No newline at end of file" line.
+        """
+        diff = lines(" a", "-b", " )", "-c", "\\ No newline at end of file", "+d")
+        self.assertEqual(diff_clean.concatenate_hunks(diff), diff)
+
+    def test_no_newline_marker_added_lines(self):
+        r"""Two runs of added lines are merged even if a "\ No newline" line follows them.
+
+        The merge inserts removed lines before the first run, so the "\ No newline at end of
+        file" line still follows the last added line.
+        """
+        diff = lines(" a", "+b", " )", "+c", "\\ No newline at end of file")
+        self.assertEqual(
+            diff_clean.concatenate_hunks(diff),
+            lines(" a", "-)", "+b", "+)", "+c", "\\ No newline at end of file"),
+        )
 
     def test_segments(self):
         """Merging within short segments of a diff has the same result as within all of it."""
