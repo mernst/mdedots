@@ -102,10 +102,17 @@
 #    nested shell tracing except the last 10; such a line starts with "++ ", "+++ ", and
 #    so on, as in "++ local verbose=" from a file that a script under `set -o xtrace`
 #    sources, and such lines can fill the whole end of the output and push the error
-#    message out of it.  The end of the output keeps each line of a unified diff.  A
-#    script can depend on the CI service's environment, such as an environment variable
-#    or a file that an earlier step made, so it can fail on this machine even where the
-#    CI failure does not recur; this tells Claude Code so.
+#    message out of it.  The end of the output keeps each line of a unified diff.  For
+#    each script that failed, this also gives Claude Code the lines of the CI log of the
+#    failed step of one of the GitHub Actions jobs that ran the script that look like
+#    reports of failures, from `gh run view --log-failed`, and the file that holds that
+#    log, because the failures in CI can differ from those on this machine, as when a
+#    test fails only on the CI's operating system or a flaky test fails only on this
+#    machine.  It gives such lines only if `gh` can read the log of such a job, if that
+#    log has such lines, and if at most 13 scripts failed, so that the prompt has room
+#    for them.  A script can depend on the CI service's environment, such as an
+#    environment variable or a file that an earlier step made, so it can fail on this
+#    machine even where the CI failure does not recur; this tells Claude Code so.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -1447,6 +1454,76 @@ failure_lines_before_end() {
     '
 }
 
+# If $1 is the URL of a GitHub Actions job, such as
+# https://github.com/ORG/REPO/actions/runs/123/job/456, writes to file $5 the log of
+# failed step $2 of that job and prints the lines of file $5 that FAILURE_LINE_RE
+# matches, as failure_lines_before_end prints the lines of a whole file with $3 and $4 as
+# its $3 and $4.  The log is the one that `gh run view --log-failed` prints, without the
+# job's name, the step's name, and the byte order mark and the time with which that log
+# begins a line.  If `gh` cannot find the log of each step, it prints the whole log of
+# the job and names the step of each line "UNKNOWN STEP"; then file $5 holds the lines
+# from each line "##[group]$2", which starts the header of step $2 if $2 is that
+# header's first line as rerun-failed-ci names such a step, to the header of the next
+# step.  If that log names no step $2 and has no such header, as when $2 is "formatting
+# check", file $5 holds the log of all the failed steps of the job, or the whole log of
+# the job without the "Set up job" step and the steps that clean up after the job's
+# steps.  File $5 omits each line "##[error]Process completed with exit code N." with
+# which GitHub ends the log of a failed step, because that line reports no failure beyond
+# the step's failure itself.  Returns 0 if file $5 holds the log of step $2 only, 1 if it
+# holds the log of all the failed steps, 2 if it holds the whole log of the job, and 3 if
+# $1 is not the URL of a GitHub Actions job; then this writes no file $5.  Prints nothing
+# if `gh` cannot read the job's log.
+ci_failure_lines() {
+  local github_job_url_re='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
+  if ! [[ $1 =~ $github_job_url_re ]]; then
+    return 3
+  fi
+  local raw_log_file=$5.raw status
+  gh run view --log-failed --job "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" \
+    > "$raw_log_file" 2> /dev/null
+  # The first pass over the log sets "found" if a line belongs to step $2, "labeled" if a
+  # line belongs to another named step, "sectioned" if a line of the whole log of the job
+  # is the first line of the header of step $2, and "set_up_end" to the number of the
+  # line with which the runner ends the "Set up job" step in the whole log of the job.
+  # The second pass sets "ended" at the first line of the steps that clean up after the
+  # job's steps, and "in_step" while a line of the whole log of the job is in step $2.
+  LC_ALL=C awk -v step="$2" 'BEGIN { FS = "\t"; header = "##[group]" step }
+    function text(t) {
+      t = $0; sub(/^[^\t]*\t[^\t]*\t/, "", t); sub(/^\357\273\277/, "", t)
+      sub(/^[0-9][-0-9T:.]*Z ?/, "", t); return t
+    }
+    NR == FNR {
+      if ($2 == step) {
+        found = 1
+      } else if ($2 != "UNKNOWN STEP") {
+        labeled = 1
+      } else {
+        t = text()
+        if (t == header) { sectioned = 1 }
+        if (!set_up_end && t ~ /^Complete job name: /) { set_up_end = FNR }
+      }
+      next
+    }
+    { t = text() }
+    t ~ /^##\[error\]Process completed with exit code -?[0-9]+\.$/ { next }
+    found { if ($2 == step) { print t }; next }
+    labeled { print t; next }
+    t ~ /^(Post job cleanup\.|Cleaning up orphan processes|Evaluate and set job outputs)$/ {
+      ended = 1
+    }
+    ended { next }
+    sectioned {
+      if (t == header) { in_step = 1 } else if (t ~ /^##\[group\]Run /) { in_step = 0 }
+      if (in_step) { print t }
+      next
+    }
+    FNR > set_up_end { print t }
+    END { exit ((found || sectioned) ? 0 : labeled ? 1 : 2) }' "$raw_log_file" "$raw_log_file" > "$5"
+  status=$?
+  failure_lines_before_end "$5" "$(($(wc -l < "$5") + 1))" "$3" "$4"
+  return "$status"
+}
+
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
 # change:  HEAD, the branch that HEAD names, and a hash of the repository's configuration
 # file.
@@ -2005,17 +2082,19 @@ circleci working_directory .circleci'
   # "formatting" is "failed"; and each distinct pair of a shell and a script among them,
   # one JSON object per line, in the order that rerun-failed-ci wrote them, after the
   # script of step "formatting check" that runs formatting_tasks, if formatting_tasks is
-  # set.  Such an object has the names of the jobs that ran the script; the key "kind":
-  # "task" for the script of step "formatting check", "formatting" for a script that
-  # only jobs whose formatting check failed ran, or null otherwise; and the key "hook",
-  # which is true if hook_steps_jq gave the step its script, as in {"jobs": ["build"],
-  # "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew
-  # build", "kind": null, "hook": null}.  Two pairs are the same if their scripts are the
-  # same and either their shells are the same except for the directory of the shell's
-  # program, as in "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple
-  # command, as `simple_script` tests, which every POSIX shell runs in the same way.  Of
-  # two pairs that are the same, the object has the shell of the first, and its "hook"
-  # is true if either pair's "hook" is true.
+  # set.  Such an object has the names of the jobs that ran the script; the URLs of
+  # those jobs, in which null stands for an unknown URL; the key "kind":  "task" for the
+  # script of step "formatting check", "formatting" for a script that only jobs whose
+  # formatting check failed ran, or null otherwise; and the key "hook", which is true if
+  # hook_steps_jq gave the step its script, as in {"jobs": ["build"], "urls":
+  # ["https://github.com/ORG/REPO/actions/runs/123/job/456"], "step": "Run ./gradlew
+  # build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "kind": null,
+  # "hook": null}.  Two pairs are the same if their scripts are the same and either their
+  # shells are the same except for the directory of the shell's program, as in
+  # "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple command, as
+  # `simple_script` tests, which every POSIX shell runs in the same way.  Of two pairs
+  # that are the same, the object has the shell of the first, and its "hook" is true if
+  # either pair's "hook" is true.
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
@@ -2041,8 +2120,8 @@ circleci working_directory .circleci'
                   "typeset", "local", "let", "print")
              | not);
       (if $tasks == "" then []
-       else [.[] | select(.formatting == "failed") | .job] | unique
-         | map({job: ., step: "formatting check", shell: "bash -e {0}",
+       else [.[] | select(.formatting == "failed")] | unique_by([.job, .url])
+         | map({job: .job, url: .url, step: "formatting check", shell: "bash -e {0}",
                 script: ("./gradlew " + $tasks), kind: "task"})
        end)
       + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
@@ -2051,12 +2130,13 @@ circleci working_directory .circleci'
              and (($s.script | simple_script) or (.shell | shell_key) == ($s.shell | shell_key)))
          | index(true)) as $i
         | if $i == null
-          then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
+          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
           else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
                               elif . == "formatting" and $s.kind == "formatting" then "formatting"
                               else null end)
             | .[$i].hook |= (. == true or $s.hook == true)
             | if any(.[$i].jobs[]; . == $s.job) then . else .[$i].jobs += [$s.job] end
+            | if any(.[$i].urls[]; . == $s.url) then . else .[$i].urls += [$s.url] end
           end)
       | .[]'
   # Why this cannot rerun the failed steps, or the empty string if it can.
@@ -2151,9 +2231,9 @@ If no failure recurs, change no code."
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
-  # holds its output, and a one-line summary such as '"Run ./gradlew build" of build (exit
-  # status 1)'.
-  local failure_texts=() failure_output_files=() failure_summaries=()
+  # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
+  # status 1)', and the known URLs of the CI jobs that ran it, separated by spaces.
+  local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
   state_before=$(repository_state)
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file words word command=() status
@@ -2245,6 +2325,8 @@ $changed_files
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("$step_output_file")
+    failure_steps+=("$step")
+    failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 \`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the script.  The \
 script${script_note} was:
@@ -2284,27 +2366,67 @@ formatting check did not fail"
     # most 64 KiB of it:  output_bytes for each failed script.  Of those bytes, the lines
     # that look like reports of failures before the end of the output take at most
     # report_bytes, which is enough for their introduction and for 20 lines of
-    # line_bytes bytes each, and the end of the output takes the rest.  If line_bytes is
-    # too small for a useful line, as when 14 or more scripts failed, the prompt omits
-    # such lines.
+    # line_bytes bytes each, the text about such lines of the CI log takes about
+    # report_bytes too, and the end of the output takes the rest.  If line_bytes is too
+    # small for a useful line, as when 14 or more scripts failed, the prompt omits such
+    # lines.
     local output_bytes=$((65536 / failure_count)) failures="" i failure_lines
     local report_bytes=$((output_bytes / 4))
     local line_bytes=$(((report_bytes - 400) / 20 - 1))
     if [ "$line_bytes" -gt 300 ]; then
       line_bytes=300
     fi
-    local end_bytes first_end_line
+    local end_bytes first_end_line job_urls job_url ci_lines ci_text ci_log_file ci_log_text
     for i in "${!failure_texts[@]}"; do
+      # Text about the lines of the CI log of the failed step of the first job that ran
+      # the script, among those whose log has lines that look like reports of failures,
+      # preceded by the separator after the text about the end of the output, or the
+      # empty string if there is no such job.  That text takes its own length of
+      # output_bytes.
+      ci_text=""
+      end_bytes=$output_bytes
+      if [ "$line_bytes" -ge 40 ]; then
+        read -r -a job_urls <<< "${failure_job_urls[i]}"
+        for job_url in "${job_urls[@]}"; do
+          ci_log_file=$tmp_dir/ci-log-$((i + 1))-${job_url##*/}.txt
+          ci_lines=$(ci_failure_lines "$job_url" "${failure_steps[i]}" 10 "$line_bytes" \
+            "$ci_log_file")
+          case $? in
+            0) ci_log_text="failed step \"${failure_steps[i]}\" of job $job_url" ;;
+            1) ci_log_text="the failed steps of job $job_url" ;;
+            *) ci_log_text="job $job_url, without the steps that set up the job and clean up after it," ;;
+          esac
+          if [ -n "$ci_lines" ]; then
+            ci_text="
+
+These lines of the CI log of $ci_log_text look like reports of failures.  File \
+$ci_log_file holds that log, as \`gh run view --log-failed\` prints it but without the \
+job's name, the step's name, and the time at the start of each line.  \`fix-ci\` \
+precedes each line by its line number in that file and truncates it to $line_bytes \
+bytes, and if more than 20 such lines match, \`fix-ci\` shows only the first 10 and the \
+last 10 of them:
+
+$ci_lines
+
+Compare them with the failures on this machine.  A failure that occurs only in CI can \
+come from a difference between the CI machine and this one, such as its operating \
+system, and a failure that occurs only on this machine can come from a flaky test."
+            end_bytes=$((end_bytes - $(printf '%s' "$ci_text" | wc -c)))
+            break
+          fi
+        done
+      fi
       # Text about the lines that look like reports of failures before the end of the
       # output, followed by the separator before the text about the end of the output.
       failure_lines=""
-      end_bytes=$((output_bytes - report_bytes))
       if [ "$line_bytes" -ge 40 ]; then
-        first_end_line=$(end_first_complete_line "${failure_output_files[i]}" 100 "$end_bytes")
+        first_end_line=$(end_first_complete_line "${failure_output_files[i]}" 100 \
+          "$((end_bytes - report_bytes))")
         failure_lines=$(failure_lines_before_end "${failure_output_files[i]}" \
           "$first_end_line" 10 "$line_bytes")
       fi
       if [ -n "$failure_lines" ]; then
+        end_bytes=$((end_bytes - report_bytes))
         failure_lines="  These lines of its output, which precede the end of its output \
 below, look like reports of failures.  \`fix-ci\` precedes each line by its line number \
 and truncates it to $line_bytes bytes, and if more than 20 such lines precede the end of \
@@ -2314,10 +2436,9 @@ $failure_lines
 
 "
       else
-        # The end of the output takes all output_bytes bytes, so it shows at least the
-        # lines that end_first_complete_line counted.
+        # The end of the output takes the bytes that the CI log's lines do not, so it
+        # shows at least the lines that end_first_complete_line counted.
         failure_lines="  "
-        end_bytes=$output_bytes
       fi
       failures+="
 
@@ -2325,7 +2446,7 @@ ${failure_texts[i]}${failure_lines}The end of its output (at most 100 lines and 
 omitting each line of nested shell tracing (which starts with \"++ \", \"+++ \", and so \
 on) except the last 10 and except each line of a unified diff, was:
 
-$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$end_bytes")"
+$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$end_bytes")${ci_text}"
     done
     local others=""
     if [ "$failure_count" -lt "$n" ]; then
