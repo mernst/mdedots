@@ -185,7 +185,6 @@ alias claude-uncommitted-changes='claude-unless-agent-working "Assess the uncomm
 #
 # A function rather than an alias, so that it can return a failure status
 # without exiting the interactive shell.
-unalias claude-agent-todo 2> /dev/null
 function claude-agent-todo {
   local todo_file
   for todo_file in AGENT-TODO.md AGENTS-TODO.md; do
