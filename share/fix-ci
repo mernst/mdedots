@@ -102,10 +102,17 @@
 #    nested shell tracing except the last 10; such a line starts with "++ ", "+++ ", and
 #    so on, as in "++ local verbose=" from a file that a script under `set -o xtrace`
 #    sources, and such lines can fill the whole end of the output and push the error
-#    message out of it.  The end of the output keeps each line of a unified diff.  A
-#    script can depend on the CI service's environment, such as an environment variable
-#    or a file that an earlier step made, so it can fail on this machine even where the
-#    CI failure does not recur; this tells Claude Code so.
+#    message out of it.  The end of the output keeps each line of a unified diff.  For
+#    each script that failed, this also gives Claude Code the lines of the CI log of the
+#    failed step of one of the GitHub Actions jobs that ran the script that look like
+#    reports of failures, from `gh run view --log-failed`, and the file that holds that
+#    log, because the failures in CI can differ from those on this machine, as when a
+#    test fails only on the CI's operating system or a flaky test fails only on this
+#    machine.  It gives such lines only if `gh` can read the log of such a job, if that
+#    log has such lines, and if at most 13 scripts failed, so that the prompt has room
+#    for them.  A script can depend on the CI service's environment, such as an
+#    environment variable or a file that an earlier step made, so it can fail on this
+#    machine even where the CI failure does not recur; this tells Claude Code so.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -192,10 +199,19 @@
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
 # and to confirm its fix, by running that task, as in `./gradlew
 # :framework:checkInterning`, rather than the CI job's whole script, which can take much
-# longer.  If the line also names the classes of the tests that failed (as in "; failed
-# test classes: ValueTest, ValueUncheckedDefaultsTest"), the command runs only those
-# classes' tests, as in `./gradlew :framework:test --tests ValueTest --tests
-# ValueUncheckedDefaultsTest`.
+# longer.  If the line also names the tests that failed (as in "; failed tests:
+# ValueTest.testFoo, ValueUncheckedDefaultsTest"), the command passes a `--tests`
+# filter for each name, as in `./gradlew :framework:test --tests ValueTest.testFoo
+# --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
+# class named alone selects every test of that class.  A filter can select no test, as
+# when the test belongs to a task other than the one that the line names, so this tells
+# Claude Code to check that the command runs every test that the line names.
+#
+# This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
+# repository's jobs without credentials, and which `gh` commands print the log of a
+# GitHub Actions job using `gh`'s own stored login, so that Claude Code does not read a
+# file that holds a token in order to read a log.  Claude Code gets these instructions
+# whether or not `rerun-failed-ci` is on the PATH.
 #
 # This tells Claude Code which commits that the pull request's branch merged from other
 # branches, such as the upstream repository's default branch, change a file in a
@@ -274,6 +290,50 @@
 # configuration file, this leaves the change in place and exits with a failure status,
 # without running Claude Code.
 #
+# A pull request often fails because a checker of the Checker Framework reports an
+# annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
+# Annotation @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same
+# as the default at this location".  Removing the annotation changes no type, so this
+# removes it, if every one of the following holds:
+#  * This ran the command that writes each FILE, as described above, each command
+#    finished within the time limit, and `lint-diff.py` succeeded on the output of each
+#    command.
+#  * Each diagnostic that `lint-diff.py` selected reports a redundant annotation.  A
+#    diagnostic is a line that contains ": warning: " or ": error: ", and a diagnostic
+#    that reports a redundant annotation is a warning whose message key is
+#    "redundant.anno", with or without a checker's prefix such as "nullness:", as in the
+#    example above.
+#  * For each such diagnostic, the line that it names is in a file that git tracks; the
+#    line contains exactly one "@", which starts the annotation, as in "@Nullable" or
+#    "@org.checkerframework.checker.nullness.qual.Nullable"; the annotation is followed
+#    by a space, not by arguments; and the diagnostic's message names the annotation by
+#    its simple name, as "@Nullable" in the example above.
+# This removes the annotation and the space after it.  Then, if a file imports
+# an annotation that this removed, and the file, outside its comments and
+# string and character literals, no longer uses that annotation by its simple
+# name, this restores the files to HEAD, because the import would be unused.
+# Otherwise, if `compile-project` is on the PATH, this reformats the project with
+# `compile-project --format`, because the removal can let the formatter join lines,
+# as google-java-format does for a parameter list that now fits on one line; it keeps
+# the formatter's changes to the files that it edited, and discards the formatter's
+# changes to other files.  If the formatter fails, this restores the files to HEAD.
+# Then it runs each command again, and runs `lint-diff.py` on its output and on the
+# output of `git diff --merge-base BASE`, which now includes the removals.  If no
+# command ran longer than the time limit or failed without reporting a diagnostic,
+# and `lint-diff.py` selects no line, this commits the removals with the message
+# "Remove redundant annotations".  If the pull request is not blocked by an open
+# prerequisite, the commit before that commit is the head commit of the pull request,
+# and the pull request's branch, in the remote that `git push` pushes to, is at
+# that head commit, this pushes the commit, which starts a new CI run.  If the push
+# succeeds, every failure that `rerun-failed-ci` reports as not transient is an error
+# that `ci-lint-diff` reported from a file that this ran the command of, and neither
+# `git-pull-upstream` nor the rerunning of the failed steps left something for Claude
+# Code to do, then this exits without running Claude Code, and you can run this command
+# again after the new CI run finishes.  Otherwise, this tells Claude Code what it
+# did, and runs Claude Code.  If any of the conditions above fails, this removes no
+# annotation; if a command fails or `lint-diff.py` selects some line after the removal,
+# or the commit fails, this restores the files to HEAD.
+#
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
 # would automate more of the work of fixing the CI or improve it.
@@ -289,6 +349,20 @@
 # formatting check, such as `./gradlew spotlessCheck`, can hide another failure, as when
 # a CI job stops at its first failed step; the new CI run reveals the hidden failure, and
 # you can run this command again after the new CI run finishes.
+# If the current branch is then at the commit of the formatter's changes,
+# `git-pull-upstream` did not fail, no failed step that this reran failed, and the only
+# failure that `rerun-failed-ci` reports for each job that a rerun does not fix (one with
+# a line such as "  build: not transient; ...") is a failed formatting check that the
+# formatter fixes, then this exits without running Claude Code:  the push fixes every
+# such failure, and the new CI run that it starts reruns each other failed or cancelled
+# job.  A failed formatting check that the formatter fixes is one that reports
+# Spotless's message ("; formatting check failed: The following files had format
+# violations:"), not another formatter's message, such as Black's "would reformat", nor
+# a pre-commit or prek hook ("; formatting check failed: hook HOOK-ID modified files"),
+# because the formatter that `compile-project --format` runs need not be the one whose
+# check failed.  The line must also report no compiler error ("; error: "), no failed
+# test ("; failed tests: "), no failed Gradle build ("; Gradle build failed"), and no
+# failed Gradle task other than a formatting task, as described above.
 # This does not reformat if any of the following holds:
 #  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
 #    a version of it that does not recognize formatting checks does.
@@ -515,6 +589,10 @@ apply_commit_under_uncommitted_changes() {
 # reformat_and_push made, or the empty string if reformat_and_push made no such commit.
 reformat_context=""
 
+# True if reformat_and_push pushed a commit of the formatter's changes and the current
+# branch is at that commit.
+reformat_pushed_to_current_branch=false
+
 # Reformats the project with `compile-project --format`.  If that changes a tracked
 # file, commits the changes with the message "Reformat", pushes them to the pull
 # request's branch, and sets reformat_context.  If the working copy has uncommitted
@@ -687,6 +765,7 @@ commit $reformat_commit, and pushed that commit, which started a new CI run.  So
 job.  Fix each failure that the reformatting does not fix, commit, and push.  If the \
 reformatting fixes every failure that is not transient, then change no code."
   if [ "$in_worktree" = false ]; then
+    reformat_pushed_to_current_branch=true
     return 0
   fi
   remove_reformat_worktree
@@ -698,12 +777,14 @@ reformatting fixes every failure that is not transient, then change no code."
   local merge_output
   if merge_output=$(git merge --ff-only --no-autostash --quiet "$reformat_hash" 2>&1); then
     echo "$PROGRAM: fast-forwarded the current branch to commit $reformat_commit, leaving the uncommitted changes in place." >&2
+    reformat_pushed_to_current_branch=true
     return 0
   fi
   # Git refused because a file that the commit changes has uncommitted changes, or for
   # another reason, such as an untracked file that the commit would overwrite.
   if apply_commit_under_uncommitted_changes "$reformat_hash"; then
     echo "$PROGRAM: applied the changes of commit $reformat_commit to the uncommitted changes and moved the current branch to commit $reformat_commit." >&2
+    reformat_pushed_to_current_branch=true
     return 0
   fi
   printf '%s\n' "$merge_output" >&2
@@ -1144,15 +1225,29 @@ command."
   local path writers count file line text pattern command_re command
   local output_file log_file errors_file status start_seconds selected selected_status
   local selected_count n=0 state_before
+  # The number of files of diagnostics whose command this did not run.
+  local skipped=0
+  # The text of each line that this ran as a command, and the file of diagnostics that
+  # the line writes, such as "/tmp/warnings.txt", in the same order.
+  local ran_texts=() ran_paths=()
+  # Each line that `lint-diff.py` selected from the output of any command.
+  local all_selected=""
+  # True if every command finished within the time limit, and `lint-diff.py` succeeded on
+  # the output of every command.
+  local all_selected_ok=true
   state_before=$(repository_state)
   while IFS= read -r path; do
     writers=$(lint_diff_writer_lines "$path")
     count=$(grep -c . <<< "$writers")
     if [ "$count" -ne 1 ]; then
       echo "$PROGRAM: $count lines of the repository write $path, so this does not run any of them." >&2
+      skipped=$((skipped + 1))
       continue
     fi
-    [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]] || continue
+    if ! [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]]; then
+      skipped=$((skipped + 1))
+      continue
+    fi
     file=${BASH_REMATCH[1]}
     line=${BASH_REMATCH[2]}
     text=${BASH_REMATCH[3]}
@@ -1168,9 +1263,12 @@ command."
       || [ "$(jq -n --arg script "$text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
       echo "$PROGRAM: $file:$line, which writes $path, is not a simple command, so this does not run it:" >&2
       echo "  $text" >&2
+      skipped=$((skipped + 1))
       continue
     fi
     n=$((n + 1))
+    ran_texts+=("$text")
+    ran_paths+=("$path")
     output_file=$tmp_dir/lint-diff-$n.txt
     log_file=$tmp_dir/lint-diff-$n.log
     errors_file=$tmp_dir/lint-diff-$n.errors
@@ -1203,12 +1301,14 @@ of \`$path\`; its exit status was $status:
 File $log_file holds the rest of the command's output, which the command did not write \
 to $output_file.  "
     if step_timed_out "$status" "$start_seconds"; then
+      all_selected_ok=false
       lint_diff_run_context+="The command ran longer than $step_time_limit_text, so \
 \`fix-ci\` stopped it.  "
     fi
     if [ "$selected_status" -ge 2 ] || { [ "$selected_status" -ne 0 ] && [ "$selected_count" -eq 0 ]; }; then
       echo "$PROGRAM: lint-diff.py failed (exit status $selected_status) on the output of the command of $file:$line:" >&2
       cat "$errors_file" >&2
+      all_selected_ok=false
       lint_diff_run_context+="\`lint-diff.py --guess-strip\` failed (exit status \
 $selected_status) on the output of \`git diff --merge-base ${base:0:12}\` (in \
 $diff_file) and the diagnostics in $output_file, so \`fix-ci\` does not know which of \
@@ -1228,6 +1328,7 @@ of \`git diff --merge-base ${base:0:12}\` (in $diff_file).  So the failure might
 recur on HEAD, or the command might depend on the CI service's environment, or it might \
 have failed before it reported any diagnostic."
     else
+      all_selected+=$selected$'\n'
       lint_diff_run_context+="Of the diagnostics in $output_file, \`lint-diff.py \
 --guess-strip\` selected these $selected_count lines, which report diagnostics on \
 lines that the pull request changes, using the output of \`git diff --merge-base ${base:0:12}\` (in $diff_file)"
@@ -1244,6 +1345,258 @@ $(head -n 50 <<< "$selected")"
 
 To check your fix, run each command again after your edits, as described above."
   fi
+  if [ "$n" -gt 0 ] && [ "$skipped" -eq 0 ] && [ "$all_selected_ok" = true ] \
+    && [ -n "$all_selected" ]; then
+    remove_redundant_annotations "$base" "$toplevel" "$all_selected" "$n"
+  fi
+}
+
+# Prints the file and line that diagnostic $1 names and the simple name of the annotation
+# that it reports as redundant, as "FILE<TAB>LINE<TAB>NAME", such as
+# "/src/Foo.java<TAB>12<TAB>Nullable", where FILE is an absolute path, and returns status
+# 0, if this can remove that annotation, as the header comment of this file describes.
+# Otherwise prints why not, and returns status 1.  $1 is a line that `lint-diff.py`
+# selected, such as "/src/Foo.java:12: warning: [nullness:redundant.anno] Annotation
+# @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same as the
+# default at this location", and $2 is the top-level directory of the working copy.
+redundant_annotation_fix() {
+  local diagnostic=$1 toplevel=$2
+  # The message key has a checker's prefix, such as "nullness:", only if the checker
+  # ran with -AshowPrefixInWarningMessages or -ArequirePrefixInWarningSuppressions.
+  local diagnostic_re='^(.+):([0-9]+): warning: \[([A-Za-z0-9_]+:)?redundant\.anno\] Annotation (.+) is redundant'
+  if ! [[ $diagnostic =~ $diagnostic_re ]]; then
+    echo "it does not report a redundant annotation"
+    return 1
+  fi
+  local file=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]} type=${BASH_REMATCH[4]}
+  if [[ $file != /* ]]; then
+    file=$toplevel/$file
+  fi
+  local relative=${file#"$toplevel"/}
+  if [ "$relative" = "$file" ] \
+    || ! git -C "$toplevel" ls-files --error-unmatch -- "$relative" > /dev/null 2>&1; then
+    echo "git does not track $file"
+    return 1
+  fi
+  local text annotation simple
+  text=$(sed -n "${line}p" "$file")
+  if [ "$(tr -cd @ <<< "$text")" != @ ]; then
+    echo "line $line of $file does not contain exactly one \"@\""
+    return 1
+  fi
+  if ! [[ $text =~ (@[A-Za-z_][A-Za-z0-9_.]*)\  ]]; then
+    echo "the annotation on line $line of $file is not followed by a space"
+    return 1
+  fi
+  annotation=${BASH_REMATCH[1]}
+  simple=${annotation##*.}
+  simple=${simple#@}
+  if [[ " $type " != *" @$simple "* ]]; then
+    echo "it does not name annotation @$simple of line $line"
+    return 1
+  fi
+  printf '%s\t%s\t%s\n' "$file" "$line" "$simple"
+}
+
+# Removes each annotation that a diagnostic of $3 reports as redundant, checks the
+# removal by running the commands of run_lint_diff_writers again, commits the removals,
+# and pushes the commit, as the header comment of this file describes.  Then exits with
+# status 0 if no other failure needs Claude Code; otherwise, if this removed some
+# annotation, appends text to lint_diff_run_context that reports what this did.  $1 is
+# the head commit of the pull request's base branch, $2 is the top-level directory of
+# the working copy, $3 is the lines that `lint-diff.py` selected from the output of the
+# commands, and $4 is the number of commands, as in the arrays ran_texts and ran_paths
+# of run_lint_diff_writers.  Exits with status 1 if a command changes the working copy
+# other than by the removals, HEAD, the branch that HEAD names, or the repository's
+# configuration file.
+remove_redundant_annotations() {
+  local base=$1 toplevel=$2 selected=$3 count=$4
+  # The diagnostics among the selected lines, each once, such as
+  # "/src/Foo.java:12: warning: [nullness:redundant.anno] Annotation ...".
+  local diagnostics
+  diagnostics=$(grep -E ': (warning|error): ' <<< "$selected" | sort -u)
+  if [ -z "$diagnostics" ]; then
+    return 0
+  fi
+  # For each diagnostic, the file, the line number, and the simple name of the annotation
+  # to remove, as "FILE<TAB>LINE<TAB>NAME", each line once.
+  local diagnostic result fixes=""
+  while IFS= read -r diagnostic; do
+    if ! result=$(redundant_annotation_fix "$diagnostic" "$toplevel"); then
+      echo "$PROGRAM: this removes no redundant annotation, because of this diagnostic on a changed line:  $result." >&2
+      echo "  $diagnostic" >&2
+      return 0
+    fi
+    fixes+=$result$'\n'
+  done <<< "$diagnostics"
+  fixes=$(sort -u <<< "$fixes" | grep .)
+  local file line name
+  # The files that this changed, each once.
+  local edited=()
+  while IFS=$'\t' read -r file line name; do
+    # The line has exactly one "@", which starts the annotation.
+    if ! sed -i -E "${line}s/@[A-Za-z_][A-Za-z0-9_.]* //" "$file"; then
+      echo "$PROGRAM: could not remove @$name from $file:$line, so this restores the files." >&2
+      git restore --source=HEAD --worktree -- "$file" "${edited[@]}"
+      return 0
+    fi
+    if [[ " ${edited[*]} " != *" $file "* ]]; then
+      edited+=("$file")
+    fi
+    echo "$PROGRAM: removed @$name, which a diagnostic reports as redundant, from $file:$line." >&2
+  done <<< "$fixes"
+  # An import of a removed annotation must still be used, outside the comments and the
+  # string and character literals of the file.  The Perl program replaces each comment,
+  # text block, string literal, and character literal by a space.  It matches each one
+  # at the leftmost place where one starts, so a "//" or "/*" inside a string literal
+  # does not start a comment.  An unterminated literal or comment does not match, so it
+  # stays, but no Java file that compiles has one.
+  local strip_comments_and_literals='s{/\*.*?\*/|//[^\n]*|""".*?"""|"(?:[^"\\\n]|\\.)*"|\x27(?:[^\x27\\\n]|\\.)*\x27}{ }gs'
+  while IFS=$'\t' read -r file name; do
+    if grep -q -E "^[[:space:]]*import[[:space:]]+[A-Za-z0-9_.]+\\.${name}[[:space:]]*;" "$file" \
+      && ! perl -0777 -pe "$strip_comments_and_literals" "$file" \
+        | grep -q -E "@$name([^A-Za-z0-9_]|\$)"; then
+      echo "$PROGRAM: after the removal of the redundant annotations, $file would not use its import of $name, so this restores the files." >&2
+      git restore --source=HEAD --worktree -- "${edited[@]}"
+      return 0
+    fi
+  done < <(cut -f 1,3 <<< "$fixes" | sort -u)
+  # The working copy had no uncommitted change before the removals, because
+  # run_lint_diff_writers checked that, so every change to a tracked file is either a
+  # removal or the formatter's.
+  if command -v compile-project > /dev/null; then
+    echo "$PROGRAM: reformatting, after removing the redundant annotations." >&2
+    if ! compile-project --format "$toplevel"; then
+      echo "$PROGRAM: the formatter failed, so this restores the files." >&2
+      git -C "$toplevel" restore --source=HEAD --staged --worktree -- .
+      return 0
+    fi
+    # The files that the formatter changed and that this did not edit.
+    local changed reformatted_others=()
+    while IFS= read -r changed; do
+      if [[ " ${edited[*]} " != *" $toplevel/$changed "* ]]; then
+        reformatted_others+=("$toplevel/$changed")
+      fi
+    done < <(git -C "$toplevel" diff --name-only HEAD)
+    if [ ${#reformatted_others[@]} -gt 0 ]; then
+      echo "$PROGRAM: the formatter also changed these files, which do not belong in the commit of the removals, so this discards their changes:" >&2
+      printf '  %s\n' "${reformatted_others[@]}" >&2
+      git restore --source=HEAD --staged --worktree -- "${reformatted_others[@]}"
+    fi
+  fi
+  # Check that no diagnostic remains on a changed line.
+  local diff_file=$tmp_dir/lint-diff-fixed.diff state_before status_before i
+  local output_file log_file errors_file command status start_seconds remaining=""
+  state_before=$(repository_state)
+  # The status and a hash of the changes, because the status of a file that this edited
+  # stays " M" when a command changes the file further.
+  status_before=$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)
+  if ! git diff --merge-base "$base" > "$diff_file"; then
+    remaining="\`git diff --merge-base ${base:0:12}\` failed"
+  fi
+  for ((i = 0; i < count && ${#remaining} == 0; i++)); do
+    output_file=$tmp_dir/lint-diff-fixed-$((i + 1)).txt
+    log_file=$tmp_dir/lint-diff-fixed-$((i + 1)).log
+    errors_file=$tmp_dir/lint-diff-fixed-$((i + 1)).errors
+    command=${ran_texts[i]//"${ran_paths[i]}"/"$(printf '%q' "$output_file")"}
+    echo "$PROGRAM: running this command again, after removing the redundant annotations:" >&2
+    echo "  $command" >&2
+    start_seconds=$SECONDS
+    run_step "$log_file" "$toplevel" "${step_runner[@]}" bash -c "$command"
+    status=$?
+    if [ "$(repository_state)" != "$state_before" ] \
+      || [ "$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" != "$status_before" ]; then
+      echo "$PROGRAM: this command changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+      echo "  $command" >&2
+      git status --short --branch >&2
+      echo "Inspect the change, undo it, and run $PROGRAM again." >&2
+      exit 1
+    fi
+    # A command that reports no diagnostic, such as one that fails because it cannot
+    # download a dependency, would make `lint-diff.py` select no line.
+    if step_timed_out "$status" "$start_seconds"; then
+      remaining="\`$command\` ran longer than $step_time_limit_text"
+    elif [ "$status" -ne 0 ] && ! grep -q -E ': (warning|error): ' "$output_file" 2> /dev/null; then
+      remaining="\`$command\` failed (exit status $status) without reporting any diagnostic"
+    elif ! lint-diff.py --guess-strip "$diff_file" "$output_file" > "$output_file.selected" 2> "$errors_file"; then
+      remaining="\`lint-diff.py --guess-strip $diff_file $output_file\` selected some \
+lines or failed"
+    fi
+  done
+  if [ -n "$remaining" ]; then
+    echo "$PROGRAM: after the removal of the redundant annotations, $remaining, so this restores the files." >&2
+    git restore --source=HEAD --worktree -- "${edited[@]}"
+    lint_diff_run_context+="
+
+\`fix-ci\` removed the annotations that the diagnostics above report as redundant, but \
+after that, $remaining.  So \`fix-ci\` restored the files to HEAD."
+    return 0
+  fi
+  if ! git commit -q -m "Remove redundant annotations" -- "${edited[@]}"; then
+    echo "$PROGRAM: could not commit the removal of the redundant annotations, so this restores the files." >&2
+    git restore --source=HEAD --staged --worktree -- "${edited[@]}"
+    lint_diff_run_context+="
+
+\`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
+each command again, and \`lint-diff.py\` selected no line from its output, but \
+\`git commit\` failed.  So \`fix-ci\` restored the files to HEAD."
+    return 0
+  fi
+  local commit
+  commit=$(git rev-parse --short=12 HEAD)
+  echo "$PROGRAM: committed the removal of the redundant annotations as commit $commit." >&2
+  # Why this did not push the commit, or the empty string if it pushed it.
+  local not_pushed="" pr_head pr_branch branch_ref push_remote push_output
+  if [ -n "$blocked_context" ]; then
+    not_pushed="the pull request is blocked by an open prerequisite"
+  elif ! read -r pr_head pr_branch < <(gh pr view --json headRefOid,headRefName \
+    --jq '.headRefOid + " " + .headRefName' 2> /dev/null) \
+    || [ -z "$pr_branch" ]; then
+    not_pushed="the pull request could not be read"
+  elif [ "$(git rev-parse HEAD~1)" != "$pr_head" ]; then
+    not_pushed="the commit before it is not the head commit of the pull request"
+  elif ! branch_ref=$(git symbolic-ref -q HEAD) \
+    || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
+    || [ -z "$push_remote" ]; then
+    not_pushed="\`git push\` has no remote to push to"
+  elif [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
+    not_pushed="branch $pr_branch in remote $push_remote is not at the commit before it, \
+or that remote could not be read"
+  elif ! push_output=$(git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
+    printf '%s\n' "$push_output" >&2
+    not_pushed="\`git push $push_remote HEAD:$pr_branch\` failed"
+  fi
+  if [ -n "$not_pushed" ]; then
+    echo "$PROGRAM: did not push commit $commit, because $not_pushed." >&2
+    lint_diff_run_context+="
+
+\`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
+each command again, and \`lint-diff.py\` selected no line from its output.  \`fix-ci\` \
+committed the removal as commit $commit, but did not push that commit, because \
+$not_pushed.  So the diagnostics above no longer need a fix, but the commit does need \
+to be pushed."
+    return 0
+  fi
+  echo "$PROGRAM: pushed commit $commit, which removes the redundant annotations." >&2
+  # Each failure that `rerun-failed-ci` reports as not transient and that is not an
+  # error that `ci-lint-diff` reported, one per line.  It omits the lines of a job's run
+  # history.
+  local other_failures
+  other_failures=$(sed -n -E -e '/^ +run [0-9]+:/d' -e '/^ +.*: (timed out, )?not transient/p' \
+    <<< "$rerun_output" | grep -v -e '; ci-lint-diff reported it, from the diagnostics in ')
+  if [ -z "$other_failures" ] && [ "$count" -eq "$(grep -c . <<< "$lint_diff_paths")" ] \
+    && [ -z "$pull_upstream_context" ] && [ -z "$rerun_steps_context" ]; then
+    echo "$PROGRAM: removing the redundant annotations fixed every failure that was not transient." >&2
+    echo "Run $PROGRAM again after the CI finishes." >&2
+    exit 0
+  fi
+  lint_diff_run_context+="
+
+\`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
+each command again, and \`lint-diff.py\` selected no line from its output.  \`fix-ci\` \
+committed the removal as commit $commit, and pushed that commit, which started a new CI \
+run.  So rerun no job, and do not fix the diagnostics above again.  Fix each other \
+failure that is not transient, commit, and push."
 }
 
 # Text for Claude Code that describes the failure of `git-pull-upstream`, or the empty
@@ -1453,6 +1806,76 @@ failure_lines_before_end() {
         }
       }
     '
+}
+
+# If $1 is the URL of a GitHub Actions job, such as
+# https://github.com/ORG/REPO/actions/runs/123/job/456, writes to file $5 the log of
+# failed step $2 of that job and prints the lines of file $5 that FAILURE_LINE_RE
+# matches, as failure_lines_before_end prints the lines of a whole file with $3 and $4 as
+# its $3 and $4.  The log is the one that `gh run view --log-failed` prints, without the
+# job's name, the step's name, and the byte order mark and the time with which that log
+# begins a line.  If `gh` cannot find the log of each step, it prints the whole log of
+# the job and names the step of each line "UNKNOWN STEP"; then file $5 holds the lines
+# from each line "##[group]$2", which starts the header of step $2 if $2 is that
+# header's first line as rerun-failed-ci names such a step, to the header of the next
+# step.  If that log names no step $2 and has no such header, as when $2 is "formatting
+# check", file $5 holds the log of all the failed steps of the job, or the whole log of
+# the job without the "Set up job" step and the steps that clean up after the job's
+# steps.  File $5 omits each line "##[error]Process completed with exit code N." with
+# which GitHub ends the log of a failed step, because that line reports no failure beyond
+# the step's failure itself.  Returns 0 if file $5 holds the log of step $2 only, 1 if it
+# holds the log of all the failed steps, 2 if it holds the whole log of the job, and 3 if
+# $1 is not the URL of a GitHub Actions job; then this writes no file $5.  Prints nothing
+# if `gh` cannot read the job's log.
+ci_failure_lines() {
+  local github_job_url_re='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
+  if ! [[ $1 =~ $github_job_url_re ]]; then
+    return 3
+  fi
+  local raw_log_file=$5.raw status
+  gh run view --log-failed --job "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" \
+    > "$raw_log_file" 2> /dev/null
+  # The first pass over the log sets "found" if a line belongs to step $2, "labeled" if a
+  # line belongs to another named step, "sectioned" if a line of the whole log of the job
+  # is the first line of the header of step $2, and "set_up_end" to the number of the
+  # line with which the runner ends the "Set up job" step in the whole log of the job.
+  # The second pass sets "ended" at the first line of the steps that clean up after the
+  # job's steps, and "in_step" while a line of the whole log of the job is in step $2.
+  LC_ALL=C awk -v step="$2" 'BEGIN { FS = "\t"; header = "##[group]" step }
+    function text(t) {
+      t = $0; sub(/^[^\t]*\t[^\t]*\t/, "", t); sub(/^\357\273\277/, "", t)
+      sub(/^[0-9][-0-9T:.]*Z ?/, "", t); return t
+    }
+    NR == FNR {
+      if ($2 == step) {
+        found = 1
+      } else if ($2 != "UNKNOWN STEP") {
+        labeled = 1
+      } else {
+        t = text()
+        if (t == header) { sectioned = 1 }
+        if (!set_up_end && t ~ /^Complete job name: /) { set_up_end = FNR }
+      }
+      next
+    }
+    { t = text() }
+    t ~ /^##\[error\]Process completed with exit code -?[0-9]+\.$/ { next }
+    found { if ($2 == step) { print t }; next }
+    labeled { print t; next }
+    t ~ /^(Post job cleanup\.|Cleaning up orphan processes|Evaluate and set job outputs)$/ {
+      ended = 1
+    }
+    ended { next }
+    sectioned {
+      if (t == header) { in_step = 1 } else if (t ~ /^##\[group\]Run /) { in_step = 0 }
+      if (in_step) { print t }
+      next
+    }
+    FNR > set_up_end { print t }
+    END { exit ((found || sectioned) ? 0 : labeled ? 1 : 2) }' "$raw_log_file" "$raw_log_file" > "$5"
+  status=$?
+  failure_lines_before_end "$5" "$(($(wc -l < "$5") + 1))" "$3" "$4"
+  return "$status"
 }
 
 # Prints the state of the repository that a script that rerun_failed_steps runs must not
@@ -1862,6 +2285,26 @@ hook_runners() {
      "pre-commit/action": runner($pre_commit_command; $pre_commit_reason)}'
 }
 
+# Matches a line of the output of `rerun-failed-ci` that reports a job that a rerun does
+# not fix, as in "  build: not transient; error: src/A.java:12: error: cannot find symbol"
+# or "  build: timed out, not transient".  It does not match a line of a job's run
+# history, such as "    run 1: not transient; ...", which names a run rather than a job.
+not_transient_line_re='^  [^ ].*: (timed out, )?not transient'
+
+# Matches a line of the output of `rerun-failed-ci` that reports that a job's formatting
+# check failed, as in "  build: not transient; formatting check failed: The following
+# files had format violations:".
+formatting_line_re="$not_transient_line_re; formatting check failed: "
+
+# Matches the suffix of a line of the output of `rerun-failed-ci` that names the Gradle
+# task that failed first in a job, as in "; Gradle task :framework:spotlessJavaCheck
+# failed", and captures the task, as in ":framework:spotlessJavaCheck".
+gradle_task_re='; Gradle task (:?[A-Za-z0-9_][A-Za-z0-9_:.-]*) failed'
+
+# Matches the last component of the name of a Gradle formatting task, as in
+# "spotlessJavaCheck" or "checkFormat".
+formatting_task_re='[Ss]potless|[Ff]ormat'
+
 # Text for Claude Code that says that the pull request's branch changed while
 # `git-pull-upstream` ran and describes the rerun of the failed steps, or the empty
 # string if rerun_failed_steps did not run.
@@ -1919,15 +2362,6 @@ $changed"
   local pushed="$changed  That commit is HEAD."
   # quick_jobs_note is set only by wait_for_quick_jobs, below.
   quick_jobs_note=""
-  # Each job whose formatting check failed, one per line, from lines of the output of
-  # `rerun-failed-ci` such as "  build: not transient; formatting check failed: ...".
-  # It omits the lines of a job's run history, such as "    run 1: not transient; ...",
-  # which name a run rather than a job.  rerun_output is set by the code that runs
-  # `rerun-failed-ci`.
-  local formatting_jobs
-  formatting_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' \
-    -e 's/^ +(.*): (timed out, )?not transient; formatting check failed: .*/\1/p' \
-    <<< "$rerun_output")
   local toplevel
   toplevel=$(git rev-parse --show-toplevel) || exit 1
   # The Gradle formatting tasks that failed in the formatting checks, as in
@@ -1936,13 +2370,13 @@ $changed"
   # failed Gradle formatting task for each job whose formatting check failed, and each of
   # those names contains only characters that are safe in a shell script.  The header
   # comment of this file says which tasks are formatting tasks.
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
   local formatting_tasks=""
-  if [ -n "$formatting_jobs" ] && [ -x "$toplevel/gradlew" ]; then
-    local line task formatting_line_re='^  [^ ].*: (timed out, )?not transient; formatting check failed: '
-    local task_re='; Gradle task (:?[A-Za-z0-9_][A-Za-z0-9_:.-]*) failed'
-    local formatting_task_re='[Ss]potless|[Ff]ormat'
+  if grep -q -E -e "$formatting_line_re" <<< "$rerun_output" \
+    && [ -x "$toplevel/gradlew" ]; then
+    local line task
     while IFS= read -r line; do
-      if ! [[ $line =~ $task_re ]]; then
+      if ! [[ $line =~ $gradle_task_re ]]; then
         formatting_tasks=""
         break
       fi
@@ -2013,17 +2447,19 @@ circleci working_directory .circleci'
   # "formatting" is "failed"; and each distinct pair of a shell and a script among them,
   # one JSON object per line, in the order that rerun-failed-ci wrote them, after the
   # script of step "formatting check" that runs formatting_tasks, if formatting_tasks is
-  # set.  Such an object has the names of the jobs that ran the script; the key "kind":
-  # "task" for the script of step "formatting check", "formatting" for a script that
-  # only jobs whose formatting check failed ran, or null otherwise; and the key "hook",
-  # which is true if hook_steps_jq gave the step its script, as in {"jobs": ["build"],
-  # "step": "Run ./gradlew build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew
-  # build", "kind": null, "hook": null}.  Two pairs are the same if their scripts are the
-  # same and either their shells are the same except for the directory of the shell's
-  # program, as in "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple
-  # command, as `simple_script` tests, which every POSIX shell runs in the same way.  Of
-  # two pairs that are the same, the object has the shell of the first, and its "hook"
-  # is true if either pair's "hook" is true.
+  # set.  Such an object has the names of the jobs that ran the script; the URLs of
+  # those jobs, in which null stands for an unknown URL; the key "kind":  "task" for the
+  # script of step "formatting check", "formatting" for a script that only jobs whose
+  # formatting check failed ran, or null otherwise; and the key "hook", which is true if
+  # hook_steps_jq gave the step its script, as in {"jobs": ["build"], "urls":
+  # ["https://github.com/ORG/REPO/actions/runs/123/job/456"], "step": "Run ./gradlew
+  # build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "kind": null,
+  # "hook": null}.  Two pairs are the same if their scripts are the same and either their
+  # shells are the same except for the directory of the shell's program, as in
+  # "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple command, as
+  # `simple_script` tests, which every POSIX shell runs in the same way.  Of two pairs
+  # that are the same, the object has the shell of the first, and its "hook" is true if
+  # either pair's "hook" is true.
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
@@ -2049,8 +2485,8 @@ circleci working_directory .circleci'
                   "typeset", "local", "let", "print")
              | not);
       (if $tasks == "" then []
-       else [.[] | select(.formatting == "failed") | .job] | unique
-         | map({job: ., step: "formatting check", shell: "bash -e {0}",
+       else [.[] | select(.formatting == "failed")] | unique_by([.job, .url])
+         | map({job: .job, url: .url, step: "formatting check", shell: "bash -e {0}",
                 script: ("./gradlew " + $tasks), kind: "task"})
        end)
       + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
@@ -2059,12 +2495,13 @@ circleci working_directory .circleci'
              and (($s.script | simple_script) or (.shell | shell_key) == ($s.shell | shell_key)))
          | index(true)) as $i
         | if $i == null
-          then . + [{jobs: [$s.job], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
+          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
           else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
                               elif . == "formatting" and $s.kind == "formatting" then "formatting"
                               else null end)
             | .[$i].hook |= (. == true or $s.hook == true)
             | if any(.[$i].jobs[]; . == $s.job) then . else .[$i].jobs += [$s.job] end
+            | if any(.[$i].urls[]; . == $s.url) then . else .[$i].urls += [$s.url] end
           end)
       | .[]'
   # Why this cannot rerun the failed steps, or the empty string if it can.
@@ -2159,9 +2596,9 @@ If no failure recurs, change no code."
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
-  # holds its output, and a one-line summary such as '"Run ./gradlew build" of build (exit
-  # status 1)'.
-  local failure_texts=() failure_output_files=() failure_summaries=()
+  # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
+  # status 1)', and the known URLs of the CI jobs that ran it, separated by spaces.
+  local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
   state_before=$(repository_state)
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file words word command=() status
@@ -2253,6 +2690,8 @@ $changed_files
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("$step_output_file")
+    failure_steps+=("$step")
+    failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 \`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the script.  The \
 script${script_note} was:
@@ -2292,27 +2731,67 @@ formatting check did not fail"
     # most 64 KiB of it:  output_bytes for each failed script.  Of those bytes, the lines
     # that look like reports of failures before the end of the output take at most
     # report_bytes, which is enough for their introduction and for 20 lines of
-    # line_bytes bytes each, and the end of the output takes the rest.  If line_bytes is
-    # too small for a useful line, as when 14 or more scripts failed, the prompt omits
-    # such lines.
+    # line_bytes bytes each, the text about such lines of the CI log takes about
+    # report_bytes too, and the end of the output takes the rest.  If line_bytes is too
+    # small for a useful line, as when 14 or more scripts failed, the prompt omits such
+    # lines.
     local output_bytes=$((65536 / failure_count)) failures="" i failure_lines
     local report_bytes=$((output_bytes / 4))
     local line_bytes=$(((report_bytes - 400) / 20 - 1))
     if [ "$line_bytes" -gt 300 ]; then
       line_bytes=300
     fi
-    local end_bytes first_end_line
+    local end_bytes first_end_line job_urls job_url ci_lines ci_text ci_log_file ci_log_text
     for i in "${!failure_texts[@]}"; do
+      # Text about the lines of the CI log of the failed step of the first job that ran
+      # the script, among those whose log has lines that look like reports of failures,
+      # preceded by the separator after the text about the end of the output, or the
+      # empty string if there is no such job.  That text takes its own length of
+      # output_bytes.
+      ci_text=""
+      end_bytes=$output_bytes
+      if [ "$line_bytes" -ge 40 ]; then
+        read -r -a job_urls <<< "${failure_job_urls[i]}"
+        for job_url in "${job_urls[@]}"; do
+          ci_log_file=$tmp_dir/ci-log-$((i + 1))-${job_url##*/}.txt
+          ci_lines=$(ci_failure_lines "$job_url" "${failure_steps[i]}" 10 "$line_bytes" \
+            "$ci_log_file")
+          case $? in
+            0) ci_log_text="failed step \"${failure_steps[i]}\" of job $job_url" ;;
+            1) ci_log_text="the failed steps of job $job_url" ;;
+            *) ci_log_text="job $job_url, without the steps that set up the job and clean up after it," ;;
+          esac
+          if [ -n "$ci_lines" ]; then
+            ci_text="
+
+These lines of the CI log of $ci_log_text look like reports of failures.  File \
+$ci_log_file holds that log, as \`gh run view --log-failed\` prints it but without the \
+job's name, the step's name, and the time at the start of each line.  \`fix-ci\` \
+precedes each line by its line number in that file and truncates it to $line_bytes \
+bytes, and if more than 20 such lines match, \`fix-ci\` shows only the first 10 and the \
+last 10 of them:
+
+$ci_lines
+
+Compare them with the failures on this machine.  A failure that occurs only in CI can \
+come from a difference between the CI machine and this one, such as its operating \
+system, and a failure that occurs only on this machine can come from a flaky test."
+            end_bytes=$((end_bytes - $(printf '%s' "$ci_text" | wc -c)))
+            break
+          fi
+        done
+      fi
       # Text about the lines that look like reports of failures before the end of the
       # output, followed by the separator before the text about the end of the output.
       failure_lines=""
-      end_bytes=$((output_bytes - report_bytes))
       if [ "$line_bytes" -ge 40 ]; then
-        first_end_line=$(end_first_complete_line "${failure_output_files[i]}" 100 "$end_bytes")
+        first_end_line=$(end_first_complete_line "${failure_output_files[i]}" 100 \
+          "$((end_bytes - report_bytes))")
         failure_lines=$(failure_lines_before_end "${failure_output_files[i]}" \
           "$first_end_line" 10 "$line_bytes")
       fi
       if [ -n "$failure_lines" ]; then
+        end_bytes=$((end_bytes - report_bytes))
         failure_lines="  These lines of its output, which precede the end of its output \
 below, look like reports of failures.  \`fix-ci\` precedes each line by its line number \
 and truncates it to $line_bytes bytes, and if more than 20 such lines precede the end of \
@@ -2322,10 +2801,9 @@ $failure_lines
 
 "
       else
-        # The end of the output takes all output_bytes bytes, so it shows at least the
-        # lines that end_first_complete_line counted.
+        # The end of the output takes the bytes that the CI log's lines do not, so it
+        # shows at least the lines that end_first_complete_line counted.
         failure_lines="  "
-        end_bytes=$output_bytes
       fi
       failures+="
 
@@ -2333,7 +2811,7 @@ ${failure_texts[i]}${failure_lines}The end of its output (at most 100 lines and 
 omitting each line of nested shell tracing (which starts with \"++ \", \"+++ \", and so \
 on) except the last 10 and except each line of a unified diff, was:
 
-$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$end_bytes")"
+$(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$end_bytes")${ci_text}"
     done
     local others=""
     if [ "$failure_count" -lt "$n" ]; then
@@ -2524,26 +3002,30 @@ job that was cancelled; fix only the failures that are not transient."
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test`", or the empty string if no
   # Gradle task failed.  It omits the lines of a job's run history, such as "    run 1:
   # not transient; ...", which describe earlier runs, not the latest failure.  If such a
-  # line ends with the classes of the tests that failed, as in "; failed test classes:
-  # ATest, org.example.BTest", the command runs only those classes' tests, as in
-  # "`./gradlew :test --tests ATest --tests org.example.BTest`".  It runs every test of
-  # the task if `rerun-failed-ci` omits some of the classes (with ", and N more") or if
-  # some class's name is not a plain Java name, such as "Outer$Inner", which the shell
-  # would expand.  It passes no `--tests` option to a task whose name does not end in
-  # "test" or "Test", such as ":framework:checkInterning", because Gradle rejects that
-  # option for a task that does not run tests.  Such a line can name both a task that is
-  # not a test task and the classes of failed tests, because `rerun-failed-ci` names the
-  # first task that failed, but the failed test classes of every task.
+  # line ends with the tests that failed, each named by its class and method or by its
+  # class alone, as in "; failed tests: ATest.testFoo, org.example.BTest", the command
+  # passes a `--tests` filter for each name, as in "`./gradlew :test --tests
+  # ATest.testFoo --tests org.example.BTest`"; the filter of a class named alone selects
+  # every test of that class.  It runs every test of the task if `rerun-failed-ci` omits
+  # some of the tests (with ", and N more") or if some test's name is not made of plain
+  # Java names, such as "Outer$Inner", which the shell would expand.  It passes no `--tests`
+  # option to a task whose name does not end in "test" or "Test", such as
+  # ":framework:checkInterning", because Gradle rejects that option for a task that does
+  # not run tests.  Such a line can name both a task that is not a test task and failed
+  # tests, because `rerun-failed-ci` names the first task that failed, but the failed
+  # tests of every task.  For the same reason, a `--tests` filter can name a test of
+  # another task and select no test, and Gradle reports no error if another filter of
+  # the command selects a test.
   gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\3\t\4/p' \
     <<< "$rerun_output" \
     | while IFS=$'\t' read -r task rest; do
       tests=""
       if [[ $task == *[Tt]est ]] \
-        && [[ $rest =~ \;\ failed\ test\ classes:\ ([A-Za-z0-9_., ]+)$ ]] \
+        && [[ $rest =~ \;\ failed\ tests:\ ([A-Za-z0-9_., ]+)$ ]] \
         && [[ ${BASH_REMATCH[1]} != *" more" ]]; then
-        read -r -a classes <<< "${BASH_REMATCH[1]//,/ }"
-        for class in "${classes[@]}"; do
-          tests+=" --tests $class"
+        read -r -a filters <<< "${BASH_REMATCH[1]//,/ }"
+        for filter in "${filters[@]}"; do
+          tests+=" --tests $filter"
         done
       fi
       echo "\`./gradlew $task$tests\`"
@@ -2554,10 +3036,20 @@ job that was cancelled; fix only the failures that are not transient."
 
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
-Run each of these commands as written:  a \`--tests\` option in it already selects the \
-test classes that failed, and a command without one runs the whole task.  If \
+Run each of these commands as written:  a \`--tests\` option in it selects a test \
+that failed, or every test of a class when \`rerun-failed-ci\` names the class alone, \
+and a command without one runs the whole task.  If \
 Gradle reports \"No tests found for given includes\", run the task without any \
-\`--tests\` option.  After you fix the failure, run the task again without any \
+\`--tests\` option.  A \`--tests\` option can select no test, and Gradle reports no \
+error if another \`--tests\` option of the command selects a test.  That happens when \
+the test belongs to a task other than the one in the command, because \
+\`rerun-failed-ci\` names only the first task that failed but the failed tests of every \
+task, or when the name after the class is a test's display name rather than its method \
+name.  So check, as in the test reports under the project's \
+\`build/test-results/TASKNAME\` directory (such as \`framework/build/test-results/test\` \
+for \`:framework:test\`), that the command ran each test that it names.  For each test that it did not \
+run, run the test's class in the task that contains the test, or run that whole task.  \
+After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task."
   fi
@@ -2618,8 +3110,53 @@ else
   echo "$PROGRAM: is-agent-working is not on the PATH, so this does not check whether an AI agent is working in $PWD." >&2
 fi
 
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
+# that a rerun does not fix, and reports for each such job only a failure that
+# `compile-project --format` fixes.  That is, each line that not_transient_line_re
+# matches, and there is at least one:
+#  * matches formatting_line_re and reports Spotless's message, as in "  build: not
+#    transient; formatting check failed: The following files had format violations:".
+#    A line that reports another formatter, such as Black's "would reformat src/a.py",
+#    or a pre-commit or prek hook, as in "; formatting check failed: hook ruff-format
+#    modified files", does not qualify, because `compile-project --format` runs only
+#    the formatter that the buildfile configures, which need not be that formatter;
+#  * contains none of "; error: ", "; failed tests: ", and "; Gradle build failed",
+#    which report a compiler error, a failed test, and a failed Gradle build; and
+#  * names no failed Gradle task, or names a Gradle formatting task, as in "; Gradle task
+#    :spotlessJavaCheck failed" (formatting_task_re matches the last component of its
+#    name).
+# Returns 1 otherwise.  Other lines, such as "  build: transient", "  build: cancelled,
+# not rerun", and "  Its conclusion is success.", report jobs that the new CI run that
+# the push of the formatter's changes starts reruns, or report no job.
+only_formatting_failures() {
+  local line found=false
+  while IFS= read -r line; do
+    if ! [[ $line =~ $formatting_line_re ]] \
+      || [[ $line != *"; formatting check failed: "*"had format violations"* ]] \
+      || [[ $line == *"; error: "* ]] \
+      || [[ $line == *"; failed tests: "* ]] \
+      || [[ $line == *"; Gradle build failed"* ]]; then
+      return 1
+    fi
+    if [[ $line =~ $gradle_task_re ]] \
+      && ! [[ ${BASH_REMATCH[1]##*:} =~ $formatting_task_re ]]; then
+      return 1
+    fi
+    found=true
+  done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
+  [ "$found" = true ]
+}
+
 pull_upstream
 reformat_and_push
+if [ "$reformat_pushed_to_current_branch" = true ] \
+  && [ -z "$pull_upstream_context" ] \
+  && [ -z "$rerun_steps_context" ] \
+  && only_formatting_failures; then
+  echo "$PROGRAM: the formatting check of each failed job failed, and the push of the formatter's changes fixes that, so this does not run Claude." >&2
+  echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that the formatting failures hid." >&2
+  exit 0
+fi
 set_merged_context
 set_lint_diff_context
 echo "$PROGRAM: running Claude." >&2
@@ -2640,6 +3177,42 @@ if [ -f "$config_file" ] \
   fi
 fi
 
+# Where Claude Code can read the log of a failed job (see the comment at the top).
+logs_context="
+
+To read the log of a failed job, do not read a file that holds a token.  Azure \
+Pipelines and CircleCI serve the logs of a public repository's jobs without \
+credentials, and \`gh\` uses its own stored login.
+
+Azure Pipelines serves a build's records, each with the URL of its log in \
+\"log.url\", at \
+https://dev.azure.com/ORG/PROJECT/_apis/build/builds/BUILD_ID/timeline?api-version=7.0 \
+, where BUILD_ID is the build's id, such as 12345 in \
+https://dev.azure.com/ORG/PROJECT/_build/results?buildId=12345 , not its build number, \
+such as 20261208.3.
+
+CircleCI serves a workflow's jobs, each with its status and its job number in \
+\"job_number\", at https://circleci.com/api/v2/workflow/WORKFLOW/job , where WORKFLOW \
+is the workflow's UUID, such as 28344022-4ebc-4f96-89a5-26d9d7bc5193 in \
+https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/28344022-4ebc-4f96-89a5-26d9d7bc5193 \
+.  CircleCI serves a job's steps at \
+https://circleci.com/api/v1.1/project/gh/ORG/REPO/JOB_NUMBER , where JOB_NUMBER is \
+the job's number, such as 354992 in \
+https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/WORKFLOW/jobs/354992 \
+.  Each step has a list of actions in \"actions\", and each action has its status and \
+the URL of its output in \"output_url\".
+
+\`gh run view --repo ORG/REPO --log-failed --job JOB_ID\` prints the log of the failed \
+steps of a GitHub Actions job, where ORG/REPO is the GitHub slug of the repository in \
+the job's URL and JOB_ID is the job's id, such as 145572254594 in \
+https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 , not the run's \
+id, such as 47487443055, and not the job's name.  If that command prints nothing, or \
+refuses because the run is still in progress, then \
+\`gh api repos/ORG/REPO/actions/jobs/JOB_ID/logs\` prints the job's whole log.
+
+Write a long log to a file in a scratch directory and search it, rather than printing \
+it whole."
+
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
 
@@ -2651,7 +3224,7 @@ transiently, because the push starts a new CI run.
 
 If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
-jobs rather than changing the code.${rerun_context}${lint_diff_context}\
+jobs rather than changing the code.${rerun_context}${logs_context}${lint_diff_context}\
 ${pull_upstream_context}${rerun_steps_context}${reformat_context}${merged_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \

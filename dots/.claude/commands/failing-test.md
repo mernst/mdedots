@@ -1,1 +1,1 @@
-../../.agents/skills/crreview-resolve/SKILL.md
+../../.agents/skills/failing-test/SKILL.md
