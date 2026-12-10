@@ -264,10 +264,7 @@
 # It runs the command only if all of the following hold:
 #  * `lint-diff.py` is on the PATH, and this fetched BASE.
 #  * This did not rerun the failed steps on HEAD (as "Rerunning the failed steps"
-#    describes), because their scripts might have run the command already.  If it did
-#    rerun them and their scripts wrote FILE on this machine, this runs `lint-diff.py
-#    --guess-strip` on the output of `git diff --merge-base BASE` and on a copy of FILE,
-#    and gives Claude Code the first 50 lines that `lint-diff.py` selected.
+#    describes), because their scripts might have run the command already.
 #  * The working copy has no uncommitted changes and no untracked files that
 #    `.gitignore` does not ignore, and no merge, rebase, cherry-pick, or revert is in
 #    progress.
@@ -292,6 +289,13 @@
 # changes the working copy, HEAD, the branch that HEAD names, or the repository's
 # configuration file, this leaves the change in place and exits with a failure status,
 # without running Claude Code.
+#
+# If this reran the failed steps on HEAD and their scripts wrote FILE on this machine
+# (relative to the top-level directory of the working copy, if FILE is relative), this
+# runs `lint-diff.py --guess-strip` on the output of `git diff --merge-base BASE` and on
+# a copy of FILE, and gives Claude Code the first 50 lines that `lint-diff.py` selected,
+# or the end of its error output if it fails.  If their scripts wrote no such file, this
+# tells Claude Code so.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
