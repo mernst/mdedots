@@ -264,7 +264,10 @@
 # fetch BASE, it gives Claude Code the same command, preceded by the `git fetch` command
 # that fetches BASE from the pull request's base repository.  If this cannot read BASE,
 # it tells Claude Code to fetch the pull request's base branch from that repository with
-# `git fetch URL BRANCH` and to diff with `git diff --merge-base FETCH_HEAD`.
+# `git fetch URL BRANCH` and to diff with `git diff --merge-base FETCH_HEAD`.  It tells
+# Claude Code not to run the command while another build runs in the same working copy
+# directory, because the two builds can write the same outputs, as `./gradlew
+# compileJava -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.
 #
 # So that Claude Code learns the diagnostics on changed lines without running the
 # command that writes FILE, this runs that command on HEAD before it runs Claude Code.
@@ -1179,7 +1182,10 @@ https://github.com/plume-lib/plume-scripts , which prints only the diagnostics o
 changed lines.  If the command runs a Gradle task for every subproject, as \
 \`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
 file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
-less time."
+less time.  Do not run the command while another build runs in the same working copy \
+directory, such as a Gradle task that reproduces another failure:  the command can \
+write the same build outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the \
+compiled classes that \`./gradlew test\` uses, and then either build can fail."
   if [ "$base_status" -eq 0 ]; then
     run_lint_diff_writers "$pr_base_oid"
   else
