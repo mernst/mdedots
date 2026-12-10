@@ -76,7 +76,13 @@
 # same way that it runs a script, as the script of a step named "formatting check".  If
 # they succeed, this then reruns the failed steps of those jobs too, because a
 # formatting failure can hide another failure, as when Gradle stops at its first failed
-# task.  If they fail, this does not rerun those steps.  CI makes
+# task.  If they fail, this does not rerun those steps.  A job whose line instead
+# reports that a hook of prek or pre-commit modified files, as in "; formatting check
+# failed: hook gradle-spotless modified files", needs no Gradle task:  this reruns each
+# failed step of the job that ran the hooks (described below), which reruns the
+# formatting check itself, like a step of a job whose formatting check did not fail.  It
+# reruns the job's other failed steps under the same conditions as those of a job whose
+# line names a Gradle formatting task.  CI makes
 # `gradlew-retry` (from https://github.com/plume-lib/plume-scripts ), which runs
 # `./gradlew` and retries a build whose dependency resolution failed transiently, in an
 # earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.  This
@@ -2331,6 +2337,12 @@ not_transient_line_re='^  [^ ].*: (timed out, )?not transient'
 # files had format violations:".
 formatting_line_re="$not_transient_line_re; formatting check failed: "
 
+# Matches a line of the output of `rerun-failed-ci` that reports that a job's formatting
+# check failed because a hook of prek or pre-commit modified files, as in "  prek: not
+# transient; formatting check failed: hook gradle-spotless modified files; failed hooks:
+# gradle-spotless".
+hook_formatting_re="$formatting_line_re"'hook [^ ;]+ modified files'
+
 # Matches the suffix of a line of the output of `rerun-failed-ci` that names the Gradle
 # task that failed first in a job, as in "; Gradle task :framework:spotlessJavaCheck
 # failed", and captures the task, as in ":framework:spotlessJavaCheck".
@@ -2356,7 +2368,9 @@ reran_steps_commit=""
 # to commit $1 while `git-pull-upstream` ran.  For the jobs whose formatting check
 # failed, runs first the Gradle formatting tasks that failed in those formatting checks,
 # if `rerun-failed-ci` names them, and reruns the failed steps of those jobs only if
-# those tasks succeed.  If this cannot rerun the failed steps of some jobs, and each of
+# those tasks succeed.  It reruns a step that ran the hooks of prek or pre-commit as if
+# the step's job had not failed its formatting check, because rerunning the step reruns
+# that check.  If this cannot rerun the failed steps of some jobs, and each of
 # those jobs is quick, it first waits up to $quick_job_wait_seconds seconds (by calling
 # wait_for_quick_jobs) for those jobs to finish in the new CI run, and if each of them
 # passes, it disregards them.  If every script that it reruns succeeds, either no job's
@@ -2402,7 +2416,8 @@ $changed"
   # The Gradle formatting tasks that failed in the formatting checks, as in
   # ":framework:spotlessJavaCheck :checker:spotlessJavaCheck", or the empty string if this
   # does not run them.  This runs them, as one more script, if `rerun-failed-ci` names a
-  # failed Gradle formatting task for each job whose formatting check failed, and each of
+  # failed Gradle formatting task for each job whose formatting check failed, other than
+  # a job whose formatting check failed because a git hook modified files, and each of
   # those names contains only characters that are safe in a shell script.  The header
   # comment of this file says which tasks are formatting tasks.
   # rerun_output is set by the code that runs `rerun-failed-ci`.
@@ -2411,6 +2426,10 @@ $changed"
     && [ -x "$toplevel/gradlew" ]; then
     local line task
     while IFS= read -r line; do
+      # Rerunning the step that ran the hooks reruns this formatting check.
+      if [[ $line =~ $hook_formatting_re ]]; then
+        continue
+      fi
       if ! [[ $line =~ $gradle_task_re ]]; then
         formatting_tasks=""
         break
@@ -2456,6 +2475,11 @@ $changed"
               elif ($failed_results | length) == $job_count
                 and $formatting_count == $job_count then "failed"
               else "unknown" end)'
+  # A jq program that reads the failed steps after formatting_jq and hook_steps_jq, and
+  # sets "formatting" to null for each step that this reruns as the hooks of prek or
+  # pre-commit ("hook" is true), because rerunning that step reruns the formatting check
+  # of its job.
+  local hook_formatting_jq='map(if .hook == true then .formatting = null else . end)'
   # The JSON object $working_directory_keys that unrunnable_steps_jq describes, from the
   # configuration at HEAD, such as {"github": "working-directory"}.  `fix-ci` runs each
   # script in the top-level directory of the working copy, but `rerun-failed-ci` does
@@ -2477,9 +2501,10 @@ circleci working_directory .circleci'
   # The JSON object $hook_runners that hook_steps_jq describes.
   runners=$(hook_runners "$toplevel") || exit 1
   # The failed steps in $failed_steps_file, with the key "formatting" that formatting_jq
-  # adds and the keys that hook_steps_jq adds; the failed steps that this can rerun,
-  # which are the same but, unless formatting_tasks is set, without the steps whose
-  # "formatting" is "failed"; and each distinct pair of a shell and a script among them,
+  # adds and hook_formatting_jq adjusts, and the keys that hook_steps_jq adds; the
+  # failed steps that this can rerun, which are the same but, unless formatting_tasks is
+  # set, without the steps whose "formatting" is "failed"; and each distinct pair of a
+  # shell and a script among them,
   # one JSON object per line, in the order that rerun-failed-ci wrote them, after the
   # script of step "formatting check" that runs formatting_tasks, if formatting_tasks is
   # set.  Such an object has the names of the jobs that ran the script; the URLs of
@@ -2558,7 +2583,8 @@ because a script could change those files."
   # `rerun-failed-ci`.  jq reads that file, because the output can exceed the length
   # limit of a command-line argument.
   elif ! jq --rawfile rerun_output "$output_file" --argjson hook_runners "$runners" \
-    "($formatting_jq) | ($hook_steps_jq)" "$failed_steps_file" > "$classified_steps_file" \
+    "($formatting_jq) | ($hook_steps_jq) | ($hook_formatting_jq)" "$failed_steps_file" \
+    > "$classified_steps_file" \
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
       "$classified_steps_file") \
