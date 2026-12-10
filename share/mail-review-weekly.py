@@ -21,7 +21,7 @@ and its authorization requirements.
 
 from __future__ import annotations
 
-from mail_review import Review, Section, review_sections, start_sessions
+from mail_review import Review, Section, private_searches, review_sections, start_sessions
 
 # Every search names the labels or categories that it needs, so no prefix
 # restricts them, and none of them is about spam or trash.
@@ -41,10 +41,7 @@ WEEKLY_REVIEW_SECTIONS: tuple[Section, ...] = (
                 '"closed"'
             ),
             # Kids' daily & weekly email
-            "category:promotions label:silas label:inbox",
-            "category:social label:silas label:inbox",
-            # "category:promotions label:maeve label:inbox",
-            # "category:social label:maeve label:inbox",
+            *private_searches("weekly_kids_searches"),
             # Specific promotions email
             "from:scancafe label:inbox",
             "from:extracare label:inbox",
