@@ -78,11 +78,12 @@
 # formatting failure can hide another failure, as when Gradle stops at its first failed
 # task.  If they fail, this does not rerun those steps.  A job whose line instead
 # reports that a hook of prek or pre-commit modified files, as in "; formatting check
-# failed: hook gradle-spotless modified files", needs no Gradle task:  this reruns each
-# failed step of the job that ran the hooks (described below), which reruns the
-# formatting check itself, like a step of a job whose formatting check did not fail.  It
-# reruns the job's other failed steps under the same conditions as those of a job whose
-# line names a Gradle formatting task.  CI makes
+# failed: hook gradle-spotless modified files", needs no Gradle task if this can rerun
+# the step of the job that ran the hooks (described below):  this reruns that step,
+# which reruns the formatting check itself, like a step of a job whose formatting check
+# did not fail.  It reruns the job's other failed steps only if it runs the Gradle
+# formatting tasks of other jobs and those tasks succeed.  If this cannot rerun the step
+# that ran the hooks, the job's line names no Gradle task.  CI makes
 # `gradlew-retry` (from https://github.com/plume-lib/plume-scripts ), which runs
 # `./gradlew` and retries a build whose dependency resolution failed transiently, in an
 # earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.  This
@@ -2413,21 +2414,41 @@ $changed"
   quick_jobs_note=""
   local toplevel
   toplevel=$(git rev-parse --show-toplevel) || exit 1
+  # The JSON object $hook_runners that hook_steps_jq describes.
+  local runners
+  runners=$(hook_runners "$toplevel") || exit 1
   # The Gradle formatting tasks that failed in the formatting checks, as in
   # ":framework:spotlessJavaCheck :checker:spotlessJavaCheck", or the empty string if this
   # does not run them.  This runs them, as one more script, if `rerun-failed-ci` names a
   # failed Gradle formatting task for each job whose formatting check failed, other than
-  # a job whose formatting check failed because a git hook modified files, and each of
+  # a job whose formatting check failed because a git hook modified files and that has a
+  # step that this reruns as the hooks of prek or pre-commit, and each of
   # those names contains only characters that are safe in a shell script.  The header
   # comment of this file says which tasks are formatting tasks.
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   local formatting_tasks=""
   if grep -q -E -e "$formatting_line_re" <<< "$rerun_output" \
     && [ -x "$toplevel/gradlew" ]; then
-    local line task
+    # The name of each job that has a step that this reruns as the hooks of prek or
+    # pre-commit ("hook" is true), one per line, or nothing if `jq` cannot read the
+    # failed steps.
+    local hook_jobs
+    hook_jobs=$(jq -r --argjson hook_runners "$runners" \
+      "($hook_steps_jq) | [.[] | select(.hook == true) | .job] | unique | .[]" \
+      "$failed_steps_file" 2> /dev/null) || hook_jobs=""
+    local line task job reruns_hooks
     while IFS= read -r line; do
       # Rerunning the step that ran the hooks reruns this formatting check.
+      reruns_hooks=false
       if [[ $line =~ $hook_formatting_re ]]; then
+        while IFS= read -r job; do
+          if [ -n "$job" ] && [[ $line == "  $job: not transient;"* ]]; then
+            reruns_hooks=true
+            break
+          fi
+        done <<< "$hook_jobs"
+      fi
+      if [ "$reruns_hooks" = true ]; then
         continue
       fi
       if ! [[ $line =~ $gradle_task_re ]]; then
@@ -2486,7 +2507,6 @@ $changed"
   # not report the directory in which CI ran it.  A CircleCI job's `working_directory`
   # is usually where the job checks out the repository, which is harmless, but this does
   # not distinguish it from a step's `working_directory`.
-  local runners
   local working_directory_keys='{' separator=''
   local service key pathspec
   while read -r service key pathspec; do
@@ -2498,8 +2518,6 @@ $changed"
 azure workingDirectory :(glob)**/*.y*ml
 circleci working_directory .circleci'
   working_directory_keys+='}'
-  # The JSON object $hook_runners that hook_steps_jq describes.
-  runners=$(hook_runners "$toplevel") || exit 1
   # The failed steps in $failed_steps_file, with the key "formatting" that formatting_jq
   # adds and hook_formatting_jq adjusts, and the keys that hook_steps_jq adds; the
   # failed steps that this can rerun, which are the same but, unless formatting_tasks is
