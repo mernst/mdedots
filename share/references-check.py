@@ -8,6 +8,10 @@ bracketed number such as "[12]" at the beginning of a line.  Entries may wrap
 across several lines, as happens when text is extracted from a PDF.  If the
 file contains no such entry, the script writes an error message to standard
 error and exits with status 1, as it does when the command line names no file.
+If the labels skip a number, or if a line that lacks a "[N]" label starts with
+the next reference's number in another style, as in "2.", the script warns on
+standard error and lists the problems in its summary, because it might have
+merged or dropped references.
 
 For each reference the script gathers independent evidence that the cited work
 exists, and prints it so that a human (or an LLM) can compare the evidence
@@ -381,6 +385,15 @@ def fetch(url, tries=4, accept_json=True, delay=3.0):
     return None, "unreachable"
 
 
+# Matches a line that starts a reference, which begins with a bracketed label
+# such as "[12]".  Group 1 is the number and group 2 is the rest of the line.
+LABEL_RE = re.compile(r"\s*\[(\d+)\]\s*(.*)")
+# Matches a line that starts with a label in a style other than "[12]", such as
+# "12.", "12)", or "(12)", followed by whitespace or by the end of the line.
+# Group 1 or group 2 is the number.
+OTHER_LABEL_RE = re.compile(r"\s*(?:(\d+)[.)]|\((\d+)\))(?:\s|$)")
+
+
 def parse_refs(path):
     """Split a reference file into its entries.
 
@@ -390,7 +403,7 @@ def parse_refs(path):
     lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
     refs, num, buf = [], None, []
     for line in lines:
-        m = re.match(r"\s*\[(\d+)\]\s*(.*)", line)
+        m = LABEL_RE.match(line)
         if m:
             if num is not None:
                 refs.append((num, " ".join(buf)))
@@ -400,6 +413,55 @@ def parse_refs(path):
     if num is not None:
         refs.append((num, " ".join(buf)))
     return refs
+
+
+def label_problems(path, refs):
+    """Return a description of each way in which the labels of `path` look wrong.
+
+    parse_refs() treats a line that lacks a "[N]" label as a continuation of the
+    reference above it, and it ignores the lines before the first label.  So a
+    file whose labels skip a number, or that switches from "[1]" to "2.", can
+    yield fewer references than it holds, and a run can report that every
+    reference was confirmed although the script never looked up some of them.
+
+    Args:
+        path: a reference file
+        refs: the references of the file, as parse_refs() returns them
+
+    Returns:
+        one line of text per problem, such as "label [7] follows [5]"; empty if
+        the labels are consecutive from [1] and no unlabeled line starts with
+        the number of the next reference in another style, as in "2."
+    """
+    problems = []
+    previous = 0
+    for num, _ in refs:
+        if num != previous + 1:
+            if previous == 0:
+                problems.append(f"the first label is [{num}], not [1]")
+            else:
+                problems.append(f"label [{num}] follows [{previous}]")
+        previous = num
+    lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    # `current` is the number of the reference that parse_refs() appends the
+    # line to, and `last` is the number of the last label in any style, so
+    # that "2." then "3." after "[1]" yields two problems.
+    current = None
+    last = 0
+    for line_number, line in enumerate(lines, start=1):
+        m = LABEL_RE.match(line)
+        if m:
+            current = last = int(m.group(1))
+            continue
+        m = OTHER_LABEL_RE.match(line)
+        if m and int(m.group(1) or m.group(2)) == last + 1:
+            last += 1
+            where = f"part of [{current}]" if current is not None else "text before the first label"
+            problems.append(
+                f'line {line_number} looks like the start of a reference, but it has no "[N]"'
+                f" label, so the script treats it as {where}: {line.strip()[:60]}"
+            )
+    return problems
 
 
 # An author list, as a run of "A." / "A. B." initials followed by a surname,
@@ -1075,7 +1137,7 @@ def numbers(nums):
     return ", ".join(f"[{n}]" for n in nums)
 
 
-def summarize(results, out):
+def summarize(results, problems, out):
     """List the entries a human still has to judge, so nobody has to grep for them.
 
     A long run confirms most references and leaves a handful open, and those few
@@ -1105,18 +1167,29 @@ def summarize(results, out):
             f"NEVER CHECKED -- every service refused; re-run these: {numbers(retries)}",
             file=out,
         )
-    if not notes and not retries and not closes:
+    if problems:
+        print("LABEL PROBLEMS -- some references might be missing from this run:", file=out)
+        for problem in problems:
+            print(f"  {problem}", file=out)
+    if not notes and not retries and not closes and not problems:
         print("Every reference was confirmed by at least one service.", file=out)
 
 
-def check_all(refs, source, out):
-    """Check every reference of `source`, writing the evidence and the summary to `out`."""
+def check_all(refs, problems, source, out):
+    """Check every reference of `source`, writing the evidence and the summary to `out`.
+
+    Args:
+        refs: the references of `source`, as parse_refs() returns them
+        problems: the label problems of `source`, as label_problems() returns them
+        source: a reference file; used for diagnostics
+        out: the stream to write to
+    """
     print(f"{len(refs)} references in {source}\n", file=out)
     results = []
     for num, text in refs:
         results.append((num, check_reference(num, text, out)))
         time.sleep(1)
-    summarize(results, out)
+    summarize(results, problems, out)
 
 
 def main():
@@ -1132,11 +1205,15 @@ def main():
             f"{pathlib.Path(sys.argv[0]).name}: found no references in {sys.argv[1]}.\n"
             'Each reference must start with a label such as "[12]" at the beginning of a line.'
         )
+    problems = label_problems(sys.argv[1], refs)
+    # Warn now, too, so that the user can stop a long run and fix the file.
+    for problem in problems:
+        print(f"{pathlib.Path(sys.argv[0]).name}: warning: {problem}", file=sys.stderr)
     if len(sys.argv) > 2:
         with pathlib.Path(sys.argv[2]).open("w", encoding="utf-8") as out:
-            check_all(refs, sys.argv[1], out)
+            check_all(refs, problems, sys.argv[1], out)
     else:
-        check_all(refs, sys.argv[1], sys.stdout)
+        check_all(refs, problems, sys.argv[1], sys.stdout)
 
 
 # Guarded so that the checks can be imported and exercised one at a time, which

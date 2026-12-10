@@ -176,5 +176,81 @@ class NoReferencesTest(unittest.TestCase):
                 self.assertNotIn("confirmed", stdout.getvalue())
 
 
+def label_problems(text: str) -> list[str]:
+    """Return the label problems that references-check.py reports for a reference file.
+
+    Args:
+        text: the contents of a reference file
+
+    Returns:
+        the label problems of a file that holds `text`
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "refs.txt"
+        path.write_text(text, encoding="utf-8")
+        return references_check.label_problems(path, references_check.parse_refs(path))
+
+
+class LabelProblemsTest(unittest.TestCase):
+    """Tests of finding references that parse_refs() merges or drops."""
+
+    def test_consecutive_labels(self):
+        """Consecutive labels, with wrapped lines and a heading, have no problem."""
+        text = (
+            'References\n[1] A. Smith, "A paper," in ICSE,\n2020.\n[2] B. Jones, "Another," 2021.\n'
+        )
+        self.assertEqual(label_problems(text), [])
+
+    def test_wrapped_line_with_other_number(self):
+        """A wrapped line that starts with a number other than the next one is no problem."""
+        text = '[1] A. Smith, "A paper," in Proc. ICSE,\n2020. pp. 1-10.\n[2] B. Jones, 2021.\n'
+        self.assertEqual(label_problems(text), [])
+
+    def test_switch_to_other_style(self):
+        """A switch from "[1]" to "2." merges references, and the script reports it."""
+        text = (
+            '[1] A. Smith, "A paper," in ICSE, 2020.\n'
+            '2. B. Jones, "Another," 2021.\n'
+            '3. C. Lee, "A third," 2022.\n'
+        )
+        problems = label_problems(text)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("line 2", problems[0])
+        self.assertIn("part of [1]", problems[0])
+        self.assertIn("line 3", problems[1])
+
+    def test_other_style_label_alone_on_its_line(self):
+        """A "2." or "(3)" label alone on its line merges references; the script reports it."""
+        text = (
+            '[1] A. Smith, "A paper," 2020.\n2.\nB. Jones, "Another," 2021.\n(3)\nC. Lee, 2022.\n'
+        )
+        problems = label_problems(text)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("line 2", problems[0])
+        self.assertIn("part of [1]", problems[0])
+        self.assertIn("line 4", problems[1])
+
+    def test_other_style_before_first_label(self):
+        """A "1." entry before the first "[N]" label is dropped, and the script reports it."""
+        text = '1. A. Smith, "A paper," 2020.\n[2] B. Jones, "Another," 2021.\n'
+        problems = label_problems(text)
+        self.assertIn("the first label is [2], not [1]", problems)
+        self.assertTrue(any("before the first label" in problem for problem in problems))
+
+    def test_skipped_label(self):
+        """A skipped label is reported."""
+        self.assertEqual(
+            label_problems("[1] A. Smith, 2020.\n[2] B. Jones, 2021.\n[4] C. Lee, 2022.\n"),
+            ["label [4] follows [2]"],
+        )
+
+    def test_summary_does_not_claim_success(self):
+        """The summary lists the label problems instead of claiming that every reference passed."""
+        out = io.StringIO()
+        references_check.summarize([(1, "OK")], ["label [4] follows [2]"], out)
+        self.assertIn("label [4] follows [2]", out.getvalue())
+        self.assertNotIn("Every reference was confirmed", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
