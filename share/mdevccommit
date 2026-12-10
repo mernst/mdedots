@@ -1,7 +1,14 @@
 #!/bin/sh
 
-# Commit selected private projects without examination or a log message.
-# Other projects, including all public ones, should be committed by hand.
+# Commit selected projects without examination or a log message, and push
+# them.  Other projects should be committed by hand.
+#
+# Two of the selected projects, ~/bin/src/mdedots and ~/wisdom, are public, so
+# this script publishes every change to a tracked file in them, straight to
+# the default branch.  Before committing in either one, this script runs the
+# gitleaks hook of mdedots's prek.toml on the changes; if gitleaks reports a
+# possible credential, or cannot run, this script neither commits nor pushes
+# in that project, and prints a message that cron mails.
 
 # Die on any error.  Don't do this (yet?), because there are some commands
 # that have non-zero status that should not cause an abort.
@@ -47,7 +54,7 @@ else
   cronic make -C ~/bin/src/mdedots
 fi
 
-## Commit some private projects without examination or a log message.
+## Commit and push some projects without examination or a log message.
 ## Omit ~/public_html because it is publicly-visible and I should examine changes.
 for dir in ~/bib ~/bin/src/mdedots ~/research/notes ~/wisdom; do
   if [ -d $dir ]; then
@@ -74,6 +81,16 @@ for dir in ~/bib ~/bin/src/mdedots ~/research/notes ~/wisdom; do
         # the remote's commits change a file that has uncommitted changes; the
         # pull after the commit then merges, and reports any failure.
         git pull -q --ff-only > /dev/null 2>&1
+        case $dir in
+          "$HOME"/bin/src/mdedots | "$HOME"/wisdom)
+            # The gitleaks hook scans the staged changes and redacts any secret
+            # in its output.
+            if ! { git add -u && cronic prek run -c "$HOME"/bin/src/mdedots/prek.toml gitleaks; }; then
+              echo "$dir: gitleaks found a possible credential, or failed to run; not committing or pushing." >&2
+              exit 1
+            fi
+            ;;
+        esac
         (git diff --quiet --exit-code HEAD || cronic --permit-stderr git commit -q -a --allow-empty-message -m " ")
         git pull -q
         if [ -n "$(git log --branches --not --remotes --format=%H)" ]; then
