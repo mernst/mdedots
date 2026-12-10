@@ -389,9 +389,9 @@ def fetch(url, tries=4, accept_json=True, delay=3.0):
 # such as "[12]".  Group 1 is the number and group 2 is the rest of the line.
 LABEL_RE = re.compile(r"\s*\[(\d+)\]\s*(.*)")
 # Matches a line that starts with a label in a style other than "[12]", such as
-# "12.", "12)", or "(12)", followed by whitespace.  Group 1 or group 2 is the
-# number.
-OTHER_LABEL_RE = re.compile(r"\s*(?:(\d+)[.)]|\((\d+)\))\s")
+# "12.", "12)", or "(12)", followed by whitespace or by the end of the line.
+# Group 1 or group 2 is the number.
+OTHER_LABEL_RE = re.compile(r"\s*(?:(\d+)[.)]|\((\d+)\))(?:\s|$)")
 
 
 def parse_refs(path):

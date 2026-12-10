@@ -219,6 +219,17 @@ class LabelProblemsTest(unittest.TestCase):
         self.assertIn("part of [1]", problems[0])
         self.assertIn("line 3", problems[1])
 
+    def test_other_style_label_alone_on_its_line(self):
+        """A "2." or "(3)" label alone on its line merges references; the script reports it."""
+        text = (
+            '[1] A. Smith, "A paper," 2020.\n2.\nB. Jones, "Another," 2021.\n(3)\nC. Lee, 2022.\n'
+        )
+        problems = label_problems(text)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("line 2", problems[0])
+        self.assertIn("part of [1]", problems[0])
+        self.assertIn("line 4", problems[1])
+
     def test_other_style_before_first_label(self):
         """A "1." entry before the first "[N]" label is dropped, and the script reports it."""
         text = '1. A. Smith, "A paper," 2020.\n[2] B. Jones, "Another," 2021.\n'
