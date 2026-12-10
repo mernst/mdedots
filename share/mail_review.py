@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import json
 import sys
 import tempfile
 import time
@@ -58,6 +59,11 @@ GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 # This identifies the application; by contrast, the oauth *tokens* identify an account.
 CLIENT_SECRET_PATH = Path.home() / "private/googleusercontent-oauth-client-secret.json"
+# This file holds the searches that name people, so that they are not in this
+# public repository.  It is a JSON object that maps a key, such as
+# "spam_false_positive_senders", to a list of search terms, such as
+# ["from:alice@example.org"].
+PRIVATE_SEARCHES_PATH = Path.home() / "private/mdedots/mail-review-searches.json"
 GMAIL_URL_PREFIX = "https://mail.google.com/mail/u/"
 LIST_ACCOUNTS_URL = (
     "https://accounts.google.com/ListAccounts"
@@ -111,6 +117,36 @@ class Section:
 def warn(message: str) -> None:
     """Print a warning that is not part of the review's ordinary output."""
     print(f"Warning: {message}", file=sys.stderr)
+
+
+def private_searches(key: str) -> tuple[str, ...]:
+    """Return the search terms that file PRIVATE_SEARCHES_PATH lists under `key`.
+
+    Args:
+        key: a key of the JSON object in file PRIVATE_SEARCHES_PATH, such as
+            "spam_false_positive_senders"
+
+    Returns:
+        The search terms, such as ("from:alice@example.org",), or an empty tuple if the
+        file does not exist or does not contain `key`.  If the file is unreadable or
+        malformed, or its value for `key` is not a list of strings, print a warning
+        that names the file and return an empty tuple.
+    """
+    try:
+        searches = json.loads(PRIVATE_SEARCHES_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ()
+    except (OSError, ValueError) as error:
+        warn(f"ignoring unusable file {PRIVATE_SEARCHES_PATH}: {error}")
+        return ()
+    if not isinstance(searches, dict):
+        warn(f"ignoring file {PRIVATE_SEARCHES_PATH}, which does not hold a JSON object")
+        return ()
+    value = searches.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(search, str) for search in value):
+        warn(f'ignoring "{key}" in file {PRIVATE_SEARCHES_PATH}, which is not a list of strings')
+        return ()
+    return tuple(value)
 
 
 def missing_library_message(error: ImportError) -> str:

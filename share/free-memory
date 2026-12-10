@@ -118,11 +118,20 @@ program_of() {
 
 # Print the working directory of a process, abbreviated:  "~" for the home
 # directory, and "SESSION scratchpad" for a Claude Code session's scratchpad
-# directory, where SESSION is the session's project directory with "/" replaced by "-".
+# directory.  The path of a scratchpad directory has one of two forms:
+#  * .../claude-UID/s/NNNNNNNNNNNN/scratchpad, where NNNNNNNNNNNN is 12 decimal digits
+#    that Claude Code computes from the session id.  SESSION is "session
+#    NNNNNNNNNNNN".
+#  * .../claude-UID/PROJECT/SESSION-ID/scratchpad, where PROJECT is the session's
+#    project directory with "/" replaced by "-" and SESSION-ID is a UUID.  SESSION is
+#    PROJECT.
 directory_of() {
   local dir
   dir=$(readlink "/proc/$1/cwd" 2> /dev/null)
-  dir=$(sed -E 's,^.*/claude-tmp/claude-[0-9]+/([^/]+)/[0-9a-f-]{36}/scratchpad,\1 scratchpad,' <<< "$dir")
+  dir=$(sed -E \
+    -e 's,^.*/claude-tmp/claude-[0-9]+/s/([0-9]{12})/scratchpad,session \1 scratchpad,' \
+    -e 's,^.*/claude-tmp/claude-[0-9]+/([^/]+)/[0-9a-f-]{36}/scratchpad,\1 scratchpad,' \
+    <<< "$dir")
   echo "${dir/#$HOME/\~}"
 }
 
