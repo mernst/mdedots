@@ -1859,3 +1859,22 @@ This can make comparisons easier."
 (provide 'dot-emacs)
 
 ;;; end of dot-emacs.el
+(custom-set-variables
+ ;; custom-set-variables was added by Custom.
+ ;; If you edit it by hand, you could mess it up, so be careful.
+ ;; Your init file should contain only one such instance.
+ ;; If there is more than one, they won't work right.
+ '(jdee-server-dir (expand-file-name "~/.emacs.d/jdee-server"))
+ '(package-selected-packages
+   '(0blayout apheleia atomic-chrome auto-compile cargo claude-code
+              dtrt-indent eat editorconfig eglot faceup flycheck
+              groovy-mode idlwave kotlin-mode lsp-java lsp-ui magit
+              org python python-mode recompile-on-save rg rustic
+              string-inflection tramp treesit-auto verilog-mode vterm
+              which-key whisper window-tool-bar yaml-mode yasnippet)))
+(custom-set-faces
+ ;; custom-set-faces was added by Custom.
+ ;; If you edit it by hand, you could mess it up, so be careful.
+ ;; Your init file should contain only one such instance.
+ ;; If there is more than one, they won't work right.
+ )
