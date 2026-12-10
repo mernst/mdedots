@@ -268,7 +268,8 @@
 #
 # So that Claude Code learns the diagnostics on changed lines without running the
 # command that writes FILE, this runs that command on HEAD before it runs Claude Code.
-# It runs the command only if all of the following hold:
+# It runs the command only if all of the following hold (otherwise, it tells Claude Code
+# which condition does not hold):
 #  * `lint-diff.py` is on the PATH, and this fetched BASE.
 #  * This did not rerun the failed steps on HEAD (as "Rerunning the failed steps"
 #    describes), because their scripts might have run the command already.
@@ -1181,13 +1182,29 @@ file of each reported error, as in \`./gradlew :framework:checkNullness\`, which
 less time."
   if [ "$base_status" -eq 0 ]; then
     run_lint_diff_writers "$pr_base_oid"
-    lint_diff_context+=$lint_diff_run_context
+  else
+    lint_diff_run_context=""
+    lint_diff_writer_not_run "each of these files" "this repository does not have the \
+head of the pull request's base branch"
   fi
+  lint_diff_context+=$lint_diff_run_context
 }
 
-# Text for Claude Code that reports what run_lint_diff_writers learned, or the empty
-# string if it ran no command.
+# Text for Claude Code that reports what run_lint_diff_writers learned:  the output of
+# each command that it ran, and why it did not run each other command.
 lint_diff_run_context=""
+
+# Appends to lint_diff_run_context, for Claude Code, and prints to standard error, that
+# this does not run the command that writes the diagnostics in $1 because of $2.  $1 is
+# a file of diagnostics, such as "/tmp/warnings.txt", or "each of these files"; $2 is a
+# clause, such as "lint-diff.py is not on the PATH".
+lint_diff_writer_not_run() {
+  local files=$1 reason=$2
+  echo "$PROGRAM: $reason, so this does not run the command that writes $files." >&2
+  lint_diff_run_context+="
+
+\`fix-ci\` did not run the command that writes $files, because $reason."
+}
 
 # Runs on HEAD the command that writes each file of lint_diff_paths, uses `lint-diff.py`
 # to select the diagnostics that the command printed on lines that the pull request
@@ -1200,27 +1217,27 @@ run_lint_diff_writers() {
   local base=$1
   lint_diff_run_context=""
   if ! command -v lint-diff.py > /dev/null; then
-    echo "$PROGRAM: lint-diff.py is not on the PATH, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
+    lint_diff_writer_not_run "each of these files" "\`lint-diff.py\` is not on the PATH"
     return 0
   fi
   if [ -n "$reran_steps_commit" ] && [ "$reran_steps_commit" = "$(git rev-parse HEAD)" ]; then
-    echo "$PROGRAM: this reran the failed steps on HEAD, and their scripts might have run the commands that write the diagnostics from which ci-lint-diff reported errors, so this does not run those commands again." >&2
-    lint_diff_run_context="
-
-\`fix-ci\` did not run the command that writes each of these files, because it reran \
-the failed steps on HEAD (as described below), and their scripts might have run that \
-command."
+    lint_diff_writer_not_run "each of these files" "it reran the failed steps on HEAD \
+(as described below), and their scripts might have run that command"
     return 0
   fi
   if git_operation_in_progress || [ -n "$(git status --porcelain)" ]; then
-    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, or a merge is in progress, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
+    lint_diff_writer_not_run "each of these files" "the working copy has uncommitted \
+changes or untracked files, or a merge, rebase, cherry-pick, or revert is in progress"
     return 0
   fi
   local toplevel diff_file
-  toplevel=$(git rev-parse --show-toplevel) || return 0
+  if ! toplevel=$(git rev-parse --show-toplevel); then
+    lint_diff_writer_not_run "each of these files" "\`git rev-parse --show-toplevel\` failed"
+    return 0
+  fi
   diff_file=$tmp_dir/lint-diff.diff
   if ! git diff --merge-base "$base" > "$diff_file"; then
-    echo "$PROGRAM: \`git diff --merge-base ${base:0:12}\` failed, so this does not run the commands that write the diagnostics from which ci-lint-diff reported errors." >&2
+    lint_diff_writer_not_run "each of these files" "\`git diff --merge-base ${base:0:12}\` failed"
     return 0
   fi
   # A command that this runs consists of one program and its arguments, each of which
@@ -1247,11 +1264,14 @@ command."
     writers=$(lint_diff_writer_lines "$path")
     count=$(grep -c . <<< "$writers")
     if [ "$count" -ne 1 ]; then
-      echo "$PROGRAM: $count lines of the repository write $path, so this does not run any of them." >&2
+      lint_diff_writer_not_run "$path" "$count lines of the repository's CI configuration \
+and shell scripts write it, not exactly one"
       skipped=$((skipped + 1))
       continue
     fi
     if ! [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]]; then
+      lint_diff_writer_not_run "$path" "the line that writes it is not of the form \
+\"PATH:LINE: TEXT\":  $writers"
       skipped=$((skipped + 1))
       continue
     fi
@@ -1268,8 +1288,8 @@ command."
       || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[4]:+(}" ] \
       || { [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$toplevel/$file" | grep -q '\\$'; } \
       || [ "$(jq -n --arg script "$text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
-      echo "$PROGRAM: $file:$line, which writes $path, is not a simple command, so this does not run it:" >&2
-      echo "  $text" >&2
+      lint_diff_writer_not_run "$path" "$file:$line, which writes it, is not a simple \
+command, as \`fix-ci\` defines one:  $text"
       skipped=$((skipped + 1))
       continue
     fi
