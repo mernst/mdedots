@@ -689,10 +689,10 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
     """Return diff with each two runs of lines that are separated only by punctuation merged.
 
     The runs consist of lines that start with indicator, and the context lines between them
-    contain only brackets, braces, parentheses, "*", and whitespace.  Those context lines
-    become part of the merged run, and they also appear with the opposite indicator character:
-    before the first run for "+", where they belong to the old text, and after the second run
-    for "-", where they belong to the new text.
+    contain only brackets, braces, parentheses, "*", and whitespace; an empty line is a blank
+    context line.  Those context lines become part of the merged run, and they also appear with
+    the opposite indicator character:  before the first run for "+", where they belong to the
+    old text, and after the second run for "-", where they belong to the new text.
 
     Args:
         diff: a diff
@@ -711,7 +711,7 @@ def concatenate_hunks_with_indicator(diff: str, indicator: str) -> str:
         # The line before the first run, which can be empty.
         rf"^(?!{escaped}).*\n"
         rf"((?:{escaped}.*\n)+)"
-        r"(?: [\]\[(){}* \t\n\r]*\n)+"
+        r"(?:(?: [\]\[(){}* \t\r]*)?\r?\n)+"
         rf"((?:{escaped}.*\n)+)"
         # The first character after the second run.
         rf"[^{cannot_follow}]",
@@ -756,41 +756,30 @@ def concatenate_runs(text: str, indicator: str, regexp: re.Pattern[str]) -> str:
     opposite = {"+": "-", "-": "+"}[indicator]
     pos = 0
     while (match := regexp.search(text, pos)) is not None:
-        change1_begin = match.start(1)
-        punctuation_begin = match.end(1)
-        punctuation_end = match.start(2)
-        change2_end = match.end(2)
-        punctuation = text[punctuation_begin:punctuation_end]
-        text = (
-            text[:punctuation_begin]
-            + change_indicator(punctuation, " ", indicator)
-            + text[punctuation_end:]
-        )
-        insertion_point = change1_begin if indicator == "+" else change2_end
-        text = (
-            text[:insertion_point]
-            + change_indicator(punctuation, " ", opposite)
-            + text[insertion_point:]
-        )
+        punctuation = text[match.end(1) : match.start(2)]
+        merged = match[1] + change_indicator(punctuation, indicator) + match[2]
+        other_side = change_indicator(punctuation, opposite)
+        merged = other_side + merged if indicator == "+" else merged + other_side
+        text = text[: match.start(1)] + merged + text[match.end(2) :]
         # Resume at the start of the line that precedes the merged runs.
-        pos = text.rfind("\n", 0, change1_begin - 1) + 1
+        pos = text.rfind("\n", 0, match.start(1) - 1) + 1
     return text
 
 
-def change_indicator(text: str, old_indicator: str, new_indicator: str) -> str:
-    """Return text with each line's indicator character old_indicator changed to new_indicator.
+def change_indicator(text: str, indicator: str) -> str:
+    """Return text with the indicator character of each context line changed to indicator.
 
-    A line whose indicator character is not old_indicator is unchanged.
+    An empty line is a blank context line, so it becomes indicator alone.
 
     Args:
-        text: some lines of a diff
-        old_indicator: the indicator character to change, such as " "
-        new_indicator: another indicator character, such as "+"
+        text: some context lines of a diff, each with a line terminator
+        indicator: an indicator character, such as "+"
 
     Returns:
         text with the indicator characters changed
     """
-    return re.sub("^" + re.escape(old_indicator), new_indicator, text, flags=re.MULTILINE)
+    # (?!\Z) excludes the empty line that "^" finds after the final line terminator.
+    return re.sub(r"^ ?(?!\Z)", indicator, text, flags=re.MULTILINE)
 
 
 # The rules of collapse_identical_lines.  Each is a regexp and its replacement.  In each regexp,
