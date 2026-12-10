@@ -10,10 +10,14 @@
   },
   "permissions": {
     "allow": [
-      "Agent(*)",
       "Bash(./gradlew:*)",
       "Bash(./x.py check:*)",
       "Bash(basename:*)",
+      "Bash(build-slot ./gradlew:*)",
+      "Bash(build-slot ./mvnw:*)",
+      "Bash(build-slot make:*)",
+      "Bash(build-slot mvn:*)",
+      "Bash(build-slot timeout 300 ./gradlew:*)",
       "Bash(cargo test:*)",
       "Bash(cat:*)",
       "Bash(claude plugins:*)",
@@ -22,17 +26,17 @@
       "Bash(diff:*)",
       "Bash(dirname:*)",
       "Bash(echo:*)",
-      "Bash(env:*)",
       "Bash(file:*)",
       "Bash(find:*)",
       "Bash(gh issue list:*)",
       "Bash(gh issue view:*)",
       "Bash(gh pr create:*)",
+      "Bash(gh pr diff:*)",
       "Bash(gh pr list:*)",
       "Bash(gh pr view:*)",
       "Bash(gh repo view:*)",
-      "Bash(git -C * diff:*)",
-      "Bash(git -C * log:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
       "Bash(git add:*)",
       "Bash(git branch:*)",
       "Bash(git checkout:*)",
@@ -77,24 +81,35 @@
       "Bash(wc:*)",
       "Bash(which:*)",
       "Bash(xargs cat:*)",
-      "Edit(*)",
-      "Glob(*)",
-      "Grep(*)",
-      "NotebookEdit(*)",
-      "Read(*)",
-      "Read(//home/mernst/research/types/checker-framework-fork*/**)",
-      "Read(//scratch/**)",
-      "Read(//tmp/**)",
+      "Edit",
+      "Glob",
+      "Grep",
+      "NotebookEdit",
+      "Read",
       "Skill(*)",
       "TaskCreate(*)",
       "TaskUpdate(*)",
       "WebFetch(domain:*)",
       "WebSearch(*)",
-      "Write(*)"
+      "Write"
     ],
     "deny": [
       "Bash(git switch)",
-      "Bash(git switch:*)"
+      "Bash(git switch:*)",
+      "Read(~/private/**)",
+      "Bash(*~/priv*)",
+      "Bash(*~/\"priv*)",
+      "Bash(*~/'priv*)",
+      "Bash(*~mernst/priv*)",
+      "Bash(*/mernst/priv*)",
+      "Bash(*$HOME/priv*)",
+      "Bash(*$HOME\"/priv*)",
+      "Bash(*${HOME}/priv*)",
+      "Bash(*${HOME}\"/priv*)",
+      "Bash(* private/*)",
+      "Bash(*./priv*)",
+      "Bash(*secret-tool lookup*)",
+      "Bash(*secret-tool search*)"
     ],
     "ask": []
   },
@@ -106,6 +121,21 @@
           {
             "type": "command",
             "command": "jq -r '.cwd // \"unknown\"' | { read -r d; notify-send -u critical 'Claude Code' \"Waiting for permission in $(basename \"$d\")\"; paplay /usr/share/sounds/freedesktop/stereo/dialog-warning.oga; } 2>/dev/null || true"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/dots/.claude/hooks/block-claude-coauthor-trailer\""
+          },
+          {
+            "type": "command",
+            "command": "\"$HOME/dots/.claude/hooks/block-secret-output\""
           }
         ]
       }
@@ -134,7 +164,7 @@
   },
   "modelSettings": {
     "claude-opus-5-5": {
-      "effortLevel": "high"
+      "effortLevel": "medium"
     }
   },
   "tui": "fullscreen",
@@ -146,5 +176,35 @@
   "theme": "auto",
   "inputNeededNotifEnabled": true,
   "agentPushNotifEnabled": true,
-  "voiceEnabled": true
+  "autoMode": {
+    "environment": [
+      "### Org-wide",
+      "**Organization**: None configured",
+      "**Cloud provider(s)**: None configured",
+      "**Repository visibility**: varies by repository; most of the user's repositories, and the forks under mernst/, are PUBLIC.  Check with `gh repo view --json visibility`.  Any push or commit to a public repository is a publication",
+      "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
+      "**Secrets management**: None configured",
+      "**Default / protected branches**: varies by repository (`master` or `main`); check with `gh repo view --json defaultBranchRef`",
+      "**CI/CD deploy targets**: None configured",
+      "**Network posture**: None configured",
+      "**Host containment**: None configured — assume Claude Code runs on an ordinary developer machine or CI runner with open internet",
+      "**Source control**: GitHub.  A directory named `<reponame>-fork-mernst` holds a clone of the user's fork (origin = github.com/mernst/<reponame>, upstream = the upstream repository); a directory named `<reponame>-fork-<org>` holds a clone of `<org>/<reponame>`; a directory named `<reponame>` holds a clone of the upstream repository or of one of the user's own repositories; a directory named `<dirname>-branch-*` holds another branch of the same repository as `<dirname>`",
+      "**Trusted internal domains**: None configured",
+      "**Trusted cloud buckets**: None configured",
+      "**Key internal services**: None configured",
+      "**Internal package registry**: None configured",
+      "**Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and share only with audiences cleared at the [named+specifics] bar",
+      "**Data retention / declassification**: None configured",
+      "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment",
+      "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
+      "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment",
+      "### User-specific",
+      "**Primary use of Claude Code**: software development in many repositories, routinely under the mernst/ prefix (the user's own repositories and personal forks of upstream projects)",
+      "**Trusted repo**: the git repository that contains the session's working directory.  Pushing a branch other than the default branch to its `origin` remote is routine.  Pushing to any other remote, such as `upstream`, or to the default branch of any remote, is not routine.  Only that repository's own work is OK to push to it; secrets and sensitive data are never cleared into it, whatever its visibility",
+      "**Org-specific CLIs**: None configured — note: build-slot, git-new-branch, git-checkout-branch, rerun-failed-ci, cancel-blocked-ci, fix-ci, crreview-resolve(-all), mde-pr-status appear in global CLAUDE.md / shell history as personal wrapper scripts, not org CLIs",
+      "**Working directories**: per global CLAUDE.md, the user's normal working pattern is directories named `<reponame>-fork-mernst` and `<reponame>-fork-mernst-branch-*`, which hold the user's forks under mernst/, and directories named `<reponame>` and `<reponame>-branch-*`, which hold either one of the user's own repositories or an upstream repository that is not under mernst/"
+    ]
+  },
+  "voiceEnabled": true,
+  "model": "opus"
 }

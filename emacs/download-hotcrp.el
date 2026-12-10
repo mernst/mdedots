@@ -2,7 +2,7 @@
 
 ;;
 ;; # This sequence of two commands works:
-;; wget --keep-session-cookies --save-cookies ~/cookies-saved.txt --post-data 'email=mernst@cs.washington.edu&password=rzRI8bl7tfVD11oe' https://pldi16.hotcrp.com/
+;; wget --keep-session-cookies --save-cookies ~/cookies-saved.txt --post-data 'email=mernst@cs.washington.edu&password=PASSWORD' https://pldi16.hotcrp.com/
 ;;
 ;; # Get a list of all papers by doing:
 ;; wget --keep-session-cookies --load-cookies ~/cookies-saved.txt 'https://pldi16.hotcrp.com/search?q=&t=s' -O all-submissions.html

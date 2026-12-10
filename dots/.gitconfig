@@ -33,8 +33,8 @@
 # There isn't one for blame, so far as I know.
 [alias]
 ## Alternative definitions of out:  "git log FETCH_HEAD.." (in which case it is essential to fetch first, which requires a network connection); "git log @{upstream}.." (not sure about pros and cons of it)
-	out = log --branches --not --remotes
-	outgoing = log --branches --not --remotes
+	out = log HEAD --not --remotes
+	outgoing = log HEAD --not --remotes
 	in = !git fetch && git log ..FETCH_HEAD
 	incoming = !git fetch && git log ..FETCH_HEAD
 	unstage = reset HEAD
@@ -157,7 +157,9 @@
 	branch = false
 
 [interactive]
-	diffFilter = diff-highlight
+	# As for the pagers above, fall back to `cat` where diff-highlight is
+	# absent; without the fallback, `git add -p` fails.
+	diffFilter = "command -v diff-highlight > /dev/null && diff-highlight || cat"
 
 [log]
 	follow = true
@@ -208,3 +210,7 @@
 
 [advice]
 	skippedCherryPicks = false
+	diverging = false
+[merge "covgoals"]
+	name = coverage goals merge driver
+	driver = /scratch/mernst/clones/testing/randoop-branch-master/scripts/merge-coverage-goals.py --labels %S %X %Y --marker-size %L %O %A %B

@@ -3,8 +3,19 @@ name = "mdedots"
 version = "0.1.0"
 description = "Personal dotfiles and scripts for Michael Ernst"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = []
 
 [dependency-groups]
-dev = ["pymarkdownlnt>=0.9.33", "ty>=0.0.1a31"]
+dev = [
+    "pymarkdownlnt>=0.9.33",
+    "pytest>=9.2.0",
+    "ty>=1.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["share"]
+
+[tool.ty.environment]
+# The scripts in share/ import their sibling modules, such as mail_review.
+extra-paths = ["share"]

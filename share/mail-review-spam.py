@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.12"
 # dependencies = [
 #   "browser-cookie3",
 #   "google-api-python-client",
@@ -21,7 +21,15 @@ and its authorization requirements.
 
 from __future__ import annotations
 
-from mail_review import Review, Section, gmail_folder_url, open_tab, review_sections, start_sessions
+from mail_review import (
+    Review,
+    Section,
+    gmail_folder_url,
+    open_tab,
+    private_searches,
+    review_sections,
+    start_sessions,
+)
 
 # Gmail ignores spam and trash unless a search requests them.
 SPAM_REVIEW = Review(query_prefix="in:spam", include_spam_trash=True)
@@ -55,6 +63,7 @@ GERMAN_TERMS = (
     "(kurze Frage)",
     "(anfrage zu)",
     "(frage zu)",
+    "(ohne AND und AND deine)",
 )
 GERMAN_SEARCH = "(" + " OR ".join(GERMAN_TERMS) + ")"
 
@@ -95,9 +104,9 @@ SPAM_REVIEW_SECTIONS: tuple[Section, ...] = (
             "from:fredhutch.org",
             "from:hallowelltodaro.com",
             "from:info" + "@" + "mountaineers.org",
-            "from:jsagarin" + "@" + "verizon.net",
             "from:lincolnseattleptsa.org",
             "from:lls.org",
+            *private_searches("spam_false_positive_senders"),
         ),
     ),
     Section(
@@ -130,9 +139,9 @@ SPAM_REVIEW_SECTIONS: tuple[Section, ...] = (
             '"Allen School"',
             "ecoop-info",
             "lombok",
-            "maeveahowell" + "@" + "gmail.com",
             '"plse"',
             "uw-security-research",
+            *private_searches("spam_false_positive_terms"),
         ),
     ),
     Section(
@@ -167,7 +176,10 @@ SPAM_REVIEW_SECTIONS: tuple[Section, ...] = (
             # Japanese
             "様",
             # Chinese or Japanese
-            "重要",
+            "重",
+            "国",
+            "補",
+            "確",
             # NOTE: Most of these aren't a problem because the email subject sorts
             # at the end when I review the email in Emacs Mew.
             # "К",  # ruff:ignore[ambiguous-unicode-character-comment] # intentionally not regular "K"
@@ -217,6 +229,8 @@ SPAM_REVIEW_SECTIONS: tuple[Section, ...] = (
             "from:8x8",  # nothing on 8/3/2023
             "from:webinars" + "@" + "training.businesswatchnetwork.com",
             "from:expertspeak" + "@" + "email.concordeducations.com",
+            "from:reply" + "@" + "members.nra.org",
+            "newsletters" + "@" + "news.openaccessgovernment.org",
         ),
     ),
     Section(
@@ -320,6 +334,7 @@ SPAM_REVIEW_SECTIONS: tuple[Section, ...] = (
             "subject:journal",
             '"nick hellen"',
             '"michael duwayne"',
+            "Biehl",
         ),
     ),
     Section(

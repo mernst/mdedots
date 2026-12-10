@@ -8,12 +8,10 @@
 ;; and optionally see other functions.
 
 
-(eval-when-compile
-  (require 'etags)
-  (require 'util-mde))
+(require 'subr-x)       ; for `string-trim', which older Emacs versions define there
 
-(autoload 'replace-all-occurrrences-iteratively "util-mde")
-(autoload 'diff-fixup-modifs "diff-mode")
+(eval-when-compile
+  (require 'etags))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -31,53 +29,28 @@
 Each regexp must match the entire filename: add .* at the beginning and end as
 necessary.
 Do not use anchoring characters ^ and $.
+`diff-clean' translates each regexp for the program `diff-clean-command';
+`diff-clean--python-regexp' lists the constructs that it translates.
 In many cases, using diff's --exclude or --exclude-from is better, but those
 only match basenames whereas this handles pathnames.")
 
-;; The header of a hunk is either a line ending in "@" (as in "@@ -1,2 +1,2 @@")
-;; or a line of the form "@@ ... @@ ..." whose trailing text names the enclosing
-;; function.  [@BCDFIOd] is what can start a line at the end of a hunk:
-;; "@" a hunk header, "B" "Binary files ", "C" "Common subdirectories: ",
-;; "D" "Diff finished.", "F" "Files ", "I" "Index: ", "O" "Only in ", and
-;; "d" "diff ".  A hunk can also be followed by the blank line that precedes
-;; Emacs's "Diff finished." line, but any other blank line is within a hunk,
-;; because editing a diff can strip the leading space from a blank context
-;; line.
-;; "B" and "F" are separate because diff writes "Binary files X and Y differ"
-;; for a binary file, but "Files X and Y differ" (with --brief) or "Files X
-;; and Y are identical" (with --report-identical-files) for a text file.
-;; "D" and "d" both appear because they start two different lines, not because
-;; of case.  `case-fold-search' must be nil when using this regexp, so each
-;; letter matches only the case that diff writes.
-(defconst diff-clean-empty-hunk-regexp
-  "^@\\(?:.*@\\|@ .* @@ .*\\)\n\\( .*\n\\)*\\(?:\\\\ No newline at end of file\n\\)?\\([@BCDFIOd]\\|\nDiff finished\\.\\|\\'\\|--- \\)"
-  "Matches a hunk that has no added or removed lines.
-Group 2 is the text following the hunk, which must be retained.
-Bind `case-fold-search' to nil when using this regexp.")
+(defcustom diff-clean-command
+  (let ((sibling (expand-file-name
+                  "../share/diff-clean.py"
+                  (file-name-directory
+                   (file-truename (or load-file-name buffer-file-name
+                                      default-directory))))))
+    (if (file-executable-p sibling) sibling "diff-clean.py"))
+  "Program that `diff-clean' runs to clean up a diff.
+It reads a diff on standard input and writes the cleaned diff to standard
+output.  `diff-clean--run-command' describes its arguments.  The default is
+diff-clean.py, in the directory share/ that is a sibling of this library's
+directory, or else on the search path."
+  :type 'string
+  :group 'diff-mode)
 
-(defconst diff-clean-empty-filesection-regexp
-  (concat
-   "^diff.*\n"
-   ;; Git's extended header lines, which precede "index" and "---", are
-   ;; deliberately not matched.  A section that contains one is not empty even
-   ;; if it contains no hunks: that is how git represents creating an empty
-   ;; file, a deletion, a rename, a copy, or a mode change.
-   ;; The "index" line is matched only within the branch that requires the
-   ;; "---"/"+++" pair, because a section consisting of "diff" and "index"
-   ;; alone is not empty either: that is how git represents a change to a
-   ;; binary file ("diff --git", "index", "Binary files X and Y differ").
-   "\\(?:\\(?:index .*\n\\)?---.*\n\\+\\+\\+.*\n\\)?"
-   ;; The lines that can follow a file's section, which are the same lines that
-   ;; can follow a hunk; see `diff-clean-empty-hunk-regexp'.
-   "\\(diff\\|Only in \\|Binary files \\|Files \\|Common subdirectories: \\|Index: "
-   "\\|\nDiff finished\\.\\|\\'\\)")
-  "Matches a file's diff section that contains no hunks.
-Group 1 is the text following the section, which must be retained.
-Bind `case-fold-search' to nil when using this regexp.")
-
-;; TODO: This could perhaps use functions like `diff-hunk-kill'.
 (defun diff-clean (&optional dont-remove-gitignored)
-  "Clean up a diff to remove uninteresting changes.
+  "Clean up the current buffer's diff to remove uninteresting changes.
 Remove the files that git ignores, and the files that match
 `diff-clean-removed-files'.
 Remove trivial diffs, such as hunks or files with empty/no differences.
@@ -85,217 +58,267 @@ Reduce size of diffs with common prefix or suffix.
 The latter two changes are semantics-preserving and are useful after
 editing a diff buffer to remove uninteresting changes.
 With a prefix argument, or if DONT-REMOVE-GITIGNORED is non-nil, keep the
-diffs of the files that git ignores; `diff-clean-gitignored-filenames' explains
-which files those are."
+diffs of the files that git ignores.  A file is ignored if `git check-ignore'
+reports it in the repository that contains it, so a file that git tracks is
+not ignored even if an ignore rule matches it.
+`diff-clean-command' does the work; `diff-clean--run-command' describes how."
   (interactive "P")
+  (diff-clean--run-command diff-clean-removed-files dont-remove-gitignored))
 
-  (let ((inhibit-read-only t))
+(defun diff-clean--run-command (regexps dont-remove-gitignored &optional extra-args)
+  "Replace the current buffer's diff by the output of `diff-clean-command'.
+The output omits the diff of each file whose name one of REGEXPS, which are
+Emacs regexps as in `diff-clean-removed-files', matches entirely.  Each of
+REGEXPS matches case-insensitively if `case-fold-search' is non-nil.  If
+DONT-REMOVE-GITIGNORED is nil, the output also omits the diff of each file
+that git ignores.  A filename in the diff is relative to `default-directory',
+or to the root directory if `default-directory' is not a local directory that
+exists.
+EXTRA-ARGS is a list of further arguments for the program, such as
+\(\"--imports\").
+The program's arguments \"--regrouped\" and \"--regrouped-output\" carry the
+text property `diff-clean-regrouped' from the current buffer to the program
+and back.  The property marks the first line of the old text and the first
+line of the new text of each region that the program regrouped, as the
+program's documentation describes, so that cleaning a diff again does not undo
+a regrouping.
+Signals an error, whose message includes the program's standard error, if the
+program fails."
+  (let* ((regrouped (diff-clean--regrouped-line-numbers))
+         ;; This is computed before the temporary files are created, because
+         ;; `diff-clean--python-regexp' can signal an error.
+         (remove-args (mapcar (lambda (regexp)
+                                ;; "--remove=" rather than "--remove", in case
+                                ;; the regexp starts with "-".
+                                (concat "--remove=" (diff-clean--python-regexp regexp)))
+                              regexps))
+         (regrouped-file (make-temp-file "diff-clean-regrouped"))
+         (args (append (and case-fold-search '("--ignore-case"))
+                       (and dont-remove-gitignored '("--keep-gitignored"))
+                       (and regrouped
+                            (list (concat "--regrouped="
+                                          (mapconcat #'number-to-string regrouped ","))))
+                       (list (concat "--regrouped-output=" regrouped-file))
+                       extra-args
+                       remove-args))
+         (default-directory (if (and (not (file-remote-p default-directory))
+                                     (file-accessible-directory-p default-directory))
+                                default-directory
+                              "/"))
+         (coding-system-for-write 'utf-8-unix)
+         (coding-system-for-read 'utf-8-unix)
+         (output (generate-new-buffer " *diff-clean*"))
+         (error-file (make-temp-file "diff-clean-errors")))
+    (unwind-protect
+        (let ((status (apply #'call-process-region (point-min) (point-max)
+                             diff-clean-command nil (list output error-file) nil
+                             args)))
+          (unless (eql 0 status)
+            (error "Program %s failed: %s" diff-clean-command
+                   (with-temp-buffer
+                     (insert-file-contents error-file)
+                     (string-trim (buffer-string)))))
+          (let ((inhibit-read-only t))
+            ;; Unlike erasing the buffer and inserting the output, this keeps
+            ;; point and markers in the text that the program did not change.
+            ;; If comparing the texts takes more than a second, it replaces the
+            ;; whole text instead.  Before Emacs 31, `replace-region-contents'
+            ;; takes a function rather than a buffer.
+            (if (>= emacs-major-version 31)
+                (replace-region-contents (point-min) (point-max) output 1)
+              (with-no-warnings
+                (replace-buffer-contents output 1))))
+          (diff-clean--set-regrouped-lines
+           (with-temp-buffer
+             (insert-file-contents regrouped-file)
+             (mapcar #'string-to-number (split-string (buffer-string) "\n" t)))))
+      (kill-buffer output)
+      (delete-file error-file)
+      (delete-file regrouped-file))))
 
-    (diff-clean-remove-files dont-remove-gitignored)
+(defun diff-clean--regrouped-line-numbers ()
+  "Return the numbers of the regrouped lines of the current buffer.
+A regrouped line has the text property `diff-clean-regrouped'.  The result is
+a list of line numbers, starting at 1 for the first line of the accessible
+portion of the buffer, in increasing order, such as (5 12)."
+  (save-excursion
+    (let ((result '())
+          (position (point-min)))
+      (while (setq position (text-property-not-all position (point-max)
+                                                   'diff-clean-regrouped nil))
+        (goto-char position)
+        (push (line-number-at-pos) result)
+        (forward-line 1)
+        (setq position (point)))
+      (nreverse result))))
 
-    (diff-clean-meaning-preserving)
-    ))
+(defun diff-clean--set-regrouped-lines (line-numbers)
+  "Make the lines whose numbers are LINE-NUMBERS the regrouped lines.
+LINE-NUMBERS is a list of line numbers in increasing order, starting at 1 for
+the first line of the accessible portion of the current buffer, such as (5 12).
+Each of those lines gets the text property `diff-clean-regrouped', and the
+rest of the accessible portion loses it.  Does not mark the buffer modified."
+  (with-silent-modifications
+    (remove-list-of-text-properties (point-min) (point-max) '(diff-clean-regrouped))
+    (save-excursion
+      (goto-char (point-min))
+      (let ((line 1))
+        (dolist (number line-numbers)
+          (forward-line (- number line))
+          (setq line number)
+          (put-text-property (point) (line-end-position) 'diff-clean-regrouped t))))))
 
+(defconst diff-clean--python-character-classes
+  '(("alnum" . "a-zA-Z0-9")
+    ("alpha" . "a-zA-Z")
+    ("blank" . " \\t")
+    ("digit" . "0-9")
+    ("lower" . "a-z")
+    ("space" . "\\s")
+    ("upper" . "A-Z")
+    ("word" . "\\w")
+    ("xdigit" . "0-9a-fA-F"))
+  "Alist from the name of an Emacs character class to Python bracket text.
+An example is the class \"digit\", as in the Emacs regexp \"[[:digit:]]\",
+whose text in a Python bracket expression is \"0-9\".  The text for a class
+other than \"space\" and \"word\" matches only ASCII characters.")
+
+(defun diff-clean--python-regexp (regexp)
+  "Return a Python regexp that matches what REGEXP, an Emacs regexp, matches.
+An example is the Emacs regexp \".*/\\(build\\|target\\)/.*\", whose
+translation is \".*/(build|target)/.*\".
+REGEXP can contain groups (including shy groups), alternatives, intervals,
+back-references, bracket expressions with the character classes in
+`diff-clean--python-character-classes', and the backslash constructs for word
+characters, word boundaries, whitespace, and the start and end of the string.
+The constructs for the start of a word and the end of a word each become a
+word boundary.  Signals an error if REGEXP contains any other construct, such
+as an explicitly numbered group, the construct that matches at point, a
+symbol boundary, or a syntax class other than whitespace."
+  (let ((result '())
+        (index 0)
+        (length (length regexp))
+        ;; True if the next character starts REGEXP, a group, or an
+        ;; alternative, or follows a \"^\" that does, where Emacs treats
+        ;; \"*\", \"+\", and \"?\" literally.
+        (at-start t))
+    (while (< index length)
+      (let ((char (aref regexp index)))
+        (cond
+         ((eq char ?\\)
+          (when (= (1+ index) length)
+            (error "Regexp ends with a backslash: %S" regexp))
+          (let ((next (aref regexp (1+ index))))
+            (setq index (+ index 2))
+            (cond
+             ((eq next ?\()
+              (cond ((string-prefix-p "?:" (substring regexp index))
+                     (push "(?:" result)
+                     (setq index (+ index 2)))
+                    ((string-prefix-p "?" (substring regexp index))
+                     (error "Unsupported explicitly numbered group in regexp %S"
+                            regexp))
+                    (t
+                     (push "(" result)))
+              (setq at-start t))
+             ((eq next ?|)
+              (push "|" result)
+              (setq at-start t))
+             ((and (memq next '(?s ?S))
+                   (< index length)
+                   (memq (aref regexp index) '(?- ?\s)))
+              (push (string ?\\ next) result)
+              (setq index (1+ index))
+              (setq at-start nil))
+             (t
+              (push (cond ((eq next ?\)) ")")
+                          ((eq next ?{) "{")
+                          ((eq next ?}) "}")
+                          ((eq next ?`) "\\A")
+                          ((eq next ?') "\\Z")
+                          ((memq next '(?w ?W ?b ?B)) (string ?\\ next))
+                          ((memq next '(?< ?>)) "\\b")
+                          ((<= ?1 next ?9) (string ?\\ next))
+                          ((or (eq next ?=) (eq next ?_)
+                               (and (< next 128)
+                                    (string-match-p "[[:alnum:]]" (string next))))
+                           (error "Unsupported construct \"\\%c\" in regexp %S"
+                                  next regexp))
+                          ;; A quoted special character, such as "\\.", is
+                          ;; quoted in Python too.
+                          (t (string ?\\ next)))
+                    result)
+              (setq at-start nil)))))
+         ((eq char ?\[)
+          (let ((translated (diff-clean--python-bracket-expression regexp index)))
+            (push (car translated) result)
+            (setq index (cdr translated)))
+          (setq at-start nil))
+         (t
+          (push (cond ((memq char '(?* ?+ ??))
+                       (if at-start (string ?\\ char) (string char)))
+                      ((eq char ?^)
+                       (if at-start "^" "\\^"))
+                      ((eq char ?$)
+                       (let ((rest (substring regexp (1+ index))))
+                         (if (or (string-empty-p rest)
+                                 (string-prefix-p "\\)" rest)
+                                 (string-prefix-p "\\|" rest))
+                             "$"
+                           "\\$")))
+                      ;; Characters that are special in Python but not in Emacs.
+                      ((memq char '(?\( ?\) ?{ ?} ?|))
+                       (string ?\\ char))
+                      (t (string char)))
+                result)
+          (setq at-start (and at-start (eq char ?^)))
+          (setq index (1+ index))))))
+    (apply #'concat (nreverse result))))
+
+(defun diff-clean--python-bracket-expression (regexp index)
+  "Return the Python translation of the bracket expression at INDEX in REGEXP.
+REGEXP is an Emacs regexp, such as \"a[^/]*\", and INDEX is the index of a
+\"[\" in it, such as 1.  The result is a cons such as (\"[^/]\" . 5), whose car
+is the Python bracket expression and whose cdr is the index in REGEXP after the
+bracket expression.  See `diff-clean--python-regexp'."
+  (let ((parts (list "["))
+        (index (1+ index))
+        (length (length regexp)))
+    (when (and (< index length) (eq (aref regexp index) ?^))
+      (push "^" parts)
+      (setq index (1+ index)))
+    ;; A "]" that starts the set is a member of it.
+    (when (and (< index length) (eq (aref regexp index) ?\]))
+      (push "\\]" parts)
+      (setq index (1+ index)))
+    (while (and (< index length) (not (eq (aref regexp index) ?\])))
+      (let ((char (aref regexp index)))
+        (if (and (eq char ?\[)
+                 (< (1+ index) length)
+                 (eq (aref regexp (1+ index)) ?:))
+            (let* ((close (or (string-search ":]" regexp (+ index 2))
+                              (error "Unterminated character class in regexp %S"
+                                     regexp)))
+                   (name (substring regexp (+ index 2) close))
+                   (python (or (cdr (assoc name diff-clean--python-character-classes))
+                               (error "Unsupported character class [:%s:] in regexp %S"
+                                      name regexp))))
+              (push python parts)
+              (setq index (+ close 2)))
+          ;; Within an Emacs bracket expression, a backslash is an ordinary
+          ;; character.  Python warns about "[" and about a doubled "&", "~",
+          ;; or "|" in a set, which it reserves for set operations.
+          (push (if (memq char '(?\\ ?\[ ?& ?~ ?|)) (string ?\\ char) (string char))
+                parts)
+          (setq index (1+ index)))))
+    (when (>= index length)
+      (error "Unterminated bracket expression in regexp %S" regexp))
+    (push "]" parts)
+    (cons (apply #'concat (nreverse parts)) (1+ index))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; Remove whole files
 ;;;
-
-(defun diff-clean-remove-files (dont-remove-gitignored &optional extra-regexps)
-  "Remove the diffs of the files that `diff-clean' removes.
-Those are the files that match EXTRA-REGEXPS or `diff-clean-removed-files', and
-the files that git ignores.
-If DONT-REMOVE-GITIGNORED is non-nil, the files that git ignores are retained."
-  (diff-clean-files (append extra-regexps diff-clean-removed-files)
-                    (if dont-remove-gitignored
-                        '()
-                      (diff-clean-gitignored-filenames))))
-
-(defun diff-clean-files (remove-regexes &optional remove-filenames)
-  "Delete files whose pathname matches any of the regexes.
-Also delete files whose pathname is one of REMOVE-FILENAMES, which are
-compared literally.  Testing a filename against a long list of filenames
-is much faster this way than via a regexp for each filename.
-Does nothing if REMOVE-REGEXES and REMOVE-FILENAMES are both nil."
-  (let ((inhibit-read-only t))
-
-    (when (or remove-regexes remove-filenames)
-      (save-excursion
-
-        ;; (goto-char (point-min))
-        ;; (delete-matching-lines "^\\\\ No newline at end of file$")
-
-        (let ((matcher (diff-clean-make-matcher remove-regexes remove-filenames))
-              ;; The "Only in " lines put ": " in place of the last "/"
-              ;; directory separator, so neither `remove-regexes' nor
-              ;; `remove-filenames' matches them; `file-regexp-to-colon-regexp'
-              ;; and `file-name-to-colon-name' adjust for that.  The adjusted
-              ;; regexps are anchored at the end: otherwise ".*: build", from
-              ;; ".*/build/.*", would match "proj: buildSrc".
-              (colon-matcher (diff-clean-make-matcher
-                              (mapcar #'file-regexp-to-colon-regexp remove-regexes)
-                              (mapcar #'file-name-to-colon-name remove-filenames))))
-
-          ;; Remove certain files.
-          (goto-char (point-min))
-          (while (re-search-forward
-                  (concat "^diff .*\n"
-                          ;; Git's extended header lines, any number of which may
-                          ;; precede the optional "index" line.
-                          "\\(?:\\(?:old mode\\|new mode\\|new file mode\\|deleted file mode"
-                          "\\|copy from\\|copy to\\|rename from\\|rename to"
-                          "\\|similarity index\\|dissimilarity index\\) .*\n\\)*"
-                          "\\(?:index .*\n\\)?"
-                          "\\(?:"
-                          "--- \\(.*\\)\n\\+\\+\\+ \\(.*\\)$"
-                          "\\|"
-                          ;; Git reports a difference in a binary file with a
-                          ;; "Binary files " line in place of the "---"/"+++" pair
-                          ;; and the hunks.
-                          "Binary files \\(.*\\) differ$"
-                          "\\)")
-                  nil t)
-            ;; The filenames are tested here rather than in the regexp above,
-            ;; because an alternation of all of `remove-regexes' can be too
-            ;; large for Emacs to compile.
-            (when (if (match-beginning 3)
-                      (diff-clean-differ-line-matches-p (match-string 3) matcher)
-                    (or (diff-clean-diff-filename-matches-p (match-string 1) matcher)
-                        (diff-clean-diff-filename-matches-p (match-string 2) matcher)))
-              (let* ((begin (match-beginning 0))
-                     ;; The end of the file's diff is the start of the next line
-                     ;; that begins neither a diff line, a hunk header, a blank
-                     ;; line, nor a "\\ No newline at end of file" marker; or end
-                     ;; of buffer.  A blank line is within the diff because
-                     ;; editing a diff can strip the leading space from a blank
-                     ;; context line.  The character class contains a single
-                     ;; backslash, doubled for Emacs string syntax; a character
-                     ;; class has no escape sequences.
-                     (end (if (re-search-forward "\n[^-+ @\\\\\n]" nil t)
-                              (1+ (match-beginning 0))
-                            (point-max))))
-                (delete-region begin end)
-                (beginning-of-line 0))))
-
-          ;; A regexp that ends in ".*" can match an "Only in " line directly,
-          ;; because the ".*" absorbs the ": " described above.
-          (goto-char (point-min))
-          (while (re-search-forward "^Only in \\(.*\\)$" nil t)
-            (when (or (diff-clean-matches-p (match-string 1) matcher)
-                      (diff-clean-matches-p (match-string 1) colon-matcher))
-              (delete-region (match-beginning 0)
-                             (min (point-max) (1+ (match-end 0))))))
-
-          ;; Unlike git, diff writes these lines outside any file's diff section,
-          ;; so the loop above does not remove them.  Diff writes "Binary files X
-          ;; and Y differ" for a binary file, and, when it is run with --brief,
-          ;; "Files X and Y differ" for any file.  This runs after that loop, so
-          ;; that a line within a section that the loop removes is not removed on
-          ;; its own, which would orphan the "diff" and "index" lines above it.
-          (goto-char (point-min))
-          (while (re-search-forward
-                  "^\\(?:Binary files \\|Files \\)\\(.*\\) differ$" nil t)
-            (when (diff-clean-differ-line-matches-p (match-string 1) matcher)
-              (delete-region (match-beginning 0)
-                             (min (point-max) (1+ (match-end 0)))))))))))
-
-(defconst diff-clean-matcher-length 2000
-  "The approximate maximum length of a regexp from `diff-clean-regexp-matchers'.
-Emacs signals `invalid-regexp' with message \"Regular expression too big\" for
-a regexp whose compiled form exceeds a fixed size, which corresponds to a
-source regexp of roughly 30000 characters.  This value is far below that.")
-
-(defconst diff-clean-matcher-overhead 8
-  "The number of characters that `diff-clean-matcher' adds per element.
-It wraps each element in \"\\(?:\" and \"\\)\" and separates each element from
-the previous one by \"\\|\".  Without this, a list of many short regexps would
-build a regexp far longer than `diff-clean-matcher-length'.")
-
-(defun diff-clean-make-matcher (regexps &optional filenames)
-  "Return a matcher for the strings that REGEXPS or FILENAMES match.
-A string matches a regexp in REGEXPS if the regexp matches it entirely, and it
-matches FILENAMES if it is an element of FILENAMES.
-The result's car is a hash table whose keys are FILENAMES, and its cdr is a
-list of regexps, as returned by `diff-clean-regexp-matchers'.
-Use `diff-clean-matches-p' to test a string against the result."
-  (let ((table (make-hash-table :test #'equal :size (length filenames))))
-    (dolist (filename filenames)
-      (puthash filename t table))
-    (cons table (diff-clean-regexp-matchers regexps))))
-
-(defun diff-clean-regexp-matchers (regexps &optional prefix-only)
-  "Return a list of regexps that matches what REGEXPS matches.
-Each result element is anchored at the beginning and, unless PREFIX-ONLY is
-non-nil, at the end, so it matches an entire string.
-The result is a list rather than a single alternation of all of REGEXPS,
-because such an alternation can be too large for Emacs to compile."
-  (let ((result '())
-        ;; The regexps of the alternation that is being built, reversed.
-        (pending '())
-        (pending-length 0))
-    (dolist (regexp regexps)
-      (let ((regexp-length (+ (length regexp) diff-clean-matcher-overhead)))
-        (when (and pending
-                   (> (+ pending-length regexp-length) diff-clean-matcher-length))
-          (push (diff-clean-matcher pending prefix-only) result)
-          (setq pending '())
-          (setq pending-length 0))
-        (push regexp pending)
-        (setq pending-length (+ pending-length regexp-length))))
-    (when pending
-      (push (diff-clean-matcher pending prefix-only) result))
-    result))
-
-(defun diff-clean-matcher (regexps prefix-only)
-  "Return a regexp that matches a string that any of REGEXPS matches entirely.
-The regexp is anchored at the end unless PREFIX-ONLY is non-nil."
-  (concat "\\`\\(?:"
-          (mapconcat #'(lambda (r) (concat "\\(?:" r "\\)")) regexps "\\|")
-          "\\)"
-          (if prefix-only "" "\\'")))
-
-(defun diff-clean-matches-p (string matcher)
-  "Return non-nil if MATCHER matches STRING.
-MATCHER is as returned by `diff-clean-make-matcher'."
-  (let ((result (gethash string (car matcher)))
-        (regexps (cdr matcher)))
-    (while (and regexps (not result))
-      (setq result (string-match-p (car regexps) string))
-      (setq regexps (cdr regexps)))
-    result))
-
-(defun diff-clean-diff-filename-matches-p (text matcher)
-  "Return non-nil if MATCHER matches a filename in TEXT.
-TEXT is the text that follows \"--- \" or \"+++ \" on a line of a diff.
-Diff writes a tab and a timestamp after the filename, and git writes nothing
-after it, but a filename may contain a tab; so the filename is any prefix of
-TEXT that ends before a tab, or all of TEXT."
-  ;; `string-match' sets the match data, which the caller is still using.
-  (save-match-data
-    (let ((result (diff-clean-matches-p text matcher))
-          (start 0))
-      (while (and (not result) (string-match "\t" text start))
-        (setq result (diff-clean-matches-p (substring text 0 (match-beginning 0))
-                                           matcher))
-        (setq start (match-end 0)))
-      result)))
-
-(defun diff-clean-differ-line-matches-p (text matcher)
-  "Return non-nil if MATCHER matches a filename in TEXT.
-TEXT is the text between \"files \" and \" differ\" on a line of a diff, as in
-\"Binary files X and Y differ\".  Because a filename may contain \" and \",
-every way of splitting TEXT into two filenames is tried."
-  ;; `string-match' sets the match data, which the caller is still using.
-  (save-match-data
-    (let ((result nil)
-          (start 0))
-      (while (and (not result) (string-match " and " text start))
-        (setq result (or (diff-clean-matches-p (substring text 0 (match-beginning 0))
-                                               matcher)
-                         (diff-clean-matches-p (substring text (match-end 0))
-                                               matcher)))
-        (setq start (1+ (match-beginning 0))))
-      result)))
 
 ;; These names may need to be changed, so that completing "diff-clean" is easier to do.
 
@@ -304,9 +327,8 @@ every way of splitting TEXT into two filenames is tried."
 The regex matches the whole filename. It must not start with ^ nor end with $.
 DONT-REMOVE-GITIGNORED is as in `diff-clean'."
   (interactive "sRegex for whole filename (no ^$): \nP")
-  (let ((inhibit-read-only t))
-    (diff-clean-remove-files dont-remove-gitignored (list regex))
-    (diff-clean-meaning-preserving)))
+  (diff-clean--run-command (cons regex diff-clean-removed-files)
+                           dont-remove-gitignored))
 
 (defun diff-clean-only-files (regex)
   "Like `diff-clean', but removes only the specified files.
@@ -314,9 +336,7 @@ Removes the files that match the regex; unlike `diff-clean', removes neither
 the files that git ignores nor the files listed in `diff-clean-removed-files'.
 The regex matches the whole filename. It must not start with ^ nor end with $."
   (interactive "sRegex for whole filename (no ^$): ")
-  (let ((inhibit-read-only t))
-    (diff-clean-files (list regex))
-    (diff-clean-meaning-preserving)))
+  (diff-clean--run-command (list regex) t))
 
 (defun diff-clean-target (&optional dont-remove-gitignored)
   "Like `diff-clean', but also removes generated files.
@@ -332,7 +352,7 @@ DONT-REMOVE-GITIGNORED is as in `diff-clean'."
   (diff-clean-more-files ".*/build/.*" dont-remove-gitignored))
 
 (defun diff-clean-backup (&optional dont-remove-gitignored)
-  "Remove backup files from a diff.
+  "Remove backup files from the current buffer's diff.
 DONT-REMOVE-GITIGNORED is as in `diff-clean'."
   (interactive "P")
   (diff-clean-more-files ".*~" dont-remove-gitignored))
@@ -351,119 +371,13 @@ DONT-REMOVE-GITIGNORED is as in `diff-clean'."
 
 (defun diff-clean-tests (&optional dont-remove-gitignored)
   "Like `diff-clean', but also removes test files.
+A test file has a directory component such as \"test\", \"tests\", \"jtreg\",
+\"systemTest\", or \"systemTests\", as in \"src/test/java/FooTest.java\".
+`diff-clean-command' defines the test files, in TEST_FILE_REGEXP.
 DONT-REMOVE-GITIGNORED is as in `diff-clean'."
   (interactive "P")
-  (diff-clean-more-files ".*/tests?/.*" dont-remove-gitignored))
-
-(defun diff-clean-gitignored-filenames ()
-  "Return the filenames in the current buffer's diff that git ignores.
-Each is a filename as it appears in the diff, except that a file named by an
-\"Only in DIR: NAME\" line is returned as \"DIR/NAME\".
-A file is ignored if `git check-ignore' reports it in the repository that
-contains it.  Therefore, a file that git tracks is not ignored even if an
-ignore rule matches it, and a file in no git repository is not ignored.  The
-files may be in different repositories, as when diffing two checkouts.
-`diff-clean-gitignored-pathname' describes how a filename in the diff is
-mapped to a file on disk."
-  (let ((diff-names '())
-        ;; Alist from a directory to an alist from a basename to the filenames,
-        ;; as they appear in the diff, of the files with that basename.  Git is
-        ;; run once per directory rather than once per file, because starting a
-        ;; process is much more expensive than testing one more file.
-        (by-directory '()))
-
-    (save-excursion
-      (goto-char (point-min))
-      (while (re-search-forward
-              (concat "^\\(?:--- \\|\\+\\+\\+ \\)\\([^\t\n]+\\)"
-                      "\\|^Only in \\(.+\\): \\(.+\\)$"
-                      ;; A binary file, or any file in --brief output, has no
-                      ;; "---"/"+++" line.
-                      "\\|^\\(?:Binary files \\|Files \\)\\(.+\\) and \\(.+\\) differ$")
-              nil t)
-        (cond ((match-string 1)
-               (push (match-string 1) diff-names))
-              ((match-string 2)
-               ;; An "Only in " line writes ": " in place of the last "/".
-               (push (concat (match-string 2) "/" (match-string 3)) diff-names))
-              (t
-               (push (match-string 4) diff-names)
-               (push (match-string 5) diff-names)))))
-
-    (dolist (diff-name diff-names)
-      (let ((pathname (diff-clean-gitignored-pathname diff-name)))
-        (when pathname
-          (let* ((directory (file-name-directory pathname))
-                 (basename (file-name-nondirectory pathname))
-                 (directory-cell (assoc directory by-directory)))
-            (unless directory-cell
-              (setq directory-cell (list directory))
-              (push directory-cell by-directory))
-            (let ((basename-cell (assoc basename (cdr directory-cell))))
-              ;; Two filenames in the diff can name the same file on disk, as
-              ;; git's "a/foo" and "b/foo" do, so a basename maps to a list.
-              (if basename-cell
-                  (setcdr basename-cell (cons diff-name (cdr basename-cell)))
-                (setcdr directory-cell
-                        (cons (list basename diff-name) (cdr directory-cell)))))))))
-
-    (let ((result '()))
-      (dolist (directory-cell by-directory)
-        (let ((basename-alist (cdr directory-cell)))
-          (dolist (basename (diff-clean-gitignored-basenames
-                             (car directory-cell)
-                             (mapcar #'car basename-alist)))
-            (dolist (diff-name (cdr (assoc basename basename-alist)))
-              (push diff-name result)))))
-      result)))
-
-(defun diff-clean-gitignored-pathname (diff-name)
-  "Return the pathname on disk of DIFF-NAME, a filename that appears in a diff.
-DIFF-NAME is relative to `default-directory', which is the directory in which
-the diff was created if Emacs's `diff' command created it.
-Git writes filenames with an \"a/\" or \"b/\" prefix, and \"diff -r\" writes them
-with the compared directory as a prefix, so DIFF-NAME without its first
-component is also a candidate.  An existing file is preferred, and otherwise a
-file in an existing directory, because git can report whether a nonexistent
-file would be ignored but must be run in a directory that exists.
-Returns nil for \"/dev/null\", which git writes for a created or deleted file,
-and nil if neither candidate is in an existing directory."
-  (let* ((expanded (expand-file-name diff-name))
-         ;; nil if DIFF-NAME has only one component, which has no prefix.
-         (stripped (and (string-match "\\`[^/]+/" diff-name)
-                        (expand-file-name (substring diff-name (match-end 0))))))
-    (cond ((equal diff-name "/dev/null")
-           nil)
-          ((file-exists-p expanded)
-           expanded)
-          ((and stripped (file-exists-p stripped))
-           stripped)
-          ;; Neither candidate exists, as when the diff deletes a file.
-          ((file-directory-p (file-name-directory expanded))
-           expanded)
-          ((and stripped (file-directory-p (file-name-directory stripped)))
-           stripped))))
-
-(defun diff-clean-gitignored-basenames (directory basenames)
-  "Return the elements of BASENAMES that git ignores.
-BASENAMES are the names of files in DIRECTORY.
-Returns nil if DIRECTORY does not exist or is not in a git repository.
-No element of BASENAMES may contain a newline, which is how they are passed
-to git."
-  (when (file-directory-p directory)
-    (with-temp-buffer
-      (dolist (basename basenames)
-        (insert basename "\n"))
-      (let ((default-directory directory))
-        ;; Git exits with status 1 if no file is ignored, and with status 128 on
-        ;; an error such as DIRECTORY not being in a git repository.  In every
-        ;; case its standard output is exactly the ignored files, so the exit
-        ;; status need not be examined.  Its standard error is discarded, to
-        ;; keep messages such as "fatal: not a git repository" out of the
-        ;; result.
-        (call-process-region (point-min) (point-max) "git" t '(t nil) nil
-                             "check-ignore" "--stdin"))
-      (split-string (buffer-string) "\n" t))))
+  (diff-clean--run-command diff-clean-removed-files dont-remove-gitignored
+                           '("--remove-tests")))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -474,237 +388,49 @@ to git."
 ;; diff program, but other transformations may make them applicable.
 
 (defun diff-clean-meaning-preserving ()
-  "Perform meaning-preserving simplifications on the diff."
+  "Simplify the current buffer's diff without changing its meaning.
+Removes trivial diffs, such as hunks or files with no differences, and
+reduces the size of hunks whose removed lines and added lines share a prefix
+or suffix.  These are the simplifications that `diff-clean' makes, but unlike
+`diff-clean', this command removes no file's diff."
   (interactive)
-
-  (let ((inhibit-read-only t)
-        (case-fold-search nil))
-
-    (diff-realign-hunks)
-    (diff-concatenate-hunks)
-
-    (diff-clean-prefix-suffix)
-    (diff-clean-empty-parts)
-    ))
-
-
-(defun diff-clean-prefix-suffix ()
-  "Simplify a diff when a hunk has identical prefix or suffix for - and +."
-  (interactive)
-
-  ;; `case-fold-search' must be nil: otherwise the "\\1" back-references match
-  ;; case-insensitively, so a line pair that differs only in case, such as
-  ;; "-b" and "+B", collapses to a single context line.  That discards the
-  ;; change, and the resulting all-context hunk is then removed as empty.
-  (let ((inhibit-read-only t)
-        (case-fold-search nil))
-    (save-excursion
-      ;; First two lines are identical (one -, one +).
-      (goto-char (point-min))
-      (replace-all-occurrrences-iteratively "^-\\(.*\\)\n\\+\\1\n" " \\1\n")
-      ;; First - line is identical to first + line
-      (goto-char (point-min))
-      (replace-all-occurrrences-iteratively "^-\\(.*\\)\n\\(\\(-.*\n\\)+\\)\\+\\1\n" " \\1\n\\2")
-      ;; Last - line is identical to last + line
-      (goto-char (point-min))
-      (replace-all-occurrrences-iteratively "^-\\(.*\\)\n\\(\\(\\+.*\n\\)+\\)\\+\\1\n" "\\2 \\1\n")
-      ;; There is no case for "last - line is identical to first + line": the
-      ;; regexp for "first - line is identical to first + line", above,
-      ;; already covers it.
-      ;; Needs to be tested before uncommenting
-      ;; (goto-char (point-min))
-      ;; (query-replace-regexp "^-\\(.*\\)\n\\+\\(.*\n\\)\\+\\1\n" " \\2+\\1\n")
-
-      ;; ;; Remove identical lines with one different one between them.
-      ;; (goto-char (point-min))
-      ;; (replace-all-occurrrences-iteratively "^-\\(.*\\)\n\\([-+].*\n\\)\\+\\1\n" "\\2 \\1\n")
-
-      ;; Should do the same as the above, with any number of different lines between them.
-      )))
-
-(defun diff-clean-empty-parts ()
-  "Remove empty parts of the file: empty hunks and empty file sections."
-  (interactive)
-  ;; Both regexps match diff keywords such as "diff" and "Only in ", which must
-  ;; not match text that differs from a keyword only in case.  Otherwise, for
-  ;; example, "^diff.*\n" matches the "Diff finished." line that Emacs's `diff'
-  ;; appends, and the line is removed from a diff that has real content.
-  (let ((inhibit-read-only t)
-        (case-fold-search nil))
-    (replace-all-occurrrences-iteratively diff-clean-empty-hunk-regexp "\\2")
-    (replace-all-occurrrences-iteratively diff-clean-empty-filesection-regexp "\\1")))
-
-
-(defun diff-realign-hunks ()
-  "Shift a run of added or deleted lines earlier in the diff, when possible.
-A run may be shifted when it contains a blank line and its lines after that
-blank line are identical to the context lines that precede the run.  The
-shifted run ends at the blank line, which groups the changed lines more
-meaningfully.  Operates on the current buffer."
-  (interactive)
-  (let ((inhibit-read-only t))
-    ;; TODO: also do the reverse, moving lines from beginning to end of hunk.
-    (save-excursion
-      (goto-char (point-min))
-      (while (re-search-forward "^[^-+].*\n\\(\\(?:[+].*\n\\)+\\|\\(?:[-].*\n\\)+\\)[^-+]" nil t)
-        (let* ((change-begin (match-beginning 1))
-               (change-end (match-end 1))
-               (indicator-char (buffer-substring change-begin (1+ change-begin)))
-               (indicator-char-at-bol (concat "^[" indicator-char "]"))
-               (indicator-char-line (concat indicator-char-at-bol "$")))
-          (goto-char change-end)
-          (when (re-search-backward indicator-char-line change-begin t)
-            ;; Found a blank line in the added text.
-            (let* ((moved-text-begin (1+ (point)))
-                   (moved-text-end change-end)
-                   (moved-text-length (- moved-text-end moved-text-begin))
-                   (moved-text (buffer-substring moved-text-begin moved-text-end))
-                   (moved-text-without-plus (replace-regexp-in-string indicator-char-at-bol " " moved-text))
-                   (candidate-start (- change-begin moved-text-length))
-                   (candidate-end change-begin))
-              (when (and
-                     (>= candidate-start (point-min))
-                     (string= moved-text-without-plus (buffer-substring candidate-start candidate-end)))
-                (change-indicator-char-in-region " " indicator-char candidate-start candidate-end)
-                (change-indicator-char-in-region indicator-char " " moved-text-begin moved-text-end))))
-          (goto-char change-end))))))
-
-(defun diff-concatenate-hunks ()
-  "Merge two hunks that are separated only by punctuation."
-  (interactive)
-  (let ((inhibit-read-only t))
-    (diff-concatenate-hunks-with-indicator "+")
-    (diff-concatenate-hunks-with-indicator "-")
-    ))
-
-(defun diff-concatenate-hunks-with-indicator (indicator-char)
-  "Merge two hunks that are separated only by punctuation.
-INDICATOR-CHAR is \"+\" or \"-\"."
-  (save-excursion
-    (goto-char (point-min))
-    (let ((regex (concat "^[^" indicator-char "].*\n"
-                         "\\(\\(?:[" indicator-char "].*\n\\)+\\)"
-                         "\\(?: [][(){}* \t\n\r]*\n\\)+"
-                         "\\(\\(?:[" indicator-char "].*\n\\)+\\)"
-                         "[^" indicator-char "]")))
-      (while (re-search-forward regex nil t)
-        (let* ((change1-begin (match-beginning 1))
-               (punctuation-begin (match-end 1))
-               (punctuation-end (match-beginning 2))
-               (change2-end (match-end 2))
-               (punctuation-length (- punctuation-end punctuation-begin))
-               (punctuation (buffer-substring punctuation-begin punctuation-end)))
-          (change-indicator-char-in-region
-           " " indicator-char punctuation-begin punctuation-end)
-          ;; The punctuation is now part of the change, so it must also appear
-          ;; with the opposite indicator character: before the first change
-          ;; block for "+" (where it belongs to the old text), and after the
-          ;; second change block for "-" (where it belongs to the new text).
-          (let* ((insertion-point (cond ((equal "+" indicator-char)
-                                         change1-begin)
-                                        ((equal "-" indicator-char)
-                                         change2-end)
-                                        (t
-                                         (error "Bad indicator character `%s'" indicator-char))))
-                 (new-indicator (opposite-indicator-char indicator-char)))
-            (goto-char insertion-point)
-            (insert punctuation)
-            (change-indicator-char-in-region
-             " " new-indicator insertion-point (+ insertion-point punctuation-length)))
-          (goto-char change1-begin)
-          (forward-line -1))))))
+  (diff-clean--run-command nil t))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; Non-meaning-preserving transformations
 ;;;
 
+(defun diff-clean-imports (&optional dont-remove-gitignored)
+  "Clean up the current buffer's diff to remove import and package statements.
+Deletes every added or removed line that is a Java or Python import statement
+or a Java package statement, along with the added or removed blank lines that
+immediately follow it and have the same indicator character, then cleans up
+the diff as `diff-clean' does.  Cleans only the hunks of a unified diff, and
+leaves alone the hunk of a file that the diff creates or deletes, because that
+file's imports are part of its content.  Also deletes a \"\\ No newline at end
+of file\" line that follows a deleted line.  Splits hunks and adjusts their
+headers so that every remaining line has its line number from the file.
+Before deleting, collapses each removed line and added line that are identical
+into a context line, so that a split does not separate the two lines of such a
+pair; but deletes a pair of import or package statements, or of blank lines.
+DONT-REMOVE-GITIGNORED is as in `diff-clean'."
+  (interactive "P")
+  (diff-clean--run-command diff-clean-removed-files dont-remove-gitignored
+                           '("--imports")))
 
-(defun diff-clean-imports ()
-  "Cleans up a diff to remove changes in import statements.
-Deletes every added or removed line that is a Java or Python import
-statement, then runs `diff-clean'."
-  (interactive)
-  (let ((inhibit-read-only t))
-    (save-excursion
-      ;; Remove import lines.
-      (goto-char (point-min))
-      (while (re-search-forward
-              (concat "^[-+]\\(?:"
-                      (string-join '("import .*;"              ; Java
-                                     "import [[:alnum:]_., ]+" ; Python
-                                     "from .* import .*")      ; Python
-                                   "\\|")
-                      "\\)$")
-              nil t)
-	(delete-region (match-beginning 0)
-                       (min (point-max) (1+ (match-end 0))))))
-    ;; The deletions make the line counts in the hunk headers wrong.
-    (diff-fixup-modifs (point-min) (point-max)))
-  (diff-clean))
-
-
-;; TODO: also define diff-clean-delete-matching-hunks, which can share a lot of
-;; code with this.
 (defun diff-clean-delete-non-matching-hunks (regexp)
-  "Delete hunks that do not contain a match for the given regexp."
+  "Delete the hunks of the current buffer's diff that contain no match for REGEXP.
+A hunk starts with a line that starts with \"@@ \", and it extends to the
+next line that is empty or does not start with \"-\", \"+\", \" \", or
+\"\\\".  The match can be in the hunk's header.  REGEXP is an Emacs regexp,
+which `diff-clean--python-regexp' translates, and it matches
+case-insensitively if `case-fold-search' is non-nil.  Also deletes the header
+of each file whose hunks were all deleted, but does not otherwise simplify the
+diff."
   (interactive "sRegexp: ")
-  (let ((inhibit-read-only t))
-    (save-excursion
-      (goto-char (point-min))
-      (while (re-search-forward "^@@ " nil t)
-        (let ((hunk-start (match-beginning 0)))
-	  ;; A "\\ No newline at end of file" line belongs to the hunk.
-	  (re-search-forward "^[^-+ \\\\]\\|\\'")
-	  (let ((hunk-end (match-beginning 0)))
-	    (goto-char hunk-start)
-	    (if (re-search-forward regexp hunk-end t)
-	        (goto-char hunk-end)
-	      (delete-region hunk-start hunk-end))))))
-    ;; Remove the headers of files whose hunks were all deleted.
-    (diff-clean-empty-parts)))
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;;; Utilities
-;;;
-
-(defun file-regexp-to-colon-regexp (regexp)
-  "Change the last slash in REGEXP to \": \"."
-  (let ((result (replace-regexp-in-string "\\(/\\)[^/]*$" ": " regexp nil nil 1)))
-    (if (string-suffix-p "/.*" regexp)
-	(let ((additional (file-regexp-to-colon-regexp (substring regexp 0 (- (length regexp) 3)))))
-	  (concat "\\(" result "\\)\\|\\(" additional "\\)"))
-      result)))
-;; (file-regexp-to-colon-regexp ".*/defects4j[^/]*/framework/test/d4j.log")
-;; (file-regexp-to-colon-regexp ".*/daikon[^/]*/utils/.*")
-;; (file-regexp-to-colon-regexp	".*/logging-log4j2.*/target/.*")
-
-(defun file-name-to-colon-name (filename)
-  "Change the last slash in FILENAME to \": \", as an \"Only in \" line does."
-  (if (string-match "/[^/]*\\'" filename)
-      (concat (substring filename 0 (match-beginning 0))
-              ": "
-              (substring filename (1+ (match-beginning 0))))
-    filename))
-
-(defun opposite-indicator-char (indicator-char)
-  "Given \"-\", returns \"+\".  Given \"+\", returns \"-\"."
-  (cond ((equal "-" indicator-char)
-         "+")
-        ((equal "+" indicator-char)
-         "-")
-        (t
-         (error "Bad indicator char: %s" indicator-char))))
-
-(defun change-indicator-char-in-region (old-indicator new-indicator begin end)
-  "Replace the indicator character (the character in column 1), in the region.
-Do nothing with lines that do not begin with OLD-INDICATOR."
-  (replace-regexp-in-region
-   (concat "^[" old-indicator "]")
-   new-indicator
-   begin
-   end))
+  (diff-clean--run-command
+   nil t (list (concat "--keep-hunks-matching=" (diff-clean--python-regexp regexp)))))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

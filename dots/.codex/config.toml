@@ -1,4 +1,4 @@
-model = "gpt-5.6-sol"
+model = "gpt-6.1-sol"
 model_reasoning_effort = "high"
 approval_policy = "on-request"
 
@@ -114,6 +114,27 @@ trust_level = "trusted"
 trust_level = "trusted"
 
 [projects."/home/mernst/research/testing/toast-paper"]
+trust_level = "trusted"
+
+[projects."/home/mernst/research/testing/randoop-fork-mernst-branch-exec-args-verbatim"]
+trust_level = "trusted"
+
+[projects."/home/mernst/research/testing/randoop-fork-mernst-branch-agent-jar-path-decode"]
+trust_level = "trusted"
+
+[projects."/home/mernst/research/invariants/daikon-fork-mernst-branch-dyncomp-wide-store-tags"]
+trust_level = "trusted"
+
+[projects."/home/mernst/research/invariants/fjalar-fork-mernst-branch-dyncomp-wide-store-tags"]
+trust_level = "trusted"
+
+[projects."/home/mernst/research/invariants/fjalar-fork-mernst-branch-sysv-return-classification"]
+trust_level = "trusted"
+
+[projects."/home/mernst/bin/src/mdedots-branch-crreviewresolve-script"]
+trust_level = "trusted"
+
+[projects."/home/mernst/.cache/claude-tmp/claude-1000/-home-mernst-bin-src-mdedots-branch-crreviewresolve-script/a89a99ae-36aa-4416-9f1d-4718bdb574aa/scratchpad/sbtest"]
 trust_level = "trusted"
 
 [tui]

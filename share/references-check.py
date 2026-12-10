@@ -5,7 +5,13 @@ Usage:  python3 references-check.py refs.txt [output.txt]
 
 The input file contains one reference per entry, each entry starting with a
 bracketed number such as "[12]" at the beginning of a line.  Entries may wrap
-across several lines, as happens when text is extracted from a PDF.
+across several lines, as happens when text is extracted from a PDF.  If the
+file contains no such entry, the script writes an error message to standard
+error and exits with status 1, as it does when the command line names no file.
+If the labels skip a number, or if a line that lacks a "[N]" label starts with
+the next reference's number in another style, as in "2.", the script warns on
+standard error and lists the problems in its summary, because it might have
+merged or dropped references.
 
 For each reference the script gathers independent evidence that the cited work
 exists, and prints it so that a human (or an LLM) can compare the evidence
@@ -103,10 +109,35 @@ UA = f"ref-checker/1.0 (mailto:{MAILTO})"
 # of UnicodeDecodeError).
 FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
-# A DOI is "10." followed by a registrant code and a suffix.  PDF text
-# extraction often injects spaces and hyphens-plus-newlines into the suffix, so
-# the pattern tolerates whitespace, which strip_doi() then removes.
-DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:a-zA-Z0-9\s]+)")
+# Matches a DOI, which is "10." followed by a registrant code, "/", and a suffix.
+# PDF text extraction often breaks a suffix across lines, which leaves a space
+# in it once the lines are joined, as in "10.1109/ASE6 3991.2025.00119".  But a
+# space also separates a DOI from the next word, as in "10.1145/3368089.3409741.
+# Available: https://...", and treating that space as a line break yields a DOI
+# that resolves to nothing, which makes a real reference look fabricated.  So
+# the pattern continues a DOI across whitespace only when the text after the
+# whitespace is unlikely to be a word: when it starts with a digit, when the
+# whitespace follows "-" or "/" (after which a DOI cannot end), or when the
+# whitespace follows "." and precedes a lowercase letter, as in Elsevier's
+# "10.1016/j. scico.2020.102345".  strip_doi() removes the whitespace and the
+# trailing punctuation.
+DOI_RE = re.compile(
+    r"\b(10\.\d{4,9}/"
+    r"(?:[-._;()/:a-zA-Z0-9]"
+    r"|\s+(?=\d)"
+    r"|(?<=[-/])\s+(?=[-._;()/:a-zA-Z0-9])"
+    r"|(?<=\.)\s+(?=[a-z])"
+    r")+)"
+)
+# Matches the text that a DOI might span: a DOI's first whitespace-free token
+# and up to two more tokens that follow it, unless a token begins another DOI.
+# DOI_RE's guess is wrong for some text, such as a line break between two
+# letters ("10.1109/TS E.2019.2900193") or a year after a DOI
+# ("10.1145/3368089.3409741 2020."), so doi_variants() also tries the prefixes
+# of this text that end at a whitespace.
+DOI_EXTENT_RE = re.compile(
+    r"\b10\.\d{4,9}/[-._;()/:a-zA-Z0-9]*(?:\s+(?!10\.\d)[-._;()/:a-zA-Z0-9]+){0,2}"
+)
 ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5})(?:v\d+)?", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s,;)\]]+")
 # github.com/OWNER/REPO, optionally followed by /issues/N, /pull/N, or
@@ -133,27 +164,38 @@ def strip_doi(raw):
     return doi.rstrip(".,;)")
 
 
-def doi_variants(raw):
-    """Return the DOIs that `raw` might be, most likely first.
+def doi_variants(extent):
+    """Return the DOIs that `extent` might contain, most likely first.
 
-    PDF text extraction sometimes drops an underscore from a DOI suffix and
-    leaves a space in its place, so Springer's "10.1007/3-540-45937-5_13" is
-    extracted as "10.1007/3-540-45937-5 13".  Simply deleting the space yields a
-    DOI that resolves to nothing, which makes a real reference look fabricated,
-    so a space is also tried as an underscore.  Deletion is tried first, because
-    a space more often comes from a line break inside a suffix that has no
-    underscore at all ("10.1109/ASE6 3991.2025.00119").
+    The first candidate is DOI_RE's guess, if DOI_RE matches.  PDF text
+    extraction sometimes drops an underscore from a DOI suffix and leaves a
+    space in its place, so Springer's "10.1007/3-540-45937-5_13" is extracted as
+    "10.1007/3-540-45937-5 13".  Simply deleting the space yields a DOI that
+    resolves to nothing, which makes a real reference look fabricated, so the
+    second candidate replaces each space in that guess by an underscore.
+    Deletion is tried first, because a space more often comes from a line break
+    inside a suffix that has no underscore at all ("10.1109/ASE6
+    3991.2025.00119").  The remaining candidates are the prefixes of `extent`
+    that end at a whitespace or at the end of `extent`, shortest first, in case
+    DOI_RE's guess joined the next word to the DOI or ended the DOI at a line
+    break.  No candidate has an empty suffix.
+
+    Args:
+        extent: a match of DOI_EXTENT_RE, such as "10.1109/TS E.2019.2900193"
 
     Returns:
         The candidate DOIs, without duplicates.
     """
-    variants = [strip_doi(raw)]
-    raw = raw.strip()
-    if re.search(r"\S\s+\S", raw):
-        underscored = re.sub(r"\s+", "_", raw).rstrip(".,;)")
-        if underscored not in variants:
-            variants.append(underscored)
-    return variants
+    candidates = []
+    guess_match = DOI_RE.match(extent)
+    if guess_match:
+        guess = guess_match.group(1).strip()
+        candidates.append(strip_doi(guess))
+        if re.search(r"\S\s+\S", guess):
+            candidates.append(re.sub(r"\s+", "_", guess).rstrip(".,;)"))
+    tokens = extent.split()
+    candidates.extend(strip_doi("".join(tokens[:end])) for end in range(1, len(tokens) + 1))
+    return [doi for doi in dict.fromkeys(candidates) if not doi.endswith("/")]
 
 
 # PDF text extraction joins a word that was hyphenated across a line break into
@@ -343,6 +385,15 @@ def fetch(url, tries=4, accept_json=True, delay=3.0):
     return None, "unreachable"
 
 
+# Matches a line that starts a reference, which begins with a bracketed label
+# such as "[12]".  Group 1 is the number and group 2 is the rest of the line.
+LABEL_RE = re.compile(r"\s*\[(\d+)\]\s*(.*)")
+# Matches a line that starts with a label in a style other than "[12]", such as
+# "12.", "12)", or "(12)", followed by whitespace or by the end of the line.
+# Group 1 or group 2 is the number.
+OTHER_LABEL_RE = re.compile(r"\s*(?:(\d+)[.)]|\((\d+)\))(?:\s|$)")
+
+
 def parse_refs(path):
     """Split a reference file into its entries.
 
@@ -352,7 +403,7 @@ def parse_refs(path):
     lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
     refs, num, buf = [], None, []
     for line in lines:
-        m = re.match(r"\s*\[(\d+)\]\s*(.*)", line)
+        m = LABEL_RE.match(line)
         if m:
             if num is not None:
                 refs.append((num, " ".join(buf)))
@@ -362,6 +413,55 @@ def parse_refs(path):
     if num is not None:
         refs.append((num, " ".join(buf)))
     return refs
+
+
+def label_problems(path, refs):
+    """Return a description of each way in which the labels of `path` look wrong.
+
+    parse_refs() treats a line that lacks a "[N]" label as a continuation of the
+    reference above it, and it ignores the lines before the first label.  So a
+    file whose labels skip a number, or that switches from "[1]" to "2.", can
+    yield fewer references than it holds, and a run can report that every
+    reference was confirmed although the script never looked up some of them.
+
+    Args:
+        path: a reference file
+        refs: the references of the file, as parse_refs() returns them
+
+    Returns:
+        one line of text per problem, such as "label [7] follows [5]"; empty if
+        the labels are consecutive from [1] and no unlabeled line starts with
+        the number of the next reference in another style, as in "2."
+    """
+    problems = []
+    previous = 0
+    for num, _ in refs:
+        if num != previous + 1:
+            if previous == 0:
+                problems.append(f"the first label is [{num}], not [1]")
+            else:
+                problems.append(f"label [{num}] follows [{previous}]")
+        previous = num
+    lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    # `current` is the number of the reference that parse_refs() appends the
+    # line to, and `last` is the number of the last label in any style, so
+    # that "2." then "3." after "[1]" yields two problems.
+    current = None
+    last = 0
+    for line_number, line in enumerate(lines, start=1):
+        m = LABEL_RE.match(line)
+        if m:
+            current = last = int(m.group(1))
+            continue
+        m = OTHER_LABEL_RE.match(line)
+        if m and int(m.group(1) or m.group(2)) == last + 1:
+            last += 1
+            where = f"part of [{current}]" if current is not None else "text before the first label"
+            problems.append(
+                f'line {line_number} looks like the start of a reference, but it has no "[N]"'
+                f" label, so the script treats it as {where}: {line.strip()[:60]}"
+            )
+    return problems
 
 
 # An author list, as a run of "A." / "A. B." initials followed by a surname,
@@ -946,8 +1046,8 @@ def check_reference(num, text, out):
         emit(out, "TITLE?", "could not extract a title; judge from the URLs below")
 
     seen, resolved = set(), False
-    for raw in DOI_RE.findall(text):
-        for doi in doi_variants(raw):
+    for extent in DOI_EXTENT_RE.findall(text):
+        for doi in doi_variants(extent):
             if doi in seen:
                 continue
             seen.add(doi)
@@ -1037,7 +1137,7 @@ def numbers(nums):
     return ", ".join(f"[{n}]" for n in nums)
 
 
-def summarize(results, out):
+def summarize(results, problems, out):
     """List the entries a human still has to judge, so nobody has to grep for them.
 
     A long run confirms most references and leaves a handful open, and those few
@@ -1067,18 +1167,29 @@ def summarize(results, out):
             f"NEVER CHECKED -- every service refused; re-run these: {numbers(retries)}",
             file=out,
         )
-    if not notes and not retries and not closes:
+    if problems:
+        print("LABEL PROBLEMS -- some references might be missing from this run:", file=out)
+        for problem in problems:
+            print(f"  {problem}", file=out)
+    if not notes and not retries and not closes and not problems:
         print("Every reference was confirmed by at least one service.", file=out)
 
 
-def check_all(refs, source, out):
-    """Check every reference of `source`, writing the evidence and the summary to `out`."""
+def check_all(refs, problems, source, out):
+    """Check every reference of `source`, writing the evidence and the summary to `out`.
+
+    Args:
+        refs: the references of `source`, as parse_refs() returns them
+        problems: the label problems of `source`, as label_problems() returns them
+        source: a reference file; used for diagnostics
+        out: the stream to write to
+    """
     print(f"{len(refs)} references in {source}\n", file=out)
     results = []
     for num, text in refs:
         results.append((num, check_reference(num, text, out)))
         time.sleep(1)
-    summarize(results, out)
+    summarize(results, problems, out)
 
 
 def main():
@@ -1086,11 +1197,23 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     refs = parse_refs(sys.argv[1])
+    if not refs:
+        # Without this check, the summary would read "0 of 0 references
+        # confirmed" and "Every reference was confirmed", as if the file had
+        # passed.
+        sys.exit(
+            f"{pathlib.Path(sys.argv[0]).name}: found no references in {sys.argv[1]}.\n"
+            'Each reference must start with a label such as "[12]" at the beginning of a line.'
+        )
+    problems = label_problems(sys.argv[1], refs)
+    # Warn now, too, so that the user can stop a long run and fix the file.
+    for problem in problems:
+        print(f"{pathlib.Path(sys.argv[0]).name}: warning: {problem}", file=sys.stderr)
     if len(sys.argv) > 2:
         with pathlib.Path(sys.argv[2]).open("w", encoding="utf-8") as out:
-            check_all(refs, sys.argv[1], out)
+            check_all(refs, problems, sys.argv[1], out)
     else:
-        check_all(refs, sys.argv[1], sys.stdout)
+        check_all(refs, problems, sys.argv[1], sys.stdout)
 
 
 # Guarded so that the checks can be imported and exercised one at a time, which

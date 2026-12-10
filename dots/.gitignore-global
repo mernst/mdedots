@@ -68,3 +68,6 @@ __pycache__/
 
 # Background jobs
 nohup.out
+
+# Diffs
+[0-9][0-9][0-9]*.diff

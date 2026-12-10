@@ -80,12 +80,20 @@ export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${HOME}/.local/li
 # Limit the background subagent execution wait time to 60 minutes (default 10 minutes).
 export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=3600000
 export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
+# Claude Code's default temporary directory is under /tmp, which may be a tmpfs (in RAM).
+# Claude Code creates this directory if it does not exist.
+export CLAUDE_CODE_TMPDIR="$HOME"/.cache/claude-tmp
+# The CSE account is the default until the user says otherwise (with the
+# claude-use-personal alias, for example).
+export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude-cse}"
 
 ###
 ### Shell
 ###
 
-# Ensure that aliases, etc. get set in subshells (important for Emacs)
+# Make each noninteractive bash read .bashrc.  Then `bash -c', which Emacs's
+# `shell-command' runs, gets the aliases and functions of .aliases.  A bash
+# script reads .bashrc too, but .bashrc gives a script no alias or function.
 export BASH_ENV="$HOME"/.bashrc
 
 export CVS_RSH=ssh
@@ -222,6 +230,16 @@ export QUILT_PATCHES=debian/patches
 export QUILT_DIFF_ARGS="--no-timestamps --no-index -pab"
 export QUILT_REFRESH_ARGS="--no-timestamps --no-index -pab"
 export QUILT_PATCH_OPTS="--reject-format=unified"
+
+###
+### CI: continuous integration
+###
+
+if [ -f "$HOME/private/tokens.sh" ]; then
+  # shellcheck disable=SC1091
+  . "$HOME/private/tokens.sh"
+fi
+
 
 ###########################################################################
 ### Directories
@@ -362,6 +380,7 @@ export ch="$cf"/checker
 # Common typos
 export on="$qn"
 export cfm="$t"/checker-framework-branch-master
+export cfmernst="$t"/checker-framework-fork-mernst
 
 export gn="$HOME"/research/games/notes
 export VERIGAMES="$HOME"/research/games/verigames

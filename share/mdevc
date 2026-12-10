@@ -24,19 +24,39 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+## Variables
+
+h=${h:-$HOME/research/harvest}
+inv=${inv:-$HOME/research/invariants}
+pl=${pl:-$HOME/research/plume-lib}
+t=${t:-$HOME/research/types}
+test=${test:-$HOME/research/testing}
+
+# 1 if a per-directory step failed.  Such a failure does not stop mdevc,
+# which continues with the other directories and exits with status 1 at
+# the end.
+failed=0
+
+## Remove unneeded directories.
+
 # Start removing orphaned branch directories as early as possible,
 # because it takes a while to complete and we don't want error
 # messages later about clones that belong to branches that have been
 # deleted.
-# shellcheck disable=SC2046 # git-orphaned-branches prints multiple directories
-(cd && rm -rf $(git-orphaned-branches)) &
-# shellcheck disable=SC2046 # git-orphaned-branches prints multiple directories
+# `--remove` also deletes each worktree's registration and branch, which
+# `rm -rf` of the directory would leave behind.
+(cd && git-orphaned-branches --remove) &
 if [ -d /scratch/mernst/clones ]; then
-  (cd /scratch/mernst/clones && rm -rf $(git-orphaned-branches)) &
+  (cd /scratch/mernst/clones && git-orphaned-branches --remove) &
 fi
+
+## Update repositories.
 
 # shellcheck disable=SC2086
 mdevccommit ${DEBUG}
+# `mdevcupdate` also removes worktree registrations and branches, so the
+# removals above must finish first, lest both remove the same ones.
+wait
 # shellcheck disable=SC2086
 mdevcupdate ${DEBUG}
 
@@ -70,27 +90,63 @@ if [ -d /scratch/mernst/clones ]; then
   replace_dir_by_link /scratch/mernst/clones .plume-scripts /scratch/mernst/clones/bin/src/plume-scripts &
 fi
 
+## Resolve conflicts and CodeRabbitAI comments.
+
+# Run resolve-conflicts and then crreview-resolve-all in each argument, which
+# is a directory.  Skip each argument that is not a directory, because not
+# every machine has every directory.  A failure in one directory does not
+# stop the others; it sets `failed`.
+resolve_in_dirs() {
+  for dir in "$@"; do
+    [ -d "$dir" ] || continue
+    if ! (cd "$dir" && resolve-conflicts && crreview-resolve-all); then
+      echo "mdevc: resolve-conflicts or crreview-resolve-all failed in $dir" >&2
+      failed=1
+    fi
+  done
+}
+
+# Use resolve-conflicts instead of just pr-status.
+resolve_in_dirs "$inv" "$t" "$test" "$h" "$pl" ~/bin/src
+
+# Run the remaining commands in a directory that exists.  The starting
+# directory might be a branch directory that `git-orphaned-branches --remove`
+# deleted.
+cd ~/bin/src
+
 ## Run `git prune` where needed.
 
 # `locate`'s database is updated on a schedule, so it can name directories
 # that no longer exist or are no longer git clones.
 for dir in $(locate .git/gc.log | sed 's:/.git/gc.log$::'); do
   [ -e "$dir/.git" ] || continue
-  git -C "$dir" prune
-  rm -f "$dir"/.git/gc.log
+  if git -C "$dir" prune; then
+    rm -f "$dir"/.git/gc.log
+  else
+    echo "mdevc: git prune failed in $dir" >&2
+    failed=1
+  fi
 done
 
 # shellcheck disable=SC2086
-cronic $HOME/private/mdevcpushto ${DEBUG}
+if ! cronic $HOME/private/mdevcpushto ${DEBUG}; then
+  echo "mdevc: mdevcpushto failed" >&2
+  failed=1
+fi
+
+resolve_in_dirs "$h" "$inv" "$pl" "$t" "$test" ~/bin/src
 
 ## Notify about files that require attention
 
-find "${HOME}" -name SKIP-REQUIRE-JAVADOC
+find "${HOME}" -name AGENT-TODO.md -o -name AGENTS-TODO.md -o -name SKIP-REQUIRE-JAVADOC
 if [ -d /scratch/mernst/clones ]; then
-  find /scratch/mernst/clones -name checker-framework-fork-opprop -prune -o \( -name SKIP-REQUIRE-JAVADOC -print \)
+  find /scratch/mernst/clones -name checker-framework-fork-opprop -prune -o \( -name AGENT-TODO.md -o -name AGENTS-TODO.md -o -name SKIP-REQUIRE-JAVADOC \) -print
 fi
-
-# Warn about conflict markers in directories that are synchronized.
 for dir in ~/sync ~/private ~/public_html/tmp72112; do
-  find "${dir}" -name '*.sync-conflict-*'
+  # Not every machine has every directory.
+  if [ -d "$dir" ]; then
+    find "${dir}" -name '*.sync-conflict-*'
+  fi
 done
+
+exit "$failed"

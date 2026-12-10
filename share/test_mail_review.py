@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import stat
 import sys
@@ -23,23 +21,7 @@ if str(SCRIPT_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIRECTORY))
 
 import mail_review  # ruff: ignore[module-import-not-at-top-of-file]
-
-
-def load_script(file_name: str) -> types.ModuleType:
-    """Import one of the review scripts, whose name is not a legal module name.
-
-    Returns:
-        The imported module.
-    """
-    module_name = Path(file_name).stem.replace("-", "_")
-    loader = importlib.machinery.SourceFileLoader(module_name, str(SCRIPT_DIRECTORY / file_name))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[loader.name] = module
-    loader.exec_module(module)
-    return module
-
+from script_loader import load_script  # ruff: ignore[module-import-not-at-top-of-file]
 
 mail_review_spam = load_script("mail-review-spam.py")
 mail_review_weekly = load_script("mail-review-weekly.py")
@@ -137,6 +119,31 @@ def browser_payload(*accounts):
 
 
 GOOGLE_AUTH_ERROR = type("GoogleAuthError", (Exception,), {})
+TRANSPORT_ERROR = type("TransportError", (GOOGLE_AUTH_ERROR,), {})
+REQUESTS_CONNECTION_ERROR = type("ConnectionError", (OSError,), {})
+REQUESTS_TIMEOUT = type("Timeout", (OSError,), {})
+
+
+def fake_requests_module(post):
+    """Return a stand-in for the requests library whose post is `post`.
+
+    Args:
+        post: a function that replaces `requests.post`
+    """
+    return types.SimpleNamespace(
+        post=post, ConnectionError=REQUESTS_CONNECTION_ERROR, Timeout=REQUESTS_TIMEOUT
+    )
+
+
+class OfflineCredentials:
+    """Expired credentials whose refresh request cannot reach Google."""
+
+    valid = False
+    expired = True
+    refresh_token = "refresh"
+
+    def refresh(self, _request):
+        raise TRANSPORT_ERROR("Max retries exceeded with url: /token")
 
 
 def fake_google_modules(from_authorized_user_file):
@@ -144,7 +151,9 @@ def fake_google_modules(from_authorized_user_file):
     return {
         "google": types.SimpleNamespace(),
         "google.auth": types.SimpleNamespace(),
-        "google.auth.exceptions": types.SimpleNamespace(GoogleAuthError=GOOGLE_AUTH_ERROR),
+        "google.auth.exceptions": types.SimpleNamespace(
+            GoogleAuthError=GOOGLE_AUTH_ERROR, TransportError=TRANSPORT_ERROR
+        ),
         "google.auth.transport": types.SimpleNamespace(),
         "google.auth.transport.requests": types.SimpleNamespace(Request=lambda: "request"),
         "google.oauth2": types.SimpleNamespace(),
@@ -164,9 +173,9 @@ def http_error(status, message="error"):
 class MailReviewTest(unittest.TestCase):
     """Test API queries and browser-opening decisions."""
 
-    @mock.patch.object(mail_review.time, "sleep")
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")
-    def test_no_accounts_match_opens_no_tabs(self, browser_open, _sleep):
+    def test_no_accounts_match_opens_no_tabs(self, browser_open):
         sessions = (
             session("one@example.com", "0", {}),
             session("two@example.com", "2", {"messages": []}),
@@ -174,9 +183,9 @@ class MailReviewTest(unittest.TestCase):
         mail_review.open_search("subject:none", sessions, mail_review_spam.SPAM_REVIEW)
         browser_open.assert_not_called()
 
-    @mock.patch.object(mail_review.time, "sleep")
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")
-    def test_only_matching_account_opens_encoded_url(self, browser_open, _sleep):
+    def test_only_matching_account_opens_encoded_url(self, browser_open):
         sessions = (
             session("one@example.com", "0", {}),
             session("two@example.com", "2", {"messages": [{"id": "1"}]}),
@@ -189,9 +198,9 @@ class MailReviewTest(unittest.TestCase):
             "in%3Aspam%20subject%3A%22M%C3%BCller%20test%22%20to%3Aa%40example.com"
         )
 
-    @mock.patch.object(mail_review.time, "sleep")
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")
-    def test_review_without_prefix_searches_the_term_itself(self, browser_open, _sleep):
+    def test_review_without_prefix_searches_the_term_itself(self, browser_open):
         sessions = (session("one@example.com", "0", {"messages": [{"id": "1"}]}),)
         mail_review.open_search(
             "label:delay-weekly seworld", sessions, mail_review_weekly.WEEKLY_REVIEW
@@ -200,9 +209,9 @@ class MailReviewTest(unittest.TestCase):
             "https://mail.google.com/mail/u/0/#search/label%3Adelay-weekly%20seworld"
         )
 
-    @mock.patch.object(mail_review.time, "sleep")
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")
-    def test_both_accounts_match_in_account_order(self, browser_open, _sleep):
+    def test_both_accounts_match_in_account_order(self, browser_open):
         sessions = (
             session("one@example.com", "0", {"messages": [{"id": "1"}]}),
             session("two@example.com", "2", {"messages": [{"id": "2"}]}),
@@ -272,7 +281,7 @@ class MailReviewTest(unittest.TestCase):
                 pass
 
         fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: object())
-        fake_requests = types.SimpleNamespace(post=lambda *_args, **_arguments: FakeResponse())
+        fake_requests = fake_requests_module(lambda *_args, **_arguments: FakeResponse())
         with (
             mock.patch.dict(
                 sys.modules,
@@ -281,6 +290,21 @@ class MailReviewTest(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "must be rewritten"),
         ):
             mail_review.discover_browser_slots(("expected@example.com",))
+
+    def test_unreachable_browser_account_server_reports_network_failure(self):
+        def post(*_args, **_arguments):
+            raise REQUESTS_CONNECTION_ERROR("Failed to resolve 'accounts.google.com'")
+
+        fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: object())
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {"browser_cookie3": fake_browser_cookie3, "requests": fake_requests_module(post)},
+            ),
+            self.assertRaisesRegex(RuntimeError, "^network failure") as context,
+        ):
+            mail_review.discover_browser_slots(("expected@example.com",))
+        self.assertNotIn("must be rewritten", str(context.exception))
 
     def test_browser_account_request_matches_chromium(self):
         cookie_jar = object()
@@ -297,7 +321,7 @@ class MailReviewTest(unittest.TestCase):
             return FakeResponse()
 
         fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: cookie_jar)
-        fake_requests = types.SimpleNamespace(post=post)
+        fake_requests = fake_requests_module(post)
         with mock.patch.dict(
             sys.modules,
             {"browser_cookie3": fake_browser_cookie3, "requests": fake_requests},
@@ -321,9 +345,9 @@ class MailReviewTest(unittest.TestCase):
             },
         )
 
-    @mock.patch.object(mail_review.time, "sleep")
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")
-    def test_transient_error_opens_tab_with_warning(self, browser_open, _sleep):
+    def test_transient_error_opens_tab_with_warning(self, browser_open):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             mail_review.open_search(
                 "subject:test",
@@ -355,12 +379,70 @@ class MailReviewTest(unittest.TestCase):
             mail_review.gmail_folder_url("2", "spam"), "https://mail.google.com/mail/u/2/#spam"
         )
 
-    @mock.patch.object(mail_review.time, "sleep")
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open", return_value=False)
-    def test_unopened_tab_warns(self, _browser_open, _sleep):
+    def test_unopened_tab_warns(self, _browser_open):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             mail_review.open_tab("https://mail.google.com/mail/u/0/#spam")
         self.assertIn("no browser accepted", stderr.getvalue())
+
+
+class PrivateSearchesTest(unittest.TestCase):
+    """Test the search terms that come from the private searches file."""
+
+    def test_present_file_supplies_searches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "searches.json"
+            path.write_text('{"senders": ["from:alice@example.org"]}', encoding="utf-8")
+            with mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path):
+                self.assertEqual(
+                    mail_review.private_searches("senders"), ("from:alice@example.org",)
+                )
+                self.assertEqual(mail_review.private_searches("other"), ())
+
+    def test_absent_file_supplies_no_searches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "absent.json"
+            with mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path):
+                self.assertEqual(mail_review.private_searches("senders"), ())
+
+    def assert_unusable(self, contents, key="senders"):
+        """Assert that `private_searches(key)` warns about a file holding `contents`."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "searches.json"
+            path.write_text(contents, encoding="utf-8")
+            with (
+                mock.patch.object(mail_review, "PRIVATE_SEARCHES_PATH", path),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(mail_review.private_searches(key), ())
+            self.assertIn(str(path), stderr.getvalue())
+
+    def test_malformed_json_warns(self):
+        self.assert_unusable('{"senders": ["from:alice@example.org",]}')
+
+    def test_non_object_warns(self):
+        self.assert_unusable('["from:alice@example.org"]')
+
+    def test_string_value_warns(self):
+        self.assert_unusable('{"senders": "from:alice@example.org"}')
+
+    def test_non_string_element_warns(self):
+        self.assert_unusable('{"senders": ["from:alice@example.org", 3]}')
+
+
+class MissingLibraryMessageTest(unittest.TestCase):
+    """Test the explanation of a missing library."""
+
+    def test_names_missing_module(self):
+        message = mail_review.missing_library_message(
+            ModuleNotFoundError("No module named 'requests'", name="requests")
+        )
+        self.assertTrue(message.startswith("missing library requests; execute the script"))
+
+    def test_unnamed_failure(self):
+        message = mail_review.missing_library_message(ImportError("cannot import name 'x'"))
+        self.assertTrue(message.startswith("cannot import name 'x'; execute the script"))
 
 
 class TransientErrorTest(unittest.TestCase):
@@ -384,6 +466,13 @@ class TransientErrorTest(unittest.TestCase):
     def test_network_failures_are_transient(self):
         self.assertTrue(mail_review.is_transient_api_error(ConnectionResetError("reset")))
         self.assertTrue(mail_review.is_transient_api_error(TimeoutError("timed out")))
+
+    def test_name_lookup_failure_is_transient(self):
+        server_not_found = type("ServerNotFoundError", (Exception,), {})
+        httplib2 = types.SimpleNamespace(ServerNotFoundError=server_not_found)
+        with mock.patch.dict(sys.modules, {"httplib2": httplib2}):
+            error = server_not_found("Unable to find the server")
+            self.assertTrue(mail_review.is_transient_api_error(error))
 
 
 class CachedCredentialsTest(unittest.TestCase):
@@ -440,6 +529,71 @@ class CachedCredentialsTest(unittest.TestCase):
         ):
             self.assertIsNone(mail_review.cached_credentials(config))
         self.assertIn("unusable cached credentials", stderr.getvalue())
+
+    def test_offline_refresh_reports_network_failure(self):
+        with (
+            self.cached_token(lambda _path, _scopes: OfflineCredentials()) as config,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            self.assertRaisesRegex(RuntimeError, "^network failure"),
+        ):
+            mail_review.cached_credentials(config)
+        self.assertNotIn("unusable cached credentials", stderr.getvalue())
+
+    def test_offline_refresh_does_not_start_authorization(self):
+        installed_app_flow = mock.Mock()
+        flow_modules = {
+            "google_auth_oauthlib": types.SimpleNamespace(),
+            "google_auth_oauthlib.flow": types.SimpleNamespace(InstalledAppFlow=installed_app_flow),
+            "googleapiclient": types.SimpleNamespace(),
+            "googleapiclient.discovery": types.SimpleNamespace(build=mock.Mock()),
+        }
+        with (
+            self.cached_token(lambda _path, _scopes: OfflineCredentials()) as config,
+            mock.patch.dict(sys.modules, flow_modules),
+            tempfile.NamedTemporaryFile() as client_secret,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "^network failure"),
+        ):
+            mail_review.gmail_service(config, Path(client_secret.name))
+        installed_app_flow.from_client_secrets_file.assert_not_called()
+
+    def test_temporary_refresh_failure_does_not_start_authorization(self):
+        class Unavailable:
+            valid = False
+            expired = True
+            refresh_token = "refresh"
+
+            def refresh(self, _request):
+                refresh_error = type("RefreshError", (GOOGLE_AUTH_ERROR,), {"retryable": True})
+                raise refresh_error("503 Service Unavailable")
+
+        with (
+            self.cached_token(lambda _path, _scopes: Unavailable()) as config,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            self.assertRaisesRegex(RuntimeError, "^Google is temporarily unavailable"),
+        ):
+            mail_review.cached_credentials(config)
+        self.assertNotIn("unusable cached credentials", stderr.getvalue())
+
+    def test_offline_profile_request_reports_network_failure(self):
+        credentials = types.SimpleNamespace(valid=True, expired=False, refresh_token=None)
+        service = mock.Mock()
+        service.users().getProfile().execute.side_effect = ConnectionResetError("reset")
+        flow_modules = {
+            "google_auth_oauthlib": types.SimpleNamespace(),
+            "google_auth_oauthlib.flow": types.SimpleNamespace(InstalledAppFlow=mock.Mock()),
+            "googleapiclient": types.SimpleNamespace(),
+            "googleapiclient.discovery": types.SimpleNamespace(
+                build=mock.Mock(return_value=service)
+            ),
+        }
+        with (
+            self.cached_token(lambda _path, _scopes: credentials) as config,
+            mock.patch.dict(sys.modules, flow_modules),
+            self.assertRaisesRegex(RuntimeError, "^network failure"),
+        ):
+            mail_review.gmail_service(config)
 
     def test_malformed_cache_requires_authorization(self):
         def malformed(_path, _scopes):
