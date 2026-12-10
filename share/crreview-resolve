@@ -80,6 +80,21 @@
 # `crreview-resolve-all`, which locks the same working copies, is not
 # refused.
 #
+# Without --print-comments or --resolve-printed, the script also refuses a
+# working copy where an AI agent, such as an interactive Claude Code
+# session, is working, or might be, as `is-agent-working` from
+# https://github.com/plume-lib/manage-git-branches tells without starting an
+# agent, if it is on the PATH.  The session would change the working copy
+# under that agent.  If `is-agent-working` cannot tell at all, or the
+# directory is not in a git working tree, the script runs the agent anyway.
+# If it fails in any other way, the script treats the working copy as one
+# where an agent might be working.
+# The script checks the current directory's working copy after it fetches
+# the comments, so that a run with nothing to address succeeds anyway, and
+# exits with status 1 if an agent is working there.  It treats the working
+# copy of a related pull request where an agent is working as it treats one
+# whose lock another script holds, before it tries to lock it.
+#
 # If a Claude session stops because the user's Claude plan has reached a
 # usage limit, such as the 5-hour limit, the script waits until the limit
 # resets, at the time that the session's log gives, and then resumes the
@@ -622,6 +637,44 @@ unlock_working_copies() {
     working-tree-lock unlock "$$" "${0##*/}" "$locked_dir"
   done
 }
+# Return 0, after printing a diagnostic, if an AI agent is working in the
+# working copy of directory $1, or might be (see the comment at the top).
+# Return 1 otherwise.  `is-agent-working` does not report the agent that
+# runs this script, if one does.  It prints a line such as "4242 claude" for
+# each agent that it finds.  Statuses 3 (not in a working tree) and 4
+# (cannot tell at all) let the agent start, as 1 (none is working) does; any
+# other status counts as an agent that might be working.
+agent_working_in_copy() {
+  if ! command -v is-agent-working > /dev/null; then
+    if [ "$warned_no_is_agent_working" != true ]; then
+      echo "${0##*/}: is-agent-working is not on the PATH, so this does not" \
+        "check whether an AI agent is working in a working copy" >&2
+      warned_no_is_agent_working=true
+    fi
+    return 1
+  fi
+  agents=$(is-agent-working "$1")
+  agents_status=$?
+  case $agents_status in
+    1 | 3 | 4) ;;
+    0)
+      printf '%s\n' "$agents" | while read -r agent_pid agent_command; do
+        echo "${0##*/}: $agent_command (process $agent_pid) is working in $1" >&2
+      done
+      return 0
+      ;;
+    2)
+      echo "${0##*/}: an AI agent might be working in $1" >&2
+      return 0
+      ;;
+    *)
+      echo "${0##*/}: is-agent-working failed with status $agents_status" \
+        "for $1, so an AI agent might be working there" >&2
+      return 0
+      ;;
+  esac
+  return 1
+}
 lock_working_copy "$PWD" || exit 1
 trap unlock_working_copies EXIT
 # Some shells do not run the EXIT trap when a signal kills the script.
@@ -967,11 +1020,20 @@ for i in $order; do
       is_dependent=true
     fi
     # The script locked working copy 0 before it fetched the comments.
+    if agent_working_in_copy "$dir"; then
+      [ "$is_dependent" = true ] || exit 1
+      leave_out_dependent "$i" "the AI agent that is working there, or might be"
+      continue
+    fi
     if ! lock_working_copy "$dir"; then
       [ "$is_dependent" = true ] || exit 1
       leave_out_dependent "$i" "the lock that another script holds"
       continue
     fi
+  elif agent_working_in_copy "$dir"; then
+    # Checked after the fetch of the comments (see the comment at the top).
+    echo "${0##*/}: not running an agent where another AI agent is working, or might be" >&2
+    exit 1
   fi
   # The session commits its changes, which must not include unrelated ones.
   if [ -n "$(tracked_changes "$dir")" ]; then

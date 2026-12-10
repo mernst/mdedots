@@ -90,7 +90,14 @@
 # shell runs such a script in the same way, whatever its options, such as "-e" and "-o
 # pipefail".  For example, this runs that script only once for a GitHub Actions job
 # that runs it with the shell "sh -e {0}" and a CircleCI job that runs it with the
-# shell "/bin/bash -eo pipefail {0}", with the shell of the first of those steps.
+# shell "/bin/bash -eo pipefail {0}", with the shell of the first of those steps.  If a
+# job that ran a script ran on macOS, this runs the script with the environment
+# variable TMPDIR set to a directory name that ends with "/", as TMPDIR does on macOS,
+# because a script can fail only there, as when it compares a pathname that it built
+# from TMPDIR, such as "/var/folders/T//test.F0mOAm", with the pathname that `pwd`
+# prints, which has no "//".  A job ran on macOS if its name contains "macos", in any
+# case, as in "tests (macos-latest)", or if it is a GitHub Actions job one of whose
+# runner labels, such as "macos-latest", contains "macos", in any case.
 #  * If every script succeeds, and either no job's formatting check failed or this ran
 #    the Gradle tasks of the formatting checks, this exits, and you can run this command
 #    again after the new CI run finishes.  But if `git-pull-upstream` failed, this runs
@@ -445,6 +452,14 @@
 # change that starts a new CI run.  The lock admits a
 # `git-pull-upstream` or `git-push-to` that this command or Claude Code runs, because
 # this command, which holds the lock, is an ancestor of that process.
+#
+# Then, if an AI agent, such as an interactive Claude Code session, is working in the
+# working copy, or might be, this exits with status 1, without changing the working copy
+# and without running Claude Code, which would change the working copy under that agent.
+# `is-agent-working`, from https://github.com/plume-lib/manage-git-branches , tells
+# without starting an agent.  If it is not on the PATH, if it cannot tell at all, or if
+# the working copy is not a git working tree, this runs Claude Code anyway.  If it fails
+# with any other status, this exits with status 1.
 
 PROGRAM=fix-ci
 
@@ -1800,7 +1815,36 @@ failure_lines_before_end() {
     '
 }
 
-# If $1 is the URL of a GitHub Actions job, such as
+# Matches the URL of a GitHub Actions job, such as
+# https://github.com/ORG/REPO/actions/runs/123/job/456, possibly with an attempt, as in
+# .../runs/123/attempts/2/job/456, and possibly followed by a query or a fragment, as in
+# .../job/456?pr=7.  Captures, as BASH_REMATCH[1], its repository's GitHub slug, such as
+# "ORG/REPO", and as BASH_REMATCH[3], the job's id, such as 456.
+GITHUB_JOB_URL_RE='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+(/attempts/[0-9]+)?/job/([0-9]+)([?#]|$)'
+
+# Returns 0 if a CI job that ran the script of step $1 ran on macOS, and 1 otherwise.  $1
+# is a JSON object with the keys "jobs" and "urls", as distinct_jq in rerun_failed_steps
+# prints it.  A job ran on macOS if its name contains "macos", in any case, as in "tests
+# (macos-latest)", or if its URL is that of a GitHub Actions job one of whose runner
+# labels, such as "macos-latest" or "macos-14", contains "macos", in any case.
+step_ran_on_macos() {
+  local name url
+  while IFS= read -r name; do
+    if [[ ${name,,} == *macos* ]]; then
+      return 0
+    fi
+  done < <(jq -r '.jobs // [] | .[]' <<< "$1")
+  while IFS= read -r url; do
+    if [[ $url =~ $GITHUB_JOB_URL_RE ]] \
+      && gh api "repos/${BASH_REMATCH[1]}/actions/jobs/${BASH_REMATCH[3]}" --jq '.labels[]' \
+        2> /dev/null | grep -q -i macos; then
+      return 0
+    fi
+  done < <(jq -r '.urls // [] | .[] | select(. != null)' <<< "$1")
+  return 1
+}
+
+# If $1 is the URL of a GitHub Actions job that GITHUB_JOB_URL_RE matches, such as
 # https://github.com/ORG/REPO/actions/runs/123/job/456, writes to file $5 the log of
 # failed step $2 of that job and prints the lines of file $5 that FAILURE_LINE_RE
 # matches, as failure_lines_before_end prints the lines of a whole file with $3 and $4 as
@@ -1820,12 +1864,11 @@ failure_lines_before_end() {
 # $1 is not the URL of a GitHub Actions job; then this writes no file $5.  Prints nothing
 # if `gh` cannot read the job's log.
 ci_failure_lines() {
-  local github_job_url_re='^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+)$'
-  if ! [[ $1 =~ $github_job_url_re ]]; then
+  if ! [[ $1 =~ $GITHUB_JOB_URL_RE ]]; then
     return 3
   fi
   local raw_log_file=$5.raw status
-  gh run view --log-failed --job "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" \
+  gh run view --log-failed --job "${BASH_REMATCH[3]}" -R "${BASH_REMATCH[1]}" \
     > "$raw_log_file" 2> /dev/null
   # The first pass over the log sets "found" if a line belongs to step $2, "labeled" if a
   # line belongs to another named step, "sectioned" if a line of the whole log of the job
@@ -2595,6 +2638,7 @@ If no failure recurs, change no code."
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file words word command=() status
     local script_note="" timeout_note="" hook_note="" hook changed_files start_seconds
+    local tmpdir_note="" macos_tmpdir
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
       continue
@@ -2628,7 +2672,18 @@ made in an earlier step) by \`./gradlew\`,"
       && command -v "${command[0]##*/}" > /dev/null; then
       command[0]=${command[0]##*/}
     fi
-    echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
+    if step_ran_on_macos "$step_json"; then
+      macos_tmpdir=${TMPDIR:-/tmp}
+      if [[ $macos_tmpdir != */ ]]; then
+        macos_tmpdir+=/
+      fi
+      command=(env "TMPDIR=$macos_tmpdir" "${command[@]}")
+      tmpdir_note=", and it set the environment variable TMPDIR to \`$macos_tmpdir\`, \
+which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the script ran"
+      echo "$PROGRAM: rerunning failed step \"$step\" of $jobs with TMPDIR=$macos_tmpdir, because a job that ran it ran on macOS:" >&2
+    else
+      echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
+    fi
     cat "$script_file" >&2
     echo >&2
     start_seconds=$SECONDS
@@ -2685,8 +2740,8 @@ $changed_files
     failure_steps+=("$step")
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
-\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the script.  The \
-script${script_note} was:
+\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
+script${tmpdir_note}.  The script${script_note} was:
 
 $(< "$script_file")
 
@@ -2733,7 +2788,7 @@ formatting check did not fail"
     if [ "$line_bytes" -gt 300 ]; then
       line_bytes=300
     fi
-    local end_bytes first_end_line job_urls job_url ci_lines ci_text ci_log_file ci_log_text
+    local end_bytes first_end_line job_urls job_url job_id ci_lines ci_text ci_log_file ci_log_text
     for i in "${!failure_texts[@]}"; do
       # Text about the lines of the CI log of the failed step of the first job that ran
       # the script, among those whose log has lines that look like reports of failures,
@@ -2745,7 +2800,9 @@ formatting check did not fail"
       if [ "$line_bytes" -ge 40 ]; then
         read -r -a job_urls <<< "${failure_job_urls[i]}"
         for job_url in "${job_urls[@]}"; do
-          ci_log_file=$tmp_dir/ci-log-$((i + 1))-${job_url##*/}.txt
+          job_id=${job_url%%[?#]*}
+          job_id=${job_id##*/}
+          ci_log_file=$tmp_dir/ci-log-$((i + 1))-$job_id.txt
           ci_lines=$(ci_failure_lines "$job_url" "${failure_steps[i]}" 10 "$line_bytes" \
             "$ci_log_file")
           case $? in
@@ -2758,7 +2815,8 @@ formatting check did not fail"
 
 These lines of the CI log of $ci_log_text look like reports of failures.  File \
 $ci_log_file holds that log, as \`gh run view --log-failed\` prints it but without the \
-job's name, the step's name, and the time at the start of each line.  \`fix-ci\` \
+job's name, the step's name, the time at the start of each line, and the line that \
+reports the step's exit code.  \`fix-ci\` \
 precedes each line by its line number in that file and truncates it to $line_bytes \
 bytes, and if more than 20 such lines match, \`fix-ci\` shows only the first 10 and the \
 last 10 of them:
@@ -3071,6 +3129,37 @@ else
   rerun_context=""
 fi
 
+# Do nothing where an AI agent is working (see the comment at the top).
+# `is-agent-working` does not report the agent that runs this command, if one does.  It
+# prints a line such as "4242 claude" for each agent that it finds.  Its statuses 3 (not
+# in a working tree) and 4 (cannot tell at all) let Claude Code run, as 1 (none is
+# working) does; any other status stops this command.
+if command -v is-agent-working > /dev/null; then
+  agents=$(is-agent-working "$PWD")
+  agents_status=$?
+  case $agents_status in
+    1 | 3 | 4) ;;
+    0)
+      agent_list=""
+      while read -r agent_pid agent_command; do
+        agent_list+="${agent_list:+, }$agent_command (process $agent_pid)"
+      done <<< "$agents"
+      echo "$PROGRAM: not running Claude Code in $PWD, because an AI agent is working there: $agent_list." >&2
+      exit 1
+      ;;
+    2)
+      echo "$PROGRAM: not running Claude Code in $PWD, because an AI agent might be working there." >&2
+      exit 1
+      ;;
+    *)
+      echo "$PROGRAM: not running Claude Code in $PWD, because is-agent-working failed with status $agents_status." >&2
+      exit 1
+      ;;
+  esac
+else
+  echo "$PROGRAM: is-agent-working is not on the PATH, so this does not check whether an AI agent is working in $PWD." >&2
+fi
+
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
 # that a rerun does not fix, and reports for each such job only a failure that
 # `compile-project --format` fixes.  That is, each line that not_transient_line_re
@@ -3177,7 +3266,15 @@ it whole."
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
 
-claude "$@" "Examine the CI failures.
+# In an avocado-agent working copy directory, ignore the project's
+# .claude/settings.json, whose permission deny rules forbid all git commands.
+setting_sources=()
+case "$(git rev-parse --show-toplevel 2> /dev/null)" in
+  */avocado-agent | */avocado-agent-*) setting_sources=(--setting-sources "user,local") ;;
+esac
+
+# The session runs unattended, so it must not stop to ask for permissions.
+claude --model opus --dangerously-skip-permissions "${setting_sources[@]}" "$@" "Examine the CI failures.
 
 If some failure is not transient, fix all non-transient failures, commit, and push, \
 and do not rerun any job, not even one that failed \

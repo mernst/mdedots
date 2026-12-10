@@ -67,8 +67,6 @@ fi
 ### Noninteractive shells
 ###
 
-shopt -s expand_aliases
-
 if [ -d /cygdrive/c/ ]; then
   export DISPLAY=localhost:0
 elif [ -d /home/mernst/ ]; then
@@ -78,13 +76,25 @@ elif [ -d /home/mernst/ ]; then
   fi
 fi
 
-if [ -n "$DEBUGLOGIN" ]; then echo "Sourcing .aliases"; fi
-if [ -f "$HOME/.aliases" ]; then
-  if ! [ "$dot_aliases_file_read" ]; then # avoid sourcing .aliases twice
-    source "$HOME/.aliases"
+# Define the aliases and functions of .aliases, and enable alias expansion, only
+# in an interactive shell, in a shell started with -c (as by Emacs's
+# `shell-command'), and in a login shell (as for a `#!/bin/bash -l' script,
+# which asks for the startup files).  A bash script also reads this file,
+# because .environment sets BASH_ENV, but the script gets no alias or function
+# from .aliases.  If the script got them, then the `ls' alias (which passes -C)
+# would change the output that the script parses, and the `claude' function
+# would add arguments to the script's `claude' command.
+if [[ $- == *[ic]* ]] || shopt -q login_shell; then
+  # By default, bash expands no alias in a noninteractive shell.
+  shopt -s expand_aliases
+  if [ -n "$DEBUGLOGIN" ]; then echo "Sourcing .aliases"; fi
+  if [ -f "$HOME/.aliases" ]; then
+    if ! [ "$dot_aliases_file_read" ]; then # avoid sourcing .aliases twice
+      source "$HOME/.aliases"
+    fi
   fi
+  if [ -n "$DEBUGLOGIN" ]; then echo "Sourced .aliases"; fi
 fi
-if [ -n "$DEBUGLOGIN" ]; then echo "Sourced .aliases"; fi
 
 if [ -n "$DEBUGLOGIN" ]; then echo "Sourcing .environment"; fi
 if ! [ "$dot_environment_file_read" ]; then # avoid sourcing .environment twice
