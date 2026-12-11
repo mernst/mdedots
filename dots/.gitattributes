@@ -6,4 +6,6 @@
 .emacs -binary
 
 # Keep both entries when two branches add changelog entries at the same place.
+CHANGELOG merge=keep-both-additions
 CHANGELOG.md merge=keep-both-additions
+ChangeLog merge=keep-both-additions
