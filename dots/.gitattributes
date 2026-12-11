@@ -5,7 +5,17 @@
 
 .emacs -binary
 
-# Keep both entries when two branches add changelog entries at the same place.
+# Keep both entries when two branches add changelog or release-notes entries
+# at the same place.
 CHANGELOG merge=keep-both-additions
 CHANGELOG.md merge=keep-both-additions
 ChangeLog merge=keep-both-additions
+CHANGES merge=keep-both-additions
+CHANGES.md merge=keep-both-additions
+HISTORY.md merge=keep-both-additions
+NEWS merge=keep-both-additions
+NEWS.md merge=keep-both-additions
+RELEASE_NOTES.md merge=keep-both-additions
+
+# Keep both patterns when two branches add ignore patterns at the same place.
+.gitignore merge=keep-both-additions
