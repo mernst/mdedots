@@ -15,6 +15,7 @@ config:
       - sub
       - span
       - summary
+      - u
   single-title:
     front_matter_title: ""
   table-pipe-style: false

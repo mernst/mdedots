@@ -31,7 +31,9 @@ When such a file has no entries left (only its header), delete the file.
 
 ## English text
 
-When editing English text (files with extension .txt, .md, .tex, etc.), follow these rules.
+When editing English text, follow these rules.
+English text includes files with extension .djot, .html, .tex, .md, .txt, etc.
+It also includes code comments.
 
 * Never replace concrete nouns by pronouns.  (But you do not have to replace every pronoun by a noun.)
 * Prefer the singular to the plural, as in "each client of the class is responsible for calling `close()` on each instance", not "clients of the class are responsible ...".  The plural obscures whether a statement applies to each item or to the group.  Do not change singular to plural when editing, even to avoid a repeated word such as "each ... each".
