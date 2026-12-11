@@ -293,11 +293,13 @@
 #  * `lint-diff.py` is on the PATH, and this fetched BASE.
 #  * This did not rerun the failed steps on HEAD (as "Rerunning the failed steps"
 #    describes), because their scripts might have run the command already.
-#  * The working copy has no uncommitted changes and no untracked files that
-#    `.gitignore` does not ignore, and no merge, rebase, cherry-pick, or revert is in
-#    progress.
-#  * Exactly one line of the repository's CI configuration and shell scripts redirects
-#    output to FILE (as described above), and that line is in a shell script.
+#  * No rebase is in progress.  During a rebase, HEAD is an intermediate commit, not the
+#    commit that CI ran on.
+#  * If the working copy has uncommitted changes or untracked files that `.gitignore`
+#    does not ignore, or a merge, cherry-pick, or revert is in progress, this can make a
+#    temporary linked worktree at HEAD beside the working copy.
+#  * Exactly one line of the repository's CI configuration and shell scripts at HEAD
+#    redirects output to FILE (as described above), and that line is in a shell script.
 #  * The line is a simple command:  one program and its arguments, each of which
 #    contains only characters that are not special to the shell, that redirects its
 #    standard output (and optionally its standard error) to FILE, optionally inside
@@ -306,17 +308,23 @@
 #    previous line continues a command onto the line.
 #  * The command contains none of the commands that make this refuse to rerun a failed
 #    step (as described above), such as `./gradlew publish`.
-# It runs the command in the top-level directory of the working copy, with FILE replaced
-# by a file in a temporary directory, under `build-slot` and `timeout` as it reruns a
-# failed step.  Then it runs `lint-diff.py --guess-strip` on the output of `git diff
-# --merge-base BASE` and on the command's output, and it gives Claude Code the command,
-# its exit status, the file that holds its output, the file that holds the rest of what
-# it printed, and the first 50 lines that `lint-diff.py` selected, such as a diagnostic
-# and the source line that it quotes.  If `lint-diff.py` fails, this tells Claude Code
+# It runs the command on HEAD, with FILE replaced by a file in a temporary directory,
+# under `build-slot` and `timeout` as it reruns a failed step.  It runs the command in the
+# top-level directory of the working copy, or, if the working copy differs from HEAD, in
+# the temporary worktree, which it removes after the commands finish; then it rewrites
+# each path in the worktree, in the command's output, to the same path in the working
+# copy.  The temporary worktree has no ignored files, such as build output or local
+# configuration, and no initialized submodules, so a command can take longer there, or
+# fail there although it succeeds in the working copy.  Then this runs `lint-diff.py
+# --guess-strip` on the output of `git diff --merge-base BASE` and on the command's
+# output, and it gives Claude Code the command, its exit status, the file that holds its
+# output, the file that holds the rest of what it printed, and the first 50 lines that
+# `lint-diff.py` selected, such as a diagnostic and the source line that it quotes.  If `lint-diff.py` fails, this tells Claude Code
 # so, and gives it the end of the error output of `lint-diff.py`.  If the command
-# changes the working copy, HEAD, the branch that HEAD names, or the repository's
-# configuration file, this leaves the change in place and exits with a failure status,
-# without running Claude Code.
+# changes the working copy, the temporary worktree, HEAD, the branch that HEAD names, or
+# the repository's configuration file, this leaves the change in place (except in the
+# temporary worktree, which it removes) and exits with a failure status, without running
+# Claude Code.
 #
 # If this reran the failed steps on HEAD and their scripts wrote FILE on this machine
 # (relative to the top-level directory of the working copy, if FILE is relative), this
@@ -330,9 +338,9 @@
 # Annotation @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same
 # as the default at this location".  Removing the annotation changes no type, so this
 # removes it, if every one of the following holds:
-#  * This ran the command that writes each FILE, as described above, each command
-#    finished within the time limit, and `lint-diff.py` succeeded on the output of each
-#    command.
+#  * This ran the command that writes each FILE, as described above, in the top-level
+#    directory of the working copy, not in a temporary worktree, each command finished
+#    within the time limit, and `lint-diff.py` succeeded on the output of each command.
 #  * Each diagnostic that `lint-diff.py` selected reports a redundant annotation.  A
 #    diagnostic is a line that contains ": warning: " or ": error: ", and a diagnostic
 #    that reports a redundant annotation is a warning whose message key is
@@ -502,35 +510,48 @@ reformat_worktree=""
 # exists only when `git worktree add` succeeds.  The EXIT trap deletes it.
 reformat_branch=""
 
+# The directory of the temporary linked worktree in which run_lint_diff_writers runs
+# commands, such as /home/me/src/fix-ci-lint-AbC123, or the empty string if there is
+# none.  The directory exists as soon as this is set, but it becomes a worktree only when
+# `git worktree add` succeeds.  The EXIT trap removes it.
+lint_worktree=""
+
+# Removes the directory $1, such as /home/me/src/fix-ci-reformat-AbC123, and makes git
+# forget the worktree in it, if there is one.  If the directory remains, says so.
+remove_worktree_directory() {
+  local worktree=$1
+  # Giving --force twice removes a worktree even if it is locked, as `git worktree add`
+  # locks it while it runs.  The command fails if the directory is not a worktree, as
+  # when `git worktree add` failed or was interrupted.
+  if ! git worktree remove --force --force "$worktree" 2> /dev/null; then
+    rm -rf "$worktree"
+    # Delete only this worktree's administrative directory, which git made under
+    # $GIT_COMMON_DIR/worktrees and which names the worktree in its file `gitdir`.
+    # `git worktree prune` would also make git forget each other worktree whose
+    # directory is missing at the moment, such as one on an unmounted volume.
+    local common_dir admin_dir
+    if common_dir=$(git rev-parse --path-format=absolute --git-common-dir); then
+      for admin_dir in "$common_dir"/worktrees/*/; do
+        if [ -f "${admin_dir}gitdir" ] \
+          && [ "$(realpath -m "$(< "${admin_dir}gitdir")")" \
+            = "$(realpath -m "$worktree/.git")" ]; then
+          rm -rf "$admin_dir"
+        fi
+      done
+    fi
+  fi
+  if [ -e "$worktree" ]; then
+    echo "$PROGRAM: could not remove the temporary worktree $worktree; remove it, then run \`git worktree prune\` to make git forget it." >&2
+  fi
+}
+
 # Removes the directory $reformat_worktree, if there is one, and makes git forget the
 # worktree in it, if there is one.  Deletes the branch $reformat_branch, if there is one.
 # Sets reformat_worktree and reformat_branch to the empty string.  If the directory or
 # the branch remains, says so.
 remove_reformat_worktree() {
   if [ -n "$reformat_worktree" ]; then
-    # Giving --force twice removes a worktree even if it is locked, as `git worktree add`
-    # locks it while it runs.  The command fails if the directory is not a worktree, as
-    # when `git worktree add` failed or was interrupted.
-    if ! git worktree remove --force --force "$reformat_worktree" 2> /dev/null; then
-      rm -rf "$reformat_worktree"
-      # Delete only this worktree's administrative directory, which git made under
-      # $GIT_COMMON_DIR/worktrees and which names the worktree in its file `gitdir`.
-      # `git worktree prune` would also make git forget each other worktree whose
-      # directory is missing at the moment, such as one on an unmounted volume.
-      local common_dir admin_dir
-      if common_dir=$(git rev-parse --path-format=absolute --git-common-dir); then
-        for admin_dir in "$common_dir"/worktrees/*/; do
-          if [ -f "${admin_dir}gitdir" ] \
-            && [ "$(realpath -m "$(< "${admin_dir}gitdir")")" \
-              = "$(realpath -m "$reformat_worktree/.git")" ]; then
-            rm -rf "$admin_dir"
-          fi
-        done
-      fi
-    fi
-    if [ -e "$reformat_worktree" ]; then
-      echo "$PROGRAM: could not remove the temporary worktree $reformat_worktree; remove it, then run \`git worktree prune\` to make git forget it." >&2
-    fi
+    remove_worktree_directory "$reformat_worktree"
     reformat_worktree=""
   fi
   if [ -n "$reformat_branch" ]; then
@@ -539,6 +560,16 @@ remove_reformat_worktree() {
       echo "$PROGRAM: could not delete the temporary branch $reformat_branch; run \`git branch -D $reformat_branch\` to delete it." >&2
     fi
     reformat_branch=""
+  fi
+}
+
+# Removes the directory $lint_worktree, if there is one, and makes git forget the
+# worktree in it, if there is one.  Sets lint_worktree to the empty string.  If the
+# directory remains, says so.
+remove_lint_worktree() {
+  if [ -n "$lint_worktree" ]; then
+    remove_worktree_directory "$lint_worktree"
+    lint_worktree=""
   fi
 }
 
@@ -1360,18 +1391,58 @@ run_lint_diff_writers() {
     report_rerun_lint_diff_files "$base"
     return 0
   fi
-  if git_operation_in_progress || [ -n "$(git status --porcelain)" ]; then
-    lint_diff_writer_not_run "each of these files" "the working copy has uncommitted \
-changes or untracked files, or a merge, rebase, cherry-pick, or revert is in progress"
-    return 0
-  fi
   local toplevel diff_file
   if ! toplevel=$(git rev-parse --show-toplevel); then
     lint_diff_writer_not_run "each of these files" "\`git rev-parse --show-toplevel\` failed"
     return 0
   fi
+  # The directory in which the commands run:  the top-level directory of the working
+  # copy, or a temporary worktree at HEAD if the working copy differs from HEAD, as
+  # during a merge.  CI ran the commands on HEAD, and a command must not see or change an
+  # uncommitted change.  `where` says which, for Claude Code.
+  local run_dir=$toplevel where="in the top-level directory of the working copy"
+  # The output of `git status --porcelain` in the working copy, followed by a hash of the
+  # uncommitted changes to tracked files, which no command may change.  The hash detects
+  # a further change to a file that is already modified, which `git status` would not
+  # show.
+  local status_before
+  status_before=$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)
+  if [ -d "$(git rev-parse --git-path rebase-merge)" ] \
+    || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+    lint_diff_writer_not_run "each of these files" "a rebase is in progress, so HEAD is \
+an intermediate commit of the rebase"
+    return 0
+  fi
+  if git_operation_in_progress || [ -n "$(git status --porcelain)" ]; then
+    # The directory is beside the working copy, so that a build that uses a sibling
+    # directory of the working copy, such as ../jdk, finds it there too.  Its name does
+    # not start with ".", for the reason that reformat_and_push gives.
+    if ! lint_worktree=$(mktemp -d "${toplevel%/*}/fix-ci-lint-XXXXXX"); then
+      lint_worktree=""
+      lint_diff_writer_not_run "each of these files" "the working copy has uncommitted \
+changes or untracked files, or a merge, cherry-pick, or revert is in progress, \
+and \`fix-ci\` could not make a temporary directory beside the working copy"
+      return 0
+    fi
+    if ! git worktree add -q --detach "$lint_worktree" HEAD; then
+      remove_lint_worktree
+      lint_diff_writer_not_run "each of these files" "the working copy has uncommitted \
+changes or untracked files, or a merge, cherry-pick, or revert is in progress, \
+and \`fix-ci\` could not make a temporary worktree at HEAD"
+      return 0
+    fi
+    echo "$PROGRAM: the working copy differs from HEAD, so this runs the commands that write diagnostics in a temporary worktree at HEAD, $lint_worktree." >&2
+    run_dir=$lint_worktree
+    where="in a temporary worktree at HEAD (which \`fix-ci\` has since removed), because \
+the working copy has uncommitted changes or untracked files, or a merge, cherry-pick, \
+or revert is in progress.  The worktree has no ignored files, such as build output or \
+local configuration, and no initialized submodules, so the command might fail there \
+although it succeeds in the working copy.  \`fix-ci\` rewrote each path in the \
+worktree, in the command's output, to the same path in the working copy"
+  fi
   diff_file=$tmp_dir/lint-diff.diff
-  if ! git diff --merge-base "$base" > "$diff_file"; then
+  if ! git -C "$run_dir" diff --merge-base "$base" > "$diff_file"; then
+    remove_lint_worktree
     lint_diff_writer_not_run "each of these files" "\`git diff --merge-base ${base:0:12}\` failed"
     return 0
   fi
@@ -1395,7 +1466,9 @@ changes or untracked files, or a merge, rebase, cherry-pick, or revert is in pro
   local all_selected_ok=true
   state_before=$(repository_state)
   while IFS= read -r path; do
-    writers=$(lint_diff_writer_lines "$path")
+    # The lines at HEAD, which can differ from those in the working copy, as during a
+    # merge.
+    writers=$(cd "$run_dir" && lint_diff_writer_lines "$path")
     count=$(grep -c . <<< "$writers")
     if [ "$count" -ne 1 ]; then
       lint_diff_writer_not_run "$path" "$count lines of the repository's CI configuration \
@@ -1420,7 +1493,7 @@ and shell scripts write it, not exactly one"
     # machine's configuration, a remote repository, or a package registry.
     if [[ $file != *.sh && $file != *.bash ]] || ! [[ $text =~ $command_re ]] \
       || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[4]:+(}" ] \
-      || { [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$toplevel/$file" | grep -q '\\$'; } \
+      || { [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$run_dir/$file" | grep -q '\\$'; } \
       || [ "$(jq -n --arg script "$text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
       lint_diff_writer_not_run "$path" "$file:$line, which writes it, is not a simple \
 command, as \`fix-ci\` defines one:  $text"
@@ -1438,19 +1511,26 @@ command, as \`fix-ci\` defines one:  $text"
     echo "$PROGRAM: running the command of $file:$line, which writes the diagnostics in $path, with its output in $output_file:" >&2
     echo "  $command" >&2
     start_seconds=$SECONDS
-    run_step "$log_file" "$toplevel" "${step_runner[@]}" bash -c "$command"
+    run_step "$log_file" "$run_dir" "${step_runner[@]}" bash -c "$command"
     status=$?
-    if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
+    if [ "$(repository_state)" != "$state_before" ] \
+      || [ "$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" != "$status_before" ] \
+      || [ "$(git -C "$run_dir" rev-parse HEAD)" != "$(git rev-parse HEAD)" ] \
+      || [ -n "$(git -C "$run_dir" status --porcelain)" ]; then
       echo "$PROGRAM: the command of $file:$line changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
       git status --short --branch >&2
+      if [ "$run_dir" != "$toplevel" ]; then
+        git -C "$run_dir" status --short --branch >&2
+        echo "$PROGRAM: the command ran in the temporary worktree $run_dir, which this removes." >&2
+      fi
       echo "Inspect the change, undo it, and run $PROGRAM again." >&2
       exit 1
     fi
     lint_diff_run_context+="
 
 \`fix-ci\` ran this command of $file:$line on HEAD (commit $(git rev-parse --short=12 HEAD)), \
-in the top-level directory of the working copy, with its output in $output_file instead \
-of \`$path\`; its exit status was $status:
+$where, with its output in $output_file instead of \`$path\`; its exit status was \
+$status:
 
   $command
 
@@ -1461,19 +1541,31 @@ to $output_file.  "
       lint_diff_run_context+="The command ran longer than $step_time_limit_text, so \
 \`fix-ci\` stopped it.  "
     fi
+    if [ "$run_dir" != "$toplevel" ]; then
+      # Each diagnostic names a file of the worktree, which this removes.
+      perl -pi -e 'BEGIN { ($from, $to) = splice(@ARGV, 0, 2) } s/\Q$from\E/$to/g' \
+        "$run_dir/" "$toplevel/" "$output_file" "$log_file"
+    fi
     if ! append_lint_diff_selection "$base" "$diff_file" "$output_file" "$errors_file"; then
       all_selected_ok=false
     elif [ -n "$lint_diff_selected" ]; then
       all_selected+=$lint_diff_selected$'\n'
     fi
   done <<< "$lint_diff_paths"
+  # remove_redundant_annotations edits and commits the working copy, so it needs one
+  # without uncommitted changes.
+  local in_worktree=false
+  if [ "$run_dir" != "$toplevel" ]; then
+    in_worktree=true
+  fi
+  remove_lint_worktree
   if [ "$n" -gt 0 ]; then
     lint_diff_run_context+="
 
 To check your fix, run each command again after your edits, as described above."
   fi
   if [ "$n" -gt 0 ] && [ "$skipped" -eq 0 ] && [ "$all_selected_ok" = true ] \
-    && [ -n "$all_selected" ]; then
+    && [ -n "$all_selected" ] && [ "$in_worktree" = false ]; then
     remove_redundant_annotations "$base" "$toplevel" "$all_selected" "$n"
   fi
 }
@@ -1589,8 +1681,8 @@ remove_redundant_annotations() {
     fi
   done < <(cut -f 1,3 <<< "$fixes" | sort -u)
   # The working copy had no uncommitted change before the removals, because
-  # run_lint_diff_writers checked that, so every change to a tracked file is either a
-  # removal or the formatter's.
+  # run_lint_diff_writers calls this only then, so every change to a tracked file is
+  # either a removal or the formatter's.
   if command -v compile-project > /dev/null; then
     echo "$PROGRAM: reformatting, after removing the redundant annotations." >&2
     if ! compile-project --format "$toplevel"; then
@@ -3183,6 +3275,7 @@ tmp_dir=$(mktemp -d) || exit 1
 lock_dir=""
 cleanup() {
   remove_reformat_worktree
+  remove_lint_worktree
   rm -rf "$tmp_dir"
   if [ -n "$lock_dir" ]; then
     working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"
