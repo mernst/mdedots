@@ -211,6 +211,13 @@
 [advice]
 	skippedCherryPicks = false
 	diverging = false
+[merge "keep-both-additions"]
+	name = for pure additions, keep both
+	# merge-keep-both-additions is in https://github.com/plume-lib/git-scripts .
+	# Where it is not on the PATH, the driver does a plain three-way merge with
+	# `git merge-file`, which leaves conflict markers for each conflict.
+	# Either way, git's `-X` options (such as `-X theirs`) do not apply to these files.
+	driver = "if command -v merge-keep-both-additions > /dev/null; then merge-keep-both-additions %O %A %B %L %P %S %X %Y; else git merge-file --marker-size=%L -L %X -L %S -L %Y %A %O %B; fi"
 [merge "covgoals"]
 	name = coverage goals merge driver
 	driver = /scratch/mernst/clones/testing/randoop-branch-master/scripts/merge-coverage-goals.py --labels %S %X %Y --marker-size %L %O %A %B

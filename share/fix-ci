@@ -25,6 +25,16 @@
 # checks cannot be read, as when the current branch has no pull request, this runs
 # `rerun-failed-ci` and Claude Code anyway.
 #
+# If no AI agent is working in the working copy, then before it runs `git-pull-upstream`,
+# this fast-forwards the current branch to the pull request's branch in the remote that
+# `git push` pushes to, if the current branch is behind it, as when another clone or a
+# reviewer pushed to that branch.  This fast-forwards even when it does not run
+# `git-pull-upstream`, as when the pull request is blocked by an open prerequisite.  Then
+# the builds that this runs, and Claude Code, see the commit that the CI tested.  If the
+# two branches have diverged, or if the fast-forward fails, as when uncommitted changes
+# conflict with it, this says so, tells Claude Code to bring the current branch up to
+# date before it commits, and continues.
+#
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
 # case a change in the upstream repository fixes the failure.  If the pull request's
@@ -1737,6 +1747,79 @@ not pushed, then finish that merge as part of your fix.  Otherwise, do not merge
 upstream repository's default branch."
 }
 
+# Text for Claude Code that says that the current branch lacks commits of the pull
+# request's branch, because fast_forward_to_pr_branch found that the two branches have
+# diverged or could not fast-forward, or the empty string otherwise.
+fast_forward_context=""
+
+# Fast-forwards the current branch to the pull request's branch in the remote that `git
+# push` pushes to, if that branch holds commits that the current branch lacks and the
+# current branch holds none that it lacks.  Fetches that branch into its remote-tracking
+# branch, such as origin/my-feature, first.  Prints a message if this fast-forwards.  If
+# the two branches have diverged or the fast-forward fails, prints a message and sets
+# fast_forward_context.  Does nothing if HEAD is detached, if `git push` has no remote to
+# push to, or if the pull request or its branch cannot be read.
+fast_forward_to_pr_branch() {
+  local branch_ref push_remote pr_branch tracking_ref remote_commit short_commit merge_output
+  branch_ref=$(git symbolic-ref -q HEAD) || return 0
+  push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref")
+  [ -n "$push_remote" ] || return 0
+  pr_branch=$(gh pr view --json headRefName --jq .headRefName 2> /dev/null)
+  [ -n "$pr_branch" ] || return 0
+  # Reading the fetched commit from this ref, rather than from FETCH_HEAD, means that
+  # another fetch in the same repository, such as an editor's background fetch, cannot
+  # change the commit that this reads.
+  tracking_ref="refs/remotes/$push_remote/$pr_branch"
+  if ! GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git fetch --quiet "$push_remote" "+refs/heads/$pr_branch:$tracking_ref" 2> /dev/null \
+    || ! remote_commit=$(git rev-parse --verify --quiet "$tracking_ref^{commit}"); then
+    return 0
+  fi
+  if git merge-base --is-ancestor "$remote_commit" HEAD; then
+    return 0
+  fi
+  short_commit=${remote_commit:0:12}
+  if ! git merge-base --is-ancestor HEAD "$remote_commit"; then
+    echo "$PROGRAM: the current branch and branch $pr_branch in remote $push_remote have diverged, so this does not fast-forward the current branch." >&2
+    fast_forward_context="
+
+The current branch and branch $pr_branch in remote $push_remote (whose head is commit \
+$short_commit) have diverged:  each has commits that the other lacks.  So \
+\`git push\` will fail.  Before you commit anything, merge commit $short_commit into \
+the current branch, and resolve any conflicts."
+    return 0
+  fi
+  if merge_output=$(git merge --ff-only --no-autostash --quiet "$remote_commit" 2>&1); then
+    echo "$PROGRAM: fast-forwarded the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote." >&2
+    return 0
+  fi
+  echo "$PROGRAM: could not fast-forward the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote:" >&2
+  printf '%s\n' "$merge_output" >&2
+  # Each file that has uncommitted changes and that the remote commits change, one per
+  # line.
+  local both_changed reason
+  both_changed=$(comm -12 <(git diff --name-only HEAD | sort) \
+    <(git diff --name-only HEAD "$remote_commit" | sort))
+  if [ -n "$both_changed" ]; then
+    reason="these files have uncommitted changes, and those commits change them:
+
+$both_changed"
+  else
+    reason="the output of \`git merge --ff-only $short_commit\` was:
+
+$merge_output"
+  fi
+  fast_forward_context="
+
+The current branch is behind branch $pr_branch in remote $push_remote, whose head is \
+commit $short_commit, which is the commit that the CI tested.  \`fix-ci\` could not \
+fast-forward the current branch to commit $short_commit, because $reason
+
+Before you commit anything, bring the current branch up to date with commit \
+$short_commit, for example by setting the uncommitted changes aside, running \
+\`git merge --ff-only $short_commit\`, and restoring the uncommitted changes, or by \
+committing the uncommitted changes and then running \`git merge $short_commit\`."
+}
+
 # Runs `git-pull-upstream`, which merges the upstream repository's default branch into
 # the current branch, builds, and pushes the result.  If `git-pull-upstream` fails, sets
 # pull_upstream_context.  If the pull request's branch, in the remote that `git push`
@@ -3365,6 +3448,7 @@ only_formatting_failures() {
   [ "$found" = true ]
 }
 
+fast_forward_to_pr_branch
 pull_upstream
 reformat_and_push
 if [ "$reformat_pushed_to_current_branch" = true ] \
@@ -3451,7 +3535,8 @@ transiently, because the push starts a new CI run.
 If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
 jobs rather than changing the code.${rerun_context}${logs_context}${lint_diff_context}\
-${pull_upstream_context}${rerun_steps_context}${reformat_context}${merged_context}
+${fast_forward_context}${pull_upstream_context}${rerun_steps_context}${reformat_context}\
+${merged_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \
