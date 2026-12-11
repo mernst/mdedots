@@ -4,3 +4,6 @@
 *.java diff=java
 
 .emacs -binary
+
+# Keep both entries when two branches add changelog entries at the same place.
+CHANGELOG.md merge=keep-both-additions
