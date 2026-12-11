@@ -293,11 +293,13 @@
 #  * `lint-diff.py` is on the PATH, and this fetched BASE.
 #  * This did not rerun the failed steps on HEAD (as "Rerunning the failed steps"
 #    describes), because their scripts might have run the command already.
+#  * No rebase is in progress.  During a rebase, HEAD is an intermediate commit, not the
+#    commit that CI ran on.
 #  * If the working copy has uncommitted changes or untracked files that `.gitignore`
-#    does not ignore, or a merge, rebase, cherry-pick, or revert is in progress, this
-#    can make a temporary linked worktree at HEAD beside the working copy.
-#  * Exactly one line of the repository's CI configuration and shell scripts redirects
-#    output to FILE (as described above), and that line is in a shell script.
+#    does not ignore, or a merge, cherry-pick, or revert is in progress, this can make a
+#    temporary linked worktree at HEAD beside the working copy.
+#  * Exactly one line of the repository's CI configuration and shell scripts at HEAD
+#    redirects output to FILE (as described above), and that line is in a shell script.
 #  * The line is a simple command:  one program and its arguments, each of which
 #    contains only characters that are not special to the shell, that redirects its
 #    standard output (and optionally its standard error) to FILE, optionally inside
@@ -311,11 +313,13 @@
 # top-level directory of the working copy, or, if the working copy differs from HEAD, in
 # the temporary worktree, which it removes after the commands finish; then it rewrites
 # each path in the worktree, in the command's output, to the same path in the working
-# copy.  Then it runs `lint-diff.py --guess-strip` on the output of `git diff
-# --merge-base BASE` and on the command's output, and it gives Claude Code the command,
-# its exit status, the file that holds its output, the file that holds the rest of what
-# it printed, and the first 50 lines that `lint-diff.py` selected, such as a diagnostic
-# and the source line that it quotes.  If `lint-diff.py` fails, this tells Claude Code
+# copy.  The temporary worktree has no ignored files, such as build output or local
+# configuration, and no initialized submodules, so a command can take longer there, or
+# fail there although it succeeds in the working copy.  Then this runs `lint-diff.py
+# --guess-strip` on the output of `git diff --merge-base BASE` and on the command's
+# output, and it gives Claude Code the command, its exit status, the file that holds its
+# output, the file that holds the rest of what it printed, and the first 50 lines that
+# `lint-diff.py` selected, such as a diagnostic and the source line that it quotes.  If `lint-diff.py` fails, this tells Claude Code
 # so, and gives it the end of the error output of `lint-diff.py`.  If the command
 # changes the working copy, the temporary worktree, HEAD, the branch that HEAD names, or
 # the repository's configuration file, this leaves the change in place (except in the
@@ -1397,34 +1401,44 @@ run_lint_diff_writers() {
   # during a merge.  CI ran the commands on HEAD, and a command must not see or change an
   # uncommitted change.  `where` says which, for Claude Code.
   local run_dir=$toplevel where="in the top-level directory of the working copy"
-  # The output of `git status --porcelain` in the working copy, which no command may
-  # change.
+  # The output of `git status --porcelain` in the working copy, followed by a hash of the
+  # uncommitted changes to tracked files, which no command may change.  The hash detects
+  # a further change to a file that is already modified, which `git status` would not
+  # show.
   local status_before
-  status_before=$(git status --porcelain)
-  if git_operation_in_progress || [ -n "$status_before" ]; then
+  status_before=$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)
+  if [ -d "$(git rev-parse --git-path rebase-merge)" ] \
+    || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+    lint_diff_writer_not_run "each of these files" "a rebase is in progress, so HEAD is \
+an intermediate commit of the rebase"
+    return 0
+  fi
+  if git_operation_in_progress || [ -n "$(git status --porcelain)" ]; then
     # The directory is beside the working copy, so that a build that uses a sibling
     # directory of the working copy, such as ../jdk, finds it there too.  Its name does
     # not start with ".", for the reason that reformat_and_push gives.
     if ! lint_worktree=$(mktemp -d "${toplevel%/*}/fix-ci-lint-XXXXXX"); then
       lint_worktree=""
       lint_diff_writer_not_run "each of these files" "the working copy has uncommitted \
-changes or untracked files, or a merge, rebase, cherry-pick, or revert is in progress, \
+changes or untracked files, or a merge, cherry-pick, or revert is in progress, \
 and \`fix-ci\` could not make a temporary directory beside the working copy"
       return 0
     fi
     if ! git worktree add -q --detach "$lint_worktree" HEAD; then
       remove_lint_worktree
       lint_diff_writer_not_run "each of these files" "the working copy has uncommitted \
-changes or untracked files, or a merge, rebase, cherry-pick, or revert is in progress, \
+changes or untracked files, or a merge, cherry-pick, or revert is in progress, \
 and \`fix-ci\` could not make a temporary worktree at HEAD"
       return 0
     fi
     echo "$PROGRAM: the working copy differs from HEAD, so this runs the commands that write diagnostics in a temporary worktree at HEAD, $lint_worktree." >&2
     run_dir=$lint_worktree
     where="in a temporary worktree at HEAD (which \`fix-ci\` has since removed), because \
-the working copy has uncommitted changes or untracked files, or a merge, rebase, \
-cherry-pick, or revert is in progress; \`fix-ci\` rewrote each path in the worktree, in \
-the command's output, to the same path in the working copy"
+the working copy has uncommitted changes or untracked files, or a merge, cherry-pick, \
+or revert is in progress.  The worktree has no ignored files, such as build output or \
+local configuration, and no initialized submodules, so the command might fail there \
+although it succeeds in the working copy.  \`fix-ci\` rewrote each path in the \
+worktree, in the command's output, to the same path in the working copy"
   fi
   diff_file=$tmp_dir/lint-diff.diff
   if ! git -C "$run_dir" diff --merge-base "$base" > "$diff_file"; then
@@ -1452,7 +1466,9 @@ the command's output, to the same path in the working copy"
   local all_selected_ok=true
   state_before=$(repository_state)
   while IFS= read -r path; do
-    writers=$(lint_diff_writer_lines "$path")
+    # The lines at HEAD, which can differ from those in the working copy, as during a
+    # merge.
+    writers=$(cd "$run_dir" && lint_diff_writer_lines "$path")
     count=$(grep -c . <<< "$writers")
     if [ "$count" -ne 1 ]; then
       lint_diff_writer_not_run "$path" "$count lines of the repository's CI configuration \
@@ -1477,7 +1493,7 @@ and shell scripts write it, not exactly one"
     # machine's configuration, a remote repository, or a package registry.
     if [[ $file != *.sh && $file != *.bash ]] || ! [[ $text =~ $command_re ]] \
       || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[4]:+(}" ] \
-      || { [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$toplevel/$file" | grep -q '\\$'; } \
+      || { [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$run_dir/$file" | grep -q '\\$'; } \
       || [ "$(jq -n --arg script "$text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
       lint_diff_writer_not_run "$path" "$file:$line, which writes it, is not a simple \
 command, as \`fix-ci\` defines one:  $text"
@@ -1498,7 +1514,7 @@ command, as \`fix-ci\` defines one:  $text"
     run_step "$log_file" "$run_dir" "${step_runner[@]}" bash -c "$command"
     status=$?
     if [ "$(repository_state)" != "$state_before" ] \
-      || [ "$(git status --porcelain)" != "$status_before" ] \
+      || [ "$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" != "$status_before" ] \
       || [ "$(git -C "$run_dir" rev-parse HEAD)" != "$(git rev-parse HEAD)" ] \
       || [ -n "$(git -C "$run_dir" status --porcelain)" ]; then
       echo "$PROGRAM: the command of $file:$line changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
