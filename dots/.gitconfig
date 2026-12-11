@@ -215,7 +215,7 @@
 	name = for pure additions, keep both
 	# merge-keep-both-additions is in https://github.com/plume-lib/git-scripts .
 	# Where it is not on the PATH, the driver merges as git's default driver does.
-	driver = "if command -v merge-keep-both-additions > /dev/null; then merge-keep-both-additions %O %A %B %L %P; else git merge-file --marker-size=%L -L %P -L base -L theirs %A %O %B; fi"
+	driver = "if command -v merge-keep-both-additions > /dev/null; then merge-keep-both-additions %O %A %B %L %P %S %X %Y; else git merge-file --marker-size=%L -L %X -L %S -L %Y %A %O %B; fi"
 [merge "covgoals"]
 	name = coverage goals merge driver
 	driver = /scratch/mernst/clones/testing/randoop-branch-master/scripts/merge-coverage-goals.py --labels %S %X %Y --marker-size %L %O %A %B
