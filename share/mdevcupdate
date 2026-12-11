@@ -195,19 +195,10 @@ fast_forward_to_upstream_and_push() {
 #    `refs/remotes/pr/123`, unless its reflog says that it was updated within
 #    the last day, as when a tool such as `pr-merge-analysis` is using it.
 #    `git remote prune` never deletes such a ref.
-#  * deletes each local branch that is gone from its remote and that no
-#    worktree has checked out, if every commit on it is on some other ref or
-#    if its changes have landed, as `git-outgoing --omitted` decides.  Neither
-#    another branch that this step would delete nor a ref that the previous
-#    step kept only because it is recent counts as such a ref.
-#  * removes each linked worktree whose directory is gone and whose branch is
-#    gone from its remote.  `git-remove-branch-directory` removes the
-#    registration, deletes the branch if `git-new-branch` or
-#    `git-checkout-branch` created it, and refuses if that would lose commits.
-#    A worktree with a detached HEAD is left alone, because nothing indicates
-#    that its work is done:  it might have been moved with `mv` and not yet
-#    repaired, and removing its registration would make the repair
-#    impossible.
+#  * runs `git-prune-landed-branches`, which deletes each local branch that
+#    is gone from its remote and that holds no work that exists nowhere
+#    else, and removes each linked worktree registration whose directory is
+#    gone and whose branch is gone from its remote.
 # Fails if any step fails.
 prune_stale_branches() {
   prune_status=0
@@ -252,14 +243,11 @@ prune_stale_branches() {
       }')"
   now="$(date +%s)"
   stale_orphan_refs=""
-  recent_orphan_refs=""
   for ref in $orphan_refs; do
     # `%gd` is "NAME@{TIME}".
     updated="$(git reflog show -1 --date=unix --format=%gd "$ref" -- 2> /dev/null \
       | sed -n 's/.*@{\([0-9]*\)}$/\1/p')"
-    if [ -n "$updated" ] && [ $((now - updated)) -lt 86400 ]; then
-      recent_orphan_refs="$recent_orphan_refs $ref"
-    else
+    if [ -z "$updated" ] || [ $((now - updated)) -ge 86400 ]; then
       stale_orphan_refs="$stale_orphan_refs $ref"
     fi
   done
@@ -269,67 +257,7 @@ prune_stale_branches() {
       | git update-ref --no-deref --stdin || prune_status=1
   fi
 
-  # A branch that a worktree has checked out, even a worktree whose directory
-  # is gone, yields an empty line.
-  gone_branches="$(git for-each-ref \
-    --format='%(if)%(worktreepath)%(then)%(else)%(refname:lstrip=2) %(upstream:track)%(end)' \
-    refs/heads | awk '$2 == "[gone]" { print $1 }')"
-  if [ -n "$gone_branches" ]; then
-    unheld_excludes=""
-    for branch in $gone_branches; do
-      unheld_excludes="$unheld_excludes --exclude=refs/heads/$branch"
-    done
-    for ref in $recent_orphan_refs; do
-      unheld_excludes="$unheld_excludes --exclude=$ref"
-    done
-    unheld_branches=""
-    for branch in $gone_branches; do
-      # shellcheck disable=SC2086 # $unheld_excludes is a list of arguments
-      if [ "$(git rev-list --count "refs/heads/$branch" --not $unheld_excludes --all)" != 0 ]; then
-        unheld_branches="$unheld_branches $branch"
-      fi
-    done
-    landed_branches=""
-    if [ -n "$unheld_branches" ]; then
-      # shellcheck disable=SC2046,SC2086 # each word is an argument
-      if outgoing="$(git-outgoing $(printf ' --only-branch=%s' $unheld_branches) --omitted)"; then
-        landed_branches="$(printf '%s\n' "$outgoing" | sed 's|^refs/heads/||')"
-      else
-        prune_status=1
-      fi
-    fi
-    deletable_branches=""
-    for branch in $gone_branches; do
-      case " $unheld_branches " in
-        *" $branch "*)
-          printf '%s\n' "$landed_branches" | grep -q -x -F -e "$branch" || continue
-          ;;
-      esac
-      deletable_branches="$deletable_branches $branch"
-    done
-    if [ -n "$deletable_branches" ]; then
-      # shellcheck disable=SC2086 # $deletable_branches is a list of arguments
-      git branch -D -q $deletable_branches || prune_status=1
-    fi
-  fi
-
-  # Each line is "BRANCH PATH" for a worktree whose directory is gone and that
-  # has a branch checked out.
-  git worktree list --porcelain | awk '
-    /^worktree / { path = substr($0, 10); branch = ""; prunable = 0 }
-    /^branch refs\/heads\// { branch = substr($0, 19) }
-    /^prunable/ { prunable = 1 }
-    /^$/ { if (prunable && branch != "") print branch " " path; prunable = 0 }
-    END { if (prunable && branch != "") print branch " " path }' \
-    | {
-      remove_status=0
-      while read -r branch path; do
-        if [ "$(git for-each-ref --format='%(upstream:track)' "refs/heads/$branch")" = "[gone]" ]; then
-          git-remove-branch-directory --repository . -- "$path" || remove_status=1
-        fi
-      done
-      exit "$remove_status"
-    } || prune_status=1
+  git-prune-landed-branches || prune_status=1
 
   return "$prune_status"
 }

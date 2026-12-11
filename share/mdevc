@@ -44,7 +44,11 @@ failed=0
 # messages later about clones that belong to branches that have been
 # deleted.
 # `--remove` also deletes each worktree's registration and branch, which
-# `rm -rf` of the directory would leave behind.
+# `rm -rf` of the directory would leave behind.  Then it runs
+# `git-prune-landed-branches` on each repository whose main working tree is
+# below the directory.  Each repository's main working tree is below at most
+# one of the two directories, so the two runs never prune the same
+# repository.
 (cd && git-orphaned-branches --remove) &
 if [ -d /scratch/mernst/clones ]; then
   (cd /scratch/mernst/clones && git-orphaned-branches --remove) &
