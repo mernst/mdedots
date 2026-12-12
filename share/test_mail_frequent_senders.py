@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
@@ -13,6 +17,63 @@ if str(SCRIPT_DIRECTORY) not in sys.path:
 from script_loader import load_script  # ruff: ignore[module-import-not-at-top-of-file]
 
 mfs = load_script("mail-frequent-senders.py")
+
+
+class FakeHttpError(Exception):
+    """An exception with the HTTP status attribute of googleapiclient.errors.HttpError."""
+
+    def __init__(self, status: int, message: str = "") -> None:
+        """Creates an exception whose HTTP status is `status`."""  # ruff: ignore[non-imperative-mood]
+        super().__init__(message or f"HTTP {status}")
+        self.resp = types.SimpleNamespace(status=status)
+
+
+def fake_service(froms, failures=None):
+    """Return a fake Gmail API service whose messages have the From headers in `froms`.
+
+    Args:
+        froms: a map from a message id to the value of its From header
+        failures: a map from a message id to the HTTP statuses of the failures
+            that successive requests for the message produce, after which the
+            requests succeed
+
+    Returns:
+        An object with the methods of a Gmail API service that sender_counts calls.
+    """
+    failures = {key: list(value) for key, value in (failures or {}).items()}
+
+    class Batch:
+        def __init__(self, callback):
+            self.callback = callback
+            self.ids = []
+
+        def add(self, _request, request_id):
+            self.ids.append(request_id)
+
+        def execute(self):
+            for message_id in self.ids:
+                if failures.get(message_id):
+                    self.callback(message_id, None, FakeHttpError(failures[message_id].pop(0)))
+                    continue
+                response = {"payload": {"headers": [{"name": "From", "value": froms[message_id]}]}}
+                self.callback(message_id, response, None)
+
+    class Messages:
+        def get(self, **_kwargs):
+            return None
+
+    class Users:
+        def messages(self):
+            return Messages()
+
+    class Service:
+        def users(self):
+            return Users()
+
+        def new_batch_http_request(self, callback):
+            return Batch(callback)
+
+    return Service()
 
 
 class ParseGmailSearchUrlTest(unittest.TestCase):
@@ -27,6 +88,11 @@ class ParseGmailSearchUrlTest(unittest.TestCase):
         """The id of an open message is not part of the query."""
         url = "https://mail.google.com/mail/u/0/#search/from%3Ax/FMfcgzQXJWDsKmcl"
         self.assertEqual(mfs.parse_gmail_search_url(url), ("0", "from:x"))
+
+    def test_encoded_slash(self) -> None:
+        """Gmail encodes each "/" in a query as "%2F", so the query keeps it."""
+        url = "https://mail.google.com/mail/u/0/#search/after%3A2024%2F01%2F01"
+        self.assertEqual(mfs.parse_gmail_search_url(url), ("0", "after:2024/01/01"))
 
     def test_not_search(self) -> None:
         """A URL that is not a search is an error."""
@@ -45,41 +111,85 @@ class SenderCountsTest(unittest.TestCase):
             "c": "Other <other@example.org>",
         }
 
-        class Batch:
-            def __init__(self, callback):
-                self.callback = callback
-                self.ids = []
-
-            def add(self, _request, request_id):
-                self.ids.append(request_id)
-
-            def execute(self):
-                for message_id in self.ids:
-                    response = {
-                        "payload": {"headers": [{"name": "From", "value": froms[message_id]}]}
-                    }
-                    self.callback(message_id, response, None)
-
-        class Messages:
-            def get(self, **_kwargs):
-                return None
-
-        class Users:
-            def messages(self):
-                return Messages()
-
-        class Service:
-            def users(self):
-                return Users()
-
-            def new_batch_http_request(self, callback):
-                return Batch(callback)
-
-        counts = mfs.sender_counts(Service(), ["a", "b", "c"])
+        counts = mfs.sender_counts(fake_service(froms), ["a", "b", "c"])
         self.assertEqual(counts, {"news@example.com": 2, "other@example.org": 1})
         self.assertEqual(
             mfs.refined_query("a OR b", "news@example.com"), "(a OR b) from:news@example.com"
         )
+
+    @mock.patch.object(mfs, "RETRY_BASE_SECONDS", 0)
+    def test_retries_rate_limited_requests(self) -> None:
+        """A request that the Gmail API rate-limits succeeds on a later attempt."""
+        froms = {"a": "x@example.com", "b": "x@example.com"}
+        service = fake_service(froms, {"a": [429, 503]})
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            counts = mfs.sender_counts(service, ["a", "b"])
+        self.assertEqual(counts, {"x@example.com": 2})
+        self.assertEqual(stderr.getvalue().count("retrying"), 2)
+
+    @mock.patch.object(mfs, "RETRY_BASE_SECONDS", 0)
+    def test_gives_up_after_max_attempts(self) -> None:
+        """A request that the Gmail API keeps rate-limiting is an error."""
+        service = fake_service({"a": "x@example.com"}, {"a": [429] * mfs.MAX_ATTEMPTS})
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "still failing"),
+        ):
+            mfs.sender_counts(service, ["a"])
+
+    def test_skips_deleted_message(self) -> None:
+        """A message that no longer exists counts toward no sender."""
+        service = fake_service({"a": "x@example.com", "b": "x@example.com"}, {"b": [404]})
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            counts = mfs.sender_counts(service, ["a", "b"])
+        self.assertEqual(counts, {"x@example.com": 1})
+        self.assertIn("no longer exist", stderr.getvalue())
+
+    def test_other_error_fails(self) -> None:
+        """A request that fails for a reason other than a rate limit is an error."""
+        service = fake_service({"a": "x@example.com"}, {"a": [400]})
+        with self.assertRaisesRegex(RuntimeError, "cannot read 1 message"):
+            mfs.sender_counts(service, ["a"])
+
+
+class MainTest(unittest.TestCase):
+    """Tests for main."""
+
+    def run_main(self, counts, *options):
+        """Run main on a search whose senders have `counts`, and return the opened senders.
+
+        Args:
+            counts: a map from each sender to the number of messages that it sent
+            options: command-line options, such as "--max-senders", "2"
+
+        Returns:
+            The sender of each search that main opens, in the order that main opens them.
+        """
+        url = "https://mail.google.com/mail/u/0/#search/label%3Ainbox"
+        opened = []
+        with (
+            mock.patch.object(sys, "argv", ["mail-frequent-senders.py", *options, url]),
+            mock.patch.object(mfs, "account_for_slot"),
+            mock.patch.object(mfs, "gmail_service"),
+            mock.patch.object(mfs, "message_ids", return_value=[]),
+            mock.patch.object(mfs, "sender_counts", return_value=mfs.Counter(counts)),
+            mock.patch.object(mfs, "TAB_DELAY_SECONDS", 0),
+            mock.patch.object(mfs.webbrowser, "open_new", side_effect=opened.append),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            mfs.main()
+        return [url.rsplit("from%3A", 1)[1].replace("%40", "@") for url in opened]
+
+    def test_opens_most_frequent_first(self) -> None:
+        """Open senders in decreasing order of count, and alphabetically among ties."""
+        counts = {"b@x": 3, "a@x": 5, "c@x": 5, "d@x": 1}
+        self.assertEqual(self.run_main(counts), ["a@x", "c@x", "b@x"])
+
+    def test_max_senders(self) -> None:
+        """Open only the most frequent senders when there are more than --max-senders."""
+        counts = {"b@x": 3, "a@x": 5, "c@x": 4}
+        self.assertEqual(self.run_main(counts, "--max-senders", "2"), ["a@x", "c@x"])
+        self.assertEqual(self.run_main(counts, "--max-senders", "0"), ["a@x", "c@x", "b@x"])
 
 
 if __name__ == "__main__":

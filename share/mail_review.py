@@ -301,11 +301,19 @@ def parse_browser_accounts(payload: str) -> dict[str, str]:
     return result
 
 
-def discover_browser_slots(expected_emails: tuple[str, ...]) -> dict[str, str]:
-    """Discover Gmail slots using cookies from Chrome's signed-in session.
+def discover_browser_slots(
+    expected_emails: tuple[str, ...], require_all: bool = True
+) -> dict[str, str]:
+    """Return the Gmail browser slot of each account, using cookies from Chrome's signed-in session.
+
+    Args:
+        expected_emails: email addresses, such as "me@example.com"
+        require_all: True if this procedure raises RuntimeError when an address in
+            `expected_emails` is not signed in; false if the result omits that address
 
     Returns:
-        A mapping from each expected email address to its current numeric slot.
+        A mapping from each signed-in address in `expected_emails`, in lower case, to
+        its numeric slot, such as "2" in "https://mail.google.com/mail/u/2/".
     """
     try:
         import browser_cookie3  # ty: ignore[import-not-found]
@@ -331,6 +339,8 @@ def discover_browser_slots(expected_emails: tuple[str, ...]) -> dict[str, str]:
         for email in expected_emails:
             slot = discovered.get(email.casefold())
             if slot is None:
+                if not require_all:
+                    continue
                 message = f"expected signed-in account is missing or invalid: {email}"
                 raise ValueError(message)  # ruff: ignore[raise-within-try]
             slots[email.casefold()] = slot

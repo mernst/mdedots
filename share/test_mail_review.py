@@ -345,6 +345,27 @@ class MailReviewTest(unittest.TestCase):
             },
         )
 
+    def test_browser_slots_without_require_all_omit_missing_account(self):
+        class FakeResponse:
+            text = browser_payload(browser_account("present@example.com"))
+
+            def raise_for_status(self):
+                pass
+
+        fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: object())
+        fake_requests = fake_requests_module(lambda *_args, **_arguments: FakeResponse())
+        emails = ("missing@example.com", "present@example.com")
+        with mock.patch.dict(
+            sys.modules,
+            {"browser_cookie3": fake_browser_cookie3, "requests": fake_requests},
+        ):
+            self.assertEqual(
+                mail_review.discover_browser_slots(emails, require_all=False),
+                {"present@example.com": "0"},
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing@example.com"):
+                mail_review.discover_browser_slots(emails)
+
     @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")
     def test_transient_error_opens_tab_with_warning(self, browser_open):
