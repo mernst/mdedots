@@ -216,6 +216,30 @@
 #    someone else pushed to the branch, this exits, and you can run this command again
 #    after the new CI run finishes.  But if `git-pull-upstream` failed, this runs Claude
 #    Code.
+# If a failed job's only failure is an error that `ci-lint-diff` reported, as
+# `rerun-failed-ci` reports it with a line such as "  build: not transient; error:
+# src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported it, from the
+# diagnostics in FILE" that reports no failed formatting check, hook, Gradle task, or
+# test, then in place of the script of each of the job's failed steps, this runs a
+# shorter script, with the shell `bash -e {0}`.  The step's script, such as
+# `./checker/bin-devel/test-typecheck-part2.sh`, can run other long tasks before the
+# command that writes FILE.  The shorter script runs only that command, with FILE
+# replaced by a file in a temporary directory (FILE, such as /tmp/warnings.txt, can
+# belong to another user or to a concurrent run of this program), then writes the
+# output of `git diff --merge-base BASE` to a file, and then runs `lint-diff.py
+# --guess-strip` on that file and on the file in the temporary directory.  `lint-diff.py` prints the diagnostics on
+# lines that the pull request changes, as `ci-lint-diff` does, and fails if it prints
+# any.  BASE is the head commit of the pull request's base branch, as described below
+# under `ci-lint-diff`.  This runs the shorter script only if all of the following hold;
+# otherwise, it reruns the step's script:
+#  * `lint-diff.py` is on the PATH, and this repository has BASE.
+#  * `rerun-failed-ci` reports such a failure, from the same FILE, for each failed job
+#    of that name.
+#  * The command that writes FILE is one that this can run on HEAD, as described below
+#    under `ci-lint-diff`:  exactly one line of the repository's CI configuration and
+#    shell scripts redirects output to FILE, and that line is a simple command in a
+#    shell script.
+# When the shorter script fails, this tells Claude Code what the script does.
 # Except for the scripts that this refuses, running a script from CI on this machine runs
 # whatever the repository's CI configuration says, as building the project does.
 #
@@ -921,7 +945,7 @@ pr_base_status=""
 # Neither the read nor the fetch asks for a username or password, either on the terminal
 # or through an askpass program.
 # After its first call, it returns the same status without reading the pull request
-# again.  Call it only after pull_upstream, because `git-pull-upstream` can merge into
+# again.  Call it only after pull_upstream runs `git-pull-upstream`, which can merge into
 # HEAD commits of the base branch that are newer than a head commit read earlier, and
 # then the merge base of HEAD and that earlier commit is that earlier commit.
 set_pr_base() {
@@ -1329,11 +1353,12 @@ $(head -n 50 <<< "$lint_diff_selected")"
 # pull request changes, and appends to lint_diff_run_context the lines that
 # `lint-diff.py` selected, or says that it selected none or that it failed.  If the
 # rerun wrote none of the files, appends to lint_diff_run_context a sentence that says
-# so.  A relative path in lint_diff_paths is relative to the top-level directory of the
-# working copy, where the rerun ran.  $1 is the head commit of the pull request's base
+# so.  For a file of lint_diff_step_files, this uses instead the file to which the rerun
+# wrote its diagnostics.  A relative path in lint_diff_paths is relative to the top-level
+# directory of the working copy, where the rerun ran.  $1 is the head commit of the pull request's base
 # branch, such as "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".
 report_rerun_lint_diff_files() {
-  local base=$1 path copy errors_file toplevel n=0
+  local base=$1 path written copy errors_file toplevel n=0
   local diff_file=$tmp_dir/lint-diff-rerun.diff
   toplevel=$(git rev-parse --show-toplevel) || return 0
   if ! git diff --merge-base "$base" > "$diff_file"; then
@@ -1344,20 +1369,31 @@ report_rerun_lint_diff_files() {
     if [ -z "$path" ]; then
       continue
     fi
+    written=${lint_diff_step_files[$path]:-}
     if [[ $path != /* ]]; then
       path=$toplevel/$path
     fi
-    if ! [ "$path" -nt "$rerun_steps_marker" ]; then
+    if [ -z "$written" ]; then
+      written=$path
+    fi
+    if ! [ "$written" -nt "$rerun_steps_marker" ]; then
       continue
     fi
     n=$((n + 1))
     copy=$tmp_dir/lint-diff-rerun-$n.txt
     errors_file=$tmp_dir/lint-diff-rerun-$n.errors
-    cp "$path" "$copy" || continue
-    lint_diff_run_context+="
+    cp "$written" "$copy" || continue
+    if [ "$written" = "$path" ]; then
+      lint_diff_run_context+="
 
 The rerun of the failed steps on HEAD wrote \`$path\` on this machine, and \`fix-ci\` \
 copied it to $copy.  "
+    else
+      lint_diff_run_context+="
+
+The rerun of the failed steps on HEAD wrote the diagnostics of \`$path\` to $written \
+on this machine, and \`fix-ci\` copied it to $copy.  "
+    fi
     append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file"
   done <<< "$lint_diff_paths"
   if [ "$n" -eq 0 ]; then
@@ -1391,6 +1427,67 @@ reran_steps_of_each_lint_diff_job() {
       return 1
     fi
   done <<< "$lint_diff_jobs"
+  return 0
+}
+
+# The command that lint_diff_writer_command found:  the file and the number of the line
+# that holds it, and its text, such as "checker/bin-devel/test-typecheck-part2.sh",
+# "24", and "(./gradlew checkNullness > /tmp/warnings-checkNullness.txt 2>&1) || true".
+writer_file=""
+writer_line=""
+writer_text=""
+
+# Why lint_diff_writer_command found no command that `fix-ci` can run, as a clause such
+# as "2 lines of the repository's CI configuration and shell scripts write it, not
+# exactly one".
+writer_reason=""
+
+# Sets writer_file, writer_line, and writer_text to the command, in the working copy or
+# worktree whose top-level directory is $1, that writes the file of diagnostics $2, such
+# as "/tmp/warnings.txt", and returns status 0, if `fix-ci` can run that command:
+# exactly one line of the repository's CI configuration and shell scripts redirects
+# output to $2, and that line is a simple command in a shell script, as the header
+# comment of this file defines one.  Otherwise, sets writer_reason to why not, and
+# returns status 1.
+lint_diff_writer_command() {
+  local dir=$1 path=$2 writers count pattern command_re
+  # A command that this accepts consists of one program and its arguments, each of which
+  # contains only characters that are not special to the shell, optionally inside
+  # parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
+  # > /tmp/warnings-nullness.txt 2>&1) || true".  It redirects its standard output to
+  # the file, and optionally its standard error too.
+  local word='[A-Za-z0-9_./:=,+@%-]+'
+  writers=$(cd "$dir" && lint_diff_writer_lines "$path")
+  count=$(grep -c . <<< "$writers")
+  if [ "$count" -ne 1 ]; then
+    writer_reason="$count lines of the repository's CI configuration and shell scripts \
+write it, not exactly one"
+    return 1
+  fi
+  if ! [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]]; then
+    writer_reason="the line that writes it is not of the form \"PATH:LINE: TEXT\":  \
+$writers"
+    return 1
+  fi
+  writer_file=${BASH_REMATCH[1]}
+  writer_line=${BASH_REMATCH[2]}
+  writer_text=${BASH_REMATCH[3]}
+  pattern=$(ere_escape "$path")
+  command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*true)?[[:space:]]*$"
+  # A line of a CI configuration file, such as "run: ./gradlew build > /tmp/w.txt", is
+  # not a command, and a backslash at the end of the previous line would make the line
+  # part of a longer command.  `risky` matches a command that could change this
+  # machine's configuration, a remote repository, or a package registry.
+  if [[ $writer_file != *.sh && $writer_file != *.bash ]] \
+    || ! [[ $writer_text =~ $command_re ]] \
+    || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[4]:+(}" ] \
+    || { [ "$writer_line" -gt 1 ] \
+      && sed -n "$((writer_line - 1))p" "$dir/$writer_file" | grep -q '\\$'; } \
+    || [ "$(jq -n --arg script "$writer_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
+    writer_reason="$writer_file:$writer_line, which writes it, is not a simple command, \
+as \`fix-ci\` defines one:  $writer_text"
+    return 1
+  fi
   return 0
 }
 
@@ -1471,13 +1568,7 @@ worktree, in the command's output, to the same path in the working copy"
     lint_diff_writer_not_run "each of these files" "\`git diff --merge-base ${base:0:12}\` failed"
     return 0
   fi
-  # A command that this runs consists of one program and its arguments, each of which
-  # contains only characters that are not special to the shell, optionally inside
-  # parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
-  # > /tmp/warnings-nullness.txt 2>&1) || true".  It redirects its standard output to
-  # the file, and optionally its standard error too.
-  local word='[A-Za-z0-9_./:=,+@%-]+'
-  local path writers count file line text pattern command_re command
+  local path file line text command
   local output_file log_file errors_file status start_seconds n=0 state_before
   # The number of files of diagnostics whose command this did not run.
   local skipped=0
@@ -1493,38 +1584,14 @@ worktree, in the command's output, to the same path in the working copy"
   while IFS= read -r path; do
     # The lines at HEAD, which can differ from those in the working copy, as during a
     # merge.
-    writers=$(cd "$run_dir" && lint_diff_writer_lines "$path")
-    count=$(grep -c . <<< "$writers")
-    if [ "$count" -ne 1 ]; then
-      lint_diff_writer_not_run "$path" "$count lines of the repository's CI configuration \
-and shell scripts write it, not exactly one"
+    if ! lint_diff_writer_command "$run_dir" "$path"; then
+      lint_diff_writer_not_run "$path" "$writer_reason"
       skipped=$((skipped + 1))
       continue
     fi
-    if ! [[ $writers =~ ^\ \ ([^:]+):([0-9]+):\ (.*)$ ]]; then
-      lint_diff_writer_not_run "$path" "the line that writes it is not of the form \
-\"PATH:LINE: TEXT\":  $writers"
-      skipped=$((skipped + 1))
-      continue
-    fi
-    file=${BASH_REMATCH[1]}
-    line=${BASH_REMATCH[2]}
-    text=${BASH_REMATCH[3]}
-    pattern=$(ere_escape "$path")
-    command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*true)?[[:space:]]*$"
-    # A line of a CI configuration file, such as "run: ./gradlew build > /tmp/w.txt",
-    # is not a command, and a backslash at the end of the previous line would make the
-    # line part of a longer command.  `risky` matches a command that could change this
-    # machine's configuration, a remote repository, or a package registry.
-    if [[ $file != *.sh && $file != *.bash ]] || ! [[ $text =~ $command_re ]] \
-      || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[4]:+(}" ] \
-      || { [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$run_dir/$file" | grep -q '\\$'; } \
-      || [ "$(jq -n --arg script "$text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
-      lint_diff_writer_not_run "$path" "$file:$line, which writes it, is not a simple \
-command, as \`fix-ci\` defines one:  $text"
-      skipped=$((skipped + 1))
-      continue
-    fi
+    file=$writer_file
+    line=$writer_line
+    text=$writer_text
     n=$((n + 1))
     ran_texts+=("$text")
     ran_paths+=("$path")
@@ -2692,6 +2759,124 @@ skipped_steps_jobs=""
 # failed step, so that a file whose modification time is later was written by the rerun.
 rerun_steps_marker=""
 
+# Matches the report, in the output of `rerun-failed-ci`, of a failed job whose only
+# failure is an error that `ci-lint-diff` reported, after the job's name, as in "not
+# transient; error: src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported
+# it, from the diagnostics in /tmp/warnings.txt; commit d3cf9464bf (Fix a bug) last
+# changed line 12", and captures the file of diagnostics, as in "/tmp/warnings.txt".  A
+# report also of a failed formatting check or hook precedes "error: " with that failure,
+# and a report also of a failed Gradle task or test follows the file with it, which
+# substitute_lint_diff_scripts rejects separately.
+# For each file of diagnostics, such as "/tmp/warnings.txt", whose command
+# substitute_lint_diff_scripts substituted for the script of a failed step, the file in
+# the temporary directory to which that command writes the diagnostics instead, such as
+# "/tmp/tmp.Xa3/lint-diff-step-1.txt".  A path such as /tmp/warnings.txt can belong to
+# another user or to a concurrent run of this program.
+declare -A lint_diff_step_files=()
+
+lint_diff_only_re='^not transient; error: .*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+)(; commit .*)?$'
+
+# Changes the failed steps in file $1 (a JSON list of objects, each with the keys "job",
+# "url", "step", "shell", and "script", as unrunnable_steps_jq describes them) so that
+# rerun_failed_steps reruns, in place of the script of each failed step of a job whose
+# only failure is an error that `ci-lint-diff` reported, a script that runs only the
+# command that writes the file of diagnostics and then `lint-diff.py`, as the header
+# comment of this file describes under "Rerunning the failed steps".  That command
+# writes the diagnostics to a file in the temporary directory instead, and this records
+# that file in lint_diff_step_files.  Such a script
+# gets the shell "bash -e {0}" and the key "lint_diff_note", whose value tells Claude
+# Code what the script does.  $2 is the top-level directory of the working copy.
+# Returns status 1 if `jq` cannot read or change the failed steps, and status 0
+# otherwise.
+substitute_lint_diff_scripts() {
+  local steps_file=$1 toplevel=$2
+  if [ -z "$lint_diff_jobs" ]; then
+    return 0
+  fi
+  local whole="so this reruns the whole script of each failed step of a job in which ci-lint-diff reported an error"
+  if ! command -v lint-diff.py > /dev/null; then
+    echo "$PROGRAM: lint-diff.py is not on the PATH, $whole." >&2
+    return 0
+  fi
+  if ! set_pr_base; then
+    echo "$PROGRAM: this repository does not have the head of the pull request's base branch, $whole." >&2
+    return 0
+  fi
+  local job line result path job_count report_count lint_only diff_file output_file
+  local command script note n=0
+  # A JSON object that maps the name of each job whose failed steps get a new script to
+  # an object with the keys "script" and "note".
+  local substitutions='{}'
+  while IFS= read -r job; do
+    if [ -z "$job" ]; then
+      continue
+    fi
+    # Each failed job of this name must fail only because of an error that `ci-lint-diff`
+    # reported from the same file, because `rerun-failed-ci` names a job but does not
+    # give its URL.
+    path=""
+    report_count=0
+    lint_only=true
+    while IFS= read -r line; do
+      if [[ $line != "  $job: "* ]]; then
+        continue
+      fi
+      result=${line#"  $job: "}
+      if [[ $result != "not transient"* && $result != "timed out, not transient"* ]]; then
+        continue
+      fi
+      report_count=$((report_count + 1))
+      if ! [[ $result =~ $lint_diff_only_re ]] \
+        || { [ -n "$path" ] && [ "$path" != "${BASH_REMATCH[1]}" ]; } \
+        || [[ $result == *"; Gradle task "* || $result == *"; Gradle build failed"* \
+          || $result == *"; failed tests: "* ]]; then
+        lint_only=false
+        break
+      fi
+      path=${BASH_REMATCH[1]}
+    done <<< "$rerun_output"
+    job_count=$(jq --arg job "$job" '[.[] | select(.job == $job) | .url] | unique | length' \
+      "$steps_file") || return 1
+    if [ "$lint_only" != true ] || [ "$report_count" -eq 0 ] \
+      || [ "$report_count" -ne "$job_count" ]; then
+      continue
+    fi
+    if ! lint_diff_writer_command "$toplevel" "$path"; then
+      echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, but this cannot run the command that writes them, because $writer_reason; $whole." >&2
+      continue
+    fi
+    n=$((n + 1))
+    diff_file=$tmp_dir/lint-diff-step-$n.diff
+    output_file=$tmp_dir/lint-diff-step-$n.txt
+    lint_diff_step_files[$path]=$output_file
+    # The command is shell text, so the path of output_file in it must be quoted.
+    command=${writer_text//"$path"/"$(printf '%q' "$output_file")"}
+    script="$command
+git diff --merge-base $pr_base_oid > $(printf '%q' "$diff_file")
+lint-diff.py --guess-strip $(printf '%q' "$diff_file") $(printf '%q' "$output_file")
+"
+    note="Each failed job named $job failed only because \`ci-lint-diff\` reported an \
+error from the diagnostics in \`$path\`.  So in place of the step's own script, \
+\`fix-ci\` ran a script that runs only the command of $writer_file:$writer_line, which \
+writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
+--guess-strip\` on the output of \`git diff --merge-base ${pr_base_oid:0:12}\` (the head \
+of the pull request's base branch) and on $output_file.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
+changes, as \`ci-lint-diff\` does, and fails if it prints any."
+    echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, with its output in $output_file, and lint-diff.py." >&2
+    substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
+      '. + {($job): {script: $script, note: $note}}' <<< "$substitutions") || return 1
+  done <<< "$lint_diff_jobs"
+  if [ "$substitutions" = '{}' ]; then
+    return 0
+  fi
+  jq --argjson substitutions "$substitutions" \
+    'map($substitutions[.job] as $s
+      | if $s == null then .
+        else . + {script: $s.script, shell: "bash -e {0}", hook: null, lint_diff_note: $s.note}
+        end)' \
+    "$steps_file" > "$steps_file.lint" && mv "$steps_file.lint" "$steps_file"
+}
+
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
 # "script", as unrunnable_steps_jq describes it), after the pull request's branch changed
@@ -2902,7 +3087,7 @@ circleci working_directory .circleci'
              and (($s.script | simple_script) or (.shell | shell_key) == ($s.shell | shell_key)))
          | index(true)) as $i
         | if $i == null
-          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook}]
+          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook, lint_diff_note: $s.lint_diff_note}]
           else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
                               elif . == "formatting" and $s.kind == "formatting" then "formatting"
                               else null end)
@@ -2932,6 +3117,7 @@ because a script could change those files."
   elif ! jq --rawfile rerun_output "$output_file" --argjson hook_runners "$runners" \
     "($formatting_jq) | ($hook_steps_jq) | ($hook_formatting_jq)" "$failed_steps_file" \
     > "$classified_steps_file" \
+    || ! substitute_lint_diff_scripts "$classified_steps_file" "$toplevel" \
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
       "$classified_steps_file") \
@@ -3017,7 +3203,7 @@ If no failure recurs, change no code."
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file words word command=() status
     local script_note="" timeout_note="" hook_note="" hook changed_files start_seconds
-    local tmpdir_note="" macos_tmpdir
+    local tmpdir_note="" macos_tmpdir lint_diff_note
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
       skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
@@ -3028,6 +3214,7 @@ If no failure recurs, change no code."
     hook=$(jq -r '.hook // false' <<< "$step_json")
     step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
     shell=$(jq -r '.shell' <<< "$step_json")
+    lint_diff_note=$(jq -r '.lint_diff_note // ""' <<< "$step_json")
     script_file=$tmp_dir/step-$n.sh
     step_output_file=$tmp_dir/step-$n.out
     jq -j '.script' <<< "$step_json" > "$script_file.ci"
@@ -3125,7 +3312,7 @@ $changed_files
     failure_steps+=("$step")
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
-\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
+${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
 script${tmpdir_note}.  The script${script_note} was:
 
 $(< "$script_file")
