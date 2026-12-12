@@ -420,6 +420,28 @@ class MailReviewTest(unittest.TestCase):
         self.assertEqual(user_input.call_count, 2)
         browser_open.assert_not_called()
 
+    def test_sender_lookup_still_failing_warns(self):
+        error = mail_review.GmailStillFailingError("still failing after 6 attempts")
+        with (
+            mock.patch.object(mail_review, "open_frequent_senders", side_effect=error),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            opened = mail_review.open_sender_searches(
+                session("one@example.com", "0"), "subject:test", mail_review_spam.SPAM_REVIEW
+            )
+        self.assertEqual(opened, 0)
+        self.assertIn("cannot find the frequent senders", stderr.getvalue())
+
+    def test_sender_lookup_permanent_failure_stops(self):
+        error = RuntimeError("cannot read 1 message(s); the first failure is HTTP 403")
+        with (
+            mock.patch.object(mail_review, "open_frequent_senders", side_effect=error),
+            self.assertRaisesRegex(RuntimeError, "Gmail search failed for one@example.com"),
+        ):
+            mail_review.open_sender_searches(
+                session("one@example.com", "0"), "subject:test", mail_review_spam.SPAM_REVIEW
+            )
+
     @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")
     def test_transient_error_opens_tab_with_warning(self, browser_open):

@@ -97,6 +97,11 @@ class ParseGmailSearchUrlTest(unittest.TestCase):
         url = "https://mail.google.com/mail/u/0/#search/from%3Ax/FMfcgzQXJWDsKmcl"
         self.assertEqual(mfs.parse_gmail_search_url(url), ("0", "from:x"))
 
+    def test_query_string(self) -> None:
+        """A query string before the fragment is not part of the search."""
+        url = "https://mail.google.com/mail/u/0/?ogbl#search/label%3Ainbox"
+        self.assertEqual(mfs.parse_gmail_search_url(url), ("0", "label:inbox"))
+
     def test_encoded_slash(self) -> None:
         """Gmail encodes each "/" in a query as "%2F", so the query keeps it."""
         url = "https://mail.google.com/mail/u/0/#search/after%3A2024%2F01%2F01"
@@ -169,7 +174,7 @@ class SenderCountsTest(unittest.TestCase):
         service = fake_service({"a": "x@example.com"}, {"a": [429] * mail_review.MAX_ATTEMPTS})
         with (
             contextlib.redirect_stderr(io.StringIO()),
-            self.assertRaisesRegex(RuntimeError, "still failing"),
+            self.assertRaisesRegex(mail_review.GmailStillFailingError, "still failing"),
         ):
             mail_review.sender_counts(service, ["a"])
 
@@ -184,8 +189,9 @@ class SenderCountsTest(unittest.TestCase):
     def test_other_error_fails(self) -> None:
         """A request that fails for a reason other than a rate limit is an error."""
         service = fake_service({"a": "x@example.com"}, {"a": [400]})
-        with self.assertRaisesRegex(RuntimeError, "cannot read 1 message"):
+        with self.assertRaisesRegex(RuntimeError, "cannot read 1 message") as context:
             mail_review.sender_counts(service, ["a"])
+        self.assertNotIsInstance(context.exception, mail_review.GmailStillFailingError)
 
 
 class MessageIdsTest(unittest.TestCase):

@@ -163,6 +163,10 @@ class Section:
     searches: tuple[str, ...]
 
 
+class GmailStillFailingError(RuntimeError):
+    """A Gmail API request still fails transiently after MAX_ATTEMPTS attempts."""
+
+
 def warn(message: str) -> None:
     """Print a warning that is not part of the review's ordinary output."""
     print(f"Warning: {message}", file=sys.stderr)
@@ -738,8 +742,9 @@ def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
         common in spam.
 
     Raises:
-        RuntimeError: if a request fails for another reason, or if it still
-            fails after MAX_ATTEMPTS attempts.
+        GmailStillFailingError: if a request still fails transiently after
+            MAX_ATTEMPTS attempts, and no request fails for another reason.
+        RuntimeError: if a request fails for another reason.
     """
     counts: Counter[str] = Counter()
     errors: list[str] = []
@@ -792,15 +797,17 @@ def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
         retry.clear()
         if not pending:
             break
-    errors.extend(
-        f"message {message_id}: still failing after {MAX_ATTEMPTS} attempts"
-        for message_id in pending
-    )
     if missing:
         warn(f"skipping {len(missing)} message(s) that no longer exist, such as {missing[0]}")
     if errors:
         msg = f"cannot read {len(errors)} message(s); the first failure is {errors[0]}"
         raise RuntimeError(msg)
+    if pending:
+        msg = (
+            f"cannot read {len(pending)} message(s), such as {pending[0]}:"
+            f" still failing after {MAX_ATTEMPTS} attempts"
+        )
+        raise GmailStillFailingError(msg)
     return counts
 
 
@@ -955,9 +962,9 @@ def open_sender_searches(session: AccountSession, query: str, review: Review) ->
         review: the review whose search `query` is, which has a sender_min_messages
 
     Returns:
-        The number of tabs that this procedure opened.  If the Gmail API
-        cannot read the messages, this procedure prints a warning and opens no
-        tab.
+        The number of tabs that this procedure opened.  If the Gmail API is
+        temporarily unable to read the messages, even after retries, this
+        procedure prints a warning and opens no tab.
 
     Raises:
         RuntimeError: if the Gmail API fails for a reason other than a temporary one.
@@ -973,7 +980,7 @@ def open_sender_searches(session: AccountSession, query: str, review: Review) ->
             max_tabs=review.sender_max_tabs,
         )
     except Exception as error:
-        if not isinstance(error, RuntimeError) and not is_transient_api_error(error):
+        if not isinstance(error, GmailStillFailingError) and not is_transient_api_error(error):
             msg = f"Gmail search failed for {session.config.email}: {query}: {error}"
             raise RuntimeError(msg) from error
         warn(f"cannot find the frequent senders for {session.config.email}: {query}: {error}")

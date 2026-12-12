@@ -48,9 +48,10 @@ from mail_review import (
 # Group "slot" is the browser slot, such as "2", and group "query" is the
 # encoded query.  When a message is open, Gmail appends "/" and the message's
 # id to the URL; the query group excludes that suffix.  The query group cannot
-# contain a "/", because Gmail encodes each "/" in a query as "%2F".
+# contain a "/", because Gmail encodes each "/" in a query as "%2F".  The URL
+# can have a query string before the fragment, as in "/mail/u/0/?ogbl#search/".
 GMAIL_SEARCH_URL_RE = re.compile(
-    r"https://mail\.google\.com/mail/u/(?P<slot>\d+)/#search/(?P<query>[^/]+)(?:/.*)?"
+    r"https://mail\.google\.com/mail/u/(?P<slot>\d+)/(?:\?[^#]*)?#search/(?P<query>[^/]+)(?:/.*)?"
 )
 
 # Matches a Gmail query term that searches the spam or trash folder, such as
