@@ -514,13 +514,14 @@
 # a CI job stops at its first failed step; the new CI run reveals the hidden failure, and
 # you can run this command again after the new CI run finishes.
 # But if some job that a rerun does not fix (one with a line such as "  build: not
-# transient; ...") has a failure that is not a failed formatting check, as in "  build:
+# transient; ...") has a failure that the reformatting does not fix, as in "  build:
 # not transient; Gradle task :compileJava failed: ...", then the new CI run would fail
 # too, so this commits the formatter's changes but does not push them.  It tells Claude
-# Code to push that commit together with its fix of the other failures.  A line reports
-# only a failed formatting check if it contains "; formatting check failed: " and
-# reports no compiler error, no failed test, no failed Gradle build, and no failed Gradle
-# task other than a formatting task, as described below.  In that case, if the working
+# Code to push that commit together with its fix of the other failures.  The
+# reformatting fixes a line's failure if the line contains "; formatting check failed: "
+# and Spotless's message "had format violations", and reports no compiler error, no
+# failed test, no failed Gradle build, and no failed Gradle task other than a formatting
+# task, as described below.  In that case, if the working
 # copy has uncommitted changes or untracked files, this does not reformat (in the
 # temporary worktree described below), but tells Claude Code to reformat.
 # If the current branch is then at the commit of the formatter's changes,
@@ -552,7 +553,7 @@
 #    files, as when `git-pull-upstream` stops at a conflict.  Claude Code finishes the
 #    operation, and a commit of the formatter's changes would get in its way.
 #  * The working copy has uncommitted changes or untracked files, and either some job
-#    has a failure that is not a failed formatting check, or this cannot make a
+#    has a failure that the reformatting does not fix, or this cannot make a
 #    temporary worktree (described next).
 # If a tracked file has uncommitted changes, or the working copy has an untracked file
 # that `.gitignore` does not ignore, then the formatter could rewrite that file.  So this
@@ -796,8 +797,8 @@ reformat_pushed_to_current_branch=false
 
 # Reformats the project with `compile-project --format`.  If that changes a tracked
 # file, commits the changes with the message "Reformat", pushes them to the pull
-# request's branch, and sets reformat_context.  But if some job has a failure that is
-# not a failed formatting check (has_non_formatting_failure), does not push the commit,
+# request's branch, and sets reformat_context.  But if some job has a failure that the
+# reformatting does not fix (has_non_formatting_failure), does not push the commit,
 # and sets reformat_context to tell Claude Code to push it; in that case, if the working
 # copy has uncommitted changes or untracked files, does not reformat, and sets
 # reformat_context to tell Claude Code to reformat.  If the working copy has uncommitted
@@ -4885,15 +4886,30 @@ reports_only_formatting_failure() {
   return 0
 }
 
+# Returns 0 if LINE, a line of the output of `rerun-failed-ci` that not_transient_line_re
+# matches, reports only a failure that `compile-project --format` fixes.  That is, LINE
+# reports only a failed formatting check, as reports_only_formatting_failure defines it,
+# and reports Spotless's message, as in "  build: not transient; formatting check failed:
+# The following files had format violations:".  Returns 1 otherwise.  A line that reports
+# another formatter, such as Black's "would reformat src/a.py", or a pre-commit or prek
+# hook, as in "; formatting check failed: hook ruff-format modified files", does not
+# qualify, because `compile-project --format` runs only the formatter that the buildfile
+# configures, which need not be that formatter.
+reports_only_spotless_failure() {
+  local line=$1
+  reports_only_formatting_failure "$line" \
+    && [[ $line == *"; formatting check failed: "*"had format violations"* ]]
+}
+
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports a job that a rerun
-# does not fix (a line that not_transient_line_re matches) with a failure that is not
-# only a failed formatting check, as reports_only_formatting_failure defines it.  Then a
-# push of the formatter's changes alone would start a CI run that fails.  Returns 1
-# otherwise.
+# does not fix (a line that not_transient_line_re matches) with a failure that
+# `compile-project --format` does not fix, as reports_only_spotless_failure defines it.
+# Then a push of the formatter's changes alone would start a CI run that fails.  Returns
+# 1 otherwise.
 has_non_formatting_failure() {
   local line
   while IFS= read -r line; do
-    if ! reports_only_formatting_failure "$line"; then
+    if ! reports_only_spotless_failure "$line"; then
       return 0
     fi
   done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
@@ -4903,21 +4919,14 @@ has_non_formatting_failure() {
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
 # that a rerun does not fix, and reports for each such job only a failure that
 # `compile-project --format` fixes.  That is, each line that not_transient_line_re
-# matches, and there is at least one, reports only a failed formatting check, as
-# reports_only_formatting_failure defines it, and reports Spotless's message, as in
-# "  build: not transient; formatting check failed: The following files had format
-# violations:".  A line that reports another formatter, such as Black's "would reformat
-# src/a.py", or a pre-commit or prek hook, as in "; formatting check failed: hook
-# ruff-format modified files", does not qualify, because `compile-project --format` runs
-# only the formatter that the buildfile configures, which need not be that formatter.
-# Returns 1 otherwise.  Other lines, such as "  build: transient", "  build: cancelled,
-# not rerun", and "  Its conclusion is success.", report jobs that the new CI run that
-# the push of the formatter's changes starts reruns, or report no job.
+# matches, and there is at least one, satisfies reports_only_spotless_failure.  Returns 1
+# otherwise.  Other lines, such as "  build: transient", "  build: cancelled, not
+# rerun", and "  Its conclusion is success.", report jobs that the new CI run that the
+# push of the formatter's changes starts reruns, or report no job.
 only_formatting_failures() {
   local line found=false
   while IFS= read -r line; do
-    if ! reports_only_formatting_failure "$line" \
-      || [[ $line != *"; formatting check failed: "*"had format violations"* ]]; then
+    if ! reports_only_spotless_failure "$line"; then
       return 1
     fi
     found=true
