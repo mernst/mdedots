@@ -122,6 +122,12 @@ class SenderCountsTest(unittest.TestCase):
             "(a OR b) from:news@example.com",
         )
 
+    def test_skips_unsearchable_address(self) -> None:
+        """An address that a "from:" term cannot hold unquoted counts toward no sender."""
+        froms = {"a": "Bank <alerts bank@x.com>", "b": "no-at-sign", "c": "ok@x.com"}
+        counts = mail_review.sender_counts(fake_service(froms), ["a", "b", "c"])
+        self.assertEqual(counts, {"ok@x.com": 1})
+
     @mock.patch.object(mail_review, "RETRY_BASE_SECONDS", 0)
     def test_retries_rate_limited_requests(self) -> None:
         """A request that the Gmail API rate-limits succeeds on a later attempt."""
@@ -155,6 +161,66 @@ class SenderCountsTest(unittest.TestCase):
         service = fake_service({"a": "x@example.com"}, {"a": [400]})
         with self.assertRaisesRegex(RuntimeError, "cannot read 1 message"):
             mail_review.sender_counts(service, ["a"])
+
+
+class MessageIdsTest(unittest.TestCase):
+    """Tests for message_ids."""
+
+    @staticmethod
+    def paged_service(pages):
+        """Return a fake Gmail API service whose search results are `pages`.
+
+        Args:
+            pages: the message ids of each page of results
+
+        Returns:
+            An object with the methods of a Gmail API service that message_ids calls.
+        """
+
+        class Request:
+            def __init__(self, index):
+                self.index = index
+
+            def execute(self):
+                return {"messages": [{"id": message_id} for message_id in pages[self.index]]}
+
+        class Messages:
+            def list(self, **_kwargs):
+                return Request(0)
+
+            def list_next(self, request, _response):
+                return Request(request.index + 1) if request.index + 1 < len(pages) else None
+
+        class Users:
+            def messages(self):
+                return Messages()
+
+        class Service:
+            def users(self):
+                return Users()
+
+        return Service()
+
+    def test_removes_duplicates(self) -> None:
+        """An id that appears on two pages appears once in the result."""
+        service = self.paged_service([["a", "b"], ["b", "c"]])
+        self.assertEqual(mail_review.message_ids(service, "q"), ["a", "b", "c"])
+
+    def test_limit(self) -> None:
+        """With a limit, the result holds only the newest ids, and later pages are not read."""
+        service = self.paged_service([["a", "b"], ["c", "d"], ["e"]])
+        self.assertEqual(mail_review.message_ids(service, "q", limit=3), ["a", "b", "c"])
+
+
+class SpamTrashTermTest(unittest.TestCase):
+    """Tests for SPAM_TRASH_TERM_RE."""
+
+    def test_spam_trash_term(self) -> None:
+        """A query that names the spam or trash folder matches; another query does not."""
+        for query in ("in:spam", "IN:Trash from:x", "(a OR b) in:anywhere"):
+            self.assertIsNotNone(mfs.SPAM_TRASH_TERM_RE.search(query), query)
+        for query in ("label:inbox", "inspam", "in:spammer"):
+            self.assertIsNone(mfs.SPAM_TRASH_TERM_RE.search(query), query)
 
 
 class MainTest(unittest.TestCase):

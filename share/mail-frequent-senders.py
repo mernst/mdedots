@@ -53,6 +53,10 @@ GMAIL_SEARCH_URL_RE = re.compile(
     r"https://mail\.google\.com/mail/u/(?P<slot>\d+)/#search/(?P<query>[^/]+)(?:/.*)?"
 )
 
+# Matches a Gmail query term that searches the spam or trash folder, such as
+# "in:spam".  The Gmail API ignores those folders unless a request includes them.
+SPAM_TRASH_TERM_RE = re.compile(r"\bin:(?:spam|trash|anywhere)\b", re.IGNORECASE)
+
 # The default for --max-senders.
 DEFAULT_MAX_SENDERS = 20
 
@@ -134,7 +138,7 @@ def main() -> None:
         service,
         slot,
         query,
-        include_spam_trash=False,
+        include_spam_trash=SPAM_TRASH_TERM_RE.search(query) is not None,
         min_messages=args.min_messages,
         max_windows=args.max_senders,
     )

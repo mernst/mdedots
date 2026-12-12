@@ -24,6 +24,7 @@ import base64
 import binascii
 import contextlib
 import json
+import re
 import sys
 import tempfile
 import time
@@ -96,6 +97,15 @@ MAX_ATTEMPTS = 6
 # The number of seconds that sender_counts waits before its first retry.  It
 # doubles the wait before each later retry.
 RETRY_BASE_SECONDS = 2.0
+
+# The number of messages, the newest ones, whose senders open_frequent_senders
+# counts.  Reading the senders of 1000 messages takes about 20 seconds.
+MAX_SENDER_MESSAGES = 1000
+
+# Matches an email address that a Gmail "from:" term can hold unquoted, such
+# as "news@example.com": it contains an "@", and no whitespace and no character
+# that Gmail's search syntax uses, such as a parenthesis or a quotation mark.
+SEARCHABLE_ADDRESS_RE = re.compile(r"[^\s()\"'{}<>]+@[^\s()\"'{}<>]+")
 
 
 @dataclass(frozen=True)
@@ -628,29 +638,34 @@ def refined_query(query: str, sender: str) -> str:
     return f"({query}) from:{sender}"
 
 
-def message_ids(service: Any, query: str, include_spam_trash: bool = False) -> list[str]:
-    """Return the id of every message that matches `query`.
+def message_ids(
+    service: Any, query: str, include_spam_trash: bool = False, limit: int | None = None
+) -> list[str]:
+    """Return the id of each message that matches `query`, newest first.
 
     Args:
         service: a Gmail API service
         query: a Gmail query, such as "category:updates label:inbox"
         include_spam_trash: True if the search also considers messages in the
             spam and trash folders, which the Gmail API ignores by default
+        limit: the most ids to return, for the newest messages, or None for no limit
 
     Returns:
-        The id of each matching message, such as "18c2f0a1b2c3d4e5".
+        The id of each matching message, such as "18c2f0a1b2c3d4e5", without
+        duplicates.  The Gmail API can return an id twice when mail arrives
+        while this procedure reads the results.
     """
-    ids: list[str] = []
+    ids: dict[str, None] = {}
     request = (
         service.users()
         .messages()
         .list(userId="me", q=query, includeSpamTrash=include_spam_trash, maxResults=500)
     )
-    while request is not None:
+    while request is not None and (limit is None or len(ids) < limit):
         response = request.execute()
-        ids.extend(message["id"] for message in response.get("messages", []))
+        ids.update((message["id"], None) for message in response.get("messages", []))
         request = service.users().messages().list_next(request, response)
-    return ids
+    return list(ids)[:limit]
 
 
 def http_status(exception: Exception) -> int | None:
@@ -684,7 +699,9 @@ def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
     Returns:
         A map from each sender's email address, in lower case, such as
         "news@example.com", to the number of messages that the address sent.
-        A message without a parseable From header counts toward no sender.
+        A message counts toward no sender if its From header has no address
+        that a Gmail "from:" term can hold unquoted, as SEARCHABLE_ADDRESS_RE
+        determines.  Such an address is common in spam.
 
     Raises:
         RuntimeError: if a request fails for another reason, or if it still
@@ -708,7 +725,7 @@ def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
         for header in headers:
             if header.get("name", "").casefold() == "from":
                 address = parseaddr(header.get("value", ""))[1].casefold()
-                if address:
+                if SEARCHABLE_ADDRESS_RE.fullmatch(address):
                     counts[address] += 1
                 break
 
@@ -780,7 +797,8 @@ def open_frequent_senders(
     """Open a browser window that searches for each frequent sender of the messages of `query`.
 
     Each window shows `query` refined to one sender of at least `min_messages`
-    of the messages that match `query`.  This procedure opens the windows in
+    of the messages that match `query`.  This procedure counts the senders of
+    only the newest MAX_SENDER_MESSAGES messages.  It opens the windows in
     decreasing order of message count, and it opens at most `max_windows` of
     them, for the most frequent senders.  It prints each sender and the
     sender's count, including those of the frequent senders whose windows it
@@ -800,7 +818,7 @@ def open_frequent_senders(
     Returns:
         The number of windows that this procedure opened.
     """
-    ids = message_ids(service, query, include_spam_trash)
+    ids = message_ids(service, query, include_spam_trash, limit=MAX_SENDER_MESSAGES)
     if len(ids) < min_messages:
         # No sender can have min_messages messages; skip fetching their senders.
         return 0
@@ -808,7 +826,8 @@ def open_frequent_senders(
     if not frequent:
         return 0
     to_open = frequent[:max_windows] if max_windows > 0 else frequent
-    print(f"Frequent senders of the {len(ids)} messages that match: {query}")
+    newest = "newest " if len(ids) == MAX_SENDER_MESSAGES else ""
+    print(f"Frequent senders of the {newest}{len(ids)} messages that match: {query}")
     for sender, count in to_open:
         print(f"{count:5}  {sender}")
         url = gmail_search_url(browser_slot, refined_query(query, sender))

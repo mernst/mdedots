@@ -17,7 +17,7 @@ Usage: mail-review-weekly.py
 This script opens a search in a Gmail account only if the search has results
 there.  Before it opens a section's searches, it opens a search for each sender
 of at least 4 of a search's messages (for each search of the section, at most
-10 senders, the most frequent ones).  If it opens any such search, it waits for
+20 senders, the most frequent ones).  If it opens any such search, it waits for
 the user to review those searches.
 See mail_review.py, in this directory, for its account configuration
 and its authorization requirements.
@@ -29,7 +29,7 @@ from mail_review import Review, Section, private_searches, review_sections, star
 
 # Every search names the labels or categories that it needs, so no prefix
 # restricts them, and none of them is about spam or trash.
-WEEKLY_REVIEW = Review(sender_min_messages=4, sender_max_windows=10)
+WEEKLY_REVIEW = Review(sender_min_messages=4, sender_max_windows=20)
 
 WEEKLY_REVIEW_SECTIONS: tuple[Section, ...] = (
     Section(

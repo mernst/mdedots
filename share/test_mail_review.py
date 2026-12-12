@@ -388,7 +388,7 @@ class MailReviewTest(unittest.TestCase):
             "in:spam subject:a",
             include_spam_trash=True,
             min_messages=4,
-            max_windows=10,
+            max_windows=20,
         )
         self.assertEqual(events, ["senders", "senders", "input", "search", "search", "input"])
 
