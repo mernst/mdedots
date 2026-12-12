@@ -223,9 +223,11 @@
 # test, then in place of the script of each of the job's failed steps, this runs a
 # shorter script, with the shell `bash -e {0}`.  The step's script, such as
 # `./checker/bin-devel/test-typecheck-part2.sh`, can run other long tasks before the
-# command that writes FILE.  The shorter script runs only that command, then writes the
+# command that writes FILE.  The shorter script runs only that command, with FILE
+# replaced by a file in a temporary directory (FILE, such as /tmp/warnings.txt, can
+# belong to another user or to a concurrent run of this program), then writes the
 # output of `git diff --merge-base BASE` to a file, and then runs `lint-diff.py
-# --guess-strip` on that file and on FILE.  `lint-diff.py` prints the diagnostics on
+# --guess-strip` on that file and on the file in the temporary directory.  `lint-diff.py` prints the diagnostics on
 # lines that the pull request changes, as `ci-lint-diff` does, and fails if it prints
 # any.  BASE is the head commit of the pull request's base branch, as described below
 # under `ci-lint-diff`.  This runs the shorter script only if all of the following hold;
@@ -1351,11 +1353,12 @@ $(head -n 50 <<< "$lint_diff_selected")"
 # pull request changes, and appends to lint_diff_run_context the lines that
 # `lint-diff.py` selected, or says that it selected none or that it failed.  If the
 # rerun wrote none of the files, appends to lint_diff_run_context a sentence that says
-# so.  A relative path in lint_diff_paths is relative to the top-level directory of the
-# working copy, where the rerun ran.  $1 is the head commit of the pull request's base
+# so.  For a file of lint_diff_step_files, this uses instead the file to which the rerun
+# wrote its diagnostics.  A relative path in lint_diff_paths is relative to the top-level
+# directory of the working copy, where the rerun ran.  $1 is the head commit of the pull request's base
 # branch, such as "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".
 report_rerun_lint_diff_files() {
-  local base=$1 path copy errors_file toplevel n=0
+  local base=$1 path written copy errors_file toplevel n=0
   local diff_file=$tmp_dir/lint-diff-rerun.diff
   toplevel=$(git rev-parse --show-toplevel) || return 0
   if ! git diff --merge-base "$base" > "$diff_file"; then
@@ -1366,20 +1369,31 @@ report_rerun_lint_diff_files() {
     if [ -z "$path" ]; then
       continue
     fi
+    written=${lint_diff_step_files[$path]:-}
     if [[ $path != /* ]]; then
       path=$toplevel/$path
     fi
-    if ! [ "$path" -nt "$rerun_steps_marker" ]; then
+    if [ -z "$written" ]; then
+      written=$path
+    fi
+    if ! [ "$written" -nt "$rerun_steps_marker" ]; then
       continue
     fi
     n=$((n + 1))
     copy=$tmp_dir/lint-diff-rerun-$n.txt
     errors_file=$tmp_dir/lint-diff-rerun-$n.errors
-    cp "$path" "$copy" || continue
-    lint_diff_run_context+="
+    cp "$written" "$copy" || continue
+    if [ "$written" = "$path" ]; then
+      lint_diff_run_context+="
 
 The rerun of the failed steps on HEAD wrote \`$path\` on this machine, and \`fix-ci\` \
 copied it to $copy.  "
+    else
+      lint_diff_run_context+="
+
+The rerun of the failed steps on HEAD wrote the diagnostics of \`$path\` to $written \
+on this machine, and \`fix-ci\` copied it to $copy.  "
+    fi
     append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file"
   done <<< "$lint_diff_paths"
   if [ "$n" -eq 0 ]; then
@@ -2753,6 +2767,13 @@ rerun_steps_marker=""
 # report also of a failed formatting check or hook precedes "error: " with that failure,
 # and a report also of a failed Gradle task or test follows the file with it, which
 # substitute_lint_diff_scripts rejects separately.
+# For each file of diagnostics, such as "/tmp/warnings.txt", whose command
+# substitute_lint_diff_scripts substituted for the script of a failed step, the file in
+# the temporary directory to which that command writes the diagnostics instead, such as
+# "/tmp/tmp.Xa3/lint-diff-step-1.txt".  A path such as /tmp/warnings.txt can belong to
+# another user or to a concurrent run of this program.
+declare -A lint_diff_step_files=()
+
 lint_diff_only_re='^not transient; error: .*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+)(; commit .*)?$'
 
 # Changes the failed steps in file $1 (a JSON list of objects, each with the keys "job",
@@ -2760,7 +2781,9 @@ lint_diff_only_re='^not transient; error: .*; ci-lint-diff reported it, from the
 # rerun_failed_steps reruns, in place of the script of each failed step of a job whose
 # only failure is an error that `ci-lint-diff` reported, a script that runs only the
 # command that writes the file of diagnostics and then `lint-diff.py`, as the header
-# comment of this file describes under "Rerunning the failed steps".  Such a script
+# comment of this file describes under "Rerunning the failed steps".  That command
+# writes the diagnostics to a file in the temporary directory instead, and this records
+# that file in lint_diff_step_files.  Such a script
 # gets the shell "bash -e {0}" and the key "lint_diff_note", whose value tells Claude
 # Code what the script does.  $2 is the top-level directory of the working copy.
 # Returns status 1 if `jq` cannot read or change the failed steps, and status 0
@@ -2779,7 +2802,8 @@ substitute_lint_diff_scripts() {
     echo "$PROGRAM: this repository does not have the head of the pull request's base branch, $whole." >&2
     return 0
   fi
-  local job line result path job_count report_count lint_only diff_file script note n=0
+  local job line result path job_count report_count lint_only diff_file output_file
+  local command script note n=0
   # A JSON object that maps the name of each job whose failed steps get a new script to
   # an object with the keys "script" and "note".
   local substitutions='{}'
@@ -2823,18 +2847,22 @@ substitute_lint_diff_scripts() {
     fi
     n=$((n + 1))
     diff_file=$tmp_dir/lint-diff-step-$n.diff
-    script="$writer_text
+    output_file=$tmp_dir/lint-diff-step-$n.txt
+    lint_diff_step_files[$path]=$output_file
+    # The command is shell text, so the path of output_file in it must be quoted.
+    command=${writer_text//"$path"/"$(printf '%q' "$output_file")"}
+    script="$command
 git diff --merge-base $pr_base_oid > $(printf '%q' "$diff_file")
-lint-diff.py --guess-strip $(printf '%q' "$diff_file") $(printf '%q' "$path")
+lint-diff.py --guess-strip $(printf '%q' "$diff_file") $(printf '%q' "$output_file")
 "
     note="Each failed job named $job failed only because \`ci-lint-diff\` reported an \
 error from the diagnostics in \`$path\`.  So in place of the step's own script, \
 \`fix-ci\` ran a script that runs only the command of $writer_file:$writer_line, which \
-writes \`$path\`, and then \`lint-diff.py --guess-strip\` on the output of \`git diff \
---merge-base ${pr_base_oid:0:12}\` (the head of the pull request's base branch) and on \
-\`$path\`.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
+writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
+--guess-strip\` on the output of \`git diff --merge-base ${pr_base_oid:0:12}\` (the head \
+of the pull request's base branch) and on $output_file.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
 changes, as \`ci-lint-diff\` does, and fails if it prints any."
-    echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, and lint-diff.py." >&2
+    echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, with its output in $output_file, and lint-diff.py." >&2
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
       '. + {($job): {script: $script, note: $note}}' <<< "$substitutions") || return 1
   done <<< "$lint_diff_jobs"
