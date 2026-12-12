@@ -8,6 +8,16 @@ initscript {
   }
 }
 
-rootProject {
-  apply plugin: com.dorongold.gradle.tasktree.TaskTreePlugin
+// A build that applies its own version of the task-tree plugin, such as Apache Beam (which
+// applies version 1.5 and sets its `noRepeat` property), fails if this script has already
+// created the `taskTree` task, because the build then configures this script's task.  So
+// this script applies the plugin only after the build has configured every project, and only
+// if the build did not create a `taskTree` task in any project.  (Applying the plugin to the
+// root project registers a `taskTree` task in every project.)
+def taskTreePlugin = com.dorongold.gradle.tasktree.TaskTreePlugin
+gradle.projectsEvaluated {
+  def root = gradle.rootProject
+  if (!root.allprojects.any { it.tasks.findByName("taskTree") != null }) {
+    root.pluginManager.apply(taskTreePlugin)
+  }
 }
