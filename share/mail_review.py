@@ -800,9 +800,7 @@ def open_frequent_senders(
     of the messages that match `query`.  This procedure counts the senders of
     only the newest MAX_SENDER_MESSAGES messages.  It opens the tabs in
     decreasing order of message count, and it opens at most `max_tabs` of
-    them, for the most frequent senders.  It prints each sender and the
-    sender's count, including those of the frequent senders whose tabs it
-    does not open.
+    them, for the most frequent senders.
 
     Args:
         service: a Gmail API service
@@ -826,19 +824,11 @@ def open_frequent_senders(
     if not frequent:
         return 0
     to_open = frequent[:max_tabs] if max_tabs > 0 else frequent
-    newest = "newest " if len(ids) == MAX_SENDER_MESSAGES else ""
-    print(f"Frequent senders of the {newest}{len(ids)} messages that match: {query}")
-    for sender, count in to_open:
-        print(f"{count:5}  {sender}")
+    for sender, _count in to_open:
         url = gmail_search_url(browser_slot, refined_query(query, sender))
         if not webbrowser.open_new_tab(url):
             warn(f"no browser accepted {url}")
         time.sleep(TAB_DELAY_SECONDS)
-    unopened = frequent[len(to_open) :]
-    if unopened:
-        print(f"Did not open these {len(unopened)} less frequent sender(s):")
-        for sender, count in unopened:
-            print(f"{count:5}  {sender}")
     return len(to_open)
 
 
@@ -978,7 +968,7 @@ def review_section(section: Section, sessions: tuple[AccountSession, ...], revie
             for session in sessions
         )
         if opened:
-            input("Press ENTER to open the section's searches")
+            input("Press ENTER")
     for search_term in section.searches:
         open_search(search_term, sessions, review)
     input("Press ENTER")
