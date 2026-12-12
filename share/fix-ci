@@ -513,6 +513,17 @@
 # formatting check, such as `./gradlew spotlessCheck`, can hide another failure, as when
 # a CI job stops at its first failed step; the new CI run reveals the hidden failure, and
 # you can run this command again after the new CI run finishes.
+# But if some job that a rerun does not fix (one with a line such as "  build: not
+# transient; ...") has a failure that the reformatting does not fix, as in "  build:
+# not transient; Gradle task :compileJava failed: ...", then the new CI run would fail
+# too, so this commits the formatter's changes but does not push them.  It tells Claude
+# Code to push that commit together with its fix of the other failures.  The
+# reformatting fixes a line's failure if the line contains "; formatting check failed: "
+# and Spotless's message "had format violations", and reports no compiler error, no
+# failed test, no failed Gradle build, and no failed Gradle task other than a formatting
+# task, as described below.  In that case, if the working
+# copy has uncommitted changes or untracked files, this does not reformat (in the
+# temporary worktree described below), but tells Claude Code to reformat.
 # If the current branch is then at the commit of the formatter's changes,
 # `git-pull-upstream` did not fail, no failed step that this reran failed, and the only
 # failure that `rerun-failed-ci` reports for each job that a rerun does not fix (one with
@@ -541,7 +552,8 @@
 #  * A merge, rebase, cherry-pick, or revert is in progress, or the index has unmerged
 #    files, as when `git-pull-upstream` stops at a conflict.  Claude Code finishes the
 #    operation, and a commit of the formatter's changes would get in its way.
-#  * The working copy has uncommitted changes or untracked files, and this cannot make a
+#  * The working copy has uncommitted changes or untracked files, and either some job
+#    has a failure that the reformatting does not fix, or this cannot make a
 #    temporary worktree (described next).
 # If a tracked file has uncommitted changes, or the working copy has an untracked file
 # that `.gitignore` does not ignore, then the formatter could rewrite that file.  So this
@@ -785,7 +797,11 @@ reformat_pushed_to_current_branch=false
 
 # Reformats the project with `compile-project --format`.  If that changes a tracked
 # file, commits the changes with the message "Reformat", pushes them to the pull
-# request's branch, and sets reformat_context.  If the working copy has uncommitted
+# request's branch, and sets reformat_context.  But if some job has a failure that the
+# reformatting does not fix (has_non_formatting_failure), does not push the commit,
+# and sets reformat_context to tell Claude Code to push it; in that case, if the working
+# copy has uncommitted changes or untracked files, does not reformat, and sets
+# reformat_context to tell Claude Code to reformat.  If the working copy has uncommitted
 # changes or untracked files, does all that in a temporary linked worktree at HEAD, and
 # after the push succeeds, fast-forwards the current branch to the commit.  If git
 # refuses, this applies the commit's changes to the uncommitted changes and moves the
@@ -839,6 +855,22 @@ reformat_and_push() {
   if [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
     echo "$PROGRAM: branch $pr_branch in remote $push_remote is not at HEAD, or $push_remote could not be read, so this did not reformat." >&2
     return 0
+  fi
+  # True if this commits the formatter's changes but does not push them, because the CI
+  # run that the push would start would fail anyway.
+  local hold_push=false
+  if has_non_formatting_failure; then
+    hold_push=true
+    if [ -n "$(git status --porcelain)" ]; then
+      echo "$PROGRAM: a failure other than a formatting check would make the CI run that a push starts fail, and the working copy has uncommitted changes or untracked files, so this did not reformat." >&2
+      reformat_context="
+
+A formatting check failed, but \`fix-ci\` did not reformat, because the working copy \
+has uncommitted changes or untracked files.  Reformat the project with \
+\`compile-project --format\` when you fix the other failures, and commit the \
+formatter's changes too."
+      return 0
+    fi
   fi
   # The directory in which this reformats, commits, and pushes:  the working copy, or a
   # temporary worktree if the formatter could rewrite an uncommitted change or an
@@ -900,6 +932,18 @@ reformat_and_push() {
   local reformat_commit reformat_hash push_output remote_commit
   reformat_commit=$(git -C "$format_dir" rev-parse --short HEAD)
   reformat_hash=$(git -C "$format_dir" rev-parse HEAD)
+  if [ "$hold_push" = true ]; then
+    echo "$PROGRAM: committed the formatter's changes as commit $reformat_commit, but did not push it, because a failure other than a formatting check would make the CI run that the push starts fail." >&2
+    reformat_context="
+
+Before you started, \`fix-ci\` ran the formatter and committed the formatter's changes \
+as commit $reformat_commit, but did not push that commit, because a failure other than \
+a formatting check would make the CI run that the push starts fail too.  Push commit \
+$reformat_commit together with your fix of the other failures.  If you judge that \
+every other failure is transient, push commit $reformat_commit anyway and change no \
+code; then rerun no job, because the push starts a new CI run."
+    return 0
+  fi
   # Push only the pull request's branch, so that no other branch's failure to push makes
   # the push fail.
   if ! push_output=$(git -C "$format_dir" push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
@@ -4816,36 +4860,73 @@ else
   echo "$PROGRAM: is-agent-working is not on the PATH, so this does not check whether an AI agent is working in $PWD." >&2
 fi
 
-# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
-# that a rerun does not fix, and reports for each such job only a failure that
-# `compile-project --format` fixes.  That is, each line that not_transient_line_re
-# matches, and there is at least one:
-#  * matches formatting_line_re and reports Spotless's message, as in "  build: not
-#    transient; formatting check failed: The following files had format violations:".
-#    A line that reports another formatter, such as Black's "would reformat src/a.py",
-#    or a pre-commit or prek hook, as in "; formatting check failed: hook ruff-format
-#    modified files", does not qualify, because `compile-project --format` runs only
-#    the formatter that the buildfile configures, which need not be that formatter;
+# Returns 0 if LINE, a line of the output of `rerun-failed-ci` that not_transient_line_re
+# matches, reports only a failed formatting check.  That is, LINE:
+#  * matches formatting_line_re, as in "  build: not transient; formatting check failed:
+#    The following files had format violations:";
 #  * contains none of "; error: ", "; failed tests: ", and "; Gradle build failed",
 #    which report a compiler error, a failed test, and a failed Gradle build; and
 #  * names no failed Gradle task, or names a Gradle formatting task, as in "; Gradle task
 #    :spotlessJavaCheck failed" (formatting_task_re matches the last component of its
 #    name).
-# Returns 1 otherwise.  Other lines, such as "  build: transient", "  build: cancelled,
-# not rerun", and "  Its conclusion is success.", report jobs that the new CI run that
-# the push of the formatter's changes starts reruns, or report no job.
+# Returns 1 otherwise, as for "  build: not transient; Gradle task :compileJava failed:
+# ...".
+reports_only_formatting_failure() {
+  local line=$1
+  if ! [[ $line =~ $formatting_line_re ]] \
+    || [[ $line == *"; error: "* ]] \
+    || [[ $line == *"; failed tests: "* ]] \
+    || [[ $line == *"; Gradle build failed"* ]]; then
+    return 1
+  fi
+  if [[ $line =~ $gradle_task_re ]] \
+    && ! [[ ${BASH_REMATCH[1]##*:} =~ $formatting_task_re ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# Returns 0 if LINE, a line of the output of `rerun-failed-ci` that not_transient_line_re
+# matches, reports only a failure that `compile-project --format` fixes.  That is, LINE
+# reports only a failed formatting check, as reports_only_formatting_failure defines it,
+# and reports Spotless's message, as in "  build: not transient; formatting check failed:
+# The following files had format violations:".  Returns 1 otherwise.  A line that reports
+# another formatter, such as Black's "would reformat src/a.py", or a pre-commit or prek
+# hook, as in "; formatting check failed: hook ruff-format modified files", does not
+# qualify, because `compile-project --format` runs only the formatter that the buildfile
+# configures, which need not be that formatter.
+reports_only_spotless_failure() {
+  local line=$1
+  reports_only_formatting_failure "$line" \
+    && [[ $line == *"; formatting check failed: "*"had format violations"* ]]
+}
+
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports a job that a rerun
+# does not fix (a line that not_transient_line_re matches) with a failure that
+# `compile-project --format` does not fix, as reports_only_spotless_failure defines it.
+# Then a push of the formatter's changes alone would start a CI run that fails.  Returns
+# 1 otherwise.
+has_non_formatting_failure() {
+  local line
+  while IFS= read -r line; do
+    if ! reports_only_spotless_failure "$line"; then
+      return 0
+    fi
+  done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
+  return 1
+}
+
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
+# that a rerun does not fix, and reports for each such job only a failure that
+# `compile-project --format` fixes.  That is, each line that not_transient_line_re
+# matches, and there is at least one, satisfies reports_only_spotless_failure.  Returns 1
+# otherwise.  Other lines, such as "  build: transient", "  build: cancelled, not
+# rerun", and "  Its conclusion is success.", report jobs that the new CI run that the
+# push of the formatter's changes starts reruns, or report no job.
 only_formatting_failures() {
   local line found=false
   while IFS= read -r line; do
-    if ! [[ $line =~ $formatting_line_re ]] \
-      || [[ $line != *"; formatting check failed: "*"had format violations"* ]] \
-      || [[ $line == *"; error: "* ]] \
-      || [[ $line == *"; failed tests: "* ]] \
-      || [[ $line == *"; Gradle build failed"* ]]; then
-      return 1
-    fi
-    if [[ $line =~ $gradle_task_re ]] \
-      && ! [[ ${BASH_REMATCH[1]##*:} =~ $formatting_task_re ]]; then
+    if ! reports_only_spotless_failure "$line"; then
       return 1
     fi
     found=true
