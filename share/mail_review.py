@@ -1,9 +1,10 @@
 """Shared support for the Gmail scripts.
 
-mail-review-spam.py, mail-review-weekly.py, and mail-delete-closed-prs.py
-import this module, which must remain in the same directory as those scripts.
-Each script declares the dependencies that these routines need; run a script
-directly or with `uv run --script`, so that uv supplies them.
+mail-review-spam.py, mail-review-weekly.py, mail-delete-closed-prs.py, and
+mail-frequent-senders.py import this module, which must remain in the same
+directory as those scripts.  Each script declares the dependencies that these
+routines need; run a script directly or with `uv run --script`, so that uv
+supplies them.
 
 The Gmail API must be enabled for the application represented by
 ~/private/googleusercontent-oauth-client-secret.json.  On the first run, a
@@ -27,7 +28,9 @@ import sys
 import tempfile
 import time
 import webbrowser
+from collections import Counter
 from dataclasses import dataclass
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -77,6 +80,23 @@ TEMPORARY_FAILURE = "Google is temporarily unavailable; try again later"
 # Delay after opening a browser tab, to avoid overwhelming the browser.
 TAB_DELAY_SECONDS = 0.1
 
+# The Gmail API permits at most 100 requests per batch, but it reports a rate
+# limit error for many batches larger than 50.
+BATCH_SIZE = 50
+
+# The number of seconds that sender_counts waits between batches.  A batch of
+# 50 metadata requests uses 250 quota units, which is the Gmail API's limit
+# per user per second.
+BATCH_PAUSE_SECONDS = 1.0
+
+# The number of times that sender_counts sends a request that the Gmail API
+# rate-limits or fails with a server error, before sender_counts gives up.
+MAX_ATTEMPTS = 6
+
+# The number of seconds that sender_counts waits before its first retry.  It
+# doubles the wait before each later retry.
+RETRY_BASE_SECONDS = 2.0
+
 
 @dataclass(frozen=True)
 class AccountSession:
@@ -94,10 +114,18 @@ class Review:
     `query_prefix` restricts every search term of the review, and
     `include_spam_trash` determines whether the Gmail API also considers
     messages in the spam and trash folders, which it ignores by default.
+
+    When `sender_min_messages` is not None, then before review_section opens
+    a section's searches, it opens a search for each sender of at least
+    `sender_min_messages` of a search's messages (for each search of the
+    section, at most `sender_max_windows` of them, for the most frequent
+    senders), and it waits for the user to review those searches.
     """
 
     query_prefix: str = ""
     include_spam_trash: bool = False
+    sender_min_messages: int | None = None
+    sender_max_windows: int = 10
 
     def query(self, search_term: str) -> str:
         """Restrict a search term to the part of the mailbox that this review covers.
@@ -587,6 +615,214 @@ def open_tab(url: str) -> None:
     time.sleep(TAB_DELAY_SECONDS)
 
 
+def refined_query(query: str, sender: str) -> str:
+    """Return a Gmail query that restricts `query` to messages from `sender`.
+
+    Args:
+        query: a Gmail query, such as "category:updates label:inbox"
+        sender: an email address, such as "news@example.com"
+
+    Returns:
+        A query such as "(category:updates label:inbox) from:news@example.com".
+    """
+    return f"({query}) from:{sender}"
+
+
+def message_ids(service: Any, query: str, include_spam_trash: bool = False) -> list[str]:
+    """Return the id of every message that matches `query`.
+
+    Args:
+        service: a Gmail API service
+        query: a Gmail query, such as "category:updates label:inbox"
+        include_spam_trash: True if the search also considers messages in the
+            spam and trash folders, which the Gmail API ignores by default
+
+    Returns:
+        The id of each matching message, such as "18c2f0a1b2c3d4e5".
+    """
+    ids: list[str] = []
+    request = (
+        service.users()
+        .messages()
+        .list(userId="me", q=query, includeSpamTrash=include_spam_trash, maxResults=500)
+    )
+    while request is not None:
+        response = request.execute()
+        ids.extend(message["id"] for message in response.get("messages", []))
+        request = service.users().messages().list_next(request, response)
+    return ids
+
+
+def http_status(exception: Exception) -> int | None:
+    """Return the HTTP status code of `exception`.
+
+    Args:
+        exception: the failure of a Gmail API request, usually a
+            googleapiclient.errors.HttpError
+
+    Returns:
+        The HTTP status code, such as 404, or None if `exception` is not an
+        HTTP error, as for a network failure.
+    """
+    status = getattr(getattr(exception, "resp", None), "status", None)
+    return int(status) if status is not None else None
+
+
+def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
+    """Return the number of messages from each sender, among the messages in `ids`.
+
+    This procedure retries, with exponential backoff, each request that the
+    Gmail API rate-limits or fails transiently, as is_transient_api_error
+    determines.  It prints a warning
+    for each message that no longer exists, such as one that was deleted after
+    the search, and counts that message toward no sender.
+
+    Args:
+        service: a Gmail API service
+        ids: message ids, such as "18c2f0a1b2c3d4e5"
+
+    Returns:
+        A map from each sender's email address, in lower case, such as
+        "news@example.com", to the number of messages that the address sent.
+        A message without a parseable From header counts toward no sender.
+
+    Raises:
+        RuntimeError: if a request fails for another reason, or if it still
+            fails after MAX_ATTEMPTS attempts.
+    """
+    counts: Counter[str] = Counter()
+    errors: list[str] = []
+    missing: list[str] = []
+    retry: list[str] = []
+
+    def record(request_id: str, response: Any, exception: Exception | None) -> None:
+        if exception is not None:
+            if http_status(exception) == 404:
+                missing.append(request_id)
+            elif is_transient_api_error(exception):
+                retry.append(request_id)
+            else:
+                errors.append(f"message {request_id}: {exception}")
+            return
+        headers = response.get("payload", {}).get("headers", [])
+        for header in headers:
+            if header.get("name", "").casefold() == "from":
+                address = parseaddr(header.get("value", ""))[1].casefold()
+                if address:
+                    counts[address] += 1
+                break
+
+    messages = service.users().messages()
+    pending = ids
+    for attempt in range(MAX_ATTEMPTS):
+        if attempt > 0:
+            delay = RETRY_BASE_SECONDS * 2 ** (attempt - 1)
+            warn(
+                f"Gmail API rate-limited or failed {len(pending)} request(s);"
+                f" retrying in {delay:g} seconds"
+            )
+            time.sleep(delay)
+        for start in range(0, len(pending), BATCH_SIZE):
+            if start > 0:
+                time.sleep(BATCH_PAUSE_SECONDS)
+            batch = service.new_batch_http_request(callback=record)
+            for message_id in pending[start : start + BATCH_SIZE]:
+                batch.add(
+                    messages.get(
+                        userId="me", id=message_id, format="metadata", metadataHeaders=["From"]
+                    ),
+                    request_id=message_id,
+                )
+            batch.execute()
+        pending = retry.copy()
+        retry.clear()
+        if not pending:
+            break
+    errors.extend(
+        f"message {message_id}: still failing after {MAX_ATTEMPTS} attempts"
+        for message_id in pending
+    )
+    if missing:
+        warn(f"skipping {len(missing)} message(s) that no longer exist, such as {missing[0]}")
+    if errors:
+        msg = f"cannot read {len(errors)} message(s); the first failure is {errors[0]}"
+        raise RuntimeError(msg)
+    return counts
+
+
+def frequent_senders(counts: Counter[str], min_messages: int) -> list[tuple[str, int]]:
+    """Return each sender in `counts` of at least `min_messages` messages, with its count.
+
+    Args:
+        counts: a map from each sender's email address, such as
+            "news@example.com", to the number of messages that the address sent
+        min_messages: the least number of messages of a sender in the result
+
+    Returns:
+        Pairs of a sender and its count, most frequent first, and alphabetical
+        among senders with equal counts.
+    """
+    return sorted(
+        ((sender, count) for sender, count in counts.items() if count >= min_messages),
+        key=lambda item: (-item[1], item[0]),
+    )
+
+
+def open_frequent_senders(
+    service: Any,
+    browser_slot: str,
+    query: str,
+    *,
+    include_spam_trash: bool,
+    min_messages: int,
+    max_windows: int,
+) -> int:
+    """Open a browser window that searches for each frequent sender of the messages of `query`.
+
+    Each window shows `query` refined to one sender of at least `min_messages`
+    of the messages that match `query`.  This procedure opens the windows in
+    decreasing order of message count, and it opens at most `max_windows` of
+    them, for the most frequent senders.  It prints each sender and the
+    sender's count, including those of the frequent senders whose windows it
+    does not open.
+
+    Args:
+        service: a Gmail API service
+        browser_slot: the Gmail browser slot of the account that `service`
+            reads, such as "2" in "https://mail.google.com/mail/u/2/"
+        query: a Gmail query, such as "category:updates label:inbox"
+        include_spam_trash: True if the search also considers messages in the
+            spam and trash folders, which the Gmail API ignores by default
+        min_messages: the least number of messages of a sender whose window
+            this procedure opens
+        max_windows: the most windows that this procedure opens, or 0 for no limit
+
+    Returns:
+        The number of windows that this procedure opened.
+    """
+    ids = message_ids(service, query, include_spam_trash)
+    if len(ids) < min_messages:
+        # No sender can have min_messages messages; skip fetching their senders.
+        return 0
+    frequent = frequent_senders(sender_counts(service, ids), min_messages)
+    if not frequent:
+        return 0
+    to_open = frequent[:max_windows] if max_windows > 0 else frequent
+    print(f"Frequent senders of the {len(ids)} messages that match: {query}")
+    for sender, count in to_open:
+        print(f"{count:5}  {sender}")
+        url = gmail_search_url(browser_slot, refined_query(query, sender))
+        if not webbrowser.open_new(url):
+            warn(f"no browser accepted {url}")
+        time.sleep(TAB_DELAY_SECONDS)
+    unopened = frequent[len(to_open) :]
+    if unopened:
+        print(f"Did not open these {len(unopened)} less frequent sender(s):")
+        for sender, count in unopened:
+            print(f"{count:5}  {sender}")
+    return len(to_open)
+
+
 def search_succeeds(service: Any, query: str, include_spam_trash: bool) -> bool:
     """Return whether a Gmail search has at least one result.
 
@@ -634,31 +870,96 @@ def is_transient_api_error(error: Exception) -> bool:
     return isinstance(error, tuple(transient))
 
 
+def has_results(session: AccountSession, query: str, review: Review) -> bool:
+    """Return True if `query` has at least one result in the account of `session`.
+
+    Args:
+        session: an account session
+        query: a Gmail query, such as "in:spam subject:test"
+        review: the review whose search `query` is
+
+    Returns:
+        True if a message matches `query`, or if the Gmail API is temporarily
+        unavailable, in which case this procedure prints a warning.
+
+    Raises:
+        RuntimeError: if the search fails for a reason other than a temporary one.
+    """
+    try:
+        return search_succeeds(session.service, query, review.include_spam_trash)
+    except Exception as error:
+        if not is_transient_api_error(error):
+            msg = f"Gmail search failed for {session.config.email}: {query}: {error}"
+            raise RuntimeError(msg) from error
+        # For a temporary failure, opening the tab is better than
+        # terminating the review; at worst the tab shows no messages.
+        warn(
+            f"Gmail API unavailable for {session.config.email}; "
+            f"opening search without checking: {query}"
+        )
+        return True
+
+
+def open_sender_searches(session: AccountSession, query: str, review: Review) -> int:
+    """Open a search for each frequent sender of the messages of `query`, as `review` specifies.
+
+    Args:
+        session: an account session
+        query: a Gmail query, such as "in:spam subject:test"
+        review: the review whose search `query` is, which has a sender_min_messages
+
+    Returns:
+        The number of windows that this procedure opened.  If the Gmail API
+        cannot read the messages, this procedure prints a warning and opens no
+        window.
+
+    Raises:
+        RuntimeError: if the Gmail API fails for a reason other than a temporary one.
+    """
+    assert review.sender_min_messages is not None
+    try:
+        return open_frequent_senders(
+            session.service,
+            session.browser_slot,
+            query,
+            include_spam_trash=review.include_spam_trash,
+            min_messages=review.sender_min_messages,
+            max_windows=review.sender_max_windows,
+        )
+    except Exception as error:
+        if not isinstance(error, RuntimeError) and not is_transient_api_error(error):
+            msg = f"Gmail search failed for {session.config.email}: {query}: {error}"
+            raise RuntimeError(msg) from error
+        warn(f"cannot find the frequent senders for {session.config.email}: {query}: {error}")
+        return 0
+
+
 def open_search(search_term: str, sessions: tuple[AccountSession, ...], review: Review) -> None:
     """Open this search only for accounts in which it has results."""
     query = review.query(search_term)
     for session in sessions:
-        try:
-            has_messages = search_succeeds(session.service, query, review.include_spam_trash)
-        except Exception as error:
-            if not is_transient_api_error(error):
-                msg = f"Gmail search failed for {session.config.email}: {query}: {error}"
-                raise RuntimeError(msg) from error
-            # For a temporary failure, opening the tab is better than
-            # terminating the review; at worst the tab shows no messages.
-            warn(
-                f"Gmail API unavailable for {session.config.email}; "
-                f"opening search without checking: {query}"
-            )
-            has_messages = True
-
-        if has_messages:
+        if has_results(session, query, review):
             open_tab(gmail_search_url(session.browser_slot, query))
 
 
 def review_section(section: Section, sessions: tuple[AccountSession, ...], review: Review) -> None:
-    """Open the section's searches that have results, then wait for the user to review them."""
+    """Open the section's searches that have results, then wait for the user to review them.
+
+    If `review` has a sender_min_messages, then first open a search for each
+    frequent sender of each of the section's searches, in each account.  If
+    that opens any window, wait for the user to review those windows before
+    opening the section's searches.  The user's review typically leaves fewer
+    messages for the section's searches, and none for some of them.
+    """
     print(section.heading)
+    if review.sender_min_messages is not None:
+        opened = sum(
+            open_sender_searches(session, review.query(search_term), review)
+            for search_term in section.searches
+            for session in sessions
+        )
+        if opened:
+            input("Press ENTER to open the section's searches")
     for search_term in section.searches:
         open_search(search_term, sessions, review)
     input("Press ENTER")

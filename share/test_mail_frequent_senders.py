@@ -1,4 +1,7 @@
-"""Tests for mail-frequent-senders.py that do not access Gmail or OAuth credentials."""
+"""Tests for mail-frequent-senders.py, and for the mail_review.py routines that it calls.
+
+The tests do not access Gmail or OAuth credentials.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +17,7 @@ SCRIPT_DIRECTORY = Path(__file__).parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIRECTORY))
 
+import mail_review  # ruff: ignore[module-import-not-at-top-of-file]
 from script_loader import load_script  # ruff: ignore[module-import-not-at-top-of-file]
 
 mfs = load_script("mail-frequent-senders.py")
@@ -111,37 +115,38 @@ class SenderCountsTest(unittest.TestCase):
             "c": "Other <other@example.org>",
         }
 
-        counts = mfs.sender_counts(fake_service(froms), ["a", "b", "c"])
+        counts = mail_review.sender_counts(fake_service(froms), ["a", "b", "c"])
         self.assertEqual(counts, {"news@example.com": 2, "other@example.org": 1})
         self.assertEqual(
-            mfs.refined_query("a OR b", "news@example.com"), "(a OR b) from:news@example.com"
+            mail_review.refined_query("a OR b", "news@example.com"),
+            "(a OR b) from:news@example.com",
         )
 
-    @mock.patch.object(mfs, "RETRY_BASE_SECONDS", 0)
+    @mock.patch.object(mail_review, "RETRY_BASE_SECONDS", 0)
     def test_retries_rate_limited_requests(self) -> None:
         """A request that the Gmail API rate-limits succeeds on a later attempt."""
         froms = {"a": "x@example.com", "b": "x@example.com"}
         service = fake_service(froms, {"a": [429, 503]})
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            counts = mfs.sender_counts(service, ["a", "b"])
+            counts = mail_review.sender_counts(service, ["a", "b"])
         self.assertEqual(counts, {"x@example.com": 2})
         self.assertEqual(stderr.getvalue().count("retrying"), 2)
 
-    @mock.patch.object(mfs, "RETRY_BASE_SECONDS", 0)
+    @mock.patch.object(mail_review, "RETRY_BASE_SECONDS", 0)
     def test_gives_up_after_max_attempts(self) -> None:
         """A request that the Gmail API keeps rate-limiting is an error."""
-        service = fake_service({"a": "x@example.com"}, {"a": [429] * mfs.MAX_ATTEMPTS})
+        service = fake_service({"a": "x@example.com"}, {"a": [429] * mail_review.MAX_ATTEMPTS})
         with (
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(RuntimeError, "still failing"),
         ):
-            mfs.sender_counts(service, ["a"])
+            mail_review.sender_counts(service, ["a"])
 
     def test_skips_deleted_message(self) -> None:
         """A message that no longer exists counts toward no sender."""
         service = fake_service({"a": "x@example.com", "b": "x@example.com"}, {"b": [404]})
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            counts = mfs.sender_counts(service, ["a", "b"])
+            counts = mail_review.sender_counts(service, ["a", "b"])
         self.assertEqual(counts, {"x@example.com": 1})
         self.assertIn("no longer exist", stderr.getvalue())
 
@@ -149,7 +154,7 @@ class SenderCountsTest(unittest.TestCase):
         """A request that fails for a reason other than a rate limit is an error."""
         service = fake_service({"a": "x@example.com"}, {"a": [400]})
         with self.assertRaisesRegex(RuntimeError, "cannot read 1 message"):
-            mfs.sender_counts(service, ["a"])
+            mail_review.sender_counts(service, ["a"])
 
 
 class MainTest(unittest.TestCase):
@@ -171,10 +176,14 @@ class MainTest(unittest.TestCase):
             mock.patch.object(sys, "argv", ["mail-frequent-senders.py", *options, url]),
             mock.patch.object(mfs, "account_for_slot"),
             mock.patch.object(mfs, "gmail_service"),
-            mock.patch.object(mfs, "message_ids", return_value=[]),
-            mock.patch.object(mfs, "sender_counts", return_value=mfs.Counter(counts)),
-            mock.patch.object(mfs, "TAB_DELAY_SECONDS", 0),
-            mock.patch.object(mfs.webbrowser, "open_new", side_effect=opened.append),
+            mock.patch.object(
+                mail_review, "message_ids", return_value=["id"] * sum(counts.values())
+            ),
+            mock.patch.object(
+                mail_review, "sender_counts", return_value=mail_review.Counter(counts)
+            ),
+            mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0),
+            mock.patch.object(mail_review.webbrowser, "open_new", side_effect=opened.append),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             mfs.main()
