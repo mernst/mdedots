@@ -625,63 +625,74 @@ sshadd() {
 alias sshgodwit='ssh mernst@godwit.cs.washington.edu'
 
 # xterm with ssh, xterm with ssh remotely
+
+# Run "ssh -o ConnectTimeout=10 SSH-ARGUMENT..." in a new xterm whose title is
+# TITLE.  If ssh fails to connect or loses the connection (exit status 255),
+# the xterm shows ssh's error message and stays open until the user presses
+# Enter.  Otherwise, the xterm closes when ssh exits.
+# Usage: xterm_ssh TITLE SSH-ARGUMENT...
+xterm_ssh() {
+  if [ "$#" -lt 2 ]; then
+    echo "xterm_ssh: pass a title and at least one ssh argument; received $*"
+    return 1
+  fi
+  # shellcheck disable=SC2016 # the inner shell expands "$@" and "$?"
+  nohup xterm -T "$1" -e sh -c 'shift; ssh -o ConnectTimeout=10 "$@"; if [ "$?" -eq 255 ]; then echo "ssh failed.  Press Enter to close this window."; read -r _; fi' xterm_ssh "$@" &
+}
 xs() {
   if [ "$#" -ne 1 ]; then
     echo "xs: pass one argument; received $*"
     return 1
   fi
-  nohup xterm -T "$1" -e ssh -X mernst@"$1" &
+  xterm_ssh "$1" -X mernst@"$1"
 }
 xsc() {
   if [ "$#" -ne 1 ]; then
     echo "xsc: pass one argument; received $*"
     return 1
   fi
-  nohup xterm -T "$1" -e ssh -X mernst@"$1".csail.mit.edu &
+  xterm_ssh "$1" -X mernst@"$1".csail.mit.edu
 }
-# Do not use a jump host.  This is for machines accessible outside cs.washington.edu.
-xswnoj() {
+# Off campus, a cs.washington.edu machine is reachable only over the UW VPN.
+xsw() {
   if [ "$#" -ne 1 ]; then
-    echo "xswnoj: pass one argument; received $*"
+    echo "xsw: pass one argument; received $*"
     return 1
   fi
-  nohup xterm -T "$1" -e ssh -X mernst@"$1".cs.washington.edu &
+  xterm_ssh "$1" -X mernst@"$1".cs.washington.edu
 }
-# "-J" means use a jump host, for machines that are not accessible outside cs.washington.edu.
+# Like xsw, but for a machine that accepts logins only from inside the CSE
+# network, where the UW VPN does not count as inside.  Off the CSE network, use
+# bicycle as a jump host.
 xswj() {
   if [ "$#" -ne 1 ]; then
     echo "xswj: pass one argument; received $*"
     return 1
   fi
   if [ "$(hostname -d)" = cs.washington.edu ]; then
-    nohup xterm -T "$1" -e ssh -X mernst@"$1".cs.washington.edu &
+    xterm_ssh "$1" -X mernst@"$1".cs.washington.edu
   else
-    nohup xterm -T "$1" -e ssh -J bicycle.cs.washington.edu -X mernst@"$1".cs.washington.edu &
+    xterm_ssh "$1" -J bicycle.cs.washington.edu -X mernst@"$1".cs.washington.edu
   fi
 }
-alias xsw=xswj
 # "ssh -Y" does trusted X11 forwarding
 xswy() {
   if [ "$#" -ne 1 ]; then
     echo "xswy: pass one argument; received $*"
     return 1
   fi
-  nohup xterm -T "$1" -e ssh -Y mernst@"$1".cs.washington.edu &
+  xterm_ssh "$1" -Y mernst@"$1".cs.washington.edu
 }
-# Emacs via X, remotely
+# Emacs via X, remotely.  "ssh -f" detaches ssh from the terminal after it
+# authenticates, so ssh needs no nohup, and the terminal shows any error that
+# ssh reports before then, such as a connection timeout.
+# Usage: xe [SSH-OPTION...] HOST
 xe() {
-  if [ "$#" -ne 1 ]; then
-    echo "xe: pass one argument; received $*"
+  if [ "$#" -lt 1 ]; then
+    echo "xe: pass a host; received $*"
     return 1
   fi
-  nohup command ssh -X -f mernst@"$1" emacs
-}
-xej() {
-  if [ "$#" -ne 1 ]; then
-    echo "xe: pass one argument; received $*"
-    return 1
-  fi
-  nohup command ssh -J bicycle.cs.washington.edu -X -f mernst@"$1" emacs
+  command ssh -o ConnectTimeout=10 -X -f "${@:1:$#-1}" mernst@"${!#}" emacs
 }
 xec() {
   if [ "$#" -ne 1 ]; then
@@ -697,20 +708,25 @@ xew() {
   fi
   xe "$1".cs.washington.edu
 }
+# Like xew, but use bicycle as a jump host when off the CSE network; see xswj.
 xewj() {
   if [ "$#" -ne 1 ]; then
-    echo "xew: pass one argument; received $*"
+    echo "xewj: pass one argument; received $*"
     return 1
   fi
-  xej "$1".cs.washington.edu
+  if [ "$(hostname -d)" = cs.washington.edu ]; then
+    xe "$1".cs.washington.edu
+  else
+    xe -J bicycle.cs.washington.edu "$1".cs.washington.edu
+  fi
 }
 
 # login: x86-64; login32: x86
 alias csail='xsc login'
 
-alias laptop='(xterm -T laptop -e ssh -X -p 58512 mernst2.no-ip.org &)'
+alias laptop='xterm_ssh laptop -X -p 58512 mernst2.no-ip.org'
 
-# Godwit can only be logged into from a CSE machine, not from outside the CSE network.
+# Each of these machines accepts logins only from inside the CSE network; see xswj.
 alias gitlab06='xswj gitlab06'
 alias attu='xswj attu'
 alias honu='xswj honu'
@@ -722,7 +738,7 @@ alias pipsqueak='xsw pipsqueak'
 alias yonder='xsw yonder'
 alias whale='xsw whale'
 alias leviathan=whale
-# These are special because bicycle is the jump host.
+# bicycle is the jump host for xswj and xewj.
 alias bicycle='xswy bicycle'
 alias bicycley='xswy bicycle'
 alias ebicycle='xew bicycle'
@@ -740,7 +756,6 @@ alias ebam='xew bam'
 alias boom='xswy boom'
 alias eboom='xew boom'
 # Tex Live 2023 installation
-# TODO: Within cs.washington.edu, I do NOT need to use a jump host.
 alias texlive='xswj texlive'
 alias etexlive='xewj texlive'
 # Testing for new OS releases
@@ -753,7 +768,7 @@ alias etestify='xew testify'
 # No "&" because it needs to accept input.  I need to C-z then bg.
 alias aqua='xfreerdp -u mernst -g 2048x1536 aqua.cs.washington.edu'
 
-alias eustace='xterm -T eustace -e ssh -X eustace@godwit.cs.washington.edu &'
+alias eustace='xterm_ssh eustace -X eustace@godwit.cs.washington.edu'
 
 # shellcheck disable=SC2154 # should this use different quoting?
 alias serverload='for server in recycle bicycle tricycle bam boom tern ; do echo $server ; timeout 2s ssh $server.cs.washington.edu uptime ; done'
