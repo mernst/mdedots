@@ -2392,13 +2392,30 @@ ci_failure_lines() {
   return "$status"
 }
 
-# Prints the state of the repository that a script that rerun_failed_steps runs must not
-# change:  HEAD, the branch that HEAD names, and a hash of the repository's configuration
-# file.
+# Prints the state of the repository that a command that this runs, such as a script that
+# rerun_failed_steps runs, must not change:  HEAD, the branch that HEAD names, and a hash of the settings in the repository's
+# configuration file.  The hash omits the settings of each branch other than the one that
+# HEAD names, such as "branch.other.merge", because every worktree of the repository shares
+# the file, and git adds or removes such a section when a process in another worktree
+# creates or deletes a branch, as `git-new-branch` does.
 repository_state() {
+  local head_branch entry variable
   git rev-parse HEAD
+  head_branch=$(git symbolic-ref -q --short HEAD)
   git symbolic-ref -q HEAD
-  sha256sum < "$(git rev-parse --git-path config)"
+  # Each entry is "KEY\nVALUE", such as "branch.main.remote\norigin".  A branch name can
+  # contain ".", but a variable name cannot, so the entry is a setting of the branch that
+  # HEAD names if the text between "branch.$head_branch." and the newline has no ".".
+  git config --file "$(git rev-parse --git-path config)" --list -z \
+    | while IFS= read -r -d '' entry; do
+      variable=${entry#"branch.$head_branch."}
+      variable=${variable%%$'\n'*}
+      if [[ $entry != branch.* ]] \
+        || { [ -n "$head_branch" ] && [ "$variable" != "${entry%%$'\n'*}" ] \
+          && [[ $variable != *.* ]]; }; then
+        printf '%s\0' "$entry"
+      fi
+    done | sha256sum
 }
 
 # The files that restore_hook_changes restored to HEAD, one per line, each preceded by two
