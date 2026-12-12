@@ -122,7 +122,9 @@
 #  * If some script fails, or some job's formatting check failed and this did not run
 #    the Gradle tasks of the formatting checks, this runs Claude Code.
 #    It gives Claude Code each script that failed, the end of each one's output, and the
-#    file that holds each one's whole output.  The end of the output omits each line of
+#    file that holds each one's whole output.  If this ran the Gradle tasks of the
+#    formatting checks and they succeeded, it tells Claude Code that the formatting
+#    failures do not recur on HEAD.  The end of the output omits each line of
 #    nested shell tracing except the last 10; such a line starts with "++ ", "+++ ", and
 #    so on, as in "++ local verbose=" from a file that a script under `set -o xtrace`
 #    sources, and such lines can fill the whole end of the output and push the error
@@ -3211,6 +3213,14 @@ $(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$e
       others="
 
 Each other script that \`fix-ci\` reran succeeded on HEAD."
+    fi
+    # If the Gradle formatting tasks succeeded, tell Claude Code that the formatting
+    # failures do not recur, so that it does not investigate them.
+    if [ -n "$formatting_tasks" ] && [ "$formatting_tasks_failed" = false ]; then
+      others+="
+
+\`./gradlew $formatting_tasks\` succeeded on HEAD, so the CI formatting failures do not \
+recur on HEAD:  do not investigate them, and do not reformat any file."
     fi
     failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
