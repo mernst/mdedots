@@ -1,4 +1,4 @@
-"""Tests for mail-triage-senders.py that do not access Gmail or OAuth credentials."""
+"""Tests for mail-frequent-senders.py that do not access Gmail or OAuth credentials."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ if str(SCRIPT_DIRECTORY) not in sys.path:
 
 from script_loader import load_script  # ruff: ignore[module-import-not-at-top-of-file]
 
-mts = load_script("mail-triage-senders.py")
+mfs = load_script("mail-frequent-senders.py")
 
 
 class ParseGmailSearchUrlTest(unittest.TestCase):
@@ -21,17 +21,17 @@ class ParseGmailSearchUrlTest(unittest.TestCase):
     def test_search_url(self) -> None:
         """A search URL yields its browser slot and its decoded query."""
         url = "https://mail.google.com/mail/u/2/#search/category%3Aupdates+label%3Ainbox"
-        self.assertEqual(mts.parse_gmail_search_url(url), ("2", "category:updates label:inbox"))
+        self.assertEqual(mfs.parse_gmail_search_url(url), ("2", "category:updates label:inbox"))
 
     def test_open_message(self) -> None:
         """The id of an open message is not part of the query."""
         url = "https://mail.google.com/mail/u/0/#search/from%3Ax/FMfcgzQXJWDsKmcl"
-        self.assertEqual(mts.parse_gmail_search_url(url), ("0", "from:x"))
+        self.assertEqual(mfs.parse_gmail_search_url(url), ("0", "from:x"))
 
     def test_not_search(self) -> None:
         """A URL that is not a search is an error."""
         with self.assertRaises(ValueError):
-            mts.parse_gmail_search_url("https://mail.google.com/mail/u/0/#inbox")
+            mfs.parse_gmail_search_url("https://mail.google.com/mail/u/0/#inbox")
 
 
 class SenderCountsTest(unittest.TestCase):
@@ -75,10 +75,10 @@ class SenderCountsTest(unittest.TestCase):
             def new_batch_http_request(self, callback):
                 return Batch(callback)
 
-        counts = mts.sender_counts(Service(), ["a", "b", "c"])
+        counts = mfs.sender_counts(Service(), ["a", "b", "c"])
         self.assertEqual(counts, {"news@example.com": 2, "other@example.org": 1})
         self.assertEqual(
-            mts.refined_query("a OR b", "news@example.com"), "(a OR b) from:news@example.com"
+            mfs.refined_query("a OR b", "news@example.com"), "(a OR b) from:news@example.com"
         )
 
 

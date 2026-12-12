@@ -10,13 +10,13 @@
 # ]
 # ///
 
-"""Open one Gmail search per frequent sender, to triage a Gmail search.
+"""Open one Gmail search for each frequent sender of the messages that a Gmail search finds.
 
-Usage: mail-triage-senders.py [--min-messages N] GMAIL-SEARCH-URL
+Usage: mail-frequent-senders.py [--min-messages N] GMAIL-SEARCH-URL
 
 For example:
 
-    mail-triage-senders.py 'https://mail.google.com/mail/u/2/#search/category%3Aupdates+label%3Ainbox'
+    mail-frequent-senders.py 'https://mail.google.com/mail/u/2/#search/category%3Aupdates+label%3Ainbox'
 
 For each sender of at least N messages (default 3) that match the search, this
 script opens a new browser window that shows the search refined to that sender,
@@ -222,5 +222,5 @@ if __name__ == "__main__":
     except (EOFError, KeyboardInterrupt):
         print("\nCancelled.")
     except RuntimeError as error:
-        msg = f"mail-triage-senders.py: {error}"
+        msg = f"mail-frequent-senders.py: {error}"
         raise SystemExit(msg) from error
