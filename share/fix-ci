@@ -335,8 +335,10 @@
 # shares, such as `/tmp/warnings-nullness.txt`, so another build, such as one in another
 # working copy directory, can write FILE while the scripts run.  Therefore, if some line
 # of FILE starts with an absolute path followed by ":" and a line number, as in
-# "/home/me/other/src/A.java:12: warning: ...", and no such path is in the working copy,
-# this disregards FILE and tells Claude Code that another build probably wrote it.
+# "/home/me/other/src/A.java:12: warning: ...", no such path is in the working copy after
+# this resolves its symbolic links, and no line starts with a relative path followed by
+# ":" and a line number, this disregards FILE and tells Claude Code that another build
+# probably wrote it.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
@@ -1379,21 +1381,28 @@ failure might not recur on HEAD.  A local file at the same path is unrelated."
   fi
 }
 
-# Prints the first absolute path that some diagnostic in $1 names, and returns status 0,
-# if each such path is outside the directory $2; otherwise prints nothing and returns
-# status 1.  A diagnostic that names an absolute path is a line that starts with the
-# path, ":", and a line number, as in "/home/me/proj/src/A.java:12: warning: ...".  $1 is
-# a file of diagnostics, and $2 is the top-level directory of the working copy, such as
-# "/home/me/proj".
+# Prints the first absolute path that some diagnostic in $1 names, with its symbolic
+# links resolved, and returns status 0, if $1 contains such a diagnostic, each such path
+# is outside the directory $2, and no diagnostic in $1 names a relative path; otherwise
+# prints nothing and returns status 1.  A diagnostic is a line that starts with a path,
+# ":", and a line number, as in "/home/me/proj/src/A.java:12: warning: ..." or
+# "src/A.java:12: warning: ...".  $1 is a file of diagnostics, and $2 is the top-level
+# directory of the working copy with its symbolic links resolved, as
+# `git rev-parse --show-toplevel` prints it, such as "/home/me/proj".
 foreign_diagnostic_path() {
-  local file=$1 dir=$2 real_dir path paths
-  real_dir=$(realpath -- "$dir" 2> /dev/null) || real_dir=$dir
-  paths=$(sed -n -E 's#^(/[^:]+):[0-9]+:.*#\1#p' "$file" | sort -u)
+  local file=$1 dir=$2 path paths
+  # A relative path names a file in the directory where the build ran, which is the
+  # working copy or one of its subdirectories.
+  if grep -q -E '^[^/[:space:]][^:[:space:]]*:[0-9]+:' "$file"; then
+    return 1
+  fi
+  paths=$(sed -n -E 's#^(/[^:]+):[0-9]+:.*#\1#p' "$file" | sort -u \
+    | xargs -r -d '\n' realpath -m --)
   if [ -z "$paths" ]; then
     return 1
   fi
   while IFS= read -r path; do
-    if [[ $path == "$dir"/* || $path == "$real_dir"/* ]]; then
+    if [[ $path == "$dir"/* ]]; then
       return 1
     fi
   done <<< "$paths"
