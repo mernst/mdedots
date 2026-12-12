@@ -291,8 +291,11 @@
 # It runs the command only if all of the following hold (otherwise, it tells Claude Code
 # which condition does not hold):
 #  * `lint-diff.py` is on the PATH, and this fetched BASE.
-#  * This did not rerun the failed steps on HEAD (as "Rerunning the failed steps"
-#    describes), because their scripts might have run the command already.
+#  * This did not rerun on HEAD (as "Rerunning the failed steps" describes) the failed
+#    steps of each CI job in which `ci-lint-diff` reported an error, because their
+#    scripts might have run the command already.  This does not rerun the failed steps
+#    of a job whose formatting check failed, for example, so then this runs the command
+#    even if it reran the failed steps of another job.
 #  * No rebase is in progress.  During a rebase, HEAD is an intermediate commit, not the
 #    commit that CI ran on.
 #  * If the working copy has uncommitted changes or untracked files that `.gitignore`
@@ -1167,6 +1170,11 @@ $matches"
 # runs `rerun-failed-ci` sets it.
 lint_diff_paths=""
 
+# The names of the CI jobs in which `ci-lint-diff` reported an error, one per line, such
+# as "build", or the empty string if there is none.  The code that runs
+# `rerun-failed-ci` sets it.
+lint_diff_jobs=""
+
 # Text for Claude Code that tells it how to reproduce the errors that `ci-lint-diff`
 # reported, as the header comment of this file describes, or the empty string if
 # `ci-lint-diff` reported no error.
@@ -1371,6 +1379,18 @@ lint_diff_writer_not_run() {
 \`fix-ci\` did not run the command that writes $files, because $reason."
 }
 
+# Returns status 0 if rerun_failed_steps reran the failed steps of each job of
+# lint_diff_jobs, and status 1 otherwise.
+reran_steps_of_each_lint_diff_job() {
+  local job
+  while IFS= read -r job; do
+    if [ -n "$job" ] && ! grep -q -x -F -e "$job" <<< "$reran_steps_jobs"; then
+      return 1
+    fi
+  done <<< "$lint_diff_jobs"
+  return 0
+}
+
 # Runs on HEAD the command that writes each file of lint_diff_paths, uses `lint-diff.py`
 # to select the diagnostics that the command printed on lines that the pull request
 # changes, and sets lint_diff_run_context to report them, as the header comment of this
@@ -1385,9 +1405,11 @@ run_lint_diff_writers() {
     lint_diff_writer_not_run "each of these files" "\`lint-diff.py\` is not on the PATH"
     return 0
   fi
-  if [ -n "$reran_steps_commit" ] && [ "$reran_steps_commit" = "$(git rev-parse HEAD)" ]; then
-    lint_diff_writer_not_run "each of these files" "it reran the failed steps on HEAD \
-(as described below), and their scripts might have run that command"
+  if [ -n "$reran_steps_commit" ] && [ "$reran_steps_commit" = "$(git rev-parse HEAD)" ] \
+    && reran_steps_of_each_lint_diff_job; then
+    lint_diff_writer_not_run "each of these files" "it reran on HEAD (as described below) \
+the failed steps of each CI job in which \`ci-lint-diff\` reported an error, and their \
+scripts might have run that command"
     report_rerun_lint_diff_files "$base"
     return 0
   fi
@@ -2654,6 +2676,11 @@ rerun_steps_context=""
 # run of the Gradle formatting tasks does not count as a rerun of a failed step.
 reran_steps_commit=""
 
+# The names of the CI jobs whose failed steps rerun_failed_steps reran on
+# reran_steps_commit, one per line, such as "build", or the empty string if it reran
+# none.
+reran_steps_jobs=""
+
 # A file that rerun_failed_steps creates just before it reruns the script of the first
 # failed step, so that a file whose modification time is later was written by the rerun.
 rerun_steps_marker=""
@@ -3028,6 +3055,7 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
     start_seconds=$SECONDS
     if [ "$kind" != task ]; then
       reran_steps_commit=$branch_commit
+      reran_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
       if [ -z "$rerun_steps_marker" ]; then
         rerun_steps_marker=$tmp_dir/rerun-steps-marker
         touch "$rerun_steps_marker"
@@ -3452,6 +3480,8 @@ task."
   # /tmp/warnings.txt".  Like `gradle_commands`, it omits the lines of a job's run
   # history.
   lint_diff_paths=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+).*/\2/p' \
+    <<< "$rerun_output" | sort -u)
+  lint_diff_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +(.*): (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in .*/\1/p' \
     <<< "$rerun_output" | sort -u)
   rerun_context="
 
