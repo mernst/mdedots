@@ -258,8 +258,8 @@
 # to the line length limit that the errors report (80 in the example), before it runs
 # Claude Code.  It does not rewrap if the output names a line of a heading, a table, a
 # block quote, fenced or indented code, HTML, a link reference definition, front matter,
-# or an HTML comment, nor if markdownlint's summary, as in "Summary: 2 issues in 1
-# file", counts an error that this does not recognize.  In each paragraph, this leaves
+# or an HTML comment, nor if markdownlint's summaries, as in "Summary: 2 issues in 1
+# file", count an error that this does not recognize.  In each paragraph, this leaves
 # the lines before the first line that markdownlint reports unchanged, and fills the
 # words from that line to the end of the paragraph greedily into lines of at most the
 # limit.  It keeps the paragraph's indentation, a list item's marker, and the hanging
@@ -287,9 +287,10 @@
 # failed steps left nothing for Claude Code to do, and for each job that a rerun does
 # not fix, `rerun-failed-ci` reports only failed hooks that are among those markdownlint
 # hooks (with a line such as "  prek: not transient; failed hooks: markdownlint-cli2"
-# and no other suffix), then this exits without running Claude Code, and you can run
-# this command again after the new CI run finishes.  This does not rewrap under the
-# conditions under which it does not reformat (described below), except that the
+# and no other suffix), and no other run of the failed hooks shows a markdownlint
+# failure, then this exits without running Claude Code, and you can run this command
+# again after the new CI run finishes.  This does not rewrap under the conditions under
+# which it does not reformat (described below), except that the
 # working copy is always clean here:  the pull request is blocked by an open
 # prerequisite, HEAD is not the head commit of the pull request, the pull request's
 # branch in the push remote is not at that commit, or a merge, rebase, cherry-pick, or
@@ -3524,6 +3525,7 @@ run_failed_hooks() {
   # The index of the first script whose run failed and whose output shows that a hook
   # whose id starts with "markdownlint" failed, or the empty string if there is none.
   local markdownlint_run=""
+  markdownlint_failed_runs=0
   for i in "${!scripts[@]}"; do
     script_file=$tmp_dir/hooks-$((i + 1)).sh
     output_file=$tmp_dir/hooks-$((i + 1)).out
@@ -3570,8 +3572,11 @@ when CI runs another version of a hook's tool, or a hook depends on the CI servi
 environment.  Determine the cause from the CI log.  File $output_file holds its output."
     else
       echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} failed on HEAD (exit status $status$timeout_note)." >&2
-      if [ -z "$markdownlint_run" ] && grep -a -q -e 'hook id: markdownlint' "$output_file"; then
-        markdownlint_run=$i
+      if grep -a -q -e 'hook id: markdownlint' "$output_file"; then
+        markdownlint_failed_runs=$((markdownlint_failed_runs + 1))
+        if [ -z "$markdownlint_run" ]; then
+          markdownlint_run=$i
+        fi
       fi
       result="It failed with exit status $status$timeout_note.${restored_note:-  }File \
 $output_file holds its whole output.  The end of its output (at most 100 lines and \
@@ -3636,9 +3641,9 @@ EXPECTED_RE = re.compile(r"\[Expected: (\d+); Actual: \d+")
 LIST_ITEM_RE = re.compile(r"^( *)((?:[-*+]|\d{1,9}[.)])(?: +|$))(.*)$")
 # Matches a line that starts a block other than a paragraph or a list item, or that is
 # part of one:  an ATX heading, a fence, a block quote, an HTML block, a table row, a
-# thematic break or setext heading underline, or a link reference definition.
+# thematic break or setext heading underline (even "="), or a link reference definition.
 OTHER_BLOCK_RE = re.compile(
-    r"^ {0,3}(#{1,6}(\s|$)|```|~~~|>|<|\||[-=*_]{2,}\s*$|\[[^\]]+\]:)"
+    r"^ {0,3}(#{1,6}(\s|$)|```|~~~|>|<|\||([-*_]{2,}|=+)\s*$|\[[^\]]+\]:)"
 )
 # Matches a word that Markdown would parse differently at the start of a line than
 # after another word:  a list marker such as "-" or "1.", a heading's "#", a block
@@ -3869,8 +3874,9 @@ def rewrap(lines, first, end, start, list_match, limit, two_spaces):
     if not words:
         raise GiveUp("the paragraph has no words")
     separators[-1] = ""
-    # Fill in the separator at each line break, outside of code spans.
-    backticks = 0
+    # Fill in the separator at each line break, outside of code spans.  A code span can
+    # start before line `first`.
+    backticks = sum(lines[i].count("`") for i in range(start, first))
     for k, word in enumerate(words):
         backticks += word.count("`")
         if separators[k] is None:
@@ -3958,12 +3964,14 @@ def main():
         limits = set()
         for hook, section in sections.items():
             count = 0
+            # The sum of the counts of the summaries.  pre-commit and prek can split the
+            # files among several processes of the hook, each of which prints a summary.
             expected_count = None
             for line in section:
                 match = DIAGNOSTIC_RE.match(line)
                 summary = SUMMARY_RE.match(line)
                 if summary:
-                    expected_count = int(summary[1])
+                    expected_count = (expected_count or 0) + int(summary[1])
                     continue
                 if not match:
                     continue
@@ -4016,6 +4024,11 @@ rewrap_context=""
 
 # True if rewrap_long_markdown_lines pushed a commit that rewraps long Markdown lines.
 rewrap_pushed=false
+
+# The number of runs of run_failed_hooks that failed and whose output shows that a hook
+# whose id starts with "markdownlint" failed.  rewrap_long_markdown_lines rewraps only for
+# the first such run.
+markdownlint_failed_runs=0
 
 # The ids of the hooks whose failures the commit that rewrap_long_markdown_lines pushed
 # fixes, separated by spaces, such as "markdownlint-cli2", or the empty string if it
@@ -4091,6 +4104,15 @@ rewrap_long_markdown_lines() {
     echo "$PROGRAM: rewrapped long lines of these Markdown files:" >&2
     echo "$files" >&2
     read -r -a ids <<< "$hooks"
+    for id in "${ids[@]}"; do
+      if ! [[ $id =~ $hook_id_re ]]; then
+        not_fixed="the id of hook \"$id\" contains a character that the shell treats specially"
+        restore_rewrapped_files
+        break
+      fi
+    done
+  fi
+  if [ -z "$not_fixed" ]; then
     hook_script "$base" "${ids[@]}" > "$script_file"
     set_shell_command "$shell" "$script_file"
     echo "$PROGRAM: running the hooks again, after rewrapping long Markdown lines:" >&2
@@ -4175,12 +4197,17 @@ those long lines again.  Fix each other failure that is not transient, commit, a
 
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
 # that a rerun does not fix, and reports for each such job only the failure of hooks
-# whose failures the commit that rewrap_long_markdown_lines pushed fixes.  That is, each
-# line that not_transient_line_re matches, and there is at least one, has the form "  JOB:
-# not transient; failed hooks: HOOK, HOOK", with no other suffix, and each HOOK is in
-# $rewrap_fixed_hooks.  Returns 1 otherwise.
+# whose failures the commit that rewrap_long_markdown_lines pushed fixes.  That is, the
+# hooks of only one run of run_failed_hooks reported a markdownlint failure
+# ($markdownlint_failed_runs is 1), each line that not_transient_line_re matches, and
+# there is at least one, has the form "  JOB: not transient; failed hooks: HOOK, HOOK",
+# with no other suffix, and each HOOK is in $rewrap_fixed_hooks.  Returns 1 otherwise.
 only_rewrapped_failures() {
   local line id ids=() found=false
+  # Another run, as of a job with another configuration, can fail for another reason.
+  if [ "$markdownlint_failed_runs" -ne 1 ]; then
+    return 1
+  fi
   while IFS= read -r line; do
     if ! [[ $line =~ ^\ \ [^\ ].*:\ not\ transient\;\ failed\ hooks:\ ([^\;]*)$ ]] \
       || [[ ${BASH_REMATCH[1]} == *", and "*" more" ]]; then
