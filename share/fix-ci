@@ -393,7 +393,14 @@
 # runs `lint-diff.py --guess-strip` on the output of `git diff --merge-base BASE` and on
 # a copy of FILE, and gives Claude Code the first 50 lines that `lint-diff.py` selected,
 # or the end of its error output if it fails.  If their scripts wrote no such file, this
-# tells Claude Code so.
+# tells Claude Code so.  FILE is often in a directory that every build on this machine
+# shares, such as `/tmp/warnings-nullness.txt`, so another build, such as one in another
+# working copy directory, can write FILE while the scripts run.  Therefore, if some line
+# of FILE starts with an absolute path followed by ":" and a line number, as in
+# "/home/me/other/src/A.java:12: warning: ...", no such path is in the working copy after
+# this resolves its symbolic links, and no line starts with a relative path followed by
+# ":" and a line number, this disregards FILE and tells Claude Code that another build
+# probably wrote it.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
@@ -1394,10 +1401,15 @@ $(head -n 50 <<< "$lint_diff_selected")"
 # rerun wrote none of the files, appends to lint_diff_run_context a sentence that says
 # so.  For a file of lint_diff_step_files, this uses instead the file to which the rerun
 # wrote its diagnostics.  A relative path in lint_diff_paths is relative to the top-level
-# directory of the working copy, where the rerun ran.  $1 is the head commit of the pull request's base
-# branch, such as "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".
+# directory of the working copy, where the rerun ran.  If the rerun wrote the file at its
+# own path, and the copy's diagnostics name only files outside the working copy, as the
+# header comment of this file describes, this disregards the file, and appends to
+# lint_diff_run_context that another build probably wrote it.  (No other build writes a
+# file of lint_diff_step_files, which is in the temporary directory.)  $1 is the head
+# commit of the pull request's base branch, such as
+# "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".
 report_rerun_lint_diff_files() {
-  local base=$1 path written copy errors_file toplevel n=0
+  local base=$1 path written copy errors_file toplevel foreign n=0
   local diff_file=$tmp_dir/lint-diff-rerun.diff
   toplevel=$(git rev-parse --show-toplevel) || return 0
   if ! git diff --merge-base "$base" > "$diff_file"; then
@@ -1422,6 +1434,18 @@ report_rerun_lint_diff_files() {
     copy=$tmp_dir/lint-diff-rerun-$n.txt
     errors_file=$tmp_dir/lint-diff-rerun-$n.errors
     cp "$written" "$copy" || continue
+    if [ "$written" = "$path" ] && foreign=$(foreign_diagnostic_path "$copy" "$toplevel"); then
+      echo "$PROGRAM: $path names only files outside the working copy, such as $foreign, so another build probably wrote it; this disregards it." >&2
+      lint_diff_run_context+="
+
+\`$path\` changed while \`fix-ci\` reran the failed steps on HEAD, but each \
+diagnostic in it that names a file by its absolute path names a file outside this \
+working copy, such as \`$foreign\`.  Another build on this machine, such as one in \
+another working copy directory, probably wrote it, so \`fix-ci\` disregarded it, and \
+you should too.  To learn the diagnostics on changed lines, run the command that writes \
+it, with its output redirected to a file of your own."
+      continue
+    fi
     if [ "$written" = "$path" ]; then
       lint_diff_run_context+="
 
@@ -1440,6 +1464,34 @@ on this machine, and \`fix-ci\` copied it to $copy.  "
 these files, so the scripts might not have reached the command that writes them, or the \
 failure might not recur on HEAD.  A local file at the same path is unrelated."
   fi
+}
+
+# Prints the first absolute path that some diagnostic in $1 names, with its symbolic
+# links resolved, and returns status 0, if $1 contains such a diagnostic, each such path
+# is outside the directory $2, and no diagnostic in $1 names a relative path; otherwise
+# prints nothing and returns status 1.  A diagnostic is a line that starts with a path,
+# ":", and a line number, as in "/home/me/proj/src/A.java:12: warning: ..." or
+# "src/A.java:12: warning: ...".  $1 is a file of diagnostics, and $2 is the top-level
+# directory of the working copy with its symbolic links resolved, as
+# `git rev-parse --show-toplevel` prints it, such as "/home/me/proj".
+foreign_diagnostic_path() {
+  local file=$1 dir=$2 path paths
+  # A relative path names a file in the directory where the build ran, which is the
+  # working copy or one of its subdirectories.
+  if grep -q -E '^[^/[:space:]][^:[:space:]]*:[0-9]+:' "$file"; then
+    return 1
+  fi
+  paths=$(sed -n -E 's#^(/[^:]+):[0-9]+:.*#\1#p' "$file" | sort -u \
+    | xargs -r -d '\n' realpath -m --)
+  if [ -z "$paths" ]; then
+    return 1
+  fi
+  while IFS= read -r path; do
+    if [[ $path == "$dir"/* ]]; then
+      return 1
+    fi
+  done <<< "$paths"
+  head -n 1 <<< "$paths"
 }
 
 # Appends to lint_diff_run_context, for Claude Code, and prints to standard error, that
