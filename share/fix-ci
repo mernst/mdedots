@@ -223,8 +223,9 @@
 # pre-commit failed in a job that a rerun does not fix (with a line that contains
 # "; failed hooks: ", as in "  prek: not transient; failed hooks: markdownlint-cli2"),
 # and this did not rerun the job's step that ran the hooks, as when `git-pull-upstream`
-# did not change the pull request's branch, then this runs those hooks on HEAD before it
-# runs Claude Code, so that Claude Code learns their errors without reading the CI log.
+# did not change the pull request's branch, and this did not push a commit of the
+# formatter's changes, then this runs those hooks on HEAD before it runs Claude Code,
+# so that Claude Code learns their errors without reading the CI log.
 # It runs them in the top-level directory of the working copy, with the shell and the
 # script with which it would rerun that step (as described above), followed by the id of
 # each hook that failed, as in `prek run --all-files --show-diff-on-failure
@@ -247,8 +248,11 @@
 # change in place and exits with a failure status, without running Claude Code.  This
 # gives Claude Code the command, its exit status, the end of its output (at most 100 lines
 # and 16384 bytes, omitting nested shell tracing as for a rerun script), and the file
-# that holds its whole output.  If the hooks succeed on HEAD, this tells Claude Code that
-# they fail in CI but not on this machine.
+# that holds its whole output.  If the hooks succeed on HEAD, and HEAD is the head commit
+# of the pull request, which CI tested, this tells Claude Code that they fail in CI but
+# not on this machine.  If they succeed on HEAD and HEAD is another commit, as when HEAD
+# has a commit that is not pushed, this tells Claude Code that the difference between
+# the two commits might be what makes them succeed.
 #
 # If `rerun-failed-ci` reports that a Gradle task failed (with a line that contains
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
@@ -686,6 +690,9 @@ apply_commit_under_uncommitted_changes() {
 # reformat_and_push made, or the empty string if reformat_and_push made no such commit.
 reformat_context=""
 
+# True if reformat_and_push pushed a commit of the formatter's changes.
+reformat_pushed=false
+
 # True if reformat_and_push pushed a commit of the formatter's changes and the current
 # branch is at that commit.
 reformat_pushed_to_current_branch=false
@@ -855,6 +862,7 @@ $push_output"
     fi
   fi
   echo "$PROGRAM: pushed commit $reformat_commit, which reformats the project." >&2
+  reformat_pushed=true
   reformat_context="
 
 Before you started, \`fix-ci\` ran the formatter, committed the formatter's changes as \
@@ -3369,6 +3377,7 @@ failed_hooks_context=""
 # Runs on HEAD the hooks of prek or pre-commit that `rerun-failed-ci` reports as failed
 # in a job (with a line that failed_hooks_line_re matches) whose step that ran the hooks
 # rerun_failed_steps did not rerun, and sets failed_hooks_context to describe each run.
+# Does nothing if reformat_and_push pushed a commit of the formatter's changes.
 # Restores the files that a hook changed, as restore_hook_changes does.  If a run changes
 # the working copy otherwise, HEAD, the branch that HEAD names, or the repository's
 # configuration file, exits with status 1.  "Running the failed hooks" in the header
@@ -3378,6 +3387,10 @@ run_failed_hooks() {
   local lines
   lines=$(grep -E -e "$failed_hooks_line_re" <<< "$rerun_output")
   if [ -z "$lines" ]; then
+    return 0
+  fi
+  if [ "$reformat_pushed" = true ]; then
+    echo "$PROGRAM: the push of the formatter's changes started a new CI run, so this does not run the hooks that failed." >&2
     return 0
   fi
   if [ -z "$failed_steps_file" ] || [ ! -f "$failed_steps_file" ]; then
@@ -3458,6 +3471,20 @@ run_failed_hooks() {
       scripts+=("$script") shells+=("$shell") script_jobs+=("$job") script_hooks+=("${ids[*]}")
     fi
   done <<< "$lines"
+  # CI tested the head commit of the pull request.  If HEAD is another commit, as when
+  # HEAD has a commit that is not pushed, the hooks can succeed on HEAD but fail in CI
+  # for a reason other than the environment.  untested_note says why HEAD might not be
+  # the commit that CI tested, or is the empty string if HEAD is that commit.
+  local pr_head untested_note=""
+  if ! pr_head=$(gh pr view --json headRefOid --jq '.headRefOid' 2> /dev/null) \
+    || [ -z "$pr_head" ]; then
+    untested_note="\`fix-ci\` could not read the pull request, so it could not \
+determine whether HEAD is the commit that CI tested"
+  elif [ "$(git rev-parse HEAD)" != "$pr_head" ]; then
+    untested_note="HEAD is not commit $pr_head, the head commit of the pull request, \
+which CI tested.  A difference between them, which \`git diff $pr_head HEAD\` shows, \
+might be what makes the hooks succeed on HEAD"
+  fi
   local script_file output_file runner=() status state_before start_seconds
   local timeout_note restored_note result
   for i in "${!scripts[@]}"; do
@@ -3501,9 +3528,15 @@ $restored_files
     fi
     if [ "$status" -eq 0 ] && [ -z "$restored_note" ]; then
       echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} succeeded on HEAD." >&2
-      result="It succeeded on HEAD, so these hooks fail in CI but not on this machine, as \
-when CI runs another version of a hook's tool, or a hook depends on the CI service's \
+      if [ -n "$untested_note" ]; then
+        result="It succeeded on HEAD.  But $untested_note.  If HEAD fixes the failures, \
+push HEAD.  Otherwise, determine the cause from the CI log.  File $output_file holds \
+its output."
+      else
+        result="It succeeded on HEAD, so these hooks fail in CI but not on this machine, \
+as when CI runs another version of a hook's tool, or a hook depends on the CI service's \
 environment.  Determine the cause from the CI log.  File $output_file holds its output."
+      fi
     else
       echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} failed on HEAD (exit status $status$timeout_note)." >&2
       result="It failed with exit status $status$timeout_note.${restored_note:-  }File \
@@ -3800,7 +3833,6 @@ only_formatting_failures() {
 
 fast_forward_to_pr_branch
 pull_upstream
-run_failed_hooks
 reformat_and_push
 if [ "$reformat_pushed_to_current_branch" = true ] \
   && [ -z "$pull_upstream_context" ] \
@@ -3810,6 +3842,7 @@ if [ "$reformat_pushed_to_current_branch" = true ] \
   echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that the formatting failures hid." >&2
   exit 0
 fi
+run_failed_hooks
 set_merged_context
 set_lint_diff_context
 echo "$PROGRAM: running Claude." >&2
