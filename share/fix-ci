@@ -2971,6 +2971,11 @@ If no failure recurs, change no code."
   local placeholder='{0}' n=0 step_json state_before
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
+  # True if this ran the script of step "formatting check", which runs formatting_tasks.
+  local formatting_tasks_ran=false
+  # True if a script failed that only jobs whose formatting check failed ran, or a script
+  # that ran prek or pre-commit hooks, which can include a formatting check.
+  local other_formatting_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
   # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
   # status 1)', and the known URLs of the CI jobs that ran it, separated by spaces.
@@ -2985,6 +2990,9 @@ If no failure recurs, change no code."
       continue
     fi
     n=$((n + 1))
+    if [ "$kind" = task ]; then
+      formatting_tasks_ran=true
+    fi
     jobs=$(jq -r '.jobs | join(", ")' <<< "$step_json")
     hook=$(jq -r '.hook // false' <<< "$step_json")
     step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
@@ -3075,6 +3083,8 @@ $changed_files
     fi
     if [ "$kind" = task ]; then
       formatting_tasks_failed=true
+    elif [ "$kind" = formatting ] || [ "$hook" = true ]; then
+      other_formatting_failed=true
     fi
     if step_timed_out "$status" "$start_seconds"; then
       timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` stopped it"
@@ -3214,13 +3224,16 @@ $(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$e
 
 Each other script that \`fix-ci\` reran succeeded on HEAD."
     fi
-    # If the Gradle formatting tasks succeeded, tell Claude Code that the formatting
-    # failures do not recur, so that it does not investigate them.
-    if [ -n "$formatting_tasks" ] && [ "$formatting_tasks_failed" = false ]; then
+    # If the Gradle formatting tasks succeeded and no other script that can check
+    # formatting failed, tell Claude Code that the formatting failures do not recur, so
+    # that it does not investigate them.
+    if [ "$formatting_tasks_ran" = true ] && [ "$formatting_tasks_failed" = false ] \
+      && [ "$other_formatting_failed" = false ]; then
       others+="
 
-\`./gradlew $formatting_tasks\` succeeded on HEAD, so the CI formatting failures do not \
-recur on HEAD:  do not investigate them, and do not reformat any file."
+\`./gradlew $formatting_tasks\` succeeded on HEAD, so the Gradle formatting tasks that \
+failed in CI do not fail on HEAD:  do not investigate those failures, and do not \
+reformat any file to fix them."
     fi
     failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
