@@ -107,6 +107,15 @@ MAX_SENDER_MESSAGES = 1000
 # that Gmail's search syntax uses, such as a parenthesis or a quotation mark.
 SEARCHABLE_ADDRESS_RE = re.compile(r"[^\s()\"'{}<>]+@[^\s()\"'{}<>]+")
 
+# Each address whose messages sender_counts splits by the phone number in the
+# message's subject.  Google Voice sends every voicemail and text message from
+# voice-noreply@google.com, with a subject such as
+# "New voicemail from (206) 555-0123 at 8:57 AM" that names the caller.
+SPLIT_BY_PHONE_ADDRESSES = frozenset({"voice-noreply" + "@" + "google.com"})
+
+# Matches a phone number, such as "(206) 555-0123" or "+1 206-555-0123".
+PHONE_NUMBER_RE = re.compile(r"\+?\(?\d[\d() -]{5,}\d")
+
 
 @dataclass(frozen=True)
 class AccountSession:
@@ -625,17 +634,41 @@ def open_tab(url: str) -> None:
     time.sleep(TAB_DELAY_SECONDS)
 
 
-def refined_query(query: str, sender: str) -> str:
-    """Return a Gmail query that restricts `query` to messages from `sender`.
+def refined_query(query: str, sender_term: str) -> str:
+    """Return a Gmail query that restricts `query` to the messages that `sender_term` matches.
 
     Args:
         query: a Gmail query, such as "category:updates label:inbox"
-        sender: an email address, such as "news@example.com"
+        sender_term: a Gmail search term that matches one sender's messages,
+            such as "from:news@example.com", as sender_term returns
 
     Returns:
         A query such as "(category:updates label:inbox) from:news@example.com".
     """
-    return f"({query}) from:{sender}"
+    return f"({query}) {sender_term}"
+
+
+def sender_term(address: str, subject: str) -> str:
+    """Return a Gmail search term that matches the messages of the sender of a message.
+
+    Usually, the sender is the message's From address.  For an address in
+    SPLIT_BY_PHONE_ADDRESSES, the sender is the phone number in the message's
+    subject, if the subject contains one.
+
+    Args:
+        address: the address of a message's From header, such as "news@example.com"
+        subject: the message's Subject header, such as
+            "New voicemail from (206) 555-0123 at 8:57 AM"
+
+    Returns:
+        A search term such as "from:news@example.com", or
+        'from:voice-noreply@google.com subject:"(206) 555-0123"'.
+    """
+    if address in SPLIT_BY_PHONE_ADDRESSES:
+        match = PHONE_NUMBER_RE.search(subject)
+        if match is not None:
+            return f'from:{address} subject:"{match[0]}"'
+    return f"from:{address}"
 
 
 def message_ids(
@@ -697,11 +730,12 @@ def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
         ids: message ids, such as "18c2f0a1b2c3d4e5"
 
     Returns:
-        A map from each sender's email address, in lower case, such as
-        "news@example.com", to the number of messages that the address sent.
-        A message counts toward no sender if its From header has no address
-        that a Gmail "from:" term can hold unquoted, as SEARCHABLE_ADDRESS_RE
-        determines.  Such an address is common in spam.
+        A map from each sender's search term, as sender_term returns, such as
+        "from:news@example.com" (with the address in lower case), to the number
+        of the messages that the term matches.  A message counts toward no
+        sender if its From header has no address that a Gmail "from:" term can
+        hold unquoted, as SEARCHABLE_ADDRESS_RE determines.  Such an address is
+        common in spam.
 
     Raises:
         RuntimeError: if a request fails for another reason, or if it still
@@ -721,13 +755,13 @@ def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
             else:
                 errors.append(f"message {request_id}: {exception}")
             return
-        headers = response.get("payload", {}).get("headers", [])
-        for header in headers:
-            if header.get("name", "").casefold() == "from":
-                address = parseaddr(header.get("value", ""))[1].casefold()
-                if SEARCHABLE_ADDRESS_RE.fullmatch(address):
-                    counts[address] += 1
-                break
+        headers = {
+            header.get("name", "").casefold(): header.get("value", "")
+            for header in response.get("payload", {}).get("headers", [])
+        }
+        address = parseaddr(headers.get("from", ""))[1].casefold()
+        if SEARCHABLE_ADDRESS_RE.fullmatch(address):
+            counts[sender_term(address, headers.get("subject", ""))] += 1
 
     messages = service.users().messages()
     pending = ids
@@ -746,7 +780,10 @@ def sender_counts(service: Any, ids: list[str]) -> Counter[str]:
             for message_id in pending[start : start + BATCH_SIZE]:
                 batch.add(
                     messages.get(
-                        userId="me", id=message_id, format="metadata", metadataHeaders=["From"]
+                        userId="me",
+                        id=message_id,
+                        format="metadata",
+                        metadataHeaders=["From", "Subject"],
                     ),
                     request_id=message_id,
                 )
@@ -771,8 +808,8 @@ def frequent_senders(counts: Counter[str], min_messages: int) -> list[tuple[str,
     """Return each sender in `counts` of at least `min_messages` messages, with its count.
 
     Args:
-        counts: a map from each sender's email address, such as
-            "news@example.com", to the number of messages that the address sent
+        counts: a map from each sender's search term, such as
+            "from:news@example.com", to the number of messages that the term matches
         min_messages: the least number of messages of a sender in the result
 
     Returns:

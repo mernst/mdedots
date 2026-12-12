@@ -36,7 +36,8 @@ def fake_service(froms, failures=None):
     """Return a fake Gmail API service whose messages have the From headers in `froms`.
 
     Args:
-        froms: a map from a message id to the value of its From header
+        froms: a map from a message id to the value of its From header, or to
+            a pair of the values of its From header and its Subject header
         failures: a map from a message id to the HTTP statuses of the failures
             that successive requests for the message produce, after which the
             requests succeed
@@ -59,7 +60,10 @@ def fake_service(froms, failures=None):
                 if failures.get(message_id):
                     self.callback(message_id, None, FakeHttpError(failures[message_id].pop(0)))
                     continue
-                response = {"payload": {"headers": [{"name": "From", "value": froms[message_id]}]}}
+                value = froms[message_id]
+                sender, subject = value if isinstance(value, tuple) else (value, "")
+                headers = [{"name": "From", "value": sender}, {"name": "Subject", "value": subject}]
+                response = {"payload": {"headers": headers}}
                 self.callback(message_id, response, None)
 
     class Messages:
@@ -116,9 +120,9 @@ class SenderCountsTest(unittest.TestCase):
         }
 
         counts = mail_review.sender_counts(fake_service(froms), ["a", "b", "c"])
-        self.assertEqual(counts, {"news@example.com": 2, "other@example.org": 1})
+        self.assertEqual(counts, {"from:news@example.com": 2, "from:other@example.org": 1})
         self.assertEqual(
-            mail_review.refined_query("a OR b", "news@example.com"),
+            mail_review.refined_query("a OR b", "from:news@example.com"),
             "(a OR b) from:news@example.com",
         )
 
@@ -126,7 +130,28 @@ class SenderCountsTest(unittest.TestCase):
         """An address that a "from:" term cannot hold unquoted counts toward no sender."""
         froms = {"a": "Bank <alerts bank@x.com>", "b": "no-at-sign", "c": "ok@x.com"}
         counts = mail_review.sender_counts(fake_service(froms), ["a", "b", "c"])
-        self.assertEqual(counts, {"ok@x.com": 1})
+        self.assertEqual(counts, {"from:ok@x.com": 1})
+
+    def test_splits_google_voice_by_phone_number(self) -> None:
+        """Google Voice messages count toward the phone number in the subject."""
+        voice = "Google Voice <voice-noreply@google.com>"
+        froms = {
+            "a": (voice, "New voicemail from (206) 555-0123 at 8:57 AM"),
+            "b": (voice, "New text message from (206) 555-0123"),
+            "c": (voice, "New voicemail from +1 425-555-0199 at 2:08 PM"),
+            "d": (voice, "Your Google Voice account"),
+            "e": ("news@example.com", "Call (206) 555-0123"),
+        }
+        counts = mail_review.sender_counts(fake_service(froms), list(froms))
+        self.assertEqual(
+            counts,
+            {
+                'from:voice-noreply@google.com subject:"(206) 555-0123"': 2,
+                'from:voice-noreply@google.com subject:"+1 425-555-0199"': 1,
+                "from:voice-noreply@google.com": 1,
+                "from:news@example.com": 1,
+            },
+        )
 
     @mock.patch.object(mail_review, "RETRY_BASE_SECONDS", 0)
     def test_retries_rate_limited_requests(self) -> None:
@@ -135,7 +160,7 @@ class SenderCountsTest(unittest.TestCase):
         service = fake_service(froms, {"a": [429, 503]})
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             counts = mail_review.sender_counts(service, ["a", "b"])
-        self.assertEqual(counts, {"x@example.com": 2})
+        self.assertEqual(counts, {"from:x@example.com": 2})
         self.assertEqual(stderr.getvalue().count("retrying"), 2)
 
     @mock.patch.object(mail_review, "RETRY_BASE_SECONDS", 0)
@@ -153,7 +178,7 @@ class SenderCountsTest(unittest.TestCase):
         service = fake_service({"a": "x@example.com", "b": "x@example.com"}, {"b": [404]})
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             counts = mail_review.sender_counts(service, ["a", "b"])
-        self.assertEqual(counts, {"x@example.com": 1})
+        self.assertEqual(counts, {"from:x@example.com": 1})
         self.assertIn("no longer exist", stderr.getvalue())
 
     def test_other_error_fails(self) -> None:
@@ -257,12 +282,12 @@ class MainTest(unittest.TestCase):
 
     def test_opens_most_frequent_first(self) -> None:
         """Open senders in decreasing order of count, and alphabetically among ties."""
-        counts = {"b@x": 3, "a@x": 5, "c@x": 5, "d@x": 1}
+        counts = {"from:b@x": 3, "from:a@x": 5, "from:c@x": 5, "from:d@x": 1}
         self.assertEqual(self.run_main(counts), ["a@x", "c@x", "b@x"])
 
     def test_max_senders(self) -> None:
         """Open only the most frequent senders when there are more than --max-senders."""
-        counts = {"b@x": 3, "a@x": 5, "c@x": 4}
+        counts = {"from:b@x": 3, "from:a@x": 5, "from:c@x": 4}
         self.assertEqual(self.run_main(counts, "--max-senders", "2"), ["a@x", "c@x"])
         self.assertEqual(self.run_main(counts, "--max-senders", "0"), ["a@x", "c@x", "b@x"])
 
