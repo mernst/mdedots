@@ -19,9 +19,9 @@ For example:
     mail-frequent-senders.py 'https://mail.google.com/mail/u/2/#search/category%3Aupdates+label%3Ainbox'
 
 For each sender of at least N messages (default 3) that match the search, this
-script opens a new browser window that shows the search refined to that sender,
+script opens a new browser tab that shows the search refined to that sender,
 as in "(category:updates label:inbox) from:news@example.com".  It opens the
-windows in decreasing order of message count, and it opens at most M windows
+tabs in decreasing order of message count, and it opens at most M tabs
 (default 20), for the M most frequent senders.
 
 See mail_review.py, in this directory, for the account configuration and the
@@ -140,7 +140,7 @@ def main() -> None:
         query,
         include_spam_trash=SPAM_TRASH_TERM_RE.search(query) is not None,
         min_messages=args.min_messages,
-        max_windows=args.max_senders,
+        max_tabs=args.max_senders,
     )
     if not opened:
         print(f"No sender has {args.min_messages} or more messages that match: {query}")

@@ -29,7 +29,7 @@ from mail_review import Review, Section, private_searches, review_sections, star
 
 # Every search names the labels or categories that it needs, so no prefix
 # restricts them, and none of them is about spam or trash.
-WEEKLY_REVIEW = Review(sender_min_messages=4, sender_max_windows=20)
+WEEKLY_REVIEW = Review(sender_min_messages=4, sender_max_tabs=20)
 
 WEEKLY_REVIEW_SECTIONS: tuple[Section, ...] = (
     Section(

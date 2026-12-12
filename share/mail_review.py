@@ -128,14 +128,14 @@ class Review:
     When `sender_min_messages` is not None, then before review_section opens
     a section's searches, it opens a search for each sender of at least
     `sender_min_messages` of a search's messages (for each search of the
-    section, at most `sender_max_windows` of them, for the most frequent
+    section, at most `sender_max_tabs` of them, for the most frequent
     senders), and it waits for the user to review those searches.
     """
 
     query_prefix: str = ""
     include_spam_trash: bool = False
     sender_min_messages: int | None = None
-    sender_max_windows: int = 10
+    sender_max_tabs: int = 10
 
     def query(self, search_term: str) -> str:
         """Restrict a search term to the part of the mailbox that this review covers.
@@ -792,16 +792,16 @@ def open_frequent_senders(
     *,
     include_spam_trash: bool,
     min_messages: int,
-    max_windows: int,
+    max_tabs: int,
 ) -> int:
-    """Open a browser window that searches for each frequent sender of the messages of `query`.
+    """Open a browser tab that searches for each frequent sender of the messages of `query`.
 
-    Each window shows `query` refined to one sender of at least `min_messages`
+    Each tab shows `query` refined to one sender of at least `min_messages`
     of the messages that match `query`.  This procedure counts the senders of
-    only the newest MAX_SENDER_MESSAGES messages.  It opens the windows in
-    decreasing order of message count, and it opens at most `max_windows` of
+    only the newest MAX_SENDER_MESSAGES messages.  It opens the tabs in
+    decreasing order of message count, and it opens at most `max_tabs` of
     them, for the most frequent senders.  It prints each sender and the
-    sender's count, including those of the frequent senders whose windows it
+    sender's count, including those of the frequent senders whose tabs it
     does not open.
 
     Args:
@@ -811,12 +811,12 @@ def open_frequent_senders(
         query: a Gmail query, such as "category:updates label:inbox"
         include_spam_trash: True if the search also considers messages in the
             spam and trash folders, which the Gmail API ignores by default
-        min_messages: the least number of messages of a sender whose window
+        min_messages: the least number of messages of a sender whose tab
             this procedure opens
-        max_windows: the most windows that this procedure opens, or 0 for no limit
+        max_tabs: the most tabs that this procedure opens, or 0 for no limit
 
     Returns:
-        The number of windows that this procedure opened.
+        The number of tabs that this procedure opened.
     """
     ids = message_ids(service, query, include_spam_trash, limit=MAX_SENDER_MESSAGES)
     if len(ids) < min_messages:
@@ -825,13 +825,13 @@ def open_frequent_senders(
     frequent = frequent_senders(sender_counts(service, ids), min_messages)
     if not frequent:
         return 0
-    to_open = frequent[:max_windows] if max_windows > 0 else frequent
+    to_open = frequent[:max_tabs] if max_tabs > 0 else frequent
     newest = "newest " if len(ids) == MAX_SENDER_MESSAGES else ""
     print(f"Frequent senders of the {newest}{len(ids)} messages that match: {query}")
     for sender, count in to_open:
         print(f"{count:5}  {sender}")
         url = gmail_search_url(browser_slot, refined_query(query, sender))
-        if not webbrowser.open_new(url):
+        if not webbrowser.open_new_tab(url):
             warn(f"no browser accepted {url}")
         time.sleep(TAB_DELAY_SECONDS)
     unopened = frequent[len(to_open) :]
@@ -928,9 +928,9 @@ def open_sender_searches(session: AccountSession, query: str, review: Review) ->
         review: the review whose search `query` is, which has a sender_min_messages
 
     Returns:
-        The number of windows that this procedure opened.  If the Gmail API
+        The number of tabs that this procedure opened.  If the Gmail API
         cannot read the messages, this procedure prints a warning and opens no
-        window.
+        tab.
 
     Raises:
         RuntimeError: if the Gmail API fails for a reason other than a temporary one.
@@ -943,7 +943,7 @@ def open_sender_searches(session: AccountSession, query: str, review: Review) ->
             query,
             include_spam_trash=review.include_spam_trash,
             min_messages=review.sender_min_messages,
-            max_windows=review.sender_max_windows,
+            max_tabs=review.sender_max_tabs,
         )
     except Exception as error:
         if not isinstance(error, RuntimeError) and not is_transient_api_error(error):
@@ -966,7 +966,7 @@ def review_section(section: Section, sessions: tuple[AccountSession, ...], revie
 
     If `review` has a sender_min_messages, then first open a search for each
     frequent sender of each of the section's searches, in each account.  If
-    that opens any window, wait for the user to review those windows before
+    that opens any tab, wait for the user to review those tabs before
     opening the section's searches.  The user's review typically leaves fewer
     messages for the section's searches, and none for some of them.
     """

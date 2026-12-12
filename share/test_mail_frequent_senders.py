@@ -249,7 +249,7 @@ class MainTest(unittest.TestCase):
                 mail_review, "sender_counts", return_value=mail_review.Counter(counts)
             ),
             mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0),
-            mock.patch.object(mail_review.webbrowser, "open_new", side_effect=opened.append),
+            mock.patch.object(mail_review.webbrowser, "open_new_tab", side_effect=opened.append),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             mfs.main()

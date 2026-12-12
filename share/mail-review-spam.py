@@ -40,7 +40,7 @@ SPAM_REVIEW = Review(
     query_prefix="in:spam",
     include_spam_trash=True,
     sender_min_messages=4,
-    sender_max_windows=20,
+    sender_max_tabs=20,
 )
 
 GERMAN_TERMS = (
