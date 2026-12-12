@@ -2218,19 +2218,24 @@ ci_failure_lines() {
 # the file, and git adds or removes such a section when a process in another worktree
 # creates or deletes a branch, as `git-new-branch` does.
 repository_state() {
-  local head_branch entry variable
+  local head_ref head_branch entry key variable
   git rev-parse HEAD
-  head_branch=$(git symbolic-ref -q --short HEAD)
-  git symbolic-ref -q HEAD
+  # Not `git symbolic-ref --short`, which prints "heads/foo" for branch "foo" if a tag
+  # "foo" also exists.
+  head_ref=$(git symbolic-ref -q HEAD)
+  [ -z "$head_ref" ] || printf '%s\n' "$head_ref"
+  head_branch=${head_ref#refs/heads/}
   # Each entry is "KEY\nVALUE", such as "branch.main.remote\norigin".  A branch name can
   # contain ".", but a variable name cannot, so the entry is a setting of the branch that
-  # HEAD names if the text between "branch.$head_branch." and the newline has no ".".
+  # HEAD names if the text between "branch.$head_branch." and the newline has no ".".  A
+  # key with no "." after "branch.", such as "branch.autoSetupRebase", is a setting of no
+  # particular branch, so the hash includes it.
   git config --file "$(git rev-parse --git-path config)" --list -z \
     | while IFS= read -r -d '' entry; do
-      variable=${entry#"branch.$head_branch."}
-      variable=${variable%%$'\n'*}
-      if [[ $entry != branch.* ]] \
-        || { [ -n "$head_branch" ] && [ "$variable" != "${entry%%$'\n'*}" ] \
+      key=${entry%%$'\n'*}
+      variable=${key#"branch.$head_branch."}
+      if [[ $key != branch.*.* ]] \
+        || { [ -n "$head_branch" ] && [ "$variable" != "$key" ] \
           && [[ $variable != *.* ]]; }; then
         printf '%s\0' "$entry"
       fi
