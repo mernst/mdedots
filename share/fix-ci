@@ -250,6 +250,55 @@
 # that holds its whole output.  If the hooks succeed on HEAD, this tells Claude Code that
 # they fail in CI but not on this machine.
 #
+# Rewrapping long Markdown lines:  If that run of the hooks fails, and its output shows
+# that a hook whose id starts with "markdownlint", such as `markdownlint-cli2`, failed and
+# reported only errors of the rule MD013/line-length, as in "docs/CHANGELOG.md:36:81
+# error MD013/line-length Line length [Expected: 80; Actual: 91]", each on a line of an
+# ordinary paragraph or of a list item's paragraph, then this rewraps each such paragraph
+# to the line length limit that the errors report (80 in the example), before it runs
+# Claude Code.  It does not rewrap if the output names a line of a heading, a table, a
+# block quote, fenced or indented code, HTML, a link reference definition, front matter,
+# or an HTML comment, nor if markdownlint's summary, as in "Summary: 2 issues in 1
+# file", counts an error that this does not recognize.  In each paragraph, this leaves
+# the lines before the first line that markdownlint reports unchanged, and fills the
+# words from that line to the end of the paragraph greedily into lines of at most the
+# limit.  It keeps the paragraph's indentation, a list item's marker, and the hanging
+# indentation of the item's later lines, and it keeps the spaces between two words on
+# the same line, such as two spaces after a sentence.  Where it joins two lines, it
+# separates their words by two spaces if the file contains a sentence that two spaces
+# follow (a ".", "?", or "!" followed by two spaces and a non-space character), the
+# first line ends a sentence (its last word ends with ".", "?", "!", or ":", possibly
+# followed by closing punctuation such as ")"), the second line starts one (its first
+# word starts with a capital letter or a digit, possibly after opening punctuation such
+# as "(", or with "`"), and the line break is outside a code span; otherwise, by one
+# space.  It never splits a word, and it never starts a line with a word that Markdown
+# could parse differently there, such as "-", "1.", "#", ">", "|", "===", "```", "<b>",
+# or "[label]:"; it moves the previous word to the new line instead.  It does not
+# rewrap, and changes no file, if a word does not fit on a line, as for a long URL, if
+# moving words cannot keep such a word from starting a line, if a line to rewrap ends
+# with a space or a backslash (a hard line break) or contains a tab, if a later line of
+# the paragraph is indented differently from the second line that it rewraps, or if a
+# file contains a carriage return.  Then it runs the markdownlint hooks again, with the
+# command with which it ran the failed hooks but with only those hooks' ids, under
+# `timeout` but not under `build-slot`.  If they succeed and change no file, this
+# commits the rewrapped files with the message "Rewrap long Markdown lines" and pushes
+# the commit to the pull request's branch, which starts a new CI run, and tells Claude
+# Code so.  If the push succeeds, `git-pull-upstream` did not fail, the rerunning of the
+# failed steps left nothing for Claude Code to do, and for each job that a rerun does
+# not fix, `rerun-failed-ci` reports only failed hooks that are among those markdownlint
+# hooks (with a line such as "  prek: not transient; failed hooks: markdownlint-cli2"
+# and no other suffix), then this exits without running Claude Code, and you can run
+# this command again after the new CI run finishes.  This does not rewrap under the
+# conditions under which it does not reformat (described below), except that the
+# working copy is always clean here:  the pull request is blocked by an open
+# prerequisite, HEAD is not the head commit of the pull request, the pull request's
+# branch in the push remote is not at that commit, or a merge, rebase, cherry-pick, or
+# revert is in progress.  If it cannot rewrap, if the hooks fail or change files after
+# the rewrapping, or if the commit fails, this restores the files to HEAD and tells
+# Claude Code why.  If the push fails, it handles the failure as it handles a failed
+# push of the formatter's changes, described below, and tells Claude Code to rewrap the
+# lines too.
+#
 # If `rerun-failed-ci` reports that a Gradle task failed (with a line that contains
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
 # and to confirm its fix, by running that task, as in `./gradlew
@@ -3366,6 +3415,29 @@ build_hook_re='gradle|spotless|maven|mvn'
 # string if run_failed_hooks ran no hook.
 failed_hooks_context=""
 
+# Prints the script that runs the hooks whose ids are $2, $3, and so on, given the script
+# $1 that runs every hook, such as "prek run --all-files --show-diff-on-failure".  With
+# no hook, it prints $1.  `pre-commit run` runs at most one hook, so if $1 starts with
+# "pre-commit ", the script runs $1 once for each hook, followed by the hook's id, and
+# runs each one even after another fails.  Otherwise, the script is $1 followed by the
+# ids.
+hook_script() {
+  local base=$1 id
+  shift
+  if [ "$#" -eq 0 ]; then
+    printf '%s\n' "$base"
+  elif [[ $base == "pre-commit "* ]]; then
+    echo "status=0"
+    for id in "$@"; do
+      echo "$base $id || status=1"
+    done
+    # shellcheck disable=SC2016 # The $ is the script's, not this shell's.
+    echo 'exit "$status"'
+  else
+    printf '%s %s\n' "$base" "$*"
+  fi
+}
+
 # Runs on HEAD the hooks of prek or pre-commit that `rerun-failed-ci` reports as failed
 # in a job (with a line that failed_hooks_line_re matches) whose step that ran the hooks
 # rerun_failed_steps did not rerun, and sets failed_hooks_context to describe each run.
@@ -3398,9 +3470,9 @@ run_failed_hooks() {
     return 0
   fi
   # For each distinct script that runs hooks:  the script, the shell that runs it, the
-  # jobs whose hooks it runs, separated by ", ", and its hooks, separated by spaces, or
-  # the empty string if it runs every hook.
-  local scripts=() shells=() script_jobs=() script_hooks=()
+  # jobs whose hooks it runs, separated by ", ", its hooks, separated by spaces, or the
+  # empty string if it runs every hook, and the script that runs every hook.
+  local scripts=() shells=() script_jobs=() script_hooks=() bases=()
   local line job hook_list step_json reason base shell script id i found
   local ids=()
   while IFS= read -r line; do
@@ -3433,19 +3505,7 @@ run_failed_hooks() {
         continue 2
       fi
     done
-    if [ "${#ids[@]}" -eq 0 ]; then
-      script=$base
-    elif [[ $base == "pre-commit "* ]]; then
-      # `pre-commit run` runs at most one hook.
-      script="status=0"
-      for id in "${ids[@]}"; do
-        script+=$'\n'"$base $id || status=1"
-      done
-      # shellcheck disable=SC2016 # The $ is the script's, not this shell's.
-      script+=$'\n''exit "$status"'
-    else
-      script="$base ${ids[*]}"
-    fi
+    script=$(hook_script "$base" "${ids[@]}")
     found=false
     for i in "${!scripts[@]}"; do
       if [ "${scripts[i]}" = "$script" ]; then
@@ -3456,10 +3516,14 @@ run_failed_hooks() {
     done
     if [ "$found" = false ]; then
       scripts+=("$script") shells+=("$shell") script_jobs+=("$job") script_hooks+=("${ids[*]}")
+      bases+=("$base")
     fi
   done <<< "$lines"
   local script_file output_file runner=() status state_before start_seconds
   local timeout_note restored_note result
+  # The index of the first script whose run failed and whose output shows that a hook
+  # whose id starts with "markdownlint" failed, or the empty string if there is none.
+  local markdownlint_run=""
   for i in "${!scripts[@]}"; do
     script_file=$tmp_dir/hooks-$((i + 1)).sh
     output_file=$tmp_dir/hooks-$((i + 1)).out
@@ -3506,6 +3570,9 @@ when CI runs another version of a hook's tool, or a hook depends on the CI servi
 environment.  Determine the cause from the CI log.  File $output_file holds its output."
     else
       echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} failed on HEAD (exit status $status$timeout_note)." >&2
+      if [ -z "$markdownlint_run" ] && grep -a -q -e 'hook id: markdownlint' "$output_file"; then
+        markdownlint_run=$i
+      fi
       result="It failed with exit status $status$timeout_note.${restored_note:-  }File \
 $output_file holds its whole output.  The end of its output (at most 100 lines and \
 16384 bytes) was:
@@ -3523,6 +3590,611 @@ ${scripts[i]}
 
 $result"
   done
+  if [ -n "$markdownlint_run" ]; then
+    rewrap_long_markdown_lines "$tmp_dir/hooks-$((markdownlint_run + 1)).out" \
+      "${bases[markdownlint_run]}" "${shells[markdownlint_run]}" "$toplevel"
+  fi
+}
+
+# A Python program that rewraps the paragraphs of Markdown files whose lines are too long.
+# Its arguments are OUTPUT-FILE and TOPLEVEL, where OUTPUT-FILE holds the output of
+# `prek run` or `pre-commit run`, which ran in directory TOPLEVEL.  If no hook whose id
+# starts with "markdownlint" failed in it, the program exits with status 2.  If each
+# error that each such hook reported is MD013/line-length on a line of a paragraph, the
+# program rewraps each such paragraph, prints the ids of those hooks on one line,
+# separated by spaces, then prints each file that it rewrote, one per line, relative to
+# TOPLEVEL, and exits with status 0.  Otherwise, it prints why on standard error, changes
+# no file, and exits with status 1.  The header comment of this file says how it
+# rewraps.
+IFS= read -r -d '' rewrap_markdown_py << 'END_OF_PYTHON'
+import os
+import re
+import sys
+
+
+# Matches an ANSI escape sequence, such as one that sets a color.
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Matches the line in which prek or pre-commit reports a hook's result, as in
+# "markdownlint-cli2.....Failed" or "shellcheck....(no files to check)Skipped".
+STATUS_RE = re.compile(r"(\.Passed|\.Failed|Skipped)\s*$")
+# Matches the line that names the hook, after the line that STATUS_RE matches.
+HOOK_ID_RE = re.compile(r"^\s*- hook id: (\S+)\s*$")
+# Matches a diagnostic of markdownlint, as in "docs/CHANGELOG.md:36:81 error
+# MD013/line-length Line length [Expected: 80; Actual: 91]".  Captures the file, the line
+# number, the rule, such as "MD013/line-length", and the rest of the message.
+DIAGNOSTIC_RE = re.compile(
+    r"^\s*(\S+?):(\d+)(?::\d+)? (?:(?:error|warning) )?(MD\d+/\S+) (.*)$"
+)
+# Matches markdownlint-cli2's summary, as in "Summary: 1 issue in 1 file" or "Summary: 2
+# error(s)", and captures the number of errors.
+SUMMARY_RE = re.compile(r"^\s*Summary: (\d+) (?:issue|error)")
+# Matches the message of an MD013 diagnostic and captures the line length limit.
+EXPECTED_RE = re.compile(r"\[Expected: (\d+); Actual: \d+")
+
+# Matches the start of a list item, and captures its indentation, its marker and the
+# spaces after it, and its content.
+LIST_ITEM_RE = re.compile(r"^( *)((?:[-*+]|\d{1,9}[.)])(?: +|$))(.*)$")
+# Matches a line that starts a block other than a paragraph or a list item, or that is
+# part of one:  an ATX heading, a fence, a block quote, an HTML block, a table row, a
+# thematic break or setext heading underline, or a link reference definition.
+OTHER_BLOCK_RE = re.compile(
+    r"^ {0,3}(#{1,6}(\s|$)|```|~~~|>|<|\||[-=*_]{2,}\s*$|\[[^\]]+\]:)"
+)
+# Matches a word that Markdown would parse differently at the start of a line than
+# after another word:  a list marker such as "-" or "1.", a heading's "#", a block
+# quote's ">", a table row's "|", a thematic break or a setext heading's underline such
+# as "---" or "===", a fence such as "```", an HTML tag, or a link reference definition
+# such as "[label]:".  It errs on the side of matching, as for "<b>" or "|x|", which
+# Markdown parses differently only in some contexts.
+LINE_START_RE = re.compile(
+    r"^([-*+]$|#{1,6}$|>|\||[-=*_]+$|\d{1,9}[.)]$|```|~~~|<|\[[^\]]*\]:)"
+)
+# Matches the delimiter row of a table, as in "| --- | :-: |" or "--|--".
+TABLE_DELIMITER_RE = re.compile(r"^ *\|? *:?-+:? *(\| *:?-+:? *)+\|? *$|^ *\| *:?-+:? *\|? *$")
+# Matches a setext heading's underline, as in "===" or "---".
+SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(=+|-+) *$")
+# Matches a line that ends a paragraph above it:  an ATX heading, a thematic break, or a
+# fence.
+PARAGRAPH_STOP_RE = re.compile(r"^ {0,3}(#{1,6}( |$)|([-*_] *){3,}$|```|~~~)")
+# Matches the end of a sentence:  a word that ends with ".", "?", "!", or ":", possibly
+# followed by closing punctuation.
+SENTENCE_END_RE = re.compile(r"[.?!:][)\"'\]*_`]*$")
+# Matches the start of a sentence:  a word that starts with a capital letter or a digit,
+# possibly after opening punctuation, or with a code span.
+SENTENCE_START_RE = re.compile(r"^([(\"'\[*_]*[A-Z0-9]|`)")
+# Matches a mid-line sentence end followed by two spaces, as in "end.  Next".
+TWO_SPACES_RE = re.compile(r"[.?!]  \S")
+
+
+class GiveUp(Exception):
+    """A reason not to rewrap."""
+
+
+def failed_markdownlint_sections(text):
+    """Return the output of each hook whose id starts with "markdownlint" and that failed.
+
+    Args:
+        text: the output of `prek run` or `pre-commit run`, without ANSI escapes.
+
+    Returns:
+        a dict that maps the id of each such hook to the list of its output lines.
+    """
+    sections = {}
+    lines = text.split("\n")
+    current = None
+    for i, line in enumerate(lines):
+        if STATUS_RE.search(line):
+            current = None
+            match = HOOK_ID_RE.match(lines[i + 1]) if i + 1 < len(lines) else None
+            if (
+                line.rstrip().endswith("Failed")
+                and match
+                and match[1].startswith("markdownlint")
+            ):
+                current = sections.setdefault(match[1], [])
+        elif current is not None:
+            current.append(line)
+    return sections
+
+
+def is_list_item(line):
+    """Return the match of LIST_ITEM_RE if `line` starts a list item, or None."""
+    match = LIST_ITEM_RE.match(line)
+    if match and not OTHER_BLOCK_RE.match(line):
+        return match
+    # A thematic break such as "- - -" or "***" is not a list item.
+    return None
+
+
+def indentation(line):
+    """Return the number of spaces at the start of `line`."""
+    return len(line) - len(line.lstrip(" "))
+
+
+def non_paragraph_lines(lines):
+    """Return the indices of the lines in fenced code, front matter, or HTML comments."""
+    result = set()
+    i = 0
+    if lines and lines[0] == "---":
+        result.add(0)
+        i = 1
+        while i < len(lines):
+            result.add(i)
+            if lines[i] in ("---", "..."):
+                i += 1
+                break
+            i += 1
+    fence = None
+    in_comment = False
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip(" ")
+        if fence is not None:
+            result.add(i)
+            if stripped.startswith(fence) and stripped.strip(fence[0]).strip() == "":
+                fence = None
+        elif in_comment:
+            result.add(i)
+            if "-->" in line:
+                in_comment = False
+        else:
+            match = re.match(r"(`{3,}|~{3,})", stripped)
+            if match:
+                fence = match[1]
+                result.add(i)
+            elif stripped.startswith("<!--"):
+                result.add(i)
+                in_comment = "-->" not in stripped[4:]
+        i += 1
+    return result
+
+
+def paragraph_bounds(lines, index, excluded):
+    """Return the paragraph that contains line `index`.
+
+    Args:
+        lines: the lines of a file.
+        index: the index of a line.
+        excluded: the indices of the lines that are not in any paragraph.
+
+    Returns:
+        (start, end, list_match):  the indices of the paragraph's first line and of the
+        line after its last line, and the match of LIST_ITEM_RE on its first line if it is
+        the first paragraph of a list item, or None.
+
+    Raises:
+        GiveUp: if line `index` is not in a paragraph.
+    """
+
+    def check(i):
+        line = lines[i]
+        if i in excluded:
+            raise GiveUp(f"line {i + 1} is in fenced code, front matter, or a comment")
+        if OTHER_BLOCK_RE.match(line) and not is_list_item(line):
+            raise GiveUp(
+                f"line {i + 1} is a heading, a table row, HTML, a block quote, or another"
+                " block that is not a paragraph"
+            )
+        if line.strip() == "":
+            raise GiveUp(f"line {i + 1} is blank")
+        if "\t" in line:
+            raise GiveUp(f"line {i + 1} contains a tab")
+
+    check(index)
+    start = index
+    while (
+        not is_list_item(lines[start])
+        and start > 0
+        and lines[start - 1].strip()
+        and start - 1 not in excluded
+        and not PARAGRAPH_STOP_RE.match(lines[start - 1])
+    ):
+        check(start - 1)
+        start -= 1
+    end = index + 1
+    while (
+        end < len(lines)
+        and lines[end].strip()
+        and not is_list_item(lines[end])
+        and not OTHER_BLOCK_RE.match(lines[end])
+        and end not in excluded
+    ):
+        check(end)
+        end += 1
+    if end < len(lines) and SETEXT_UNDERLINE_RE.match(lines[end]):
+        raise GiveUp(f"line {end + 1} makes the paragraph a heading")
+    for i in range(start, end):
+        if TABLE_DELIMITER_RE.match(lines[i]):
+            raise GiveUp(f"line {i + 1} is part of a table")
+    list_match = is_list_item(lines[start])
+    if list_match is None and indentation(lines[start]) >= 4:
+        # An indented paragraph is a code block unless it continues a list item.
+        content_column = None
+        for i in range(start - 1, -1, -1):
+            if lines[i].strip() and indentation(lines[i]) < indentation(lines[start]):
+                match = is_list_item(lines[i])
+                if match:
+                    content_column = len(match[1]) + len(match[2])
+                break
+        if content_column is None or not (
+            content_column <= indentation(lines[start]) < content_column + 4
+        ):
+            raise GiveUp(f"line {start + 1} starts an indented code block")
+    return start, end, list_match
+
+
+def rewrap(lines, first, end, start, list_match, limit, two_spaces):
+    """Return the lines that replace lines `first` through `end` - 1 of a paragraph.
+
+    Args:
+        lines: the lines of a file.
+        first: the index of the first line to rewrap.
+        end: the index of the line after the paragraph.
+        start: the index of the paragraph's first line.
+        list_match: the match of LIST_ITEM_RE on line `start`, or None.
+        limit: the maximum length of a line.
+        two_spaces: True if a line break after a sentence becomes two spaces.
+
+    Raises:
+        GiveUp: if this cannot rewrap the lines.
+    """
+    for i in range(first, end):
+        if lines[i] != lines[i].rstrip() or lines[i].endswith("\\"):
+            raise GiveUp(f"line {i + 1} ends with a space or a backslash")
+    # The text before the first word of the first line, such as "  " or "* ".
+    if first == start and list_match:
+        lead = list_match[1] + list_match[2]
+    else:
+        lead = " " * indentation(lines[first])
+    # The indentation of each later line.
+    if first + 1 < end:
+        indent = " " * indentation(lines[first + 1])
+    elif list_match:
+        indent = " " * (len(list_match[1]) + len(list_match[2]))
+    else:
+        indent = lead
+    for i in range(first + 1, end):
+        if " " * indentation(lines[i]) != indent:
+            raise GiveUp(f"line {i + 1} is indented differently from line {first + 2}")
+    if list_match and len(indent) != len(list_match[1]) + len(list_match[2]):
+        raise GiveUp(f"line {first + 2} is not indented to the content of its list item")
+    # Each word and the spaces after it within its line, or None after a line's last word.
+    words = []
+    separators = []
+    for i in range(first, end):
+        text = lines[i][len(lead) :] if i == first else lines[i][len(indent) :]
+        for match in re.finditer(r"(\S+)( *)", text):
+            words.append(match[1])
+            separators.append(match[2] or None)
+    if not words:
+        raise GiveUp("the paragraph has no words")
+    separators[-1] = ""
+    # Fill in the separator at each line break, outside of code spans.
+    backticks = 0
+    for k, word in enumerate(words):
+        backticks += word.count("`")
+        if separators[k] is None:
+            if (
+                two_spaces
+                and backticks % 2 == 0
+                and SENTENCE_END_RE.search(word)
+                and SENTENCE_START_RE.match(words[k + 1])
+            ):
+                separators[k] = "  "
+            else:
+                separators[k] = " "
+    # Greedy filling:  each output line is a list of indices into words.
+    output = [[0]]
+    for k in range(1, len(words)):
+        line = output[-1]
+        length = len(lead if len(output) == 1 else indent) + sum(
+            len(words[j]) + len(separators[j]) for j in line
+        )
+        if length + len(words[k]) <= limit:
+            line.append(k)
+            continue
+        moved = [k]
+        while LINE_START_RE.match(words[moved[0]]):
+            if len(line) <= 1:
+                raise GiveUp(
+                    f"a line would start with {words[moved[0]]!r}, which Markdown would"
+                    " parse differently there"
+                )
+            moved.insert(0, line.pop())
+        output.append(moved)
+    result = []
+    for n, line in enumerate(output):
+        text = (lead if n == 0 else indent) + "".join(
+            words[j] + (separators[j] if j != line[-1] else "") for j in line
+        )
+        if len(text) > limit:
+            raise GiveUp(f"the word {words[line[-1]]!r} does not fit on a line")
+        result.append(text)
+    return result
+
+
+def rewrap_file(path, line_numbers, limit):
+    """Return the new contents of file `path`, after rewrapping its paragraphs.
+
+    Args:
+        path: the name of a Markdown file.
+        line_numbers: the numbers, starting at 1, of the lines that are too long.
+        limit: the maximum length of a line.
+
+    Raises:
+        GiveUp: if this cannot rewrap a paragraph.
+    """
+    with open(path, encoding="utf-8", newline="") as f:
+        text = f.read()
+    if "\r" in text:
+        raise GiveUp(f"{path} contains a carriage return")
+    lines = text.split("\n")
+    two_spaces = TWO_SPACES_RE.search(text) is not None
+    excluded = non_paragraph_lines(lines)
+    # Each paragraph, as (start, end, list_match), and its first long line.
+    paragraphs = {}
+    for number in sorted(line_numbers):
+        if number < 1 or number > len(lines):
+            raise GiveUp(f"{path} has no line {number}")
+        start, end, list_match = paragraph_bounds(lines, number - 1, excluded)
+        if start not in paragraphs:
+            paragraphs[start] = (end, list_match, number - 1)
+    for start in sorted(paragraphs, reverse=True):
+        end, list_match, first = paragraphs[start]
+        lines[first:end] = rewrap(lines, first, end, start, list_match, limit, two_spaces)
+    return "\n".join(lines)
+
+
+def main():
+    output_file, toplevel = sys.argv[1], sys.argv[2]
+    with open(output_file, encoding="utf-8", errors="replace") as f:
+        text = ANSI_RE.sub("", f.read())
+    sections = failed_markdownlint_sections(text)
+    if not sections:
+        sys.exit(2)
+    try:
+        # Maps each file to the numbers of its lines that are too long.
+        long_lines = {}
+        limits = set()
+        for hook, section in sections.items():
+            count = 0
+            expected_count = None
+            for line in section:
+                match = DIAGNOSTIC_RE.match(line)
+                summary = SUMMARY_RE.match(line)
+                if summary:
+                    expected_count = int(summary[1])
+                    continue
+                if not match:
+                    continue
+                count += 1
+                file, number, rule, message = match.groups()
+                if rule != "MD013/line-length":
+                    raise GiveUp(f"hook {hook} reported {rule}, not only MD013/line-length")
+                expected = EXPECTED_RE.search(message)
+                if not expected:
+                    raise GiveUp(f"hook {hook} reported no line length limit")
+                limits.add(int(expected[1]))
+                long_lines.setdefault(file, set()).add(int(number))
+            if count == 0:
+                raise GiveUp(f"hook {hook} failed but reported no MD013/line-length error")
+            if expected_count is not None and expected_count != count:
+                raise GiveUp(
+                    f"hook {hook} reported {expected_count} errors, but fix-ci recognized"
+                    f" {count}"
+                )
+        if len(limits) != 1:
+            raise GiveUp("the hooks reported different line length limits")
+        limit = limits.pop()
+        root = os.path.realpath(toplevel)
+        contents = {}
+        for file, numbers in long_lines.items():
+            path = os.path.join(toplevel, file)
+            real = os.path.realpath(path)
+            if os.path.islink(path) or not real.startswith(root + os.sep):
+                raise GiveUp(f"{file} is a symbolic link or is outside the working copy")
+            if not os.path.isfile(path):
+                raise GiveUp(f"{file} is not a file")
+            contents[file] = rewrap_file(path, numbers, limit)
+    except GiveUp as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
+    for file, content in contents.items():
+        with open(os.path.join(toplevel, file), "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+    print(" ".join(sections))
+    for file in contents:
+        print(file)
+
+
+main()
+END_OF_PYTHON
+
+# Text for Claude Code that describes what rewrap_long_markdown_lines did, or the empty
+# string if it did nothing.
+rewrap_context=""
+
+# True if rewrap_long_markdown_lines pushed a commit that rewraps long Markdown lines.
+rewrap_pushed=false
+
+# The ids of the hooks whose failures the commit that rewrap_long_markdown_lines pushed
+# fixes, separated by spaces, such as "markdownlint-cli2", or the empty string if it
+# pushed no commit.
+rewrap_fixed_hooks=""
+
+# Restores the tracked files to HEAD, after rewrap_long_markdown_lines rewrapped them.
+# The working copy was clean before.  If the restoration fails, exits with status 1.
+restore_rewrapped_files() {
+  if ! git restore --source=HEAD --staged --worktree -- :/; then
+    echo "$PROGRAM: could not restore the tracked files; \`git status\` shows what changed." >&2
+    exit 1
+  fi
+}
+
+# If file $1, which holds the output of a run of hooks of prek or pre-commit in directory
+# $4, shows that a hook whose id starts with "markdownlint" failed, and each error that it
+# reported is MD013/line-length on a line of a paragraph, rewraps each such paragraph,
+# reruns the hook with the shell $3 and a script that `hook_script $2 HOOK-ID` prints,
+# and if the hook then succeeds, commits the change with the message "Rewrap long
+# Markdown lines" and pushes the commit to the pull request's branch.  Sets
+# rewrap_context, and if the push succeeds, rewrap_pushed and rewrap_fixed_hooks.
+# "Rewrapping long Markdown lines" in the header comment of this file gives the details.
+# If a step fails, restores the files to HEAD.  If the push fails and the push remote
+# does not report the branch's commit, or if the restoration fails, exits with status 1.
+rewrap_long_markdown_lines() {
+  local hooks_output_file=$1 base=$2 shell=$3 toplevel=$4
+  # blocked_context is set by the code that runs `rerun-failed-ci`.
+  if [ -n "$blocked_context" ]; then
+    echo "$PROGRAM: the pull request is blocked by an open prerequisite, so this did not rewrap long Markdown lines." >&2
+    return 0
+  fi
+  if git_operation_in_progress; then
+    echo "$PROGRAM: a merge, rebase, cherry-pick, or revert is in progress, so this did not rewrap long Markdown lines." >&2
+    return 0
+  fi
+  local pr_head pr_branch branch_ref push_remote
+  if ! read -r pr_head pr_branch < <(gh pr view --json headRefOid,headRefName \
+    --jq '.headRefOid + " " + .headRefName' 2> /dev/null) \
+    || [ -z "$pr_branch" ] \
+    || [ "$(git rev-parse HEAD)" != "$pr_head" ]; then
+    echo "$PROGRAM: HEAD is not the head commit of the pull request, or the pull request could not be read, so this did not rewrap long Markdown lines." >&2
+    return 0
+  fi
+  if ! branch_ref=$(git symbolic-ref -q HEAD) \
+    || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
+    || [ -z "$push_remote" ]; then
+    echo "$PROGRAM: HEAD is detached, or \`git push\` has no remote to push to, so this did not rewrap long Markdown lines." >&2
+    return 0
+  fi
+  if [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
+    echo "$PROGRAM: branch $pr_branch in remote $push_remote is not at HEAD, or $push_remote could not be read, so this did not rewrap long Markdown lines." >&2
+    return 0
+  fi
+  local rewrap_output rewrap_errors=$tmp_dir/rewrap.errors status
+  rewrap_output=$(python3 -I -c "$rewrap_markdown_py" "$hooks_output_file" "$toplevel" 2> "$rewrap_errors")
+  status=$?
+  if [ "$status" -eq 2 ]; then
+    return 0
+  fi
+  # Why this did not commit the rewrapped lines, or the empty string if it did.
+  local not_fixed=""
+  if [ "$status" -ne 0 ]; then
+    not_fixed="it could not rewrap them:  $(tail -n 1 "$rewrap_errors")"
+    restore_rewrapped_files
+  fi
+  local hooks files
+  hooks=$(head -n 1 <<< "$rewrap_output")
+  files=$(tail -n +2 <<< "$rewrap_output" | sed 's/^/  /')
+  local script_file=$tmp_dir/rewrap-hooks.sh check_file=$tmp_dir/rewrap-hooks.out
+  local state_before diff_before ids=() runner=()
+  if [ -z "$not_fixed" ]; then
+    echo "$PROGRAM: rewrapped long lines of these Markdown files:" >&2
+    echo "$files" >&2
+    read -r -a ids <<< "$hooks"
+    hook_script "$base" "${ids[@]}" > "$script_file"
+    set_shell_command "$shell" "$script_file"
+    echo "$PROGRAM: running the hooks again, after rewrapping long Markdown lines:" >&2
+    cat "$script_file" >&2
+    state_before=$(repository_state)
+    diff_before=$(git diff --no-ext-diff --binary | sha256sum)
+    # The markdownlint hooks start no build, so they do not wait for build-slot.
+    runner=("${step_runner[@]}")
+    if [ "${runner[0]:-}" = build-slot ]; then
+      runner=("${runner[@]:1}")
+    fi
+    run_step "$check_file" "$toplevel" "${runner[@]}" "${shell_command[@]}"
+    status=$?
+    if [ "$(repository_state)" != "$state_before" ]; then
+      echo "$PROGRAM: the hooks changed HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+      git status --short --branch >&2
+      echo "This left the changes in place.  Inspect them, as with \`git status\`, \`git log\`, and \`git diff\`, undo them, and run $PROGRAM again." >&2
+      exit 1
+    fi
+    if [ "$status" -ne 0 ]; then
+      not_fixed="the hooks still failed after it rewrapped them (exit status $status)"
+      restore_rewrapped_files
+    elif [ "$(git diff --no-ext-diff --binary | sha256sum)" != "$diff_before" ] \
+      || git status --porcelain | grep -q '^??'; then
+      not_fixed="the hooks changed files after it rewrapped them"
+      restore_rewrapped_files
+    elif ! git commit -q -a -m "Rewrap long Markdown lines"; then
+      not_fixed="\`git commit\` failed"
+      restore_rewrapped_files
+    fi
+  fi
+  if [ -n "$not_fixed" ]; then
+    echo "$PROGRAM: did not rewrap long Markdown lines, because $not_fixed." >&2
+    rewrap_context="
+
+\`fix-ci\` tried to rewrap the paragraphs whose lines markdownlint reports as too long, \
+but it changed nothing, because $not_fixed."
+    return 0
+  fi
+  local commit hash push_output remote_commit
+  commit=$(git rev-parse --short HEAD)
+  hash=$(git rev-parse HEAD)
+  if ! push_output=$(git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
+    printf '%s\n' "$push_output" >&2
+    remote_commit=$(remote_branch_commit "$push_remote" "$pr_branch")
+    if [ -z "$remote_commit" ]; then
+      echo "$PROGRAM: could not push commit $commit, which rewraps long Markdown lines, nor read branch $pr_branch in remote $push_remote to see whether the push succeeded anyway." >&2
+      echo "Run \`git push $push_remote HEAD:$pr_branch\` to push it, or \`git reset --keep HEAD~1\` to undo it." >&2
+      exit 1
+    fi
+    if [ "$remote_commit" != "$hash" ]; then
+      if ! git reset -q --keep HEAD~1; then
+        echo "$PROGRAM: could not push commit $commit, which rewraps long Markdown lines, or undo it; run \`git reset --keep HEAD~1\` to undo it." >&2
+        exit 1
+      fi
+      echo "$PROGRAM: could not push commit $commit, which rewraps long Markdown lines, so this undid it." >&2
+      rewrap_context="
+
+\`fix-ci\` rewrapped the paragraphs whose lines markdownlint reports as too long, and \
+the hooks then succeeded, but \`fix-ci\` could not push its commit of the change, so it \
+undid the commit.  Rewrap those lines, too, when you fix the failures.  The output of \
+\`git push $push_remote HEAD:$pr_branch\` was:
+
+$push_output"
+      return 0
+    fi
+  fi
+  echo "$PROGRAM: pushed commit $commit, which rewraps long Markdown lines." >&2
+  rewrap_pushed=true
+  rewrap_fixed_hooks=$hooks
+  rewrap_context="
+
+Before you started, \`fix-ci\` rewrapped the paragraphs whose lines markdownlint reports \
+as too long, in these files:
+
+$files
+
+The hooks $hooks then succeeded, so \`fix-ci\` committed the change as commit $commit \
+and pushed that commit, which started a new CI run.  So rerun no job, and do not fix \
+those long lines again.  Fix each other failure that is not transient, commit, and push."
+}
+
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
+# that a rerun does not fix, and reports for each such job only the failure of hooks
+# whose failures the commit that rewrap_long_markdown_lines pushed fixes.  That is, each
+# line that not_transient_line_re matches, and there is at least one, has the form "  JOB:
+# not transient; failed hooks: HOOK, HOOK", with no other suffix, and each HOOK is in
+# $rewrap_fixed_hooks.  Returns 1 otherwise.
+only_rewrapped_failures() {
+  local line id ids=() found=false
+  while IFS= read -r line; do
+    if ! [[ $line =~ ^\ \ [^\ ].*:\ not\ transient\;\ failed\ hooks:\ ([^\;]*)$ ]] \
+      || [[ ${BASH_REMATCH[1]} == *", and "*" more" ]]; then
+      return 1
+    fi
+    read -r -a ids <<< "${BASH_REMATCH[1]//,/ }"
+    for id in "${ids[@]}"; do
+      if [[ " $rewrap_fixed_hooks " != *" $id "* ]]; then
+        return 1
+      fi
+    done
+    found=true
+  done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
+  [ "$found" = true ]
 }
 
 # A directory for temporary files, which the EXIT trap removes.
@@ -3801,6 +4473,14 @@ only_formatting_failures() {
 fast_forward_to_pr_branch
 pull_upstream
 run_failed_hooks
+if [ "$rewrap_pushed" = true ] \
+  && [ -z "$pull_upstream_context" ] \
+  && [ -z "$rerun_steps_context" ] \
+  && only_rewrapped_failures; then
+  echo "$PROGRAM: the only failures that are not transient are of markdownlint hooks, and the push of the rewrapped Markdown lines fixes them, so this does not run Claude." >&2
+  echo "Run $PROGRAM again after the new CI run finishes." >&2
+  exit 0
+fi
 reformat_and_push
 if [ "$reformat_pushed_to_current_branch" = true ] \
   && [ -z "$pull_upstream_context" ] \
@@ -3887,7 +4567,7 @@ If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
 jobs rather than changing the code.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${pull_upstream_context}${rerun_steps_context}\
-${failed_hooks_context}${reformat_context}\
+${failed_hooks_context}${rewrap_context}${reformat_context}\
 ${merged_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
