@@ -219,6 +219,37 @@
 # Except for the scripts that this refuses, running a script from CI on this machine runs
 # whatever the repository's CI configuration says, as building the project does.
 #
+# Running the failed hooks:  If `rerun-failed-ci` reports that hooks of prek or
+# pre-commit failed in a job that a rerun does not fix (with a line that contains
+# "; failed hooks: ", as in "  prek: not transient; failed hooks: markdownlint-cli2"),
+# and this did not rerun the job's step that ran the hooks, as when `git-pull-upstream`
+# did not change the pull request's branch, then this runs those hooks on HEAD before it
+# runs Claude Code, so that Claude Code learns their errors without reading the CI log.
+# It runs them in the top-level directory of the working copy, with the shell and the
+# script with which it would rerun that step (as described above), followed by the id of
+# each hook that failed, as in `prek run --all-files --show-diff-on-failure
+# markdownlint-cli2` for `j178/prek-action`.  `pre-commit run` runs at most one hook, so
+# this runs it once for each hook, as in `pre-commit run --show-diff-on-failure
+# --color=always --all-files markdownlint-cli2` for `pre-commit/action`, and it runs
+# each one even after another fails.  If `rerun-failed-ci` names only some of the hooks
+# (with ", and N more"), this runs every hook.  This runs the hooks only under the
+# conditions under which it reruns that step, such as that `prek` is on the PATH and
+# that no workflow contains the key `extra-args`, and only if `rerun-failed-ci` wrote the
+# failed steps, the working copy has no uncommitted changes and no untracked files that
+# `.gitignore` does not ignore, and each hook's id contains only letters, digits, and the
+# characters "_.+@:-".  It runs the hooks under `timeout` as it reruns a step, but under
+# `build-slot` only if it runs every hook or some hook's id contains "gradle",
+# "spotless", "maven", or "mvn", in any case, as `gradle-spotless` does, because the other
+# hooks start no build.  If one command runs the hooks of several jobs, it runs that
+# command once.  Like a rerun of the step that ran the hooks, the run restores to HEAD
+# the files that a hook changed; and if it changes the working copy in another way, HEAD,
+# the branch that HEAD names, or the repository's configuration file, this leaves the
+# change in place and exits with a failure status, without running Claude Code.  This
+# gives Claude Code the command, its exit status, the end of its output (at most 100 lines
+# and 16384 bytes, omitting nested shell tracing as for a rerun script), and the file
+# that holds its whole output.  If the hooks succeed on HEAD, this tells Claude Code that
+# they fail in CI but not on this machine.
+#
 # If `rerun-failed-ci` reports that a Gradle task failed (with a line that contains
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
 # and to confirm its fix, by running that task, as in `./gradlew
@@ -2220,6 +2251,62 @@ repository_state() {
   sha256sum < "$(git rev-parse --git-path config)"
 }
 
+# The files that restore_hook_changes restored to HEAD, one per line, each preceded by two
+# spaces, as in "  docs/README.md", or the empty string if it restored none.
+restored_files=""
+
+# A hook of prek or pre-commit that fixes files, such as a formatter, changes them as its
+# way to fail.  If the state of the repository is $1, as repository_state printed it
+# before the hooks ran, and the working copy, which was clean before the hooks ran, now
+# has changes only to tracked files, this restores those files to HEAD, sets
+# restored_files to them, and returns 0.  Otherwise, it sets restored_files to the empty
+# string and returns 1.  If `git restore` cannot restore every such file, as for a change
+# inside a submodule, this says that $2, such as "the script of failed step \"Run
+# j178/prek-action@v3.1.2\" of prek (exit status 1)", changed them, and exits with
+# status 1.
+restore_hook_changes() {
+  restored_files=""
+  if [ "$(repository_state)" != "$1" ] || [ -z "$(git status --porcelain)" ] \
+    || git status --porcelain | grep -q '^??'; then
+    return 1
+  fi
+  local changed_files
+  changed_files=$(git diff --name-only HEAD | sed 's/^/  /')
+  if ! git restore --source=HEAD --staged --worktree -- :/ \
+    || [ -n "$(git status --porcelain)" ]; then
+    echo "$PROGRAM: $2 changed these files:" >&2
+    echo "$changed_files" >&2
+    echo "\`git restore\` could not restore all of them to HEAD, as for a change inside a submodule:" >&2
+    git status --short --branch >&2
+    echo "Inspect the changes, as with \`git status\` and \`git diff\`, undo them, and run $PROGRAM again." >&2
+    exit 1
+  fi
+  restored_files=$changed_files
+}
+
+# The words of the command that set_shell_command made, such as "bash" "-e"
+# "/tmp/tmp.AbC123/step-1.sh".
+shell_command=()
+
+# Sets shell_command to the words of the command that runs the script in file $2 with the
+# shell $1, such as "/usr/bin/bash -e {0}", in which {0} stands for file $2.  $1 contains
+# no quote or backslash, so this splits it into words as a shell would.  If the shell's
+# program, such as /usr/bin/bash, does not exist on this machine, the command runs the
+# program of the same name on the PATH, such as bash, because a path from a CI machine
+# need not exist on this one.
+set_shell_command() {
+  local placeholder='{0}' words word
+  shell_command=()
+  read -r -a words <<< "$1"
+  for word in "${words[@]}"; do
+    shell_command+=("${word//"$placeholder"/"$2"}")
+  done
+  if [[ ${shell_command[0]} == */* ]] && [ ! -x "${shell_command[0]}" ] \
+    && command -v "${shell_command[0]##*/}" > /dev/null; then
+    shell_command[0]=${shell_command[0]##*/}
+  fi
+}
+
 # The time limit of a command that starts with step_runner, in seconds and in words.
 step_time_limit_seconds=7200
 step_time_limit_text="2 hours"
@@ -2658,6 +2745,11 @@ reran_steps_commit=""
 # failed step, so that a file whose modification time is later was written by the rerun.
 rerun_steps_marker=""
 
+# The name of each CI job whose step that ran the hooks of prek or pre-commit
+# rerun_failed_steps reran, one per line, such as "prek", or the empty string if it reran
+# no such step.
+reran_hook_jobs=""
+
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
 # "script", as unrunnable_steps_jq describes it), after the pull request's branch changed
@@ -2966,7 +3058,7 @@ If no failure recurs, change no code."
     echo "$PROGRAM: a formatting check of these jobs failed, so this does not rerun these steps:" >&2
     printf '%s\n' "$formatting_steps" >&2
   fi
-  local placeholder='{0}' n=0 step_json state_before
+  local n=0 step_json state_before
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
@@ -2975,8 +3067,8 @@ If no failure recurs, change no code."
   local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
   state_before=$(repository_state)
   while IFS= read -r step_json; do
-    local kind jobs step shell script_file step_output_file words word command=() status
-    local script_note="" timeout_note="" hook_note="" hook changed_files start_seconds
+    local kind jobs step shell script_file step_output_file command=() status
+    local script_note="" timeout_note="" hook_note="" hook job start_seconds
     local tmpdir_note="" macos_tmpdir
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
@@ -3000,17 +3092,9 @@ If no failure recurs, change no code."
       script_note=", in which \`fix-ci\` replaced each run of \`gradlew-retry\` (which CI \
 made in an earlier step) by \`./gradlew\`,"
     fi
-    # unrunnable_steps_jq admits no shell that contains a quote or a backslash, so this
-    # splits the shell into words as a shell would.
-    read -r -a words <<< "$shell"
-    for word in "${words[@]}"; do
-      command+=("${word//"$placeholder"/"$script_file"}")
-    done
-    # A path such as /usr/bin/bash, from a CI machine, need not exist on this one.
-    if [[ ${command[0]} == */* ]] && [ ! -x "${command[0]}" ] \
-      && command -v "${command[0]##*/}" > /dev/null; then
-      command[0]=${command[0]##*/}
-    fi
+    # unrunnable_steps_jq admits no shell that contains a quote or a backslash.
+    set_shell_command "$shell" "$script_file"
+    command=("${shell_command[@]}")
     if step_ran_on_macos "$step_json"; then
       macos_tmpdir=${TMPDIR:-/tmp}
       if [[ $macos_tmpdir != */ ]]; then
@@ -3035,26 +3119,19 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
     fi
     run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${command[@]}"
     status=$?
-    # A hook that fixes files, such as a formatter, changes them as its way to fail.  If
-    # the hooks changed only tracked files, this restores them; the working copy was
-    # clean before the script ran.
-    if [ "$hook" = true ] && [ "$(repository_state)" = "$state_before" ] \
-      && [ -n "$(git status --porcelain)" ] && ! git status --porcelain | grep -q '^??'; then
-      changed_files=$(git diff --name-only HEAD | sed 's/^/  /')
-      if ! git restore --source=HEAD --staged --worktree -- :/ \
-        || [ -n "$(git status --porcelain)" ]; then
-        echo "$PROGRAM: the script of failed step \"$step\" of $jobs (exit status $status) changed these files:" >&2
-        echo "$changed_files" >&2
-        echo "\`git restore\` could not restore all of them to HEAD, as for a change inside a submodule:" >&2
-        git status --short --branch >&2
-        echo "Inspect the changes, as with \`git status\` and \`git diff\`, undo them, and run $PROGRAM again." >&2
-        exit 1
-      fi
+    if [ "$hook" = true ]; then
+      while IFS= read -r job; do
+        reran_hook_jobs+="$job"$'\n'
+      done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
+    fi
+    if [ "$hook" = true ] \
+      && restore_hook_changes "$state_before" \
+        "the script of failed step \"$step\" of $jobs (exit status $status)"; then
       echo "$PROGRAM: the script of failed step \"$step\" of $jobs changed these files, which this restored to HEAD:" >&2
-      echo "$changed_files" >&2
+      echo "$restored_files" >&2
       hook_note="  It also changed these files, which \`fix-ci\` then restored to HEAD:
 
-$changed_files
+$restored_files
 
 "
     fi
@@ -3266,6 +3343,186 @@ $pushed${quick_jobs_note}${succeeded}"
   fi
   echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
   exit 0
+}
+
+# Matches a line of the output of `rerun-failed-ci` that reports a job that a rerun does
+# not fix and names the hooks of prek or pre-commit that failed in it, as in "  prek: not
+# transient; failed hooks: markdownlint-cli2, shellcheck" or "  prek: not transient;
+# formatting check failed: hook ruff-format modified files; failed hooks: ruff-format;
+# error: ...".  Captures the job's name, such as "prek", as BASH_REMATCH[1], and the
+# hooks, such as "markdownlint-cli2, shellcheck" or "ruff, shellcheck, and 2 more", as
+# BASH_REMATCH[4].
+failed_hooks_line_re='^  ([^ ].*): (timed out, )?not transient(;.*)?; failed hooks: ([^;]*)'
+
+# Matches a hook's id that the shell does not treat specially, such as
+# "markdownlint-cli2" or "gradle-spotless".
+hook_id_re='^[A-Za-z0-9_.+@:-]+$'
+
+# Matches a hook's id that names a hook that runs a build tool, such as
+# "gradle-spotless", whose run waits for build-slot.
+build_hook_re='gradle|spotless|maven|mvn'
+
+# Text for Claude Code that describes the run of the hooks that failed, or the empty
+# string if run_failed_hooks ran no hook.
+failed_hooks_context=""
+
+# Runs on HEAD the hooks of prek or pre-commit that `rerun-failed-ci` reports as failed
+# in a job (with a line that failed_hooks_line_re matches) whose step that ran the hooks
+# rerun_failed_steps did not rerun, and sets failed_hooks_context to describe each run.
+# Restores the files that a hook changed, as restore_hook_changes does.  If a run changes
+# the working copy otherwise, HEAD, the branch that HEAD names, or the repository's
+# configuration file, exits with status 1.  "Running the failed hooks" in the header
+# comment of this file gives the details.
+run_failed_hooks() {
+  # rerun_output and failed_steps_file are set by the code that runs `rerun-failed-ci`.
+  local lines
+  lines=$(grep -E -e "$failed_hooks_line_re" <<< "$rerun_output")
+  if [ -z "$lines" ]; then
+    return 0
+  fi
+  if [ -z "$failed_steps_file" ] || [ ! -f "$failed_steps_file" ]; then
+    echo "$PROGRAM: rerun-failed-ci did not write the failed steps, so this does not run the hooks that failed." >&2
+    return 0
+  fi
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, so this does not run the hooks that failed, because a hook could change those files." >&2
+    return 0
+  fi
+  local toplevel runners hook_steps
+  if ! toplevel=$(git rev-parse --show-toplevel) \
+    || ! runners=$(hook_runners "$toplevel") \
+    || ! hook_steps=$(jq -c --argjson hook_runners "$runners" \
+      "($hook_steps_jq) | .[] | select(.hook == true or .hook_reason != null)" \
+      "$failed_steps_file" 2> /dev/null); then
+    echo "$PROGRAM: jq could not read the failed steps, so this does not run the hooks that failed." >&2
+    return 0
+  fi
+  # For each distinct script that runs hooks:  the script, the shell that runs it, the
+  # jobs whose hooks it runs, separated by ", ", and its hooks, separated by spaces, or
+  # the empty string if it runs every hook.
+  local scripts=() shells=() script_jobs=() script_hooks=()
+  local line job hook_list step_json reason base shell script id i found
+  local ids=()
+  while IFS= read -r line; do
+    [[ $line =~ $failed_hooks_line_re ]] || continue
+    job=${BASH_REMATCH[1]} hook_list=${BASH_REMATCH[4]}
+    if grep -q -x -F -e "$job" <<< "$reran_hook_jobs"; then
+      continue
+    fi
+    step_json=$(jq -c --arg job "$job" 'select(.job == $job)' <<< "$hook_steps" | head -n 1)
+    if [ -z "$step_json" ]; then
+      echo "$PROGRAM: no failed step of job $job ran the action \`j178/prek-action\` or \`pre-commit/action\`, so this does not run the hooks that failed in it." >&2
+      continue
+    fi
+    reason=$(jq -r '.hook_reason // ""' <<< "$step_json")
+    if [ -n "$reason" ]; then
+      echo "$PROGRAM: this does not run the hooks that failed in job $job, because $reason." >&2
+      continue
+    fi
+    shell=$(jq -r '.shell' <<< "$step_json")
+    base=$(jq -r '.script' <<< "$step_json")
+    # `rerun-failed-ci` omits some hooks, as in "ruff, shellcheck, and 2 more", if naming
+    # every hook would make its line too long.  Then this runs every hook.
+    ids=()
+    if [[ $hook_list != *", and "*" more" ]]; then
+      read -r -a ids <<< "${hook_list//,/ }"
+    fi
+    for id in "${ids[@]}"; do
+      if ! [[ $id =~ $hook_id_re ]]; then
+        echo "$PROGRAM: the id of hook \"$id\" contains a character that the shell treats specially, so this does not run the hooks that failed in job $job." >&2
+        continue 2
+      fi
+    done
+    if [ "${#ids[@]}" -eq 0 ]; then
+      script=$base
+    elif [[ $base == "pre-commit "* ]]; then
+      # `pre-commit run` runs at most one hook.
+      script="status=0"
+      for id in "${ids[@]}"; do
+        script+=$'\n'"$base $id || status=1"
+      done
+      # shellcheck disable=SC2016 # The $ is the script's, not this shell's.
+      script+=$'\n''exit "$status"'
+    else
+      script="$base ${ids[*]}"
+    fi
+    found=false
+    for i in "${!scripts[@]}"; do
+      if [ "${scripts[i]}" = "$script" ]; then
+        script_jobs[i]+=", $job"
+        found=true
+        break
+      fi
+    done
+    if [ "$found" = false ]; then
+      scripts+=("$script") shells+=("$shell") script_jobs+=("$job") script_hooks+=("${ids[*]}")
+    fi
+  done <<< "$lines"
+  local script_file output_file runner=() status state_before start_seconds
+  local timeout_note restored_note result
+  for i in "${!scripts[@]}"; do
+    script_file=$tmp_dir/hooks-$((i + 1)).sh
+    output_file=$tmp_dir/hooks-$((i + 1)).out
+    printf '%s\n' "${scripts[i]}" > "$script_file"
+    set_shell_command "${shells[i]}" "$script_file"
+    # A hook that runs a build tool, such as Gradle, waits for build-slot.  So does a run
+    # of every hook.
+    runner=("${step_runner[@]}")
+    if [ "${runner[0]:-}" = build-slot ] && [ -n "${script_hooks[i]}" ] \
+      && ! grep -q -i -E -e "$build_hook_re" <<< "${script_hooks[i]}"; then
+      runner=("${runner[@]:1}")
+    fi
+    echo "$PROGRAM: running on HEAD the hooks that failed in ${script_jobs[i]}:" >&2
+    cat "$script_file" >&2
+    state_before=$(repository_state)
+    start_seconds=$SECONDS
+    run_step "$output_file" "$toplevel" "${runner[@]}" "${shell_command[@]}"
+    status=$?
+    restored_note=""
+    if restore_hook_changes "$state_before" \
+      "the run of the hooks that failed in ${script_jobs[i]} (exit status $status)"; then
+      echo "$PROGRAM: the hooks changed these files, which this restored to HEAD:" >&2
+      echo "$restored_files" >&2
+      restored_note="  It also changed these files, which \`fix-ci\` then restored to HEAD:
+
+$restored_files
+
+"
+    fi
+    if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
+      echo "$PROGRAM: the run of the hooks that failed in ${script_jobs[i]} (exit status $status) changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+      git status --short --branch >&2
+      echo "This left the changes in place.  Inspect them, as with \`git status\`, \`git log\`, and \`git diff\`, undo them, and run $PROGRAM again." >&2
+      exit 1
+    fi
+    timeout_note=""
+    if step_timed_out "$status" "$start_seconds"; then
+      timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` stopped it"
+    fi
+    if [ "$status" -eq 0 ] && [ -z "$restored_note" ]; then
+      echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} succeeded on HEAD." >&2
+      result="It succeeded on HEAD, so these hooks fail in CI but not on this machine, as \
+when CI runs another version of a hook's tool, or a hook depends on the CI service's \
+environment.  Determine the cause from the CI log.  File $output_file holds its output."
+    else
+      echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} failed on HEAD (exit status $status$timeout_note)." >&2
+      result="It failed with exit status $status$timeout_note.${restored_note:-  }File \
+$output_file holds its whole output.  The end of its output (at most 100 lines and \
+16384 bytes) was:
+
+$(output_end_without_nested_trace "$output_file" 100 | tail -c 16384)"
+    fi
+    failed_hooks_context+="
+
+Before you started, \`fix-ci\` ran on HEAD, in the top-level directory of the working \
+copy, the hooks that \`rerun-failed-ci\` reports as failed in these CI jobs:  \
+${script_jobs[i]}.  It ran \`${shells[i]}\`, in which {0} stands for a file that holds \
+this script:
+
+${scripts[i]}
+
+$result"
+  done
 }
 
 # A directory for temporary files, which the EXIT trap removes.
@@ -3543,6 +3800,7 @@ only_formatting_failures() {
 
 fast_forward_to_pr_branch
 pull_upstream
+run_failed_hooks
 reformat_and_push
 if [ "$reformat_pushed_to_current_branch" = true ] \
   && [ -z "$pull_upstream_context" ] \
@@ -3628,7 +3886,8 @@ transiently, because the push starts a new CI run.
 If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
 jobs rather than changing the code.${rerun_context}${logs_context}${lint_diff_context}\
-${fast_forward_context}${pull_upstream_context}${rerun_steps_context}${reformat_context}\
+${fast_forward_context}${pull_upstream_context}${rerun_steps_context}\
+${failed_hooks_context}${reformat_context}\
 ${merged_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
