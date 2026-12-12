@@ -1379,12 +1379,15 @@ lint_diff_writer_not_run() {
 \`fix-ci\` did not run the command that writes $files, because $reason."
 }
 
-# Returns status 0 if rerun_failed_steps reran the failed steps of each job of
-# lint_diff_jobs, and status 1 otherwise.
+# Returns status 0 if rerun_failed_steps reran each failed step of each job of
+# lint_diff_jobs, and status 1 otherwise.  Because two failed jobs can have the same
+# name, this returns status 1 for a name if rerun_failed_steps did not rerun some failed
+# step of some job of that name.
 reran_steps_of_each_lint_diff_job() {
   local job
   while IFS= read -r job; do
-    if [ -n "$job" ] && ! grep -q -x -F -e "$job" <<< "$reran_steps_jobs"; then
+    if [ -n "$job" ] && { ! grep -q -x -F -e "$job" <<< "$reran_steps_jobs" \
+      || grep -q -x -F -e "$job" <<< "$skipped_steps_jobs"; }; then
       return 1
     fi
   done <<< "$lint_diff_jobs"
@@ -2681,6 +2684,10 @@ reran_steps_commit=""
 # none.
 reran_steps_jobs=""
 
+# The names of the CI jobs that have a failed step that rerun_failed_steps did not rerun,
+# one per line, such as "build", or the empty string if there is none.
+skipped_steps_jobs=""
+
 # A file that rerun_failed_steps creates just before it reruns the script of the first
 # failed step, so that a file whose modification time is later was written by the rerun.
 rerun_steps_marker=""
@@ -2928,6 +2935,9 @@ because a script could change those files."
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
       "$classified_steps_file") \
+    || ! skipped_steps_jobs+="$(jq -r --arg tasks "$formatting_tasks" \
+      '.[] | select(.formatting == "failed" and $tasks == "") | .job' \
+      "$classified_steps_file")"$'\n' \
     || ! jq --arg tasks "$formatting_tasks" \
       'map(select(.formatting != "failed" or $tasks != ""))' \
       "$classified_steps_file" > "$rerun_steps_file" \
@@ -2969,6 +2979,9 @@ have uncommitted changes, or untracked files that \`.gitignore\` does not ignore
 files.${quick_jobs_note}"
     elif ! jq -c --args 'map(select(.url | IN($ARGS.positional[]) | not))' \
       "${urls[@]}" < "$rerun_steps_file" > "$rerun_steps_file.rest" \
+      || ! skipped_steps_jobs+="$(jq -r --args \
+        '.[] | select(.url | IN($ARGS.positional[])) | .job' \
+        "${urls[@]}" < "$rerun_steps_file")"$'\n' \
       || ! jq -c --arg tasks "$formatting_tasks" "$distinct_jq" "$rerun_steps_file.rest" \
         > "$distinct_steps_file"; then
       unrunnable="\`jq\` could not read the failed steps that \`rerun-failed-ci\` wrote, \
@@ -3007,6 +3020,7 @@ If no failure recurs, change no code."
     local tmpdir_note="" macos_tmpdir
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
+      skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
       continue
     fi
     n=$((n + 1))
