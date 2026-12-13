@@ -26,6 +26,12 @@
  '(package-selected-packages nil)
  '(package-vc-selected-packages
    '((atomic-chrome :url "https://github.com/KarimAziev/atomic-chrome")))
+ '(safe-local-variable-values
+   '((eval add-hook 'local-write-file-hooks
+           '(lambda nil (tabify (point-min) (point-max))))
+     (auto-fill-function)
+     (eval add-hook 'after-save-hook #'(lambda nil (eval-buffer)) nil
+           'local)))
  '(tramp-password-prompt-regexp "^.*\\([pP]assword\\|passphrase\\|Response\\).*:\0? *"))
 (custom-set-faces
  ;; custom-set-faces was added by Custom.
