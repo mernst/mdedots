@@ -549,12 +549,16 @@
 #  * For each job that a rerun does not fix, `rerun-failed-ci` reports either a failed
 #    formatting check that the formatter fixes (described above), or a hook that
 #    modified files and the failed hooks, with no other failure and no timeout, as in
-#    the example.
+#    the example.  The failed hooks must be only the hook that modified files, because
+#    a hook that checks files but modifies none, such as shellcheck, can fail in CI and
+#    succeed on this machine, as when CI runs a newer version of it.
 #  * For each job of the second kind, the run of its failed hooks on HEAD succeeded and
 #    changed no file; the job ran on GitHub Actions; its log, as `gh run view
 #    --log-failed` (or else `gh api .../logs`) prints it, shows the diff of at least one
-#    file (a line that contains "diff --git a/FILE b/", which `--show-diff-on-failure`
-#    prints); and the commit changes each file that the log's diffs name.
+#    file (a line that contains "diff --git a/FILE b/FILE", which
+#    `--show-diff-on-failure` prints), and the path of each such line contains no space
+#    and no double quote, as git's quoted path for a non-ASCII file name does; and the
+#    commit changes each file that the log's diffs name.
 #  * The pull request's branch, in the remote that `git push` pushes to, is at the
 #    parent of the commit.
 # If the push fails, this asks the push remote for the pull request's branch.  Unless the
@@ -4988,28 +4992,36 @@ only_formatting_failures() {
 # not fix, whose only failure is that a hook of prek or pre-commit modified files, as in
 # "  prek: not transient; formatting check failed: hook gradle-spotless modified files;
 # failed hooks: gradle-spotless".  Captures the job's name, such as "prek", as
-# BASH_REMATCH[1].
-hook_only_formatting_line_re='^  ([^ ].*): not transient; formatting check failed: hook [^ ;]+ modified files; failed hooks: [^;]*$'
+# BASH_REMATCH[1], the id of the hook that modified files, such as "gradle-spotless", as
+# BASH_REMATCH[2], and the list of failed hooks, such as "gradle-spotless" or
+# "gradle-spotless, shellcheck", as BASH_REMATCH[3].
+hook_only_formatting_line_re='^  ([^ ].*): not transient; formatting check failed: hook ([^ ;]+) modified files; failed hooks: ([^;]*)$'
 
 # Prints, one per line and sorted, each file that the log of the GitHub Actions job at
-# URL $1 names in a line of a diff that contains "diff --git a/FILE b/", such as
+# URL $1 names in a line of a diff that ends with "diff --git a/FILE b/FILE", such as
 # "src/main/java/A.java".  `prek run --show-diff-on-failure` and `pre-commit run
 # --show-diff-on-failure` print such diffs.  $1 is a job's URL, such as
 # https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 .  Returns 1,
-# and prints nothing, if $1 is not such a URL or `gh` cannot read the log.
+# and prints nothing, if $1 is not such a URL, if `gh` cannot read the log, or if a
+# line of the log that contains "diff --git " does not end that way with a FILE that
+# contains no space and no double quote, as for "diff --git a/My File.java b/My
+# File.java", for git's quoted path of a non-ASCII file name, such as "diff --git
+# \"a/\303\251.java\" \"b/\303\251.java\"", and for a renamed file.
 ci_log_diff_files() {
-  local slug job_id log
+  local slug job_id log diff_lines
   [[ $1 =~ ^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+) ]] || return 1
   slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[2]}
   log=$(gh run view --repo "$slug" --log-failed --job "$job_id" 2> /dev/null)
   if [ -z "$log" ]; then
     log=$(gh api "repos/$slug/actions/jobs/$job_id/logs" 2> /dev/null) || return 1
   fi
-  # The sed command removes the color codes of a colored diff.
-  sed -E 's/\x1b\[[0-9;]*m//g' <<< "$log" \
-    | grep -o -E -e 'diff --git a/[^ ]+ b/' \
-    | sed -E 's|^diff --git a/(.*) b/$|\1|' \
-    | sort -u
+  # The sed command removes the color codes of a colored diff and trailing whitespace.
+  diff_lines=$(sed -E 's/\x1b\[[0-9;]*m//g; s/[[:space:]]+$//' <<< "$log" \
+    | grep -o -E -e 'diff --git .*')
+  if grep -v -x -E -e 'diff --git a/([^ "]+) b/\1' <<< "$diff_lines" | grep -q .; then
+    return 1
+  fi
+  sed -E 's|^diff --git a/([^ ]+) b/.*$|\1|' <<< "$diff_lines" | sort -u
 }
 
 # Pushes the commit of the formatter's changes that reformat_and_push made but did not
@@ -5037,6 +5049,10 @@ push_held_reformat() {
       return 0
     fi
     job=${BASH_REMATCH[1]}
+    if [ "${BASH_REMATCH[3]}" != "${BASH_REMATCH[2]}" ]; then
+      echo "$PROGRAM: in job $job, hooks other than ${BASH_REMATCH[2]}, which modified files, failed (${BASH_REMATCH[3]}), so this does not push commit $short_commit." >&2
+      return 0
+    fi
     if ! grep -q -x -F -e "$job" <<< "$hooks_succeeded_jobs"; then
       echo "$PROGRAM: the hooks that failed in job $job did not succeed on HEAD without changing files, so this does not push commit $short_commit." >&2
       return 0
@@ -5047,7 +5063,7 @@ push_held_reformat() {
         "$failed_steps_file" 2> /dev/null)
     fi
     if ! log_files=$(ci_log_diff_files "$url") || [ -z "$log_files" ]; then
-      echo "$PROGRAM: could not read from the log of job $job which files its hooks modified in CI, so this does not push commit $short_commit." >&2
+      echo "$PROGRAM: could not read or parse from the log of job $job which files its hooks modified in CI, so this does not push commit $short_commit." >&2
       return 0
     fi
     missing=$(comm -23 <(printf '%s\n' "$log_files") <(printf '%s\n' "$commit_files"))
