@@ -173,7 +173,9 @@ fast_forward_to_upstream_and_push() {
   run_step git pull -q --ff-only "$upstream" "$@" || return 1
   if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
     echo "$(pwd) has commits that $upstream lacks:" >&2
-    git log --oneline FETCH_HEAD..HEAD >&2
+    # Without `--no-pager`, `git log` starts a pager when stderr is a terminal,
+    # and the pager waits for the user to press a key.
+    git --no-pager log --oneline FETCH_HEAD..HEAD >&2
     return 1
   fi
   run_step git push -q && run_step prune_stale_branches
