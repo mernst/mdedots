@@ -56,6 +56,9 @@ class FakeMessages:
         self.list_arguments = arguments
         return self.request
 
+    def list_next(self, _request, _response):
+        return None
+
 
 class FakeUsers:
     """A fake users resource."""
@@ -344,6 +347,100 @@ class MailReviewTest(unittest.TestCase):
                 "timeout": 10,
             },
         )
+
+    def test_browser_slots_without_require_all_omit_missing_account(self):
+        class FakeResponse:
+            text = browser_payload(browser_account("present@example.com"))
+
+            def raise_for_status(self):
+                pass
+
+        fake_browser_cookie3 = types.SimpleNamespace(chrome=lambda **_arguments: object())
+        fake_requests = fake_requests_module(lambda *_args, **_arguments: FakeResponse())
+        emails = ("missing@example.com", "present@example.com")
+        with mock.patch.dict(
+            sys.modules,
+            {"browser_cookie3": fake_browser_cookie3, "requests": fake_requests},
+        ):
+            self.assertEqual(
+                mail_review.discover_browser_slots(emails, require_all=False),
+                {"present@example.com": "0"},
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing@example.com"):
+                mail_review.discover_browser_slots(emails)
+
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
+    @mock.patch.object(mail_review.webbrowser, "open")
+    @mock.patch("builtins.input")
+    @mock.patch.object(mail_review, "open_frequent_senders", return_value=2)
+    def test_frequent_senders_open_before_section(self, open_frequent, user_input, browser_open):
+        sessions = (session("one@example.com", "0", {"messages": [{"id": "1"}]}),)
+        section = mail_review.Section("Heading", ("subject:a", "subject:b"))
+        events = []
+        open_frequent.side_effect = lambda *_args, **_kwargs: events.append("senders") or 2
+        user_input.side_effect = lambda *_args: events.append("input")
+        browser_open.side_effect = lambda *_args: events.append("search")
+        with contextlib.redirect_stdout(io.StringIO()):
+            mail_review.review_section(section, sessions, mail_review_spam.SPAM_REVIEW)
+        open_frequent.assert_any_call(
+            sessions[0].service,
+            "0",
+            "in:spam subject:a",
+            include_spam_trash=True,
+            min_messages=4,
+            max_tabs=20,
+        )
+        self.assertEqual(events, ["senders", "senders", "input", "search", "search", "input"])
+
+    @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
+    @mock.patch.object(mail_review.webbrowser, "open")
+    @mock.patch("builtins.input")
+    @mock.patch.object(mail_review, "open_frequent_senders", return_value=0)
+    def test_no_frequent_senders_opens_section_without_extra_prompt(
+        self, _open_frequent, user_input, browser_open
+    ):
+        sessions = (session("one@example.com", "0", {"messages": [{"id": "1"}]}),)
+        section = mail_review.Section("Heading", ("subject:a", "subject:b"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            mail_review.review_section(section, sessions, mail_review_weekly.WEEKLY_REVIEW)
+        user_input.assert_called_once()
+        self.assertEqual(browser_open.call_count, 2)
+
+    @mock.patch.object(mail_review.webbrowser, "open")
+    @mock.patch("builtins.input")
+    @mock.patch.object(mail_review, "search_succeeds", return_value=False)
+    @mock.patch.object(mail_review, "open_frequent_senders", return_value=1)
+    def test_search_emptied_by_sender_review_is_not_opened(
+        self, _open_frequent, _search_succeeds, user_input, browser_open
+    ):
+        sessions = (session("one@example.com", "0"),)
+        section = mail_review.Section("Heading", ("subject:a",))
+        with contextlib.redirect_stdout(io.StringIO()):
+            mail_review.review_section(section, sessions, mail_review_spam.SPAM_REVIEW)
+        self.assertEqual(user_input.call_count, 2)
+        browser_open.assert_not_called()
+
+    def test_sender_lookup_still_failing_warns(self):
+        error = mail_review.GmailStillFailingError("still failing after 6 attempts")
+        with (
+            mock.patch.object(mail_review, "open_frequent_senders", side_effect=error),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            opened = mail_review.open_sender_searches(
+                session("one@example.com", "0"), "subject:test", mail_review_spam.SPAM_REVIEW
+            )
+        self.assertEqual(opened, 0)
+        self.assertIn("cannot find the frequent senders", stderr.getvalue())
+
+    def test_sender_lookup_permanent_failure_stops(self):
+        error = RuntimeError("cannot read 1 message(s); the first failure is HTTP 403")
+        with (
+            mock.patch.object(mail_review, "open_frequent_senders", side_effect=error),
+            self.assertRaisesRegex(RuntimeError, "Gmail search failed for one@example.com"),
+        ):
+            mail_review.open_sender_searches(
+                session("one@example.com", "0"), "subject:test", mail_review_spam.SPAM_REVIEW
+            )
 
     @mock.patch.object(mail_review, "TAB_DELAY_SECONDS", 0)
     @mock.patch.object(mail_review.webbrowser, "open")

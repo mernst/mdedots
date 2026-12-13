@@ -15,7 +15,11 @@
 Usage: mail-review-spam.py
 
 This script opens a search in a Gmail account only if the search has results
-there.  See mail_review.py, in this directory, for its account configuration
+there.  Before it opens a section's searches, it opens a search for each sender
+of at least 4 of a search's messages (for each search of the section, at most
+20 senders, the most frequent ones).  If it opens any such search, it waits for
+the user to review those searches.
+See mail_review.py, in this directory, for its account configuration
 and its authorization requirements.
 """
 
@@ -32,7 +36,12 @@ from mail_review import (
 )
 
 # Gmail ignores spam and trash unless a search requests them.
-SPAM_REVIEW = Review(query_prefix="in:spam", include_spam_trash=True)
+SPAM_REVIEW = Review(
+    query_prefix="in:spam",
+    include_spam_trash=True,
+    sender_min_messages=4,
+    sender_max_tabs=20,
+)
 
 GERMAN_TERMS = (
     '"Geschäft"',
