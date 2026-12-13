@@ -64,8 +64,8 @@ class VisibleOcrTest(unittest.TestCase):
         result = run("uv", "run", "--quiet", "--script", __file__)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_parallel_command_line(self) -> None:
-        """Runs the command line with several worker processes on a multi-page file."""
+    def test_command_line(self) -> None:
+        """Runs the command line on a batch that holds a bad file, and without Tesseract."""
         result = run("uv", "run", "--quiet", "--script", __file__, "--command-line")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -164,12 +164,53 @@ def check_output(path: Path, label: str) -> list[str]:
     return problems
 
 
+def check_command_line(input_dir: Path, output_dir: Path) -> list[str]:
+    """Run visible-ocr.py's command line, and return a description of each problem.
+
+    Args:
+        input_dir: an empty directory in which to write the input files
+        output_dir: a directory, which need not exist, in which to write the output files
+
+    Returns:
+        a description of each problem
+    """
+    import pymupdf  # ty: ignore[import-not-found]
+
+    problems = []
+    # The encrypted file sorts first, so a failure on it must not stop the batch.
+    locked = pymupdf.open()
+    locked.new_page()
+    locked.save(input_dir / "a-locked.pdf", encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="pw")
+    make_scan(input_dir / "multi.pdf", rotation=90, crop=True, pages=3)
+    command = [sys.executable, str(SCRIPT), "--jobs", "3", str(input_dir), str(output_dir)]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 1 or "failed on" not in result.stderr:
+        problems.append(
+            f"expected a failure on a-locked.pdf, got status {result.returncode}: {result.stderr}"
+        )
+    if (output_dir / "multi.pdf").exists():
+        problems += check_output(output_dir / "multi.pdf", "multi-page")
+    else:
+        problems.append(f"visible-ocr.py did not write multi.pdf: {result.stderr}")
+
+    # Without Tesseract on the path, the script must say so.
+    result = subprocess.run(
+        command, capture_output=True, text=True, check=False, env={"PATH": "/nonexistent"}
+    )
+    if result.returncode != 1 or "tesseract program is not installed" not in result.stderr:
+        problems.append(
+            f"expected a missing-Tesseract error, got status {result.returncode}: {result.stderr}"
+        )
+    return problems
+
+
 def script_main() -> int:
     """Run visible-ocr.py on scanned files and report each problem with its output.
 
-    With the argument "--command-line", run visible-ocr.py's command line with several
-    worker processes on a multi-page file; otherwise, call its stamp_visible_ocr function
-    on a page of each rotation, with and without a CropBox.
+    With the argument "--command-line", run visible-ocr.py's command line, with several
+    worker processes, on a directory that holds an encrypted file and a multi-page file,
+    and then run it without Tesseract.  Otherwise, call visible-ocr.py's stamp_visible_ocr
+    function on a page of each rotation, with and without a CropBox.
 
     Returns:
         the exit status: 0 if there are no problems, 1 otherwise
@@ -184,15 +225,7 @@ def script_main() -> int:
         output_dir = Path(tmp) / "out"
         input_dir.mkdir()
         if sys.argv[1:] == ["--command-line"]:
-            make_scan(input_dir / "multi.pdf", rotation=90, crop=True, pages=3)
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--jobs", "3", str(input_dir), str(output_dir)],
-                check=False,
-            )
-            if result.returncode != 0:
-                problems.append(f"visible-ocr.py exited with status {result.returncode}")
-            else:
-                problems += check_output(output_dir / "multi.pdf", "multi-page")
+            problems += check_command_line(input_dir, output_dir)
         else:
             output_dir.mkdir()
             for rotation in (0, 90, 180, 270):

@@ -423,6 +423,11 @@ def main() -> int:
     if not files:
         print(f"visible-ocr.py: no PDF files match {args.input!r}", file=sys.stderr)
         return 1
+    try:
+        pytesseract.get_tesseract_version()
+    except pytesseract.TesseractNotFoundError:
+        print("visible-ocr.py: the tesseract program is not installed", file=sys.stderr)
+        return 1
 
     output_dir = Path(args.output_dir)
     status = 0
@@ -457,11 +462,8 @@ def main() -> int:
                 font=args.font,
                 jobs=args.jobs,
             )
-        except pytesseract.TesseractNotFoundError:
-            print("visible-ocr.py: the tesseract program is not installed", file=sys.stderr)
-            return 1
-        except (RuntimeError, pytesseract.TesseractError, pymupdf.FileDataError) as e:
-            print(f"visible-ocr.py: failed on {f}: {e}", file=sys.stderr)
+        except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
+            print(f"visible-ocr.py: failed on {f}: {type(e).__name__}: {e}", file=sys.stderr)
             status = 1
     return status
 
