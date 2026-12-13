@@ -1,0 +1,210 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "pymupdf",
+#   "pymupdf-fonts",
+#   "pytesseract",
+#   "pillow",
+# ]
+# ///
+
+"""Tests for visible-ocr.py.
+
+visible-ocr.py's libraries, such as PyMuPDF, are not dependencies of this project, so the
+pytest tests run this file as a uv script, whose header supplies them.  When run as a
+script, this file makes "scanned" PDF files (pages that hold only an image of text), runs
+visible-ocr.py on them, and checks that the stamped text matches the scanned text in
+content and position.  The tests skip when uv or the Tesseract program is not installed.
+"""
+
+# PyMuPDF is importable only when this file runs as a uv script, so each function that
+# uses it imports it.
+# ruff: file-ignore[import-outside-top-level]
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_DIRECTORY = Path(__file__).parent
+SCRIPT = SCRIPT_DIRECTORY / "visible-ocr.py"
+
+# The words of the scanned page, and the baseline of each line in the upright page.
+LINES = [
+    (100, "Quarterly report for the eastern region"),
+    (160, "Revenue increased by twelve percent"),
+    (220, "Shipping costs declined in October"),
+]
+
+TOOLS_MISSING = shutil.which("uv") is None or shutil.which("tesseract") is None
+
+
+def run(*args: str | Path) -> subprocess.CompletedProcess[str]:
+    """Run `args` as a command, and return the result, which holds its output.
+
+    Args:
+        *args: the command and its arguments
+
+    Returns:
+        the result of the command, including its exit status and its output
+    """
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, check=False)
+
+
+@unittest.skipIf(TOOLS_MISSING, "requires uv and tesseract")
+class VisibleOcrTest(unittest.TestCase):
+    """Tests that run visible-ocr.py."""
+
+    def test_stamped_text_matches_scan(self) -> None:
+        """Checks the stamped words and their positions on upright, rotated, and cropped pages."""
+        result = run("uv", "run", "--quiet", "--script", __file__)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_parallel_command_line(self) -> None:
+        """Runs the command line with several worker processes on a multi-page file."""
+        result = run("uv", "run", "--quiet", "--script", __file__, "--command-line")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_no_matching_files(self) -> None:
+        """Checks that a pattern that matches no file is an error."""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run("uv", "run", "--quiet", "--script", SCRIPT, f"{tmp}/*.pdf", tmp)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no PDF files match", result.stderr)
+
+    def test_missing_argument(self) -> None:
+        """Checks that a missing argument is an error, not a request for help."""
+        result = run("uv", "run", "--quiet", "--script", SCRIPT, "input.pdf")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_refuses_to_overwrite_input(self) -> None:
+        """Checks that the script does not write over its input file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "scan.pdf"
+            pdf.write_bytes(b"not a real PDF, which the script must not touch")
+            result = run("uv", "run", "--quiet", "--script", SCRIPT, pdf, tmp)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("would overwrite", result.stderr)
+            self.assertEqual(pdf.read_bytes(), b"not a real PDF, which the script must not touch")
+
+
+# Everything below runs only as a uv script, which supplies PyMuPDF.
+
+
+def make_scan(path: Path, rotation: int, crop: bool, pages: int = 1) -> None:
+    """Write to `path` a PDF file whose pages hold only an image of LINES.
+
+    Each page is displayed upright: its image is rotated to compensate for its /Rotate.
+
+    Args:
+        path: the file name to write
+        rotation: the /Rotate of each page: 0, 90, 180, or 270
+        crop: true if each page's CropBox should be smaller than its MediaBox, with an
+            origin other than (0, 0)
+        pages: the number of pages
+    """
+    import pymupdf  # ty: ignore[import-not-found]
+
+    upright = pymupdf.open()
+    upright_page = upright.new_page(width=612, height=300)
+    for baseline, text in LINES:
+        upright_page.insert_text((50, baseline), text, fontsize=20, fontname="helv")
+    image = upright_page.get_pixmap(dpi=200, colorspace=pymupdf.csGRAY)
+
+    doc = pymupdf.open()
+    margin = 40 if crop else 0
+    for _ in range(pages):
+        width, height = (300, 612) if rotation in (90, 270) else (612, 300)
+        page = doc.new_page(width=width + 2 * margin, height=height + 2 * margin)
+        if crop:
+            page.set_cropbox(pymupdf.Rect(margin, margin, margin + width, margin + height))
+        # Insert the image before rotating the page:  on a rotated page that has a CropBox,
+        # insert_image misplaces the image by the CropBox's offset.
+        page.insert_image(page.rect, pixmap=image, rotate=rotation)
+        page.set_rotation(rotation)
+    doc.save(path)
+
+
+def check_output(path: Path, label: str) -> list[str]:
+    """Return a description of each way that the stamped text of `path` differs from LINES.
+
+    Args:
+        path: the file name of visible-ocr.py's output for a file that make_scan wrote
+        label: a description of the input file; used for diagnostics
+
+    Returns:
+        a description of each problem
+    """
+    import pymupdf  # ty: ignore[import-not-found]
+
+    problems = []
+    doc = pymupdf.open(path)
+    for page in doc:
+        # Each word as (x0, y0, x1, y1, text) in the displayed page's coordinates.
+        words = []
+        for w in page.get_text("words"):
+            rect = pymupdf.Rect(w[:4]) * page.rotation_matrix
+            words.append((rect.x0, rect.y0, rect.x1, rect.y1, w[4]))
+        for baseline, text in LINES:
+            line_words = sorted(w for w in words if abs(w[3] - baseline) < 12)
+            got = " ".join(w[4] for w in line_words)
+            if got != text:
+                problems.append(f"{label} page {page.number}: expected {text!r}, got {got!r}")
+                continue
+            # The scanned text starts at x=50 and is 20 points tall.
+            if abs(line_words[0][0] - 50) > 4:
+                problems.append(f"{label}: {text!r} starts at x={line_words[0][0]:.1f}, not 50")
+            heights = [w[3] - w[1] for w in line_words]
+            if max(heights) - min(heights) > 0.5:
+                problems.append(f"{label}: the words of {text!r} differ in size: {heights}")
+    return problems
+
+
+def script_main() -> int:
+    """Run visible-ocr.py on scanned files and report each problem with its output.
+
+    With the argument "--command-line", run visible-ocr.py's command line with several
+    worker processes on a multi-page file; otherwise, call its stamp_visible_ocr function
+    on a page of each rotation, with and without a CropBox.
+
+    Returns:
+        the exit status: 0 if there are no problems, 1 otherwise
+    """
+    sys.path.insert(0, str(SCRIPT_DIRECTORY))
+    from script_loader import load_script
+
+    visible_ocr = load_script("visible-ocr.py")
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        input_dir = Path(tmp) / "in"
+        output_dir = Path(tmp) / "out"
+        input_dir.mkdir()
+        if sys.argv[1:] == ["--command-line"]:
+            make_scan(input_dir / "multi.pdf", rotation=90, crop=True, pages=3)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--jobs", "3", str(input_dir), str(output_dir)],
+                check=False,
+            )
+            if result.returncode != 0:
+                problems.append(f"visible-ocr.py exited with status {result.returncode}")
+            else:
+                problems += check_output(output_dir / "multi.pdf", "multi-page")
+        else:
+            output_dir.mkdir()
+            for rotation in (0, 90, 180, 270):
+                for crop in (False, True):
+                    name = f"rotate{rotation}{'-crop' if crop else ''}.pdf"
+                    make_scan(input_dir / name, rotation, crop)
+                    visible_ocr.stamp_visible_ocr(str(input_dir / name), str(output_dir / name))
+                    problems += check_output(output_dir / name, name)
+    for problem in problems:
+        print(problem)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(script_main())
