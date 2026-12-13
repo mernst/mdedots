@@ -538,6 +538,28 @@
 # check failed.  The line must also report no compiler error ("; error: "), no failed
 # test ("; failed tests: "), no failed Gradle build ("; Gradle build failed"), and no
 # failed Gradle task other than a formatting task, as described above.
+# If this commits the formatter's changes but does not push them, because some job's
+# failure is a hook of prek or pre-commit that modified files, as in "  prek: not
+# transient; formatting check failed: hook gradle-spotless modified files; failed hooks:
+# gradle-spotless", then the commit might fix that failure too.  So after it runs the
+# failed hooks on HEAD (described above), this pushes the commit and exits without
+# running Claude Code, if all of the following hold:
+#  * The current branch is at the commit, and `git-pull-upstream` did not fail, and
+#    this reran no failed step.
+#  * For each job that a rerun does not fix, `rerun-failed-ci` reports either a failed
+#    formatting check that the formatter fixes (described above), or a hook that
+#    modified files and the failed hooks, with no other failure and no timeout, as in
+#    the example.
+#  * For each job of the second kind, the run of its failed hooks on HEAD succeeded and
+#    changed no file; the job ran on GitHub Actions; its log, as `gh run view
+#    --log-failed` (or else `gh api .../logs`) prints it, shows the diff of at least one
+#    file (a line that contains "diff --git a/FILE b/", which `--show-diff-on-failure`
+#    prints); and the commit changes each file that the log's diffs name.
+#  * The pull request's branch, in the remote that `git push` pushes to, is at the
+#    parent of the commit.
+# If the push fails, this asks the push remote for the pull request's branch.  Unless the
+# branch holds the commit, this runs Claude Code, which pushes the commit as described
+# above.
 # This does not reformat if any of the following holds:
 #  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
 #    a version of it that does not recognize formatting checks does.
@@ -795,6 +817,16 @@ reformat_pushed=false
 # branch is at that commit.
 reformat_pushed_to_current_branch=false
 
+# The full hash of the commit of the formatter's changes that reformat_and_push made but
+# did not push (because has_non_formatting_failure returned 0), such as
+# "4665977a0c2d...", or the empty string if reformat_and_push made no such commit.  When
+# it is set, the current branch is at that commit, and reformat_held_remote and
+# reformat_held_branch name the remote that `git push` pushes to, such as "origin", and
+# the pull request's branch in it.
+reformat_held_hash=""
+reformat_held_remote=""
+reformat_held_branch=""
+
 # Reformats the project with `compile-project --format`.  If that changes a tracked
 # file, commits the changes with the message "Reformat", pushes them to the pull
 # request's branch, and sets reformat_context.  But if some job has a failure that the
@@ -934,6 +966,9 @@ formatter's changes too."
   reformat_hash=$(git -C "$format_dir" rev-parse HEAD)
   if [ "$hold_push" = true ]; then
     echo "$PROGRAM: committed the formatter's changes as commit $reformat_commit, but did not push it, because a failure other than a formatting check would make the CI run that the push starts fail." >&2
+    reformat_held_hash=$reformat_hash
+    reformat_held_remote=$push_remote
+    reformat_held_branch=$pr_branch
     reformat_context="
 
 Before you started, \`fix-ci\` ran the formatter and committed the formatter's changes \
@@ -3794,6 +3829,11 @@ build_hook_re='gradle|spotless|maven|mvn'
 # string if run_failed_hooks ran no hook.
 failed_hooks_context=""
 
+# The names of the CI jobs, such as "prek", whose failed hooks run_failed_hooks ran on
+# HEAD and which succeeded there without changing any file, one per line, or the empty
+# string if there is no such job.
+hooks_succeeded_jobs=""
+
 # Prints the script that runs the hooks whose ids are $2, $3, and so on, given the script
 # $1 that runs every hook, such as "prek run --all-files --show-diff-on-failure".  With
 # no hook, it prints $1.  `pre-commit run` runs at most one hook, so if $1 starts with
@@ -3856,7 +3896,9 @@ run_failed_hooks() {
   # For each distinct script that runs hooks:  the script, the shell that runs it, the
   # jobs whose hooks it runs, separated by ", ", its hooks, separated by spaces, or the
   # empty string if it runs every hook, and the script that runs every hook.
-  local scripts=() shells=() script_jobs=() script_hooks=() bases=()
+  # script_job_lines holds the same jobs as script_jobs, one per line, because a job's
+  # name can contain ", ", as in "build (ubuntu, 21)".
+  local scripts=() shells=() script_jobs=() script_job_lines=() script_hooks=() bases=()
   local line job hook_list step_json reason base shell script id i found
   local ids=()
   while IFS= read -r line; do
@@ -3894,12 +3936,14 @@ run_failed_hooks() {
     for i in "${!scripts[@]}"; do
       if [ "${scripts[i]}" = "$script" ]; then
         script_jobs[i]+=", $job"
+        script_job_lines[i]+=$'\n'$job
         found=true
         break
       fi
     done
     if [ "$found" = false ]; then
-      scripts+=("$script") shells+=("$shell") script_jobs+=("$job") script_hooks+=("${ids[*]}")
+      scripts+=("$script") shells+=("$shell") script_jobs+=("$job") script_job_lines+=("$job")
+      script_hooks+=("${ids[*]}")
       bases+=("$base")
     fi
   done <<< "$lines"
@@ -3964,6 +4008,7 @@ $restored_files
     fi
     if [ "$status" -eq 0 ] && [ -z "$restored_note" ]; then
       echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} succeeded on HEAD." >&2
+      hooks_succeeded_jobs+=${script_job_lines[i]}$'\n'
       if [ -n "$untested_note" ]; then
         result="It succeeded on HEAD.  But $untested_note.  If HEAD fixes the failures, \
 push HEAD.  Otherwise, determine the cause from the CI log.  File $output_file holds \
@@ -4939,6 +4984,103 @@ only_formatting_failures() {
   [ "$found" = true ]
 }
 
+# Matches a line of the output of `rerun-failed-ci` that reports a job that a rerun does
+# not fix, whose only failure is that a hook of prek or pre-commit modified files, as in
+# "  prek: not transient; formatting check failed: hook gradle-spotless modified files;
+# failed hooks: gradle-spotless".  Captures the job's name, such as "prek", as
+# BASH_REMATCH[1].
+hook_only_formatting_line_re='^  ([^ ].*): not transient; formatting check failed: hook [^ ;]+ modified files; failed hooks: [^;]*$'
+
+# Prints, one per line and sorted, each file that the log of the GitHub Actions job at
+# URL $1 names in a line of a diff that contains "diff --git a/FILE b/", such as
+# "src/main/java/A.java".  `prek run --show-diff-on-failure` and `pre-commit run
+# --show-diff-on-failure` print such diffs.  $1 is a job's URL, such as
+# https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 .  Returns 1,
+# and prints nothing, if $1 is not such a URL or `gh` cannot read the log.
+ci_log_diff_files() {
+  local slug job_id log
+  [[ $1 =~ ^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+) ]] || return 1
+  slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[2]}
+  log=$(gh run view --repo "$slug" --log-failed --job "$job_id" 2> /dev/null)
+  if [ -z "$log" ]; then
+    log=$(gh api "repos/$slug/actions/jobs/$job_id/logs" 2> /dev/null) || return 1
+  fi
+  # The sed command removes the color codes of a colored diff.
+  sed -E 's/\x1b\[[0-9;]*m//g' <<< "$log" \
+    | grep -o -E -e 'diff --git a/[^ ]+ b/' \
+    | sed -E 's|^diff --git a/(.*) b/$|\1|' \
+    | sort -u
+}
+
+# Pushes the commit of the formatter's changes that reformat_and_push made but did not
+# push (reformat_held_hash), and exits with status 0, if the hooks that failed in CI
+# succeed on it and it changes each file that they modified in CI.  Returns 0 without
+# pushing otherwise, or if the push fails and the pull request's branch does not hold
+# the commit; then reformat_context still tells Claude Code to push the commit.  "If
+# this commits the formatter's changes but does not push them" in the header comment of
+# this file gives the conditions.
+push_held_reformat() {
+  if [ -z "$reformat_held_hash" ] \
+    || [ "$(git rev-parse HEAD)" != "$reformat_held_hash" ] \
+    || [ -n "$pull_upstream_context" ] \
+    || [ -n "$rerun_steps_context" ]; then
+    return 0
+  fi
+  local short_commit commit_files line job url log_files missing hook_jobs=0
+  short_commit=$(git rev-parse --short HEAD)
+  commit_files=$(git diff --name-only HEAD~1 HEAD | sort -u)
+  while IFS= read -r line; do
+    if reports_only_spotless_failure "$line"; then
+      continue
+    fi
+    if ! [[ $line =~ $hook_only_formatting_line_re ]]; then
+      return 0
+    fi
+    job=${BASH_REMATCH[1]}
+    if ! grep -q -x -F -e "$job" <<< "$hooks_succeeded_jobs"; then
+      echo "$PROGRAM: the hooks that failed in job $job did not succeed on HEAD without changing files, so this does not push commit $short_commit." >&2
+      return 0
+    fi
+    url=""
+    if [ -n "$failed_steps_file" ] && [ -f "$failed_steps_file" ]; then
+      url=$(jq -r --arg job "$job" 'first(.[] | select(.job == $job) | .url) // ""' \
+        "$failed_steps_file" 2> /dev/null)
+    fi
+    if ! log_files=$(ci_log_diff_files "$url") || [ -z "$log_files" ]; then
+      echo "$PROGRAM: could not read from the log of job $job which files its hooks modified in CI, so this does not push commit $short_commit." >&2
+      return 0
+    fi
+    missing=$(comm -23 <(printf '%s\n' "$log_files") <(printf '%s\n' "$commit_files"))
+    if [ -n "$missing" ]; then
+      echo "$PROGRAM: the hooks of job $job modified these files in CI, which commit $short_commit does not change, so this does not push it:" >&2
+      printf '%s\n' "$missing" >&2
+      return 0
+    fi
+    hook_jobs=$((hook_jobs + 1))
+  done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
+  if [ "$hook_jobs" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$(remote_branch_commit "$reformat_held_remote" "$reformat_held_branch")" \
+    != "$(git rev-parse HEAD~1)" ]; then
+    echo "$PROGRAM: branch $reformat_held_branch in remote $reformat_held_remote is not at the parent of commit $short_commit, or $reformat_held_remote could not be read, so this does not push commit $short_commit." >&2
+    return 0
+  fi
+  local push_output
+  if ! push_output=$(git push -q "$reformat_held_remote" \
+    "HEAD:refs/heads/$reformat_held_branch" 2>&1); then
+    printf '%s\n' "$push_output" >&2
+    if [ "$(remote_branch_commit "$reformat_held_remote" "$reformat_held_branch")" \
+      != "$reformat_held_hash" ]; then
+      echo "$PROGRAM: could not push commit $short_commit, which reformats the project." >&2
+      return 0
+    fi
+  fi
+  echo "$PROGRAM: pushed commit $short_commit, which reformats the project:  the hooks that failed in CI succeed on it, and it changes each file that they modified in CI.  So this does not run Claude." >&2
+  echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that the formatting failures hid." >&2
+  exit 0
+}
+
 fast_forward_to_pr_branch
 pull_upstream
 reformat_and_push
@@ -4951,6 +5093,7 @@ if [ "$reformat_pushed_to_current_branch" = true ] \
   exit 0
 fi
 run_failed_hooks
+push_held_reformat
 if [ "$rewrap_pushed" = true ] \
   && [ -z "$pull_upstream_context" ] \
   && [ -z "$rerun_steps_context" ] \
