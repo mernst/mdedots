@@ -539,6 +539,21 @@
 # ":" and a line number, this disregards FILE and tells Claude Code that another build
 # probably wrote it.
 #
+# When `lint-diff.py` selects some diagnostic from the output of the command that writes
+# FILE, whether this ran the command or the rerun of the failed steps wrote FILE, this
+# also gives Claude Code a faster version of the command, to check a fix with, if the
+# command runs `./gradlew` with tasks that name no project, as in "./gradlew
+# checkNullness -PnullnessAll > /tmp/warnings-checkNullness.txt 2>&1".  Such a command
+# runs each task for every project.  The faster version runs each task only for each
+# project that holds a file that a selected diagnostic names, as in "./gradlew
+# :checker:checkNullness -PnullnessAll > OUTPUT 2>&1", where OUTPUT is a file in the
+# temporary directory.  The project that holds a file is the innermost directory below
+# the top-level directory of the working copy that contains the file and a
+# `build.gradle` or `build.gradle.kts` file, and the project's Gradle path is the
+# directory's relative path with each "/" replaced by ":" and with ":" prepended.  This
+# gives no faster version if a selected diagnostic names a file that no such directory
+# contains, such as a file of the root project.
+#
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
 # Annotation @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same
@@ -1705,6 +1720,87 @@ lint_diff_run_context=""
 # empty string if it selected none or if `lint-diff.py` failed.
 lint_diff_selected=""
 
+# Prints the faster version of command $1, as the header comment of this file describes,
+# and returns status 0; or, if there is no faster version, prints nothing and returns
+# status 1.  $1 is a command that writes a file of diagnostics, such as "(./gradlew
+# checkNullness -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that
+# `lint-diff.py` selected from the command's output, such as
+# "/src/checker/A.java:12: error: ..."; and $3 is the top-level directory of the working
+# copy.
+narrowed_gradle_command() {
+  local command=$1 selected=$2 toplevel=$3
+  # The command's prefix through "./gradlew ", its arguments, and the rest, which starts
+  # with a redirection, such as " > /tmp/out.txt 2>&1) || true".
+  local command_re='^(\(?\./gradlew )([^<>|&;()]*[^<>|&;() ])( +[0-9]*>.*)$'
+  if ! [[ $command =~ $command_re ]]; then
+    return 1
+  fi
+  local prefix=${BASH_REMATCH[1]} arguments=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+  # The Gradle path of each project that holds a file that a diagnostic names, each once,
+  # such as ":checker".
+  local projects=() file dir project
+  while IFS= read -r file; do
+    if [[ $file != /* ]]; then
+      file=$toplevel/$file
+    fi
+    dir=$(dirname -- "$file")
+    while [[ $dir == "$toplevel"/* ]] && ! [ -f "$dir/build.gradle" ] \
+      && ! [ -f "$dir/build.gradle.kts" ]; do
+      dir=$(dirname -- "$dir")
+    done
+    if [[ $dir != "$toplevel"/* ]]; then
+      return 1
+    fi
+    project=:${dir#"$toplevel"/}
+    project=${project//\//:}
+    if [[ " ${projects[*]} " != *" $project "* ]]; then
+      projects+=("$project")
+    fi
+  done < <(sed -n -E 's/^(.+):[0-9]+: (warning|error): .*/\1/p' <<< "$selected" | sort -u)
+  if [ ${#projects[@]} -eq 0 ]; then
+    return 1
+  fi
+  local argument narrowed=() tasks=0
+  # The arguments contain no character that is special to the shell, as the header
+  # comment of this file requires of the command.
+  for argument in $arguments; do
+    if [[ $argument == -* ]]; then
+      narrowed+=("$argument")
+    elif [[ $argument == *:* ]]; then
+      return 1
+    else
+      tasks=$((tasks + 1))
+      for project in "${projects[@]}"; do
+        narrowed+=("$project:$argument")
+      done
+    fi
+  done
+  if [ "$tasks" -eq 0 ]; then
+    return 1
+  fi
+  printf '%s%s%s\n' "$prefix" "${narrowed[*]}" "$rest"
+}
+
+# Appends to lint_diff_run_context the faster version of command $1, whose output is $2
+# in place of $3, if there is one, as the header comment of this file describes.  $1 is
+# a command that writes the file of diagnostics $3, such as "/tmp/out.txt"; $2 is a file
+# in the temporary directory; $4 is the lines that `lint-diff.py` selected from the
+# command's output; and $5 is the top-level directory of the working copy.
+append_narrowed_gradle_command() {
+  local command=$1 output_file=$2 path=$3 selected=$4 toplevel=$5 narrowed
+  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel"); then
+    return 0
+  fi
+  narrowed=${narrowed//"$path"/"$(printf '%q' "$output_file")"}
+  lint_diff_run_context+="
+
+To check a fix of these diagnostics faster, run this command, which runs its Gradle \
+tasks only for the projects that hold the files that the diagnostics name, and run \
+\`lint-diff.py\` on its output:
+
+  $narrowed"
+}
+
 # Uses `lint-diff.py` to select the diagnostics in $3 on lines that the pull request
 # changes, sets lint_diff_selected to the selected lines, and appends to
 # lint_diff_run_context the first 50 selected lines, or says that `lint-diff.py` selected
@@ -1777,7 +1873,7 @@ $(head -n 50 <<< "$lint_diff_selected")"
 # commit of the pull request's base branch, such as
 # "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".
 report_rerun_lint_diff_files() {
-  local base=$1 path written copy errors_file toplevel foreign n=0
+  local base=$1 path original_path written copy errors_file toplevel foreign n=0
   local diff_file=$tmp_dir/lint-diff-rerun.diff
   toplevel=$(git rev-parse --show-toplevel) || return 0
   if ! git diff --merge-base "$base" > "$diff_file"; then
@@ -1788,6 +1884,7 @@ report_rerun_lint_diff_files() {
     if [ -z "$path" ]; then
       continue
     fi
+    original_path=$path
     written=${lint_diff_step_files[$path]:-}
     if [[ $path != /* ]]; then
       path=$toplevel/$path
@@ -1825,7 +1922,12 @@ copied it to $copy.  "
 The rerun of the failed steps on HEAD wrote the diagnostics of \`$path\` to $written \
 on this machine, and \`fix-ci\` copied it to $copy.  "
     fi
-    append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file"
+    if append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file" \
+      && [ -n "$lint_diff_selected" ] \
+      && lint_diff_writer_command "$toplevel" "$original_path"; then
+      append_narrowed_gradle_command "$writer_run_text" "$tmp_dir/lint-diff-check-rerun-$n.txt" \
+        "$original_path" "$lint_diff_selected" "$toplevel"
+    fi
   done <<< "$lint_diff_paths"
   if [ "$n" -eq 0 ]; then
     lint_diff_run_context+="  The rerun of the failed steps on HEAD did not write any of \
@@ -2137,6 +2239,8 @@ to $output_file.  "
       all_selected_ok=false
     elif [ -n "$lint_diff_selected" ]; then
       all_selected+=$lint_diff_selected$'\n'
+      append_narrowed_gradle_command "$text" "$tmp_dir/lint-diff-check-$n.txt" "$path" \
+        "$lint_diff_selected" "$toplevel"
     fi
   done <<< "$lint_diff_paths"
   # remove_redundant_annotations edits and commits the working copy, so it needs one
