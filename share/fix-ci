@@ -435,6 +435,14 @@
 # an ancestor of HEAD and each commit after it is one of the pull request's own
 # commits.)
 #
+# This also tells Claude Code which merged commits change the source file of a test
+# that `rerun-failed-ci` reports as failed (with a line that contains "; failed tests:
+# "), such as a commit of the upstream repository's default branch that adds the test.
+# Such a test can be in a directory in which the pull request changes no file, so the
+# preceding list can omit the commit:  for example, a test that a merged commit adds
+# can rely on behavior that the pull request changes.  failed_test_files says how this
+# finds the source file of a test.
+#
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
 # that contains "; ci-lint-diff reported it, from the diagnostics in FILE"), then this
@@ -1229,6 +1237,56 @@ set_pr_base() {
   pr_base_status=0
 }
 
+# Prints the source file of each test that `rerun-failed-ci` reports as failed (in a
+# line that contains "; failed tests: "), one per line, as a path relative to the
+# top-level directory of the working copy, such as
+# "src/test/java/randoop/test/CheckRepMemberClassTest.java" for the test
+# "CheckRepMemberClassTest.testTypesMatch".  A test is named by its class and method, or
+# by its class alone, and the class can be qualified by its package, as in
+# "org.example.BTest".  The source file is a tracked file whose path ends with the
+# class's name, with each "." replaced by "/", and an extension of .java, .kt, .groovy,
+# or .scala.  This ignores the lines of a job's run history, such as "    run 1: not
+# transient; ...", and a name that is not made of Java names separated by ".", such as
+# a display name.  A nested class, as in "Outer$Inner", is found in the file of its
+# outermost class.
+failed_test_files() {
+  local names
+  names=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient;.*; failed tests: (.*)$/\2/p' \
+    <<< "${rerun_output:-}" \
+    | sed -E 's/,? and [0-9]+ more$//' | tr ',' '\n' | sed -E -e 's/^ +//' -e 's/ +$//' -e 's/\$.*//' \
+    | grep -E '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$' | sort -u)
+  if [ -z "$names" ]; then
+    return 0
+  fi
+  # Each name, and each name without its last part (the method, for a name that has
+  # one), as a path without an extension, such as "CheckRepMemberClassTest/testTypesMatch"
+  # and "CheckRepMemberClassTest".  `git ls-files` runs in the top-level directory,
+  # because in a subdirectory it would list only the files under that subdirectory.
+  local toplevel
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  git -C "$toplevel" -c core.quotePath=false ls-files \
+    | NAMES=$names awk '
+      BEGIN {
+        n = split(ENVIRON["NAMES"], names, "\n")
+        for (i = 1; i <= n; i++) {
+          path = names[i]
+          gsub(/\./, "/", path)
+          paths[path] = 1
+          if (sub(/\/[^\/]*$/, "", path)) { paths[path] = 1 }
+        }
+      }
+      {
+        f = $0
+        if (!sub(/\.(java|kt|groovy|scala)$/, "", f)) { next }
+        for (path in paths) {
+          if (f == path || substr(f, length(f) - length(path)) == "/" path) {
+            print $0
+            next
+          }
+        }
+      }' | sort -u
+}
+
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
 # that a rerun does not fix (a line that not_transient_line_re matches), and if, for each
 # such job, it says at which commit the job last succeeded, and at least one commit
@@ -1287,6 +1345,7 @@ merged_context=""
 # whose type contains every converted value is safe (#8822)".
 set_merged_context() {
   local base_oid own oldest fork_point pr_files related related_count shown=""
+  local test_files test_related="" test_related_count
   local skipped="so this does not name the merged commits that change the pull request's directories."
   set_pr_base
   case $? in
@@ -1350,28 +1409,61 @@ branch since the job last succeeded can also cause the failure."
         next
       }
       commit != "" && $0 != "" && (dir($0) in pr_dirs) { print commit; commit = "" }')
-  related_count=$(grep -c . <<< "$related")
-  if [ "$related_count" -eq 0 ]; then
-    return 0
+  # The merged commits that change the source file of a test that failed, which can be in
+  # a directory in which the pull request changes no file, as when a merged commit adds
+  # the test.
+  test_files=$(failed_test_files)
+  if [ -n "$test_files" ]; then
+    local -a test_file_args
+    mapfile -t test_file_args <<< "$test_files"
+    # Each path is relative to the top-level directory, so `git log` runs there.
+    test_related=$(git -C "$(git rev-parse --show-toplevel)" log --no-merges --format='%H %h %s' HEAD "^$fork_point" -- "${test_file_args[@]}" \
+      | OWN_COMMITS=$own awk '
+        BEGIN {
+          n = split(ENVIRON["OWN_COMMITS"], commits, "\n")
+          for (i = 1; i <= n; i++) { own[commits[i]] = 1 }
+        }
+        !($1 in own) { print substr($0, index($0, " ") + 1) }')
   fi
-  if [ "$related_count" -gt 20 ]; then
-    shown=" (the 20 most recent of $related_count)"
+  related_count=$(grep -c . <<< "$related")
+  test_related_count=$(grep -c . <<< "$test_related")
+  if [ "$related_count" -eq 0 ] && [ "$test_related_count" -eq 0 ]; then
+    return 0
   fi
   merged_context="
 
 Since the pull request's first commit, its branch has merged commits from other \
 branches, such as the upstream repository's default branch.  A CI failure can come from \
 an interaction between such a commit and the pull request's changes, as when the commit \
-changes a diagnostic that a test of the pull request expects; then adapt the pull \
-request to that commit.  But a failure that first appears after a merge can also come \
-from the pull request's own commits, because CI does not run at every commit of a push.  \
-Before you blame a merged commit, check whether the pull request added the code that \
-fails, such as a failed test, as with \`git log -S\`; \`rerun-failed-ci\` prints a line \
-\"... was added by commit ...\" when the pull request added the first failed test.  \
-These merged commits$shown change a file in a directory in \
-which the pull request changes a file, most recent first:
+changes a diagnostic that a test of the pull request expects, or adds a test that relies \
+on behavior that the pull request changes; then adapt the pull request to that commit.  \
+But a failure that first appears after a merge can also come from the pull request's \
+own commits, because CI does not run at every commit of a push.  Before you blame a \
+merged commit, check whether the pull request added the code that fails, such as a \
+failed test, as with \`git log -S\`; \`rerun-failed-ci\` prints a line \"... was added \
+by commit ...\" when the pull request added the first failed test."
+  if [ "$related_count" -gt 0 ]; then
+    if [ "$related_count" -gt 20 ]; then
+      shown=" (the 20 most recent of $related_count)"
+    fi
+    merged_context+="  These merged commits$shown change a file in a directory in which the \
+pull request changes a file, most recent first:
 
 $(head -n 20 <<< "$related")"
+  fi
+  if [ "$test_related_count" -gt 0 ]; then
+    shown=""
+    if [ "$test_related_count" -gt 20 ]; then
+      shown=" (the 20 most recent of $test_related_count)"
+    fi
+    merged_context+="
+
+These merged commits$shown change the source file of a test that failed, most recent \
+first.  Such a test can fail because of the pull request's changes even if the pull \
+request changes no file in the test's directory:
+
+$(head -n 20 <<< "$test_related")"
+  fi
 }
 
 # Prints an extended regular expression that matches $1 literally:  $1, with a backslash
