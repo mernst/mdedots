@@ -412,7 +412,18 @@
 # `git diff --name-only BASE...HEAD`.  A merged commit is one, other than a merge
 # commit, that HEAD contains, that the parent of the oldest of the pull request's own
 # commits does not contain, and that is not one of the pull request's own commits.  If
-# this cannot compute the merged commits, it says why on standard error.
+# this cannot compute the merged commits, it says why on standard error.  This does not
+# name the merged commits if `rerun-failed-ci` shows that no merged commit caused the
+# failure:  if it reports at least one job that a rerun does not fix, and for each such
+# job it says at which commit the job last succeeded, and each commit that HEAD contains
+# and that commit does not contain is one of the pull request's own commits and is not a
+# merge commit.  Instead, this tells Claude Code that the failure probably comes from
+# the pull request's own changes, or from a change to the base branch that a GitHub
+# Actions run of the pull request merged.  (For example, the job's line can be followed
+# by "    last succeeded at commit 9e246778e (2 tested commits earlier; failed at the
+# tested commit since; first failed after that at commit 57dd1f1bf)", where 9e246778e is
+# an ancestor of HEAD and each commit after it is one of the pull request's own
+# commits.)
 #
 # This also tells Claude Code which merged commits change the source file of a test
 # that `rerun-failed-ci` reports as failed (with a line that contains "; failed tests:
@@ -476,8 +487,14 @@
 #    contains only characters that are not special to the shell, that redirects its
 #    standard output (and optionally its standard error) to FILE, optionally inside
 #    parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
-#    > /tmp/warnings-nullness.txt 2>&1) || true".  No backslash at the end of the
-#    previous line continues a command onto the line.
+#    > /tmp/warnings-nullness.txt 2>&1) || true", or followed by a clause that appends
+#    one double-quoted string, which contains no "$", "`", or "\", to a shell array,
+#    as in "|| failures+=("gradlew javadoc")".  A backslash at the end of the line can
+#    continue the command onto the next line only if that line holds only such a
+#    clause; then this treats the two lines as one command.  No backslash at the end
+#    of the previous line continues a command onto the line.  This runs the command
+#    without a clause that appends to a shell array, so that the command's exit status
+#    is that of the program, as the CI script records it.
 #  * The command contains none of the commands that make this refuse to rerun a failed
 #    step (as described above), such as `./gradlew publish`.
 # It runs the command on HEAD, with FILE replaced by a file in a temporary directory,
@@ -1260,6 +1277,53 @@ failed_test_files() {
       }' | sort -u
 }
 
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
+# that a rerun does not fix (a line that not_transient_line_re matches), and if, for each
+# such job, it says at which commit the job last succeeded, and at least one commit
+# follows that commit, and each commit that HEAD contains and that commit does not
+# contain is one of the pull request's own commits, $1, and is not a merge commit.  Then
+# no commit that the pull request's branch merged caused the failure.  Returns 1
+# otherwise, as for a CircleCI job or a job whose line is followed by "    no success in
+# the 5 most recent earlier runs of the branch".  A line that says when a job last
+# succeeded follows the job's line, and has the form "    last succeeded at commit
+# 9e246778e (2 tested commits earlier; failed at the tested commit since; first failed
+# after that at commit 57dd1f1bf)".
+#
+# $1: the pull request's own commits, one full SHA per line
+only_own_commits_since_success() {
+  local own=$1 line last since in_job=false has_success=false found=false
+  while IFS= read -r line; do
+    if [[ $line == "    "* ]]; then
+      if [ "$in_job" = true ] \
+        && [[ $line =~ ^\ {4}last\ succeeded\ at\ commit\ ([0-9a-f]+)\ \( ]]; then
+        last=$(git rev-parse -q --verify "${BASH_REMATCH[1]}^{commit}" 2> /dev/null) \
+          && git merge-base --is-ancestor "$last" HEAD \
+          && since=$(git rev-list HEAD "^$last") \
+          && [ -n "$since" ] \
+          && [ -z "$(git rev-list --merges HEAD "^$last")" ] \
+          && ! grep -qvxF -e "$own" <<< "$since" \
+          || return 1
+        has_success=true
+      fi
+      continue
+    fi
+    # The line ends the lines of the previous job.
+    if [ "$in_job" = true ] && [ "$has_success" = false ]; then
+      return 1
+    fi
+    in_job=false
+    if [[ $line =~ $not_transient_line_re ]]; then
+      in_job=true
+      has_success=false
+      found=true
+    fi
+  done <<< "${rerun_output:-}"
+  if [ "$in_job" = true ] && [ "$has_success" = false ]; then
+    return 1
+  fi
+  [ "$found" = true ]
+}
+
 # Text for Claude Code that names the commits that the pull request's branch merged and
 # that change a file in a directory in which the pull request changes a file, as the
 # header comment of this file describes them, or the empty string if there is no such
@@ -1289,6 +1353,18 @@ set_merged_context() {
   own=$(git rev-list --first-parent HEAD "^$base_oid")
   if [ -z "$own" ]; then
     echo "$PROGRAM: the base branch contains HEAD, $skipped" >&2
+    return 0
+  fi
+  if only_own_commits_since_success "$own"; then
+    merged_context="
+
+For each job that a rerun does not fix, \`rerun-failed-ci\` says at which commit the \
+job last succeeded, and each commit since then is one of the pull request's own commits \
+and is not a merge commit.  So no commit that the pull request's branch merged from \
+another branch caused the failure:  the failure probably comes from the pull request's \
+own changes.  A GitHub Actions run of a pull request tests the merge of the pull \
+request's head into its base branch as of the run, though, so a change to the base \
+branch since the job last succeeded can also cause the failure."
     return 0
   fi
   oldest=$(tail -n 1 <<< "$own")
@@ -1810,26 +1886,43 @@ writer_file=""
 writer_line=""
 writer_text=""
 
+# The text of the command that `fix-ci` runs in place of writer_text:  writer_text
+# without its clause that appends a string to a shell array, such as
+# "./gradlew javadoc > /tmp/warnings.txt 2>&1" for writer_text
+# "./gradlew javadoc > /tmp/warnings.txt 2>&1 || failures+=("gradlew javadoc")".  Such a
+# clause makes the command succeed when the program fails, and the CI script reports the
+# failure later; without the clause, the command's exit status is the program's.
+writer_run_text=""
+
+# The clause that writer_run_text omits from writer_text, such as
+# "|| failures+=("gradlew javadoc")", or the empty string if writer_text has none.
+writer_dropped_clause=""
+
 # Why lint_diff_writer_command found no command that `fix-ci` can run, as a clause such
 # as "2 lines of the repository's CI configuration and shell scripts write it, not
 # exactly one".
 writer_reason=""
 
-# Sets writer_file, writer_line, and writer_text to the command, in the working copy or
-# worktree whose top-level directory is $1, that writes the file of diagnostics $2, such
-# as "/tmp/warnings.txt", and returns status 0, if `fix-ci` can run that command:
-# exactly one line of the repository's CI configuration and shell scripts redirects
-# output to $2, and that line is a simple command in a shell script, as the header
-# comment of this file defines one.  Otherwise, sets writer_reason to why not, and
+# Sets writer_file, writer_line, writer_text, writer_run_text, and writer_dropped_clause
+# to the command, in the working copy or worktree whose top-level directory is $1, that
+# writes the file of diagnostics $2, such as "/tmp/warnings.txt", and returns status 0,
+# if `fix-ci` can run that command:  exactly one line of the repository's CI
+# configuration and shell scripts redirects output to $2, and that line is a simple
+# command in a shell script, as the header comment of this file defines one.  Otherwise, sets writer_reason to why not, and
 # returns status 1.
 lint_diff_writer_command() {
   local dir=$1 path=$2 writers count pattern command_re
   # A command that this accepts consists of one program and its arguments, each of which
   # contains only characters that are not special to the shell, optionally inside
   # parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
-  # > /tmp/warnings-nullness.txt 2>&1) || true".  It redirects its standard output to
-  # the file, and optionally its standard error too.
+  # > /tmp/warnings-nullness.txt 2>&1) || true", or by a clause that appends one
+  # double-quoted string to a shell array, as in "|| failures+=("gradlew javadoc")".
+  # The string contains no "$", "`", or "\", so the clause changes only a variable of
+  # the shell that runs the command.  It redirects its standard output to the file, and
+  # optionally its standard error too.
   local word='[A-Za-z0-9_./:=,+@%-]+'
+  local tail='(true|[A-Za-z_][A-Za-z0-9_]*\+=\("[^"$`\\]*"\))'
+  local next_line
   writers=$(cd "$dir" && lint_diff_writer_lines "$path")
   count=$(grep -c . <<< "$writers")
   if [ "$count" -ne 1 ]; then
@@ -1845,8 +1938,17 @@ $writers"
   writer_file=${BASH_REMATCH[1]}
   writer_line=${BASH_REMATCH[2]}
   writer_text=${BASH_REMATCH[3]}
+  # A backslash at the end of the line continues the command onto the next line, which
+  # can hold only `tail`, as in "|| failures+=("gradlew javadoc")".
+  if [[ $writer_text == *\\ ]]; then
+    next_line=$(sed -n "$((writer_line + 1))p" "$dir/$writer_file")
+    if [[ $next_line =~ ^[[:space:]]*\|\|[[:space:]]*${tail}[[:space:]]*$ ]]; then
+      writer_text=${writer_text%\\}
+      writer_text="${writer_text%"${writer_text##*[![:space:]]}"} ${next_line#"${next_line%%[![:space:]]*}"}"
+    fi
+  fi
   pattern=$(ere_escape "$path")
-  command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*true)?[[:space:]]*$"
+  command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*$tail)?[[:space:]]*$"
   # A line of a CI configuration file, such as "run: ./gradlew build > /tmp/w.txt", is
   # not a command, and a backslash at the end of the previous line would make the line
   # part of a longer command.  `risky` matches a command that could change this
@@ -1860,6 +1962,15 @@ $writers"
     writer_reason="$writer_file:$writer_line, which writes it, is not a simple command, \
 as \`fix-ci\` defines one:  $writer_text"
     return 1
+  fi
+  # No word contains "|", so the first "||" starts the clause.
+  writer_run_text=$writer_text
+  writer_dropped_clause=""
+  if [[ $writer_text =~ \|\|[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\+= ]]; then
+    writer_run_text=${writer_text%%||*}
+    writer_run_text=${writer_run_text%"${writer_run_text##*[![:space:]]}"}
+    writer_dropped_clause=${writer_text:${#writer_run_text}}
+    writer_dropped_clause=${writer_dropped_clause#"${writer_dropped_clause%%[![:space:]]*}"}
   fi
   return 0
 }
@@ -1941,7 +2052,7 @@ worktree, in the command's output, to the same path in the working copy"
     lint_diff_writer_not_run "each of these files" "\`git diff --merge-base ${base:0:12}\` failed"
     return 0
   fi
-  local path file line text command
+  local path file line text dropped command
   local output_file log_file errors_file status start_seconds n=0 state_before
   # The number of files of diagnostics whose command this did not run.
   local skipped=0
@@ -1964,7 +2075,8 @@ worktree, in the command's output, to the same path in the working copy"
     fi
     file=$writer_file
     line=$writer_line
-    text=$writer_text
+    text=$writer_run_text
+    dropped=$writer_dropped_clause
     n=$((n + 1))
     ran_texts+=("$text")
     ran_paths+=("$path")
@@ -1993,7 +2105,7 @@ worktree, in the command's output, to the same path in the working copy"
     fi
     lint_diff_run_context+="
 
-\`fix-ci\` ran this command of $file:$line on HEAD (commit $(git rev-parse --short=12 HEAD)), \
+\`fix-ci\` ran this command of $file:$line${dropped:+, without its clause \`$dropped\`,} on HEAD (commit $(git rev-parse --short=12 HEAD)), \
 $where, with its output in $output_file instead of \`$path\`; its exit status was \
 $status:
 
@@ -3306,18 +3418,22 @@ substitute_lint_diff_scripts() {
     output_file=$tmp_dir/lint-diff-step-$n.txt
     lint_diff_step_files[$path]=$output_file
     # The command is shell text, so the path of output_file in it must be quoted.
-    command=${writer_text//"$path"/"$(printf '%q' "$output_file")"}
-    script="$command
+    command=${writer_run_text//"$path"/"$(printf '%q' "$output_file")"}
+    # The script runs `lint-diff.py` even if the command fails, and then fails as CI does.
+    script="command_status=0
+$command || command_status=\$?
 git diff --merge-base $pr_base_oid > $(printf '%q' "$diff_file")
 lint-diff.py --guess-strip $(printf '%q' "$diff_file") $(printf '%q' "$output_file")
+exit \"\$command_status\"
 "
     note="Each failed job named $job failed only because \`ci-lint-diff\` reported an \
 error from the diagnostics in \`$path\`.  So in place of the step's own script, \
-\`fix-ci\` ran a script that runs only the command of $writer_file:$writer_line, which \
-writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
+\`fix-ci\` ran a script that runs only the command of $writer_file:$writer_line\
+${writer_dropped_clause:+ (without its clause \`$writer_dropped_clause\`)}, which writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
 --guess-strip\` on the output of \`git diff --merge-base ${pr_base_oid:0:12}\` (the head \
 of the pull request's base branch) and on $output_file.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
-changes, as \`ci-lint-diff\` does, and fails if it prints any."
+changes, as \`ci-lint-diff\` does, and fails if it prints any.  The script also fails \
+if the command fails."
     echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, with its output in $output_file, and lint-diff.py." >&2
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
       '. + {($job): {script: $script, note: $note}}' <<< "$substitutions") || return 1
@@ -6024,6 +6140,58 @@ claude --model opus --dangerously-skip-permissions "${setting_sources[@]}" "$@" 
 If some failure is not transient, fix all non-transient failures, commit, and push, \
 and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.
+
+A failure's fix might belong in another repository that a CI job clones, such as a \
+downstream project whose code the pull request's change makes fail; \
+\`rerun-failed-ci\` reports such a failure with a line such as \"error is in a file of \
+ORG/REPO at 31627429c, which the job cloned\".  Such a line also appears when a new \
+commit in ORG/REPO, not the pull request's change, broke the job.  So first determine \
+whether the pull request's change causes the failure, for example by checking whether \
+the same job fails on the base branch or on other pull requests.  If it does not, do \
+not change ORG/REPO; tell me that the default branch of ORG/REPO breaks the job.
+
+Next, check in the job's log that the job cloned ORG/REPO with \`git-clone-related\`, \
+which clones the branch whose name is that of the pull request's branch, if one \
+exists, rather than the default branch.  If the job cloned ORG/REPO some other way, \
+such as a \`git clone\` of a fixed branch, then a new branch in ORG/REPO does not \
+change what the job builds:  do not push one, and do not rerun the job; tell me what \
+change to the CI script would let the job build the fix.
+
+Otherwise, commit the fix on a new branch, whose name is that of the pull request's \
+branch, in the repository HEAD_ORG/NAME, where HEAD_ORG is the owner of the pull \
+request's head repository (the repository that holds the pull request's branch, such \
+as mernst/checker-framework) and NAME is the name of the cloned repository, such as \
+plume-util in plume-lib/plume-util.  If HEAD_ORG has no repository named NAME, put \
+the branch in ORG/REPO itself.  \`git-clone-related\` looks for the branch in \
+HEAD_ORG/NAME and then in ORG/REPO, and nowhere else.  Start the branch at the commit \
+that the line names (31627429c in the example), which is the commit that the job \
+built, not at the default branch of HEAD_ORG/NAME, which can lag far behind ORG/REPO.  \
+Push the branch.
+
+If the pull request's own branch then has nothing to push, no new CI run starts, so \
+rerun the failed jobs that the fix affects.  \`rerun-failed-ci\` does not rerun them, \
+because it reruns only a job whose failure it judges transient.  Rerun them directly:
+- GitHub Actions:  \`gh run rerun RUN_ID --failed --repo PR_SLUG\`, where PR_SLUG is \
+the GitHub slug of the pull request's repository, in the form ORG/REPO, and RUN_ID is \
+the run's id, such as 47487443055.
+- Azure Pipelines:  for the first stage that has a failed job, send a PATCH request to \
+https://dev.azure.com/AZ_ORG/AZ_PROJECT/_apis/build/builds/BUILD_ID/stages/STAGE?api-version=7.1 \
+with the body {\"state\": \"retry\", \"forceRetryAllJobs\": false}, where BUILD_ID is \
+the build's id from the build's URL and STAGE is the stage's name; function \
+\`azure_headers\` in \`ci_build.py\` of plume-lib/manage-git-branches shows how to \
+obtain credentials.  After the build finishes, do the same for the next stage that \
+has a failed job.
+- CircleCI:  send a POST request, with the header \"Circle-Token: \$CIRCLECI_CLI_TOKEN\" \
+(after \`source ~/private/tokens.sh\`) and the body {\"from_failed\": true}, to \
+https://circleci.com/api/v2/workflow/UUID/rerun , where UUID is the workflow's id from \
+the check's details URL, https://app.circleci.com/workflow/UUID .
+A job that has already run the maximum number of times that \`rerun-failed-ci\` allows \
+(its \`--max-attempts\`) can still be rerun this way, because the fix changes the code \
+that the job builds.  If a CI service refuses the rerun, then commit an empty commit \
+(\`git commit --allow-empty\`) to the pull request's branch and push it, to start a new \
+CI run.
+
+Tell me that the other repository needs a pull request that lands before this one.
 
 If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
