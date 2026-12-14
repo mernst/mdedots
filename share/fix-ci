@@ -573,7 +573,11 @@
 #    "this.field", that a "." does not follow, and that no identifier character, ".",
 #    ")", "]", ">", or quotation mark precedes; the last component of the name is not
 #    "super".  The argument ends on the same line, and contains no quotation mark.  The
-#    file imports `java.util.Objects` or `java.util.*`.
+#    file imports `java.util.Objects` or `java.util.*`.  No Java file that git tracks
+#    declares a method `boolean equals` whose first parameter's type is not `Object`,
+#    because the call `x.equals(y)` might resolve to such an overload, which
+#    `Objects.equals(x, y)` would not call.  (This does not detect such an overload in
+#    a library that the project uses.)
 # For a redundant annotation, this removes the annotation and the space after it.  For
 # a possibly-null argument of `equals`, this replaces `x.equals(y)` by
 # `Objects.equals(x, y)`.  Then, if a file imports an annotation that this removed,
@@ -2279,6 +2283,12 @@ objects_equals_rewrite='
   print substr($s, 0, $start), "Objects.equals($receiver, $argument)", substr($s, $i + 1), "\n";
 '
 
+# Matches a declaration of a method `boolean equals` whose first parameter's type is not
+# `Object` or `java.lang.Object`, as in "public boolean equals(Foo other) {".  The
+# parameter's modifiers, such as "final" and "@Nullable", can precede its type; the
+# possessive "*+" keeps the type from matching a modifier such as "final".
+equals_overload_re='\bboolean\s+equals\s*\(\s*(?:(?:final|@[\w$.]+(?:\([^)]*\))?)\s+)*+(?!(?:java\.lang\.)?Object\b)[\w$]'
+
 # Prints the fix of a diagnostic that reports a possibly-null argument of `equals`, as
 # simple_diagnostic_fix does, and returns status 0, if this can rewrite the call.
 # Otherwise prints why not, and returns status 1.  $1 is the file that the diagnostic
@@ -2293,6 +2303,16 @@ objects_equals_fix() {
   fi
   if ! grep -q -E '^[[:space:]]*import[[:space:]]+java\.util\.(Objects|\*)[[:space:]]*;' "$file"; then
     echo "$file does not import java.util.Objects"
+    return 1
+  fi
+  local overloads status
+  overloads=$(git -C "$toplevel" grep -n -P "$equals_overload_re" -- '*.java')
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "a call x.equals(y) might call an overload of equals that Objects.equals(x, y) would not call, such as at ${overloads%%$'\n'*}"
+    return 1
+  elif [ "$status" -ne 1 ]; then
+    echo "git grep failed to search for overloads of equals"
     return 1
   fi
   printf '%s\t%s\t%s\t%s\n' "$file" "$line" equals Objects
