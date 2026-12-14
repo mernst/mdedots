@@ -468,8 +468,12 @@
 #    contains only characters that are not special to the shell, that redirects its
 #    standard output (and optionally its standard error) to FILE, optionally inside
 #    parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
-#    > /tmp/warnings-nullness.txt 2>&1) || true".  No backslash at the end of the
-#    previous line continues a command onto the line.
+#    > /tmp/warnings-nullness.txt 2>&1) || true", or followed by a clause that appends
+#    one double-quoted string, which contains no "$", "`", or "\", to a shell array,
+#    as in "|| failures+=("gradlew javadoc")".  A backslash at the end of the line can
+#    continue the command onto the next line only if that line holds only such a
+#    clause; then this treats the two lines as one command.  No backslash at the end
+#    of the previous line continues a command onto the line.
 #  * The command contains none of the commands that make this refuse to rerun a failed
 #    step (as described above), such as `./gradlew publish`.
 # It runs the command on HEAD, with FILE replaced by a file in a temporary directory,
@@ -1730,9 +1734,14 @@ lint_diff_writer_command() {
   # A command that this accepts consists of one program and its arguments, each of which
   # contains only characters that are not special to the shell, optionally inside
   # parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
-  # > /tmp/warnings-nullness.txt 2>&1) || true".  It redirects its standard output to
-  # the file, and optionally its standard error too.
+  # > /tmp/warnings-nullness.txt 2>&1) || true", or by a clause that appends one
+  # double-quoted string to a shell array, as in "|| failures+=("gradlew javadoc")".
+  # The string contains no "$", "`", or "\", so the clause changes only a variable of
+  # the shell that runs the command.  It redirects its standard output to the file, and
+  # optionally its standard error too.
   local word='[A-Za-z0-9_./:=,+@%-]+'
+  local tail='(true|[A-Za-z_][A-Za-z0-9_]*\+=\("[^"$`\\]*"\))'
+  local next_line
   writers=$(cd "$dir" && lint_diff_writer_lines "$path")
   count=$(grep -c . <<< "$writers")
   if [ "$count" -ne 1 ]; then
@@ -1748,8 +1757,17 @@ $writers"
   writer_file=${BASH_REMATCH[1]}
   writer_line=${BASH_REMATCH[2]}
   writer_text=${BASH_REMATCH[3]}
+  # A backslash at the end of the line continues the command onto the next line, which
+  # can hold only `tail`, as in "|| failures+=("gradlew javadoc")".
+  if [[ $writer_text == *\\ ]]; then
+    next_line=$(sed -n "$((writer_line + 1))p" "$dir/$writer_file")
+    if [[ $next_line =~ ^[[:space:]]*\|\|[[:space:]]*${tail}[[:space:]]*$ ]]; then
+      writer_text=${writer_text%\\}
+      writer_text="${writer_text%"${writer_text##*[![:space:]]}"} ${next_line#"${next_line%%[![:space:]]*}"}"
+    fi
+  fi
   pattern=$(ere_escape "$path")
-  command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*true)?[[:space:]]*$"
+  command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*$tail)?[[:space:]]*$"
   # A line of a CI configuration file, such as "run: ./gradlew build > /tmp/w.txt", is
   # not a command, and a backslash at the end of the previous line would make the line
   # part of a longer command.  `risky` matches a command that could change this
