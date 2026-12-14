@@ -1233,8 +1233,11 @@ failed_test_files() {
   fi
   # Each name, and each name without its last part (the method, for a name that has
   # one), as a path without an extension, such as "CheckRepMemberClassTest/testTypesMatch"
-  # and "CheckRepMemberClassTest".
-  git -c core.quotePath=false ls-files \
+  # and "CheckRepMemberClassTest".  `git ls-files` runs in the top-level directory,
+  # because in a subdirectory it would list only the files under that subdirectory.
+  local toplevel
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  git -C "$toplevel" -c core.quotePath=false ls-files \
     | NAMES=$names awk '
       BEGIN {
         n = split(ENVIRON["NAMES"], names, "\n")
@@ -1327,7 +1330,8 @@ set_merged_context() {
   if [ -n "$test_files" ]; then
     local -a test_file_args
     mapfile -t test_file_args <<< "$test_files"
-    test_related=$(git log --no-merges --format='%H %h %s' HEAD "^$fork_point" -- "${test_file_args[@]}" \
+    # Each path is relative to the top-level directory, so `git log` runs there.
+    test_related=$(git -C "$(git rev-parse --show-toplevel)" log --no-merges --format='%H %h %s' HEAD "^$fork_point" -- "${test_file_args[@]}" \
       | OWN_COMMITS=$own awk '
         BEGIN {
           n = split(ENVIRON["OWN_COMMITS"], commits, "\n")
