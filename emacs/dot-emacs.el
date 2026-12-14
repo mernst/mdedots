@@ -27,10 +27,12 @@
 (add-to-list 'load-path "~/java/plume-lib/javadoc-lookup/src/main/emacs")
 (add-to-list 'load-path "~/java/google-java-format/core/src/main/scripts/")
 
+;; TODO: what is wrong with this?
+(when nil
 (require 'auto-compile)
 (auto-compile-on-load-mode)
 (auto-compile-on-save-mode)
-
+)
 
 (defmacro static-when (condition &rest body)
   "A conditional compilation macro.
@@ -48,7 +50,7 @@ the value of the last one, or nil if there are none."
 (require 'compat)
 
 (eval-when-compile
-  (require 'auto-compile)
+  ;; (require 'auto-compile)
   (require 'ispell)
   (require 'vc-annotate)
   (require 'smerge-mode)
@@ -1887,7 +1889,10 @@ This can make comparisons easier."
  ;; If there is more than one, they won't work right.
  '(jdee-server-dir (expand-file-name "~/.emacs.d/jdee-server"))
  '(package-selected-packages
-   '(0blayout apheleia atomic-chrome auto-compile cargo claude-code
+   '(0blayout ;; apheleia
+     atomic-chrome
+	      ;; auto-compile
+	      cargo claude-code
               dtrt-indent eat editorconfig eglot faceup flycheck
               groovy-mode idlwave kotlin-mode lsp-java lsp-ui magit
               org python python-mode recompile-on-save rg rustic

@@ -23,7 +23,12 @@
  ;; Your init file should contain only one such instance.
  ;; If there is more than one, they won't work right.
  '(jdee-server-dir (expand-file-name "~/.emacs.d/jdee-server"))
- '(package-selected-packages nil)
+ '(package-selected-packages
+   '(0blayout adaptive-wrap atomic-chrome cargo eat editorconfig
+              eglot-booster erc faceup ggtags gnu-elpa-keyring-update
+              groovy-mode idlwave kotlin-mode lsp-ui peg python
+              recompile-on-save rustic string-inflection track-changes
+              treemacs which-key whisper window-tool-bar yasnippet))
  '(package-vc-selected-packages
    '((atomic-chrome :url "https://github.com/KarimAziev/atomic-chrome")))
  '(safe-local-variable-values

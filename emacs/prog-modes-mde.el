@@ -19,7 +19,7 @@
   (global-treesit-auto-mode))
 
 (eval-when-compile
-  (require 'apheleia)
+  ;; TODO (require 'apheleia)
   (require 'cl-lib)			; for `cl-assert'
   (require 'compile)
   (require 'cc-cmds)
@@ -70,8 +70,9 @@ This is good for modes like Perl, where the parser can get confused."
 (setq compilation-auto-jump-to-first-error t)
 (setq compilation-scroll-output 'first-error)
 
+(when nil ;; TODO!!
 ;; Automatically format buffers when saving them.
-(use-package apheleia)
+(use-package apheleia :ensure t)
 ;; For debugging:
 ;; (setq apheleia-log-only-errors nil)
 ;; (setq apheleia-log-debug-info t)
@@ -106,6 +107,7 @@ This is good for modes like Perl, where the parser can get confused."
       (widen)
       (goto-char (point-min))
       (re-search-forward "^<<<<<<< " nil t))))
+)
 
 (setq-default indent-tabs-mode nil)
 
@@ -2474,9 +2476,11 @@ if its name ends in `.scm' and the `.bin' or `.com' file also exists."
                '(djot "https://codeberg.org/treeman/tree-sitter-djot"))
   (treesit-install-language-grammar 'djot))
 
+(when nil ;; TODO: investigate
 (load "djot" nil t)
 (add-to-list 'auto-mode-alist '("\\.dj\\'" . djot-ts-mode))
 (add-to-list 'auto-mode-alist '("\\.djot\\'" . djot-ts-mode))
+)
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
