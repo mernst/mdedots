@@ -552,7 +552,16 @@
 # `build.gradle` or `build.gradle.kts` file, and the project's Gradle path is the
 # directory's relative path with each "/" replaced by ":" and with ":" prepended.  This
 # gives no faster version if a selected diagnostic names a file that no such directory
-# contains, such as a file of the root project.
+# contains, such as a file of the root project; if a selected line that is not a
+# continuation line of a diagnostic does not have the form "PATH:LINE: warning: ..." or
+# "PATH:LINE: error: ...", optionally with ":COLUMN" after LINE; or if a word that is not
+# an option follows an option that might take a separate value, such as "javadoc" in
+# "-x javadoc".  An option might take a separate value unless it contains "=", is a short
+# option with its value attached (as in "-PnullnessAll"), or is a well-known Gradle
+# option that takes no value, such as "--info".  The faster version is wrong when the
+# task that reports a diagnostic belongs to a project other than the one that holds the
+# file, such as a task that documents the sources of several projects, so the message to
+# Claude Code says what to do then.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
@@ -1738,8 +1747,29 @@ narrowed_gradle_command() {
   local prefix=${BASH_REMATCH[1]} arguments=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
   # The Gradle path of each project that holds a file that a diagnostic names, each once,
   # such as ":checker".
-  local projects=() file dir project
-  while IFS= read -r file; do
+  local projects=() line trimmed file dir project
+  # Matches a diagnostic, such as "/src/checker/A.java:12: error: ...", whose first group
+  # is the path of the file.  It matches only the first ":" and a line number, as
+  # `lint-diff.py` does.
+  local diagnostic_re='^([^:]+):[0-9]+(:[0-9]+)?: (warning|error): '
+  # Matches a line that starts with a path and a line number, such as
+  # "/src/checker/A.java:12: ...".
+  local path_line_re='^[^:[:space:]]*:[0-9]+:'
+  while IFS= read -r line; do
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    if [ -z "$trimmed" ]; then
+      continue
+    fi
+    # `lint-diff.py` prints, after each diagnostic, its continuation lines, each of which
+    # is indented.  Gradle indents the last diagnostic that it prints, so an indented line
+    # that starts with a path and a line number is a diagnostic.
+    if [[ $line == [[:space:]]* ]] && ! [[ $trimmed =~ $path_line_re ]]; then
+      continue
+    fi
+    if ! [[ $trimmed =~ $diagnostic_re ]]; then
+      return 1
+    fi
+    file=${BASH_REMATCH[1]}
     if [[ $file != /* ]]; then
       file=$toplevel/$file
     fi
@@ -1756,17 +1786,27 @@ narrowed_gradle_command() {
     if [[ " ${projects[*]} " != *" $project "* ]]; then
       projects+=("$project")
     fi
-  done < <(sed -n -E 's/^(.+):[0-9]+: (warning|error): .*/\1/p' <<< "$selected" | sort -u)
+  done <<< "$selected"
   if [ ${#projects[@]} -eq 0 ]; then
     return 1
   fi
-  local argument narrowed=() tasks=0
+  local argument narrowed=() tasks=0 value_might_follow=false
+  # Matches an option that might take a separate value:  a short option such as "-x" or a
+  # long option without "=", such as "--exclude-task".
+  local separate_value_re='^(-[^-]|--[^=]*)$'
+  # Matches a well-known Gradle option that takes no value.
+  local no_value_re='^(-[qiwdsS]|--(quiet|info|warn|debug|stacktrace|full-stacktrace|scan|no-scan|offline|continue|parallel|no-parallel|daemon|no-daemon|build-cache|no-build-cache|configuration-cache|no-configuration-cache|rerun-tasks|rerun|refresh-dependencies|watch-fs|no-watch-fs|profile))$'
   # The arguments contain no character that is special to the shell, as the header
   # comment of this file requires of the command.
   for argument in $arguments; do
     if [[ $argument == -* ]]; then
       narrowed+=("$argument")
-    elif [[ $argument == *:* ]]; then
+      if [[ $argument =~ $separate_value_re ]] && ! [[ $argument =~ $no_value_re ]]; then
+        value_might_follow=true
+      else
+        value_might_follow=false
+      fi
+    elif [ "$value_might_follow" = true ] || [[ $argument == *:* ]]; then
       return 1
     else
       tasks=$((tasks + 1))
@@ -1798,7 +1838,13 @@ To check a fix of these diagnostics faster, run this command, which runs its Gra
 tasks only for the projects that hold the files that the diagnostics name, and run \
 \`lint-diff.py\` on its output:
 
-  $narrowed"
+  $narrowed
+
+If Gradle reports that a task or a project does not exist, or if \`lint-diff.py\` \
+selects none of these diagnostics from the output of that command before you change \
+anything, then a task of another project probably reports the diagnostics, such as a \
+task that compiles or documents the sources of several projects.  In that case, check \
+a fix with the original command instead."
 }
 
 # Uses `lint-diff.py` to select the diagnostics in $3 on lines that the pull request
