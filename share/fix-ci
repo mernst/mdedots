@@ -479,8 +479,14 @@
 #    contains only characters that are not special to the shell, that redirects its
 #    standard output (and optionally its standard error) to FILE, optionally inside
 #    parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
-#    > /tmp/warnings-nullness.txt 2>&1) || true".  No backslash at the end of the
-#    previous line continues a command onto the line.
+#    > /tmp/warnings-nullness.txt 2>&1) || true", or followed by a clause that appends
+#    one double-quoted string, which contains no "$", "`", or "\", to a shell array,
+#    as in "|| failures+=("gradlew javadoc")".  A backslash at the end of the line can
+#    continue the command onto the next line only if that line holds only such a
+#    clause; then this treats the two lines as one command.  No backslash at the end
+#    of the previous line continues a command onto the line.  This runs the command
+#    without a clause that appends to a shell array, so that the command's exit status
+#    is that of the program, as the CI script records it.
 #  * The command contains none of the commands that make this refuse to rerun a failed
 #    step (as described above), such as `./gradlew publish`.
 # It runs the command on HEAD, with FILE replaced by a file in a temporary directory,
@@ -1788,26 +1794,43 @@ writer_file=""
 writer_line=""
 writer_text=""
 
+# The text of the command that `fix-ci` runs in place of writer_text:  writer_text
+# without its clause that appends a string to a shell array, such as
+# "./gradlew javadoc > /tmp/warnings.txt 2>&1" for writer_text
+# "./gradlew javadoc > /tmp/warnings.txt 2>&1 || failures+=("gradlew javadoc")".  Such a
+# clause makes the command succeed when the program fails, and the CI script reports the
+# failure later; without the clause, the command's exit status is the program's.
+writer_run_text=""
+
+# The clause that writer_run_text omits from writer_text, such as
+# "|| failures+=("gradlew javadoc")", or the empty string if writer_text has none.
+writer_dropped_clause=""
+
 # Why lint_diff_writer_command found no command that `fix-ci` can run, as a clause such
 # as "2 lines of the repository's CI configuration and shell scripts write it, not
 # exactly one".
 writer_reason=""
 
-# Sets writer_file, writer_line, and writer_text to the command, in the working copy or
-# worktree whose top-level directory is $1, that writes the file of diagnostics $2, such
-# as "/tmp/warnings.txt", and returns status 0, if `fix-ci` can run that command:
-# exactly one line of the repository's CI configuration and shell scripts redirects
-# output to $2, and that line is a simple command in a shell script, as the header
-# comment of this file defines one.  Otherwise, sets writer_reason to why not, and
+# Sets writer_file, writer_line, writer_text, writer_run_text, and writer_dropped_clause
+# to the command, in the working copy or worktree whose top-level directory is $1, that
+# writes the file of diagnostics $2, such as "/tmp/warnings.txt", and returns status 0,
+# if `fix-ci` can run that command:  exactly one line of the repository's CI
+# configuration and shell scripts redirects output to $2, and that line is a simple
+# command in a shell script, as the header comment of this file defines one.  Otherwise, sets writer_reason to why not, and
 # returns status 1.
 lint_diff_writer_command() {
   local dir=$1 path=$2 writers count pattern command_re
   # A command that this accepts consists of one program and its arguments, each of which
   # contains only characters that are not special to the shell, optionally inside
   # parentheses and followed by "|| true", as in "(./gradlew compileJava -PcfNullness
-  # > /tmp/warnings-nullness.txt 2>&1) || true".  It redirects its standard output to
-  # the file, and optionally its standard error too.
+  # > /tmp/warnings-nullness.txt 2>&1) || true", or by a clause that appends one
+  # double-quoted string to a shell array, as in "|| failures+=("gradlew javadoc")".
+  # The string contains no "$", "`", or "\", so the clause changes only a variable of
+  # the shell that runs the command.  It redirects its standard output to the file, and
+  # optionally its standard error too.
   local word='[A-Za-z0-9_./:=,+@%-]+'
+  local tail='(true|[A-Za-z_][A-Za-z0-9_]*\+=\("[^"$`\\]*"\))'
+  local next_line
   writers=$(cd "$dir" && lint_diff_writer_lines "$path")
   count=$(grep -c . <<< "$writers")
   if [ "$count" -ne 1 ]; then
@@ -1823,8 +1846,17 @@ $writers"
   writer_file=${BASH_REMATCH[1]}
   writer_line=${BASH_REMATCH[2]}
   writer_text=${BASH_REMATCH[3]}
+  # A backslash at the end of the line continues the command onto the next line, which
+  # can hold only `tail`, as in "|| failures+=("gradlew javadoc")".
+  if [[ $writer_text == *\\ ]]; then
+    next_line=$(sed -n "$((writer_line + 1))p" "$dir/$writer_file")
+    if [[ $next_line =~ ^[[:space:]]*\|\|[[:space:]]*${tail}[[:space:]]*$ ]]; then
+      writer_text=${writer_text%\\}
+      writer_text="${writer_text%"${writer_text##*[![:space:]]}"} ${next_line#"${next_line%%[![:space:]]*}"}"
+    fi
+  fi
   pattern=$(ere_escape "$path")
-  command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*true)?[[:space:]]*$"
+  command_re="^(\\(?)[[:space:]]*$word([[:space:]]+$word)*[[:space:]]*>[[:space:]]*$pattern([[:space:]]+2>&1)?[[:space:]]*(\\)?)([[:space:]]*\\|\\|[[:space:]]*$tail)?[[:space:]]*$"
   # A line of a CI configuration file, such as "run: ./gradlew build > /tmp/w.txt", is
   # not a command, and a backslash at the end of the previous line would make the line
   # part of a longer command.  `risky` matches a command that could change this
@@ -1838,6 +1870,15 @@ $writers"
     writer_reason="$writer_file:$writer_line, which writes it, is not a simple command, \
 as \`fix-ci\` defines one:  $writer_text"
     return 1
+  fi
+  # No word contains "|", so the first "||" starts the clause.
+  writer_run_text=$writer_text
+  writer_dropped_clause=""
+  if [[ $writer_text =~ \|\|[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\+= ]]; then
+    writer_run_text=${writer_text%%||*}
+    writer_run_text=${writer_run_text%"${writer_run_text##*[![:space:]]}"}
+    writer_dropped_clause=${writer_text:${#writer_run_text}}
+    writer_dropped_clause=${writer_dropped_clause#"${writer_dropped_clause%%[![:space:]]*}"}
   fi
   return 0
 }
@@ -1919,7 +1960,7 @@ worktree, in the command's output, to the same path in the working copy"
     lint_diff_writer_not_run "each of these files" "\`git diff --merge-base ${base:0:12}\` failed"
     return 0
   fi
-  local path file line text command
+  local path file line text dropped command
   local output_file log_file errors_file status start_seconds n=0 state_before
   # The number of files of diagnostics whose command this did not run.
   local skipped=0
@@ -1942,7 +1983,8 @@ worktree, in the command's output, to the same path in the working copy"
     fi
     file=$writer_file
     line=$writer_line
-    text=$writer_text
+    text=$writer_run_text
+    dropped=$writer_dropped_clause
     n=$((n + 1))
     ran_texts+=("$text")
     ran_paths+=("$path")
@@ -1971,7 +2013,7 @@ worktree, in the command's output, to the same path in the working copy"
     fi
     lint_diff_run_context+="
 
-\`fix-ci\` ran this command of $file:$line on HEAD (commit $(git rev-parse --short=12 HEAD)), \
+\`fix-ci\` ran this command of $file:$line${dropped:+, without its clause \`$dropped\`,} on HEAD (commit $(git rev-parse --short=12 HEAD)), \
 $where, with its output in $output_file instead of \`$path\`; its exit status was \
 $status:
 
@@ -3284,18 +3326,22 @@ substitute_lint_diff_scripts() {
     output_file=$tmp_dir/lint-diff-step-$n.txt
     lint_diff_step_files[$path]=$output_file
     # The command is shell text, so the path of output_file in it must be quoted.
-    command=${writer_text//"$path"/"$(printf '%q' "$output_file")"}
-    script="$command
+    command=${writer_run_text//"$path"/"$(printf '%q' "$output_file")"}
+    # The script runs `lint-diff.py` even if the command fails, and then fails as CI does.
+    script="command_status=0
+$command || command_status=\$?
 git diff --merge-base $pr_base_oid > $(printf '%q' "$diff_file")
 lint-diff.py --guess-strip $(printf '%q' "$diff_file") $(printf '%q' "$output_file")
+exit \"\$command_status\"
 "
     note="Each failed job named $job failed only because \`ci-lint-diff\` reported an \
 error from the diagnostics in \`$path\`.  So in place of the step's own script, \
-\`fix-ci\` ran a script that runs only the command of $writer_file:$writer_line, which \
-writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
+\`fix-ci\` ran a script that runs only the command of $writer_file:$writer_line\
+${writer_dropped_clause:+ (without its clause \`$writer_dropped_clause\`)}, which writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
 --guess-strip\` on the output of \`git diff --merge-base ${pr_base_oid:0:12}\` (the head \
 of the pull request's base branch) and on $output_file.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
-changes, as \`ci-lint-diff\` does, and fails if it prints any."
+changes, as \`ci-lint-diff\` does, and fails if it prints any.  The script also fails \
+if the command fails."
     echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, with its output in $output_file, and lint-diff.py." >&2
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
       '. + {($job): {script: $script, note: $note}}' <<< "$substitutions") || return 1
