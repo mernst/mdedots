@@ -24,11 +24,11 @@ For each input PDF file, the script writes a PDF file in OUTPUT_DIR whose name a
 "-ocr" before the extension; for example, for input file foo.pdf, the script writes
 OUTPUT_DIR/foo-ocr.pdf.  On each output page, the script puts, beside each chunk of
 handwriting, a box that has a solid white background and holds a typed transcription
-of the chunk, in red by default.  A chunk is the handwriting that a reader reads as one
-unit, such as one margin comment or one answer to one part of an exam question.  A
-box for a mark with no words, such as a check mark, describes the mark, as in "(check
-mark)".  The script makes no box for a drawing, such as a diagram, an arrow, an
-underline, or a circle.
+of the chunk, in blue by default.  A chunk is the handwriting that a reader reads as one
+unit, such as one margin comment or one answer to one part of an exam question.  The
+script makes no box for a mark with no words, such as a check mark, an X, or a dash, and
+no box for a drawing, such as a diagram, an arrow, an underline, or a circle:  a reader
+sees each mark and each drawing, and a box would only hide handwriting.
 
 Each box is just big enough for its transcription, in one font size.  The script puts
 each box where a reader sees which handwriting it transcribes.  The script avoids
@@ -38,7 +38,10 @@ mode:
   --mode exam (the default), for answers on a scanned exam:  The box is level with the
     start of its answer, preferably in empty space to its right.  The box has as few
     lines as possible, and it leaves the lines below its answer for the next answer's
-    box.  To do so, the box can hide the end of its own answer.
+    box.  It hides as little of its own answer as it can.  A box that is lower than the
+    start of its answer and that is beside another answer is at the right, under the end
+    of its own answer, so that a reader does not take it for a transcription of the
+    other answer.
   --mode feedback, for handwritten comments on a document:  If possible, the box is in
     empty space to the right of its comment.  Otherwise, if possible, it is in empty
     space elsewhere beside its comment.  Otherwise, if possible, it is in empty space
@@ -47,12 +50,17 @@ mode:
     least, preferring to hide the comment itself.
 
 Each transcription is faithful to what the writer wrote, so that a grader can grade from
-it:  it keeps each misspelling and error, it strikes through crossed-out text, it puts
-"[?]" after each doubtful word, and it shows each unreadable word as "[illegible]".
+it:  it keeps each misspelling and error, it puts "[?]" after each doubtful word, and it
+shows each unreadable word as "[illegible]".  It omits crossed-out text, and the script
+makes no box for a scribble or a doodle.
 
 Claude, through the Anthropic API, reads each page twice.  The first time, Claude finds
 and transcribes each chunk on the whole page.  The second time, Claude reads a close-up
-of each chunk of text, beside the whole page, and corrects its first transcription.
+of each chunk of text, beside the whole page, and corrects its first transcription and
+its first estimate of where the chunk is.  Each close-up spans the width of the page, so
+that it shows each whole line of the chunk.  The script then shrinks the box of each
+chunk to the ink inside it, and extends the box sideways over ink that continues the
+same line of handwriting.
 Both times, Claude sees the context of the handwriting:  the printed text on the page
 (such as the question that a handwritten answer answers), the text layer of the PDF
 file if it has one, and the --context file if any.  Claude reads each page on its own,
@@ -82,6 +90,9 @@ Notes:
       next file.  It exits with status 1 if it failed on any file.
     - The script writes each output file under a temporary name, and renames it when
       it is complete, so a failure or an interruption leaves no partial output file.
+    - Each output file also holds each page's chunks, with where Claude found each one,
+      as JSON in a stream that viewers ignore.  The catalog of the PDF file refers to
+      the stream by the key /VisibleOCRTranscriptions.
 
 Prerequisites:
     - uv (https://docs.astral.sh/uv/)
@@ -104,7 +115,6 @@ import io
 import json
 import math
 import os
-import re
 import sys
 import tempfile
 import time
@@ -144,6 +154,11 @@ RENDER_DPI = 300
 # The longest edge, in pixels, of a rendered page; a larger page renders at a lower DPI.
 MAX_RENDER_EDGE = 6000
 
+# The least margin, in points, above and below a chunk in its close-up, for a page that
+# is PAGE_WIDTH points wide.
+CLOSE_UP_MARGIN = 12
+PAGE_WIDTH = 612
+
 # The most close-ups that one request to Claude holds.
 CLOSE_UPS_PER_REQUEST = 20
 
@@ -171,15 +186,19 @@ GRID_CELL = 2
 # A cell of the grid holds ink if it is darker than the page's background by more than
 # this, on a scale from 0 (black) to 255 (white).
 INK_CONTRAST = 12
-# A thin horizontal line of ink at least this long, in points, is a rule (such as a line
-# on which to write an answer), which a box can hide.
+# A horizontal line of ink at least this long and at most this thick, in points, is a rule
+# (such as a line on which to write an answer), which a box can hide.
 MIN_RULE_LENGTH = 36
+MAX_RULE_THICKNESS = 6
+# The script extends the box of a chunk of handwriting sideways over ink that is at most
+# this far, in points, from the box and in the same line of handwriting.
+MAX_WORD_GAP = 20
 # A box is beside its handwriting if they are at most this far apart, in points.
 BESIDE_GAP = 6
 # The cost of hiding one cell of another box and of ink other than the box's own
 # handwriting.
 OTHER_BOX_COST = 20
-OTHER_INK_COST = 3
+OTHER_INK_COST = 10
 # In feedback mode, the cost of hiding one cell of the box's own handwriting, and the cost
 # of each point of distance between a box and its handwriting.  The script uses these
 # costs only when no empty space near the handwriting is big enough for a box.
@@ -190,19 +209,16 @@ FEEDBACK_DISTANCE_COST = 0.05
 FEEDBACK_SEARCH_RADIUS = 108
 # In exam mode, the cost of hiding one cell of the box's own handwriting, and the costs of
 # each point by which a box's top is above the top of its handwriting, of each point by
-# which a box's top is below the top of its handwriting, of each point of a box's height,
-# of each point by which a box extends below its handwriting (where it can take the place
-# of the box of the next answer), and of each point by which a box extends to the left of
-# its handwriting.
-EXAM_OWN_INK_COST = 0.15
-EXAM_ABOVE_COST = 3
+# which a box's top is below the top of its handwriting, of each point of a box's height
+# (so a box with fewer lines is better), of each point by which a box extends below its
+# handwriting (where it can take the place of the box of the next answer), and of each
+# point by which a box extends to the left of its handwriting.
+EXAM_OWN_INK_COST = 1
+EXAM_ABOVE_COST = 6
 EXAM_LOWER_COST = 1
-EXAM_HEIGHT_COST = 1
+EXAM_HEIGHT_COST = 3
 EXAM_BELOW_COST = 2
 EXAM_LEFT_COST = 1
-# In exam mode, how far up, down, left, or right, in points, the script can move a box to
-# hide less ink.
-EXAM_NUDGE = 15
 
 # The description of the pages that Claude reads, for each mode.
 MODE_PROMPTS = {
@@ -229,7 +245,7 @@ improve what the writer wrote.
 - When the handwriting supports more than one reading of a word, give the most likely \
 reading and write "[?]" immediately after it.
 - Write "[illegible]" for a word that you cannot read at all.
-- Write crossed-out text as ~~text~~.
+- Omit crossed-out text:  transcribe only what the writer left standing.
 - Keep the writer's line breaks where they separate items, such as the lines of a list, \
 of a derivation, or of code.  Otherwise, join the lines of a paragraph with spaces.
 - Write mathematics as plain text with Unicode symbols, such as "x² + 2x ≤ ∫ f(t) dt".
@@ -241,6 +257,9 @@ comment, one answer to one part of a question, or one label.  Do not merge separ
 comments or answers into one chunk, and do not split one comment or answer into several \
 chunks.
 - Never report printed text, not even printed text that has handwriting next to it.
+- Never report crossed-out writing, and never report a scribble or a doodle:  a mark \
+that is neither writing nor a symbol with a meaning, even if a stroke of it looks like a \
+digit or a letter.
 - Give each chunk a box:  the pixel coordinates, in the image of the whole page, of the \
 left, top, right, and bottom edges of the chunk's ink.  The box must contain all of the \
 chunk's ink and as little else as possible.
@@ -280,7 +299,7 @@ FIND_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-# The JSON schema of Claude's corrected transcriptions of the chunks in close-ups.
+# The JSON schema of Claude's corrected transcriptions and boxes of the chunks in close-ups.
 REFINE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -288,8 +307,15 @@ REFINE_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"number": {"type": "integer"}, "text": {"type": "string"}},
-                "required": ["number", "text"],
+                "properties": {
+                    "number": {"type": "integer"},
+                    "text": {"type": "string"},
+                    "left": {"type": "integer"},
+                    "top": {"type": "integer"},
+                    "right": {"type": "integer"},
+                    "bottom": {"type": "integer"},
+                },
+                "required": ["number", "text", "left", "top", "right", "bottom"],
                 "additionalProperties": False,
             },
         }
@@ -314,7 +340,7 @@ class Options(NamedTuple):
     """Text that helps Claude read the handwriting, or the empty string."""
     mode: str = "exam"
     """ "exam" for answers on an exam, or "feedback" for comments on a document."""
-    color: tuple[float, float, float] = (1, 0, 0)
+    color: tuple[float, float, float] = (0, 0, 1)
     """The color of each transcription and each box's border, as RGB components from 0 to 1."""
 
 
@@ -328,9 +354,10 @@ class Chunk(NamedTuple):
     apply.  Its origin is the top left corner, and its unit is the point (1/72 inch).
     """
     kind: str
-    """ "text" for words, numbers, mathematics, or code; "mark" for a symbol such as ✓."""
+    """ "text" for handwritten words, numbers, mathematics, or code; "mark" for a notice
+    from the script, such as that Claude declined to read the page."""
     text: str
-    """The transcription, or a description of a mark such as "(check mark)"."""
+    """The transcription, or the notice."""
     code: bool
     """True if the chunk is program code."""
 
@@ -424,10 +451,10 @@ class Reader:
 
         If Claude declines to find the handwriting on the page, the method raises
         PageDeclinedError.  If Claude declines only to read the close-ups, the method
-        prints a warning and returns Claude's first transcriptions.
+        prints a warning and returns Claude's first transcriptions and boxes.
 
         Returns:
-            each chunk of kind "text" or "mark", in reading order
+            each chunk of kind "text" whose transcription is not empty, in reading order
         """
         rendered = page.rendered
         overview = rendered.resize(fit_size(*rendered.size), Image.Resampling.LANCZOS)
@@ -441,7 +468,7 @@ class Reader:
             right = min(overview.width, max(c.left, c.right)) * x_scale
             top = max(0, min(c.top, c.bottom)) * y_scale
             bottom = min(overview.height, max(c.top, c.bottom)) * y_scale
-            if c.kind == "drawing" or right <= left or bottom <= top or not c.text.strip():
+            if c.kind != "text" or right <= left or bottom <= top or not c.text.strip():
                 continue
             chunks.append(
                 c._replace(
@@ -464,10 +491,8 @@ class Reader:
                     file=sys.stderr,
                 )
                 continue
-            for number, text in refined.items():
-                if 1 <= number <= len(batch) and text.strip():
-                    i = batch[number - 1]
-                    chunks[i] = chunks[i]._replace(text=text)
+            for number, chunk in refined.items():
+                chunks[batch[number - 1]] = chunk
 
         return [
             Chunk(
@@ -478,6 +503,8 @@ class Reader:
                 code=c.code,
             )
             for c in chunks
+            # Claude gives an empty transcription of a chunk that is all crossed out.
+            if c.text.strip()
         ]
 
     def find_chunks(self, page_number: int, overview: Image.Image) -> list[PixelChunk]:
@@ -509,8 +536,8 @@ class Reader:
         overview: Image.Image,
         rendered: Image.Image,
         chunks: list[PixelChunk],
-    ) -> dict[int, str]:
-        """Return Claude's transcription of a close-up of each of `chunks`.
+    ) -> dict[int, PixelChunk]:
+        """Return Claude's transcription and box of a close-up of each of `chunks`.
 
         Args:
             page_number: the number of the page, counted from 1
@@ -519,8 +546,9 @@ class Reader:
             chunks: chunks on the page, with their boxes in the pixels of `rendered`
 
         Returns:
-            a map from each chunk's number (its index in `chunks` plus 1) to its
-            transcription
+            a map from each chunk's number (its index in `chunks` plus 1) to the chunk with
+            Claude's new transcription and, if Claude gives a box inside the close-up, its
+            new box, in the pixels of `rendered`
         """
         content: list[dict[str, Any]] = [
             *self.document_blocks,
@@ -532,23 +560,46 @@ class Reader:
                 " after your first transcription of the chunk.  Read each close-up"
                 " carefully, and give your final transcription of each chunk, following"
                 " the same rules.  Correct the first transcription wherever the close-up"
-                " shows that it is wrong.  A close-up can show the edges of other"
-                " handwriting; transcribe only the chunk that the first transcription"
-                " describes.",
+                " shows that it is wrong.  If the whole chunk is crossed out or is a"
+                " scribble, give an empty transcription.  A close-up can show the edges of"
+                " other handwriting; transcribe only the chunk that the first"
+                " transcription describes.  Also give the chunk's box:  the pixel"
+                " coordinates, in the close-up, of the left, top, right, and bottom edges"
+                " of the chunk's ink.  The box must contain all of the chunk's ink and as"
+                " little else as possible; in particular, it must not contain printed"
+                " text.",
             },
         ]
-        for number, chunk in enumerate(chunks, start=1):
+        close_ups = [close_up(rendered, chunk) for chunk in chunks]
+        for number, (chunk, view) in enumerate(zip(chunks, close_ups, strict=True), start=1):
             content.extend(
                 (
                     {
                         "type": "text",
-                        "text": f"Chunk {number}.  First transcription:\n{chunk.text}",
+                        "text": f"Chunk {number}.  Its close-up is {view.image.width}x"
+                        f"{view.image.height} pixels.  First transcription:\n{chunk.text}",
                     },
-                    image_block(close_up(rendered, chunk)),
+                    image_block(view.image),
                 )
             )
         result = self.ask(content, REFINE_SCHEMA)
-        return {chunk["number"]: chunk["text"] for chunk in result["chunks"]}
+        refined: dict[int, PixelChunk] = {}
+        for item in result["chunks"]:
+            number = item["number"]
+            if not 1 <= number <= len(chunks):
+                continue
+            first = chunks[number - 1]
+            in_close_up = first._replace(
+                text=item["text"],
+                left=item["left"],
+                top=item["top"],
+                right=item["right"],
+                bottom=item["bottom"],
+            )
+            refined[number] = close_ups[number - 1].on_page(in_close_up) or first._replace(
+                text=item["text"]
+            )
+        return refined
 
     def ask(self, content: list[dict[str, Any]], schema: dict[str, Any]) -> dict[str, Any]:
         """Return Claude's response to `content`, which follows `schema`.
@@ -644,7 +695,41 @@ def fit_size(width: int, height: int) -> tuple[int, int]:
     return lo, max(round(lo / aspect), 1)
 
 
-def close_up(rendered: Image.Image, chunk: PixelChunk) -> Image.Image:
+class CloseUp(NamedTuple):
+    """An image of part of a page, around one chunk of handwriting."""
+
+    image: Image.Image
+    left: int
+    """The left edge of the part, in the pixels of the image of the whole page."""
+    top: int
+    """The top edge of the part, in the pixels of the image of the whole page."""
+    scale: float
+    """The number of pixels of the image of the whole page per pixel of `image`."""
+
+    def on_page(self, chunk: PixelChunk) -> PixelChunk | None:
+        """Return `chunk` with its box in the pixels of the image of the whole page.
+
+        Args:
+            chunk: a chunk whose box is in the pixels of `image`
+
+        Returns:
+            the chunk, or None if its box is empty after the script clips it to `image`
+        """
+        left = max(0, min(chunk.left, chunk.right))
+        right = min(self.image.width, max(chunk.left, chunk.right))
+        top = max(0, min(chunk.top, chunk.bottom))
+        bottom = min(self.image.height, max(chunk.top, chunk.bottom))
+        if right <= left or bottom <= top:
+            return None
+        return chunk._replace(
+            left=self.left + round(left * self.scale),
+            top=self.top + round(top * self.scale),
+            right=self.left + round(right * self.scale),
+            bottom=self.top + round(bottom * self.scale),
+        )
+
+
+def close_up(rendered: Image.Image, chunk: PixelChunk) -> CloseUp:
     """Return a close-up of `chunk`, with a margin around it.
 
     Args:
@@ -653,21 +738,18 @@ def close_up(rendered: Image.Image, chunk: PixelChunk) -> Image.Image:
 
     Returns:
         the part of `rendered` around `chunk`, shrunk if necessary to fit the image limits
-        of Claude
+        of Claude.  The part spans the width of `rendered`, so that it shows all of each
+        line of `chunk` even if `chunk`'s box is too narrow.
     """
-    margin = max(16, round(0.15 * max(chunk.right - chunk.left, chunk.bottom - chunk.top)))
-    image = rendered.crop(
-        (
-            max(0, chunk.left - margin),
-            max(0, chunk.top - margin),
-            min(rendered.width, chunk.right + margin),
-            min(rendered.height, chunk.bottom + margin),
-        )
-    )
+    height = chunk.bottom - chunk.top
+    margin = max(round(CLOSE_UP_MARGIN * rendered.width / PAGE_WIDTH), round(0.4 * height))
+    top = max(0, chunk.top - margin)
+    image = rendered.crop((0, top, rendered.width, min(rendered.height, chunk.bottom + margin)))
+    width = image.width
     size = fit_size(*image.size)
     if size != image.size:
         image = image.resize(size, Image.Resampling.LANCZOS)
-    return image
+    return CloseUp(image, 0, top, width / image.width)
 
 
 def image_block(image: Image.Image) -> dict[str, Any]:
@@ -692,10 +774,9 @@ def chunk_html(chunk: Chunk) -> str:
         chunk: a chunk of handwriting
 
     Returns:
-        HTML in which each ~~crossed-out~~ passage of the transcription is struck through
+        the HTML
     """
     text = html.escape(chunk.text)
-    text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text, flags=re.DOTALL)
     if chunk.kind == "mark":
         return f"<i>{text}</i>"
     if chunk.code:
@@ -838,8 +919,7 @@ def ink_map(page: pymupdf.Page) -> tuple[np.ndarray, float]:
 
     Returns:
         a 2-D array of booleans, one row for each row of cells of the displayed page, in
-        which a cell is True if it or a neighboring cell holds ink; and the size of each
-        cell, in points
+        which a cell is True if it holds ink; and the size of each cell, in points
     """
     pixmap = page.get_pixmap(dpi=round(72 / GRID_CELL), colorspace=pymupdf.csGRAY, alpha=False)
     gray = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width)
@@ -854,28 +934,160 @@ def ink_map(page: pymupdf.Page) -> tuple[np.ndarray, float]:
     )
     ink &= neighborhood >= 3
 
-    # A cell is part of a rule if it is in a long horizontal run of ink and the cells two
-    # rows above and below it hold no ink, so that the run is thin.
+    # A cell is part of a rule if it is in a long horizontal run of ink and in a short
+    # vertical run of ink.  So the script keeps each stroke of handwriting that crosses a
+    # rule.
     in_long_run = np.zeros_like(ink)
     min_run = math.ceil(MIN_RULE_LENGTH / cell)
     for row in range(ink.shape[0]):
-        edges = np.flatnonzero(np.diff(np.concatenate(([0], ink[row].view(np.int8), [0]))))
-        for start, end in zip(edges[::2], edges[1::2], strict=True):
+        for start, end in ink_runs(ink[row]):
             if end - start >= min_run:
                 in_long_run[row, start:end] = True
-    thick = np.zeros_like(ink)
-    thick[2:, :] |= ink[:-2, :]
-    thick[:-2, :] |= ink[2:, :]
-    ink &= ~(in_long_run & ~thick)
-
-    # Mark the neighbors of each cell of ink, so that a box keeps a small gap from ink.
-    near = ink.copy()
-    near[1:, :] |= ink[:-1, :]
-    near[:-1, :] |= ink[1:, :]
-    ink = near.copy()
-    ink[:, 1:] |= near[:, :-1]
-    ink[:, :-1] |= near[:, 1:]
+    in_thin_run = np.zeros_like(ink)
+    max_thickness = max(1, math.floor(MAX_RULE_THICKNESS / cell))
+    for column in range(ink.shape[1]):
+        for start, end in ink_runs(ink[:, column]):
+            if end - start <= max_thickness:
+                in_thin_run[start:end, column] = True
+    ink &= ~(in_long_run & in_thin_run)
     return ink, cell
+
+
+def ink_runs(line: np.ndarray) -> list[tuple[int, int]]:
+    """Return the start and end of each run of True values in `line`.
+
+    Args:
+        line: a 1-D array of booleans
+
+    Returns:
+        for each maximal run of True values, the index of its first element and the index
+        just after its last element
+    """
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], line.view(np.int8), [0]))))
+    return list(zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True))
+
+
+def near_ink(ink: np.ndarray) -> np.ndarray:
+    """Return a grid in which a cell is True if it or one of its neighbors holds ink.
+
+    The script places each box by this grid, so that a box keeps a small gap from ink.
+
+    Args:
+        ink: a 2-D array of booleans, in which a cell is True if it holds ink
+
+    Returns:
+        the grid, of the same shape as `ink`
+    """
+    vertical = ink.copy()
+    vertical[1:, :] |= ink[:-1, :]
+    vertical[:-1, :] |= ink[1:, :]
+    near = vertical.copy()
+    near[:, 1:] |= vertical[:, :-1]
+    near[:, :-1] |= vertical[:, 1:]
+    return near
+
+
+def cell_slices(rect: pymupdf.Rect, cell: float, shape: tuple[int, ...]) -> tuple[slice, slice]:
+    """Return the rows and columns of the cells of a grid that `rect` overlaps.
+
+    Args:
+        rect: a rectangle, in the coordinates of the displayed page
+        cell: the size of each cell of the grid, in points
+        shape: the number of rows and columns of the grid
+
+    Returns:
+        a slice of the rows and a slice of the columns of the grid
+    """
+    return (
+        slice(max(0, math.floor(rect.y0 / cell)), min(shape[0], math.ceil(rect.y1 / cell))),
+        slice(max(0, math.floor(rect.x0 / cell)), min(shape[1], math.ceil(rect.x1 / cell))),
+    )
+
+
+def shrink_to_ink(rect: pymupdf.Rect, ink: np.ndarray, cell: float) -> pymupdf.Rect:
+    """Return the smallest rectangle that holds the ink of `rect`.
+
+    Claude's box of a chunk of handwriting can be bigger than the chunk.
+
+    Args:
+        rect: the box of a chunk of handwriting, in the coordinates of the displayed page
+        ink: a 2-D array of booleans, in which a cell is True if it holds ink
+        cell: the size of each cell of `ink`, in points
+
+    Returns:
+        the smallest rectangle that holds each cell of ink that overlaps `rect` grown by
+        one cell, or `rect` if there is no such cell
+    """
+    rows, columns = cell_slices(grow(rect, cell), cell, ink.shape)
+    region = ink[rows, columns]
+    if not region.any():
+        return rect
+    inked_rows = np.flatnonzero(region.any(axis=1))
+    inked_columns = np.flatnonzero(region.any(axis=0))
+    return pymupdf.Rect(
+        (columns.start + inked_columns[0]) * cell,
+        (rows.start + inked_rows[0]) * cell,
+        (columns.start + inked_columns[-1] + 1) * cell,
+        (rows.start + inked_rows[-1] + 1) * cell,
+    )
+
+
+def extend_along_line(
+    rect: pymupdf.Rect, ink: np.ndarray, cell: float, others: list[pymupdf.Rect]
+) -> pymupdf.Rect:
+    """Return `rect` extended sideways over the ink that continues its line of handwriting.
+
+    Claude's box of a chunk of handwriting can be narrower than the chunk.  The returned
+    rectangle takes in each run of ink, in the rows of `rect` that hold most of its ink,
+    that is at most MAX_WORD_GAP from `rect` or from another such run, up to the nearest of
+    `others` in the same rows.
+
+    Args:
+        rect: the box of a chunk of handwriting, in the coordinates of the displayed page
+        ink: a 2-D array of booleans, in which a cell is True if it holds ink
+        cell: the size of each cell of `ink`, in points
+        others: the boxes of the other chunks on the page
+
+    Returns:
+        the extended rectangle, which equals `rect` if no ink continues its line
+    """
+    rows, columns = cell_slices(rect, cell, ink.shape)
+    region = ink[rows, columns]
+    if not region.any():
+        return rect
+    # The rows of the body of the handwriting, without the ascenders and descenders that
+    # reach into the neighboring lines.
+    per_row = region.sum(axis=1)
+    body = np.flatnonzero(per_row >= 0.25 * per_row.max())
+    body_top = rows.start + body[0]
+    body_bottom = rows.start + body[-1] + 1
+    inked = ink[body_top:body_bottom].any(axis=0)
+
+    # The columns that the box can take in:  up to the nearest other box in the same rows.
+    lowest, highest = 0, ink.shape[1]
+    for other in others:
+        if other.y1 <= body_top * cell or other.y0 >= body_bottom * cell:
+            continue
+        if other.x0 >= rect.x1:
+            highest = min(highest, math.floor(other.x0 / cell))
+        elif other.x1 <= rect.x0:
+            lowest = max(lowest, math.ceil(other.x1 / cell))
+
+    max_gap = math.ceil(MAX_WORD_GAP / cell)
+    start, end = columns.start, columns.stop
+    column = end
+    while column < highest and column - end <= max_gap:
+        if inked[column]:
+            end = column + 1
+        column += 1
+    column = start - 1
+    while column >= lowest and start - 1 - column <= max_gap:
+        if inked[column]:
+            start = column
+        column -= 1
+    if (start, end) == (columns.start, columns.stop):
+        return rect
+    return shrink_to_ink(pymupdf.Rect(start * cell, rect.y0, end * cell, rect.y1), ink, cell)
 
 
 def box_costs(
@@ -929,8 +1141,8 @@ def place_exam_box(
     anchor: pymupdf.Rect,
     sizes: list[BoxSize],
     cost: np.ndarray,
-    hidden: np.ndarray,
     cell: float,
+    others: list[pymupdf.Rect],
 ) -> pymupdf.Rect | None:
     """Return where to put a box for the handwritten answer in `anchor`, in exam mode.
 
@@ -941,70 +1153,59 @@ def place_exam_box(
     times its height, EXAM_BELOW_COST times the distance by which it extends below
     `anchor`, and EXAM_LEFT_COST times the distance by which it extends to the left of
     `anchor`.  So the box is level with the start of the answer, has few lines, and
-    leaves the lines below the answer for the next answer's box; it can hide the end of
-    its own answer to do so.  Then the script nudges the box:  among the boxes of the
-    same size whose top and left are each at most EXAM_NUDGE from that box's, the result
-    hides the least ink, and among those, it has the lowest score.
+    leaves the lines below the answer for the next answer's box.
+
+    Then, if the box's top is more than half a line below the top of `anchor` and the box
+    is level with any of `others`, the script moves the box right, without letting it
+    cover more:  as far as the right edge of `anchor`, or of the box if the box is
+    already further right.  So a box that is beside another answer is under the end of its
+    own answer, and a reader does not take it for a transcription of the other answer.
 
     Args:
         anchor: the box of a chunk of handwriting, in the coordinates of the displayed page
         sizes: the sizes that the box can have
         cost: a 2-D array that gives the cost of covering each cell of the displayed page
-        hidden: a 2-D array that gives, for each cell of the displayed page, how much ink
-            or how many other boxes it holds
-        cell: the size of each cell of `cost` and `hidden`, in points
+        cell: the size of each cell of `cost`, in points
+        others: the box of each other chunk of handwriting on the page
 
     Returns:
         the box, or None if no size fits on the page
     """
-    cost_table = summed_area_table(cost)
-    hidden_table = summed_area_table(hidden)
-
-    def best_box(
-        nudge_from: tuple[BoxSize, pymupdf.Rect] | None,
-    ) -> tuple[BoxSize, pymupdf.Rect] | None:
-        """Return the best box, or the best nudge of `nudge_from` if it is not None.
-
-        Returns:
-            the box's size and the box, or None if no size fits on the page
-        """
-        best: tuple[float, BoxSize, pymupdf.Rect] | None = None
-        for size in [nudge_from[0]] if nudge_from is not None else sizes:
-            if size.height > cost.shape[0] * cell or size.width > cost.shape[1] * cell:
-                continue
-            covered, tops, lefts, distance = box_costs(anchor, size, cost_table, cell)
-            score = (
-                covered
-                + EXAM_ABOVE_COST * np.maximum(0, anchor.y0 - tops)
-                + EXAM_LOWER_COST * np.maximum(0, tops - anchor.y0)
-                + EXAM_HEIGHT_COST * size.height
-                + EXAM_BELOW_COST * np.maximum(0, tops + size.height - anchor.y1)
-                + EXAM_LEFT_COST * np.maximum(0, anchor.x0 - lefts)
-            )
-            allowed = distance <= BESIDE_GAP
-            if nudge_from is not None:
-                allowed &= np.abs(tops - nudge_from[1].y0) <= EXAM_NUDGE
-                allowed &= np.abs(lefts - nudge_from[1].x0) <= EXAM_NUDGE
-                hidden_cells, _, _, _ = box_costs(anchor, size, hidden_table, cell)
-                # The hidden ink outweighs any difference in score.
-                score = score + 1e6 * hidden_cells
-            score = np.where(allowed, score, np.inf)
-            index = np.unravel_index(np.argmin(score), score.shape)
-            if not math.isfinite(score[index]):
-                continue
-            top = float(tops[index[0], 0])
-            left = float(lefts[0, index[1]])
-            if best is None or score[index] < best[0]:
-                best = (
-                    float(score[index]),
-                    size,
-                    pymupdf.Rect(left, top, left + size.width, top + size.height),
-                )
-        return None if best is None else (best[1], best[2])
-
-    first = best_box(None)
-    nudged = None if first is None else best_box(first)
-    return None if nudged is None else nudged[1]
+    table = summed_area_table(cost)
+    best: tuple[float, BoxSize, np.ndarray, np.ndarray, np.ndarray, int, int] | None = None
+    for size in sizes:
+        if size.height > cost.shape[0] * cell or size.width > cost.shape[1] * cell:
+            continue
+        covered, tops, lefts, distance = box_costs(anchor, size, table, cell)
+        score = (
+            covered
+            + EXAM_ABOVE_COST * np.maximum(0, anchor.y0 - tops)
+            + EXAM_LOWER_COST * np.maximum(0, tops - anchor.y0)
+            + EXAM_HEIGHT_COST * size.height
+            + EXAM_BELOW_COST * np.maximum(0, tops + size.height - anchor.y1)
+            + EXAM_LEFT_COST * np.maximum(0, anchor.x0 - lefts)
+        )
+        score = np.where(distance <= BESIDE_GAP, score, np.inf)
+        row, column = np.unravel_index(np.argmin(score), score.shape)
+        if math.isfinite(score[row, column]) and (best is None or score[row, column] < best[0]):
+            best = (float(score[row, column]), size, covered, lefts, distance, row, column)
+    if best is None:
+        return None
+    _, size, covered, lefts, distance, row, column = best
+    top = row * cell
+    left = float(lefts[0, column])
+    if top > anchor.y0 + FONT_SIZE / 2 and any(
+        other.y0 < top + size.height and top < other.y1 for other in others
+    ):
+        rightmost = max(anchor.x1, left + size.width) - size.width
+        candidates = np.flatnonzero(
+            (lefts[0] <= rightmost)
+            & (covered[row] <= covered[row, column])
+            & (distance[row] <= BESIDE_GAP)
+        )
+        if candidates.size:
+            left = float(lefts[0, max(column, int(candidates.max()))])
+    return pymupdf.Rect(left, top, left + size.width, top + size.height)
 
 
 def place_feedback_box(
@@ -1103,32 +1304,30 @@ def stamp_page(
             to its handwriting, as RGB components from 0 to 1
     """
     ink, cell = ink_map(page)
-    rows, columns = ink.shape
+    chunks = [chunk._replace(rect=shrink_to_ink(chunk.rect, ink, cell)) for chunk in chunks]
+    chunks = [
+        chunk._replace(
+            rect=extend_along_line(
+                chunk.rect, ink, cell, [other.rect for other in chunks if other is not chunk]
+            )
+        )
+        for chunk in chunks
+    ]
+    ink = near_ink(ink)
     boxes = np.zeros_like(ink)
     css = chunk_css(color)
-
-    def cells(rect: pymupdf.Rect) -> tuple[slice, slice]:
-        """Return the rows and columns of the cells that `rect` overlaps.
-
-        Returns:
-            a slice of the rows and a slice of the columns of `ink`
-        """
-        return (
-            slice(max(0, math.floor(rect.y0 / cell)), min(rows, math.ceil(rect.y1 / cell))),
-            slice(max(0, math.floor(rect.x0 / cell)), min(columns, math.ceil(rect.x1 / cell))),
-        )
 
     # The box of each chunk's handwriting, the HTML of its transcription, and its box.
     placed: list[tuple[pymupdf.Rect, str, pymupdf.Rect]] = []
     for chunk in chunks:
         text_html = chunk_html(chunk)
         own = np.zeros_like(ink)
-        own[cells(chunk.rect)] = True
+        own[cell_slices(chunk.rect, cell, ink.shape)] = True
         sizes = box_sizes(chunk, text_html, css, page.rect)
         if mode == "exam":
             cost = np.where(own, EXAM_OWN_INK_COST, OTHER_INK_COST) * ink + OTHER_BOX_COST * boxes
-            hidden = ink + OTHER_BOX_COST * boxes
-            rect = place_exam_box(chunk.rect, sizes, cost, hidden.astype(float), cell)
+            others = [other.rect for other in chunks if other is not chunk]
+            rect = place_exam_box(chunk.rect, sizes, cost.astype(float), cell, others)
         else:
             cost = np.where(own, FEEDBACK_OWN_INK_COST, OTHER_INK_COST) * ink
             cost = cost + OTHER_BOX_COST * boxes
@@ -1137,7 +1336,7 @@ def stamp_page(
             # The transcription does not fit on the page at FONT_SIZE, so the script draws
             # it smaller, over the handwriting.
             rect = chunk.rect & page.rect
-        boxes[cells(rect)] = True
+        boxes[cell_slices(rect, cell, ink.shape)] = True
         placed.append((chunk.rect, text_html, rect))
 
     # Drawing uses the coordinates of the unrotated page, but each box is in the
@@ -1187,6 +1386,8 @@ class FileJob:
         self.reader = Reader(client, options, document_text, self.doc.page_count, input_pdf)
         self.covered = 0
         """The number of pages that the script has covered."""
+        self.transcriptions: dict[int, list[Chunk]] = {}
+        """The chunks of each page that Claude read, keyed by the page's index."""
         self.finished = False
         """True if the script has written the output file or reported a failure."""
 
@@ -1221,9 +1422,11 @@ class FileJob:
             notice = "(visible-ocr.py: Claude declined to read the handwriting on this page.)"
             width = page.rect.width
             chunks = [Chunk(pymupdf.Rect(width / 4, 10, 3 * width / 4, 30), "mark", notice, False)]
+        else:
+            self.transcriptions[number] = chunks
         stamp_page(page, chunks, self.options.color, self.options.mode)
         self.covered += 1
-        print(f"{self.input_pdf}: covered page {number + 1} of {self.doc.page_count}", flush=True)
+        print(f"{self.input_pdf}: finished page {number + 1} of {self.doc.page_count}", flush=True)
 
     def finish(self, failure: str | None) -> bool:
         """Write the output file, unless `failure` is not None; then report on the file.
@@ -1251,6 +1454,7 @@ class FileJob:
 
     def save(self) -> None:
         """Write the output file."""
+        embed_transcriptions(self.doc, self.transcriptions)
         # Embed only the glyphs that the transcriptions use.  subset_fonts also subsets each
         # font that the input embeds, so a failure need not involve the transcriptions' fonts.
         try:
@@ -1273,6 +1477,39 @@ class FileJob:
         except BaseException:
             Path(temporary_pdf).unlink(missing_ok=True)
             raise
+
+
+TRANSCRIPTIONS_KEY = "VisibleOCRTranscriptions"
+"""The key, in the catalog of an output PDF file, of the stream that holds its chunks."""
+
+
+def embed_transcriptions(doc: pymupdf.Document, transcriptions: dict[int, list[Chunk]]) -> None:
+    """Put `transcriptions` in `doc`, as JSON in a stream that the catalog refers to.
+
+    A viewer ignores the stream.  It lets a person or a program see where Claude found
+    each chunk, without reading the page again.
+
+    Args:
+        doc: a PDF document
+        transcriptions: the chunks of each page that Claude read, keyed by the page's
+            index, counted from 0
+    """
+    pages = {
+        str(number + 1): [
+            {
+                "rect": [round(v, 1) for v in chunk.rect],
+                "kind": chunk.kind,
+                "text": chunk.text,
+                "code": chunk.code,
+            }
+            for chunk in chunks
+        ]
+        for number, chunks in sorted(transcriptions.items())
+    }
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<<>>")
+    doc.update_stream(xref, json.dumps({"pages": pages}, ensure_ascii=False).encode())
+    doc.xref_set_key(doc.pdf_catalog(), TRANSCRIPTIONS_KEY, f"{xref} 0 R")
 
 
 def process_files(work: list[tuple[str, str]], options: Options, jobs: int) -> bool:
@@ -1423,7 +1660,7 @@ def parse_color(text: str) -> tuple[float, float, float]:
     """Return the RGB color that `text` specifies.
 
     Args:
-        text: three comma-separated components from 0 to 1, such as "1,0,0"
+        text: three comma-separated components from 0 to 1, such as "0,0,1"
 
     Returns:
         the components
@@ -1434,7 +1671,7 @@ def parse_color(text: str) -> tuple[float, float, float]:
     except ValueError:
         components = ()
     if len(components) != 3 or not all(0 <= c <= 1 for c in components):
-        message = f"expected three comma-separated numbers from 0 to 1, such as 1,0,0: {text!r}"
+        message = f"expected three comma-separated numbers from 0 to 1, such as 0,0,1: {text!r}"
         raise argparse.ArgumentTypeError(message)
     return (components[0], components[1], components[2])
 
@@ -1493,7 +1730,7 @@ def main() -> int:
         " (default: exam)",
     )
     parser.add_argument(
-        "--color", type=parse_color, default=(1, 0, 0), help='text color, such as "1,0,0"'
+        "--color", type=parse_color, default=(0, 0, 1), help='text color, such as "0,0,1"'
     )
     parser.add_argument(
         "--jobs",
