@@ -390,14 +390,17 @@
 # --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
 # class named alone selects every test of that class.  A filter can select no test, as
 # when the test belongs to a task other than the one that the line names, so this tells
-# Claude Code to check that the command runs every test that the line names.  It also
-# tells Claude Code to ignore a test that fails only because of a warning that garbage
-# collection consumed much of the CPU, as in ":0: warning: [Garbage collection consumed
-# 30% of CPU during the past 60 seconds.]", or that type-checking a file was slow, as in
-# "A.java:20: warning: [slow.typechecking] typechecking took 59 seconds; consider making
-# inferred type variables explicit".  A test of a javac-based tool such as the Checker
-# Framework reports such a warning as an unexpected diagnostic when the machine is short
-# of memory or busy, as when several builds run at once.
+# Claude Code to check that the command runs every test that the line names.
+#
+# A test of a javac-based tool such as the Checker Framework reports a warning that
+# garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
+# consumed 30% of CPU during the past 60 seconds.]", or that type-checking a file was
+# slow, as in "A.java:20: warning: [slow.typechecking] typechecking took 59 seconds;
+# consider making inferred type variables explicit", as an unexpected diagnostic.  Such
+# a warning appears when the machine is short of memory or busy, as when several builds
+# run at once, but also when a change makes the tool use much more memory or time.  So
+# this tells Claude Code to rerun such a test while no other build runs, and to ignore
+# the failure only if the test then passes.
 #
 # This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
 # repository's jobs without credentials, and which `gh` commands print the log of a
@@ -1284,7 +1287,12 @@ Since the pull request's first commit, its branch has merged commits from other 
 branches, such as the upstream repository's default branch.  A CI failure can come from \
 an interaction between such a commit and the pull request's changes, as when the commit \
 changes a diagnostic that a test of the pull request expects; then adapt the pull \
-request to that commit.  These merged commits$shown change a file in a directory in \
+request to that commit.  But a failure that first appears after a merge can also come \
+from the pull request's own commits, because CI does not run at every commit of a push.  \
+Before you blame a merged commit, check whether the pull request added the code that \
+fails, such as a failed test, as with \`git log -S\`; \`rerun-failed-ci\` prints a line \
+\"... was added by commit ...\" when the pull request added the first failed test.  \
+These merged commits$shown change a file in a directory in \
 which the pull request changes a file, most recent first:
 
 $(head -n 20 <<< "$related")"
@@ -5594,12 +5602,7 @@ for \`:framework:test\`), that the command ran each test that it names.  For eac
 run, run the test's class in the task that contains the test, or run that whole task.  \
 After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
-task.  A test that fails only because of unexpected warnings such as \":0: warning: \
-[Garbage collection consumed 30% of CPU during the past 60 seconds.]\" and \
-\"A.java:20: warning: [slow.typechecking] typechecking took 59 seconds; consider \
-making inferred type variables explicit\" does not fail because of your change:  such \
-a warning means that the machine was short of memory or busy, as when several builds \
-run at once.  Ignore such a failure."
+task."
   fi
   # Set lint_diff_paths from lines of the output of `rerun-failed-ci` such as "  build:
   # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
@@ -5942,7 +5945,17 @@ transiently, because the push starts a new CI run.
 
 If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
-jobs rather than changing the code.${rerun_context}${logs_context}${lint_diff_context}\
+jobs rather than changing the code.
+
+A test can fail only because of unexpected warnings such as \":0: warning: \
+[Garbage collection consumed 30% of CPU during the past 60 seconds.]\" and \
+\"A.java:20: warning: [slow.typechecking] typechecking took 59 seconds; consider \
+making inferred type variables explicit\".  Such a warning appears when the machine is \
+short of memory or busy, as when several builds run at once, or when a change makes the \
+tool under test use much more memory or time.  To tell which, rerun the \
+test while no other build runs on this machine (\`ps\` shows other builds).  If the \
+test then passes, ignore that failure.  If it fails again with the same warning, treat \
+the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${pull_upstream_context}${rerun_steps_context}\
 ${failed_hooks_context}${rewrap_context}${reformat_context}\
 ${merged_context}
