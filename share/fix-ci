@@ -68,7 +68,12 @@
 # that Claude Code learns of each failure that recurs.  Therefore, the reruns can take
 # as long as 2 hours for each script.  If this receives SIGINT (as on Ctrl-C), SIGTERM,
 # or SIGHUP while a script runs, it stops the script, waits until the script exits, and
-# exits.  If a process that a script started in the background, such as `Xvfb :99 &`,
+# exits.  Before it reruns the first script, it deletes each jtreg work directory of the
+# working copy (by calling remove_jtreg_work_directories), because a CI job starts with
+# none, and jtreg reuses a test class that it compiled in an earlier run even if that
+# run used a newer JDK than the script does, so the test fails with
+# UnsupportedClassVersionError on this machine only.  If a process that a script
+# started in the background, such as `Xvfb :99 &`,
 # still holds the script's output 10 seconds after the script exits, this stops showing
 # the output and leaves that process running.  It does not rerun the steps of a job
 # whose formatting check failed, as `rerun-failed-ci` reports it:  a merge does not fix
@@ -2948,6 +2953,22 @@ ci_failure_lines() {
   return "$status"
 }
 
+# Deletes each jtreg work directory of the working copy, which is a directory named
+# "jtreg" in a "build" directory, such as "checker/build/jtreg", at most 4 levels below
+# the top-level directory of the working copy and that git ignores, and prints the name
+# of each one that it deletes.  It does not delete a directory that holds a tracked file.
+# jtreg reuses the test classes in such a directory if their sources have not changed,
+# even if a newer JDK compiled them than the JDK that runs the tests.
+remove_jtreg_work_directories() {
+  local toplevel dir
+  toplevel=$(git rev-parse --show-toplevel)
+  while IFS= read -r -d '' dir; do
+    git -C "$toplevel" check-ignore -q -- "$dir" || continue
+    echo "$PROGRAM: deleting the jtreg work directory $dir" >&2
+    rm -rf -- "$dir"
+  done < <(find "$toplevel" -maxdepth 4 -type d -path '*/build/jtreg' -prune -print0)
+}
+
 # Prints the state of the repository that a command that this runs, such as a script that
 # rerun_failed_steps runs, must not change:  HEAD, the branch that HEAD names, and a hash of the settings in the repository's
 # configuration file.  The hash omits the settings of each branch other than the one that
@@ -3936,6 +3957,7 @@ If no failure recurs, change no code."
   # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
   # status 1)', and the known URLs of the CI jobs that ran it, separated by spaces.
   local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
+  remove_jtreg_work_directories
   state_before=$(repository_state)
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file command=() status
