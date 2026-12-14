@@ -57,8 +57,10 @@ makes no box for a scribble or a doodle.
 Claude, through the Anthropic API, reads each page twice.  The first time, Claude finds
 and transcribes each chunk on the whole page.  The second time, Claude reads a close-up
 of each chunk of text, beside the whole page, and corrects its first transcription and
-its first estimate of where the chunk is.  The script then shrinks the box of each chunk
-to the ink inside it.
+its first estimate of where the chunk is.  Each close-up spans the width of the page, so
+that it shows each whole line of the chunk.  The script then shrinks the box of each
+chunk to the ink inside it, and extends the box sideways over ink that continues the
+same line of handwriting.
 Both times, Claude sees the context of the handwriting:  the printed text on the page
 (such as the question that a handwritten answer answers), the text layer of the PDF
 file if it has one, and the --context file if any.  Claude reads each page on its own,
@@ -152,6 +154,11 @@ RENDER_DPI = 300
 # The longest edge, in pixels, of a rendered page; a larger page renders at a lower DPI.
 MAX_RENDER_EDGE = 6000
 
+# The least margin, in points, above and below a chunk in its close-up, for a page that
+# is PAGE_WIDTH points wide.
+CLOSE_UP_MARGIN = 12
+PAGE_WIDTH = 612
+
 # The most close-ups that one request to Claude holds.
 CLOSE_UPS_PER_REQUEST = 20
 
@@ -183,6 +190,9 @@ INK_CONTRAST = 12
 # (such as a line on which to write an answer), which a box can hide.
 MIN_RULE_LENGTH = 36
 MAX_RULE_THICKNESS = 6
+# The script extends the box of a chunk of handwriting sideways over ink that is at most
+# this far, in points, from the box and in the same line of handwriting.
+MAX_WORD_GAP = 20
 # A box is beside its handwriting if they are at most this far apart, in points.
 BESIDE_GAP = 6
 # The cost of hiding one cell of another box and of ink other than the box's own
@@ -556,7 +566,8 @@ class Reader:
                 " transcription describes.  Also give the chunk's box:  the pixel"
                 " coordinates, in the close-up, of the left, top, right, and bottom edges"
                 " of the chunk's ink.  The box must contain all of the chunk's ink and as"
-                " little else as possible.",
+                " little else as possible; in particular, it must not contain printed"
+                " text.",
             },
         ]
         close_ups = [close_up(rendered, chunk) for chunk in chunks]
@@ -727,24 +738,18 @@ def close_up(rendered: Image.Image, chunk: PixelChunk) -> CloseUp:
 
     Returns:
         the part of `rendered` around `chunk`, shrunk if necessary to fit the image limits
-        of Claude
+        of Claude.  The part spans the width of `rendered`, so that it shows all of each
+        line of `chunk` even if `chunk`'s box is too narrow.
     """
-    margin = max(16, round(0.15 * max(chunk.right - chunk.left, chunk.bottom - chunk.top)))
-    left = max(0, chunk.left - margin)
+    height = chunk.bottom - chunk.top
+    margin = max(round(CLOSE_UP_MARGIN * rendered.width / PAGE_WIDTH), round(0.4 * height))
     top = max(0, chunk.top - margin)
-    image = rendered.crop(
-        (
-            left,
-            top,
-            min(rendered.width, chunk.right + margin),
-            min(rendered.height, chunk.bottom + margin),
-        )
-    )
+    image = rendered.crop((0, top, rendered.width, min(rendered.height, chunk.bottom + margin)))
     width = image.width
     size = fit_size(*image.size)
     if size != image.size:
         image = image.resize(size, Image.Resampling.LANCZOS)
-    return CloseUp(image, left, top, width / image.width)
+    return CloseUp(image, 0, top, width / image.width)
 
 
 def image_block(image: Image.Image) -> dict[str, Any]:
@@ -1027,6 +1032,64 @@ def shrink_to_ink(rect: pymupdf.Rect, ink: np.ndarray, cell: float) -> pymupdf.R
     )
 
 
+def extend_along_line(
+    rect: pymupdf.Rect, ink: np.ndarray, cell: float, others: list[pymupdf.Rect]
+) -> pymupdf.Rect:
+    """Return `rect` extended sideways over the ink that continues its line of handwriting.
+
+    Claude's box of a chunk of handwriting can be narrower than the chunk.  The returned
+    rectangle takes in each run of ink, in the rows of `rect` that hold most of its ink,
+    that is at most MAX_WORD_GAP from `rect` or from another such run, up to the nearest of
+    `others` in the same rows.
+
+    Args:
+        rect: the box of a chunk of handwriting, in the coordinates of the displayed page
+        ink: a 2-D array of booleans, in which a cell is True if it holds ink
+        cell: the size of each cell of `ink`, in points
+        others: the boxes of the other chunks on the page
+
+    Returns:
+        the extended rectangle, which equals `rect` if no ink continues its line
+    """
+    rows, columns = cell_slices(rect, cell, ink.shape)
+    region = ink[rows, columns]
+    if not region.any():
+        return rect
+    # The rows of the body of the handwriting, without the ascenders and descenders that
+    # reach into the neighboring lines.
+    per_row = region.sum(axis=1)
+    body = np.flatnonzero(per_row >= 0.25 * per_row.max())
+    body_top = rows.start + body[0]
+    body_bottom = rows.start + body[-1] + 1
+    inked = ink[body_top:body_bottom].any(axis=0)
+
+    # The columns that the box can take in:  up to the nearest other box in the same rows.
+    lowest, highest = 0, ink.shape[1]
+    for other in others:
+        if other.y1 <= body_top * cell or other.y0 >= body_bottom * cell:
+            continue
+        if other.x0 >= rect.x1:
+            highest = min(highest, math.floor(other.x0 / cell))
+        elif other.x1 <= rect.x0:
+            lowest = max(lowest, math.ceil(other.x1 / cell))
+
+    max_gap = math.ceil(MAX_WORD_GAP / cell)
+    start, end = columns.start, columns.stop
+    column = end
+    while column < highest and column - end <= max_gap:
+        if inked[column]:
+            end = column + 1
+        column += 1
+    column = start - 1
+    while column >= lowest and start - 1 - column <= max_gap:
+        if inked[column]:
+            start = column
+        column -= 1
+    if (start, end) == (columns.start, columns.stop):
+        return rect
+    return shrink_to_ink(pymupdf.Rect(start * cell, rect.y0, end * cell, rect.y1), ink, cell)
+
+
 def box_costs(
     anchor: pymupdf.Rect, size: BoxSize, table: np.ndarray, cell: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1242,6 +1305,14 @@ def stamp_page(
     """
     ink, cell = ink_map(page)
     chunks = [chunk._replace(rect=shrink_to_ink(chunk.rect, ink, cell)) for chunk in chunks]
+    chunks = [
+        chunk._replace(
+            rect=extend_along_line(
+                chunk.rect, ink, cell, [other.rect for other in chunks if other is not chunk]
+            )
+        )
+        for chunk in chunks
+    ]
     ink = near_ink(ink)
     boxes = np.zeros_like(ink)
     css = chunk_css(color)
@@ -1355,7 +1426,7 @@ class FileJob:
             self.transcriptions[number] = chunks
         stamp_page(page, chunks, self.options.color, self.options.mode)
         self.covered += 1
-        print(f"{self.input_pdf}: covered page {number + 1} of {self.doc.page_count}", flush=True)
+        print(f"{self.input_pdf}: finished page {number + 1} of {self.doc.page_count}", flush=True)
 
     def finish(self, failure: str | None) -> bool:
         """Write the output file, unless `failure` is not None; then report on the file.
