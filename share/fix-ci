@@ -5928,6 +5928,17 @@ If some failure is not transient, fix all non-transient failures, commit, and pu
 and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.
 
+A failure's fix might belong in another repository that a CI job clones, such as a \
+downstream project whose code the pull request's change makes fail; \
+\`rerun-failed-ci\` reports such a failure with a line such as \"error is in a file of \
+ORG/REPO at 31627429c, which the job cloned\".  If so, commit the fix on a branch, \
+whose name is that of the pull request's branch, in the pull request author's fork of \
+that repository, and push it:  a CI script that clones with \`git-clone-related\` \
+clones that branch rather than the default branch.  If the pull request's own branch \
+then has nothing to push, no new CI run starts, so rerun the failed jobs that the fix \
+affects.  Tell me that the other repository needs a pull request that lands before \
+this one.
+
 If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
 jobs rather than changing the code.${rerun_context}${logs_context}${lint_diff_context}\
