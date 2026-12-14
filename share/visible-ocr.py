@@ -68,14 +68,16 @@ Examples:
 
 Notes:
     - The script sends an image of each page to Anthropic.
-    - Each page costs two requests to Claude, about 10 cents in all with the default
+    - Each page costs two requests to Claude, about 20 cents in all with the default
       model and effort.  The Anthropic Console's usage page shows what a run cost.
-    - The script processes several files at once, one worker process per file; --jobs
-      sets the number of worker processes.
+    - The script reads several pages at once, from one file or from several; --jobs
+      sets how many.  More pages at once make the API's rate limits likelier to
+      refuse requests; if the script fails because of them, use a smaller --jobs.
     - When Claude declines to read a page, the script puts a box saying so at the top
       of the page.  When Claude declines only to read the close-ups of a page, the
       script uses Claude's first transcriptions of the page.
     - The script retries each request to Claude several times when the API is busy.
+      If the API stays busy, the script waits a minute or two and reads the page again.
     - When the script fails on a file, it reports the failure and continues with the
       next file.  It exits with status 1 if it failed on any file.
     - The script writes each output file under a temporary name, and renames it when
@@ -95,6 +97,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import glob
 import html
 import io
@@ -104,8 +107,10 @@ import os
 import re
 import sys
 import tempfile
+import time
+import traceback
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 
 import anthropic  # ty: ignore[import-not-found]
 import numpy as np  # ty: ignore[import-not-found]
@@ -145,6 +150,11 @@ CLOSE_UPS_PER_REQUEST = 20
 # How many times the client retries a request that fails because the API is busy or
 # unavailable.
 MAX_RETRIES = 8
+# How many times the script reads a page when the API stays busy or unavailable after the
+# client's retries, and how long, in seconds, it waits before each later attempt, times
+# the number of the attempt.
+MAX_PAGE_ATTEMPTS = 3
+PAGE_RETRY_DELAY = 60
 
 # The font size of each transcription, in points.
 FONT_SIZE = 10
@@ -294,7 +304,7 @@ API_KEY_FILE = Path("~/private/anthropic_api_key").expanduser()
 
 
 class Options(NamedTuple):
-    """The settings for reading and covering handwriting, which each worker process uses."""
+    """The settings for reading and covering handwriting."""
 
     model: str = DEFAULT_MODEL
     """The Claude model that reads the handwriting, such as "claude-opus-5-5"."""
@@ -344,19 +354,43 @@ class PageDeclinedError(Exception):
     """Claude declined to read a page."""
 
 
-class Reader:
-    """Reads the handwriting on the pages of one PDF file, in order, with Claude."""
+class PageImage(NamedTuple):
+    """An image of a page, which a Reader reads without using PyMuPDF."""
 
-    def __init__(self, options: Options, document_text: str, page_count: int, name: str) -> None:
+    number: int
+    """The number of the page, counted from 1."""
+    rendered: Image.Image
+    """The image of the displayed page, from render_page."""
+    points_per_pixel: float
+    """The size of each pixel of `rendered`, in points."""
+
+
+class Reader:
+    """Reads the handwriting on the pages of one PDF file with Claude.
+
+    Several threads can call read_page at once:  a Reader changes no state after its
+    constructor, and it uses only PyMuPDF's geometry classes, such as Rect, because
+    PyMuPDF does not support threads otherwise.
+    """
+
+    def __init__(
+        self,
+        client: anthropic.Anthropic,
+        options: Options,
+        document_text: str,
+        page_count: int,
+        name: str,
+    ) -> None:
         """Creates a reader for a PDF file.
 
         Args:
+            client: a client of the Anthropic API
             options: the settings for reading handwriting
             document_text: the text layer of the PDF file, or the empty string
             page_count: the number of pages of the PDF file
             name: the file name of the PDF file; used for diagnostics
         """  # ruff: ignore[non-imperative-mood] A constructor's summary is "Creates a ...".
-        self.client = anthropic.Anthropic(max_retries=MAX_RETRIES)
+        self.client = client
         self.options = options
         self.name = name
         self.page_count = page_count
@@ -382,11 +416,11 @@ class Reader:
                 }
             )
 
-    def read_page(self, page: pymupdf.Page) -> list[Chunk]:
+    def read_page(self, page: PageImage) -> list[Chunk]:
         """Return the chunks of handwriting on `page` that the script covers.
 
         Args:
-            page: a page of the PDF file
+            page: an image of a page of the PDF file
 
         If Claude declines to find the handwriting on the page, the method raises
         PageDeclinedError.  If Claude declines only to read the close-ups, the method
@@ -395,9 +429,9 @@ class Reader:
         Returns:
             each chunk of kind "text" or "mark", in reading order
         """
-        rendered = render_page(page)
+        rendered = page.rendered
         overview = rendered.resize(fit_size(*rendered.size), Image.Resampling.LANCZOS)
-        found = self.find_chunks(page.number + 1, overview)
+        found = self.find_chunks(page.number, overview)
         # Convert each box to the pixels of the rendered page.
         x_scale = rendered.width / overview.width
         y_scale = rendered.height / overview.height
@@ -420,12 +454,12 @@ class Reader:
             batch = texts[start : start + CLOSE_UPS_PER_REQUEST]
             try:
                 refined = self.refine_chunks(
-                    page.number + 1, overview, rendered, [chunks[i] for i in batch]
+                    page.number, overview, rendered, [chunks[i] for i in batch]
                 )
             except PageDeclinedError:
                 print(
                     f"visible-ocr.py: warning: {self.name}: Claude declined to read the"
-                    f" close-ups of page {page.number + 1}, so the output shows Claude's"
+                    f" close-ups of page {page.number}, so the output shows Claude's"
                     " first transcriptions",
                     file=sys.stderr,
                 )
@@ -435,10 +469,9 @@ class Reader:
                     i = batch[number - 1]
                     chunks[i] = chunks[i]._replace(text=text)
 
-        points_per_pixel = page.rect.width / rendered.width
         return [
             Chunk(
-                rect=pymupdf.Rect(c.left, c.top, c.right, c.bottom) * points_per_pixel,
+                rect=pymupdf.Rect(c.left, c.top, c.right, c.bottom) * page.points_per_pixel,
                 kind=c.kind,
                 # Keep the indentation of the first line of code.
                 text=c.text.strip("\n") if c.code else c.text.strip(),
@@ -1122,126 +1155,223 @@ def stamp_page(
         page.insert_htmlbox(inner, text_html, css=css, scale_low=0, rotate=page.rotation)
 
 
-def process_file(input_pdf: str, output_pdf: str, options: Options) -> None:
-    """Write to `output_pdf` a copy of `input_pdf` whose handwriting is covered by transcriptions.
+class FileJob:
+    """One input PDF file, whose pages the script reads and covers, and its output file.
 
-    The function writes a temporary file in the directory of `output_pdf` and renames it
-    to `output_pdf` only when it is complete, so a failure or an interruption leaves no
-    partial output file.
-
-    Args:
-        input_pdf: the file name of a PDF file
-        output_pdf: the file name to write; it must differ from `input_pdf`
-        options: the settings for reading and covering handwriting
+    Only the main thread uses a FileJob, because PyMuPDF does not support threads.
     """
-    doc = pymupdf.open(input_pdf)
-    try:
-        if doc.needs_pass:
+
+    def __init__(
+        self, input_pdf: str, output_pdf: str, client: anthropic.Anthropic, options: Options
+    ) -> None:
+        """Creates a job that opens `input_pdf`.
+
+        Args:
+            input_pdf: the file name of a PDF file
+            output_pdf: the file name to write; it must differ from `input_pdf`
+            client: a client of the Anthropic API
+            options: the settings for reading and covering handwriting
+
+        If `input_pdf` cannot be opened or is encrypted, the constructor raises an
+        exception.
+        """  # ruff: ignore[non-imperative-mood] A constructor's summary is "Creates a ...".
+        self.input_pdf = input_pdf
+        self.output_pdf = output_pdf
+        self.options = options
+        self.doc = pymupdf.open(input_pdf)
+        if self.doc.needs_pass:
+            self.doc.close()
             message = "the PDF file is encrypted"
             raise ValueError(message)
-        document_text = "\n".join(page.get_text() for page in doc).strip()
-        reader = Reader(options, document_text, doc.page_count, input_pdf)
-        for page in doc:
-            print(f"{input_pdf}: page {page.number + 1} of {doc.page_count}", flush=True)
-            try:
-                chunks = reader.read_page(page)
-            except PageDeclinedError:
-                print(
-                    f"visible-ocr.py: warning: {input_pdf}: Claude declined to read page"
-                    f" {page.number + 1}",
-                    file=sys.stderr,
-                )
-                notice = "(visible-ocr.py: Claude declined to read the handwriting on this page.)"
-                width = page.rect.width
-                chunks = [
-                    Chunk(pymupdf.Rect(width / 4, 10, 3 * width / 4, 30), "mark", notice, False)
-                ]
-            stamp_page(page, chunks, options.color, options.mode)
+        document_text = "\n".join(page.get_text() for page in self.doc).strip()
+        self.reader = Reader(client, options, document_text, self.doc.page_count, input_pdf)
+        self.covered = 0
+        """The number of pages that the script has covered."""
+        self.finished = False
+        """True if the script has written the output file or reported a failure."""
+
+    def page_image(self, number: int) -> PageImage:
+        """Return an image of the page whose number, counted from 0, is `number`.
+
+        Args:
+            number: the index of a page
+
+        Returns:
+            the image
+        """
+        page = self.doc[number]
+        rendered = render_page(page)
+        return PageImage(number + 1, rendered, page.rect.width / rendered.width)
+
+    def cover_page(self, number: int, chunks: list[Chunk] | None) -> None:
+        """Cover each of `chunks` on the page whose number, counted from 0, is `number`.
+
+        Args:
+            number: the index of a page
+            chunks: the chunks of handwriting on the page, or None if Claude declined to
+                read the page
+        """
+        page = self.doc[number]
+        if chunks is None:
+            print(
+                f"visible-ocr.py: warning: {self.input_pdf}: Claude declined to read page"
+                f" {number + 1}",
+                file=sys.stderr,
+            )
+            notice = "(visible-ocr.py: Claude declined to read the handwriting on this page.)"
+            width = page.rect.width
+            chunks = [Chunk(pymupdf.Rect(width / 4, 10, 3 * width / 4, 30), "mark", notice, False)]
+        stamp_page(page, chunks, self.options.color, self.options.mode)
+        self.covered += 1
+        print(f"{self.input_pdf}: covered page {number + 1} of {self.doc.page_count}", flush=True)
+
+    def finish(self, failure: str | None) -> bool:
+        """Write the output file, unless `failure` is not None; then report on the file.
+
+        The method writes a temporary file in the directory of the output file and renames
+        it only when it is complete, so a failure or an interruption leaves no partial
+        output file.
+
+        Args:
+            failure: None if the script covered every page, or a description of the
+                failure, such as "ValueError: the PDF file is encrypted"
+
+        Returns:
+            true if the script wrote the output file
+        """
+        self.finished = True
+        try:
+            if failure is None:
+                self.save()
+        except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
+            failure = f"{type(e).__name__}: {e}"
+        finally:
+            self.doc.close()
+        return report(self.input_pdf, self.output_pdf, failure)
+
+    def save(self) -> None:
+        """Write the output file."""
         # Embed only the glyphs that the transcriptions use.  subset_fonts also subsets each
         # font that the input embeds, so a failure need not involve the transcriptions' fonts.
         try:
-            doc.subset_fonts()
+            self.doc.subset_fonts()
         except Exception as e:  # ruff: ignore[blind-except] The output is fine, only larger.
             print(
-                f"visible-ocr.py: warning: {input_pdf}: cannot subset fonts, so the output"
+                f"visible-ocr.py: warning: {self.input_pdf}: cannot subset fonts, so the output"
                 f" embeds whole fonts: {type(e).__name__}: {e}",
                 file=sys.stderr,
             )
         with tempfile.NamedTemporaryFile(
-            dir=Path(output_pdf).parent, prefix=".visible-ocr-", suffix=".pdf", delete=False
+            dir=Path(self.output_pdf).parent, prefix=".visible-ocr-", suffix=".pdf", delete=False
         ) as temporary:
             temporary_pdf = temporary.name
         try:
             # garbage=1 removes unused objects; higher levels also deduplicate objects,
             # which is slow and memory-hungry on a large file and saves little here.
-            doc.save(temporary_pdf, garbage=1, deflate=True)
-            Path(temporary_pdf).replace(output_pdf)
+            self.doc.save(temporary_pdf, garbage=1, deflate=True)
+            Path(temporary_pdf).replace(self.output_pdf)
         except BaseException:
             Path(temporary_pdf).unlink(missing_ok=True)
             raise
-    finally:
-        doc.close()
-
-
-def process_file_reporting(input_pdf: str, output_pdf: str, options: Options) -> str | None:
-    """Run process_file, and return a description of its failure, if any.
-
-    A worker process returns the description rather than raising the exception, because
-    some exceptions, such as those of the Anthropic API, cannot pass between processes.
-
-    Args:
-        input_pdf: the file name of a PDF file
-        output_pdf: the file name to write; it must differ from `input_pdf`
-        options: the settings for reading and covering handwriting
-
-    Returns:
-        None if process_file succeeded, or a description of its exception, such as
-        "ValueError: the PDF file is encrypted"
-    """
-    try:
-        process_file(input_pdf, output_pdf, options)
-    except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
-        return f"{type(e).__name__}: {e}"
-    return None
 
 
 def process_files(work: list[tuple[str, str]], options: Options, jobs: int) -> bool:
     """Write a copy of each input file whose handwriting is covered by transcriptions.
 
-    The function reports each failure on standard error and continues with the next file.
+    Worker threads read up to `jobs` pages at once, from one file or from several, with
+    Claude.  The main thread does all the work that uses PyMuPDF, which does not support
+    threads:  it renders each page, covers it, and writes each output file.  The function
+    reports each failure on standard error and continues with the next file.
 
     Args:
         work: the file name of each input PDF file, and the file name to write for it
         options: the settings for reading and covering handwriting
-        jobs: the number of worker processes; 1 means to process the files in this process
+        jobs: the most pages to read at once
 
     Returns:
         true if every file succeeded
     """
+    client = anthropic.Anthropic(max_retries=MAX_RETRIES)
     succeeded = True
-    if jobs == 1 or len(work) == 1:
-        for input_pdf, output_pdf in work:
-            failure = process_file_reporting(input_pdf, output_pdf, options)
-            succeeded &= report(input_pdf, output_pdf, failure)
-        return succeeded
-    executor = concurrent.futures.ProcessPoolExecutor(max_workers=min(jobs, len(work)))
-    try:
-        futures = {
-            executor.submit(process_file_reporting, input_pdf, output_pdf, options): (
-                input_pdf,
-                output_pdf,
-            )
-            for input_pdf, output_pdf in work
-        }
-        for future in concurrent.futures.as_completed(futures):
-            input_pdf, output_pdf = futures[future]
+    # For each future, the file, the index of the page that it reads, the image of the page,
+    # and the number of the attempt to read the page, counted from 1.
+    pending: dict[concurrent.futures.Future[list[Chunk]], tuple[FileJob, int, PageImage, int]] = {}
+
+    def read(job: FileJob, number: int, image: PageImage, attempt: int) -> None:
+        """Start reading the page whose index is `number`, after a delay if `attempt` > 1."""
+        delay = PAGE_RETRY_DELAY * (attempt - 1)
+
+        def read_after_delay() -> list[Chunk]:
+            time.sleep(delay)
+            return job.reader.read_page(image)
+
+        pending[executor.submit(read_after_delay)] = (job, number, image, attempt)
+
+    def cover(future: concurrent.futures.Future[list[Chunk]]) -> None:
+        """Cover the page that `future` read, and finish its file if it is complete."""
+        nonlocal succeeded
+        job, number, image, attempt = pending.pop(future)
+        if job.finished:
+            # The script already failed on the file.
+            return
+        try:
             try:
-                failure = future.result()
-            except Exception as e:  # ruff: ignore[blind-except] Such as a dead worker process.
-                failure = f"{type(e).__name__}: {e}"
-            succeeded &= report(input_pdf, output_pdf, failure)
+                chunks: list[Chunk] | None = future.result()
+            except PageDeclinedError:
+                chunks = None
+            except (
+                anthropic.RateLimitError,
+                anthropic.InternalServerError,
+                anthropic.APIConnectionError,
+            ) as e:
+                if attempt >= MAX_PAGE_ATTEMPTS:
+                    raise
+                print(
+                    f"visible-ocr.py: warning: {job.input_pdf}: will read page {number + 1}"
+                    f" again, because the API is unavailable: {type(e).__name__}: {e}",
+                    file=sys.stderr,
+                )
+                read(job, number, image, attempt + 1)
+                return
+            job.cover_page(number, chunks)
+        except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
+            succeeded &= job.finish(f"{type(e).__name__}: {e}")
+            return
+        if job.covered == job.doc.page_count:
+            succeeded &= job.finish(None)
+
+    def wait_for_one() -> None:
+        """Cover each page whose reading is done, after waiting for one to be done."""
+        done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+        for future in done:
+            cover(future)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+    try:
+        for input_pdf, output_pdf in work:
+            try:
+                job = FileJob(input_pdf, output_pdf, client, options)
+            except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
+                succeeded &= report(input_pdf, output_pdf, f"{type(e).__name__}: {e}")
+                continue
+            if job.doc.page_count == 0:
+                succeeded &= job.finish(None)
+            for number in range(job.doc.page_count):
+                while len(pending) >= jobs:
+                    wait_for_one()
+                if job.finished:
+                    break
+                try:
+                    image = job.page_image(number)
+                except Exception as e:  # ruff: ignore[blind-except] Such as a damaged page.
+                    succeeded &= job.finish(f"{type(e).__name__}: {e}")
+                    break
+                print(f"{input_pdf}: reading page {number + 1} of {job.doc.page_count}", flush=True)
+                read(job, number, image, 1)
+        while pending:
+            wait_for_one()
     finally:
-        # On an exception such as KeyboardInterrupt, do not wait for the pending files.
+        # On an exception such as KeyboardInterrupt, do not wait for the pending pages.
         executor.shutdown(wait=False, cancel_futures=True)
     return succeeded
 
@@ -1313,9 +1443,9 @@ def use_api_key_file() -> None:
     """Set the environment variable ANTHROPIC_API_KEY to the text of API_KEY_FILE.
 
     The function does nothing if ANTHROPIC_API_KEY is already set or if API_KEY_FILE does not
-    exist.  Each Anthropic client that the script creates afterward, in this process or in a
-    worker process, uses the key in ANTHROPIC_API_KEY.  If API_KEY_FILE exists but cannot be
-    read, the function raises OSError.
+    exist.  Each Anthropic client that the script creates afterward uses the key in
+    ANTHROPIC_API_KEY.  If API_KEY_FILE exists but cannot be read, the function raises
+    OSError.
     """
     if "ANTHROPIC_API_KEY" not in os.environ and API_KEY_FILE.exists():
         os.environ["ANTHROPIC_API_KEY"] = API_KEY_FILE.read_text().strip()
@@ -1368,8 +1498,8 @@ def main() -> int:
     parser.add_argument(
         "--jobs",
         type=int,
-        default=min(4, os.cpu_count() or 1),
-        help="number of files to process at once (default: 4, or the number of CPUs if fewer)",
+        default=8,
+        help="number of pages to read at once (default: 8)",
     )
     args = parser.parse_args()
     if args.jobs < 1:
@@ -1425,9 +1555,28 @@ def main() -> int:
     options = Options(
         model=args.model, effort=args.effort, context=context, mode=args.mode, color=args.color
     )
-    if not process_files(work, options, args.jobs):
-        status = 1
+    try:
+        if not process_files(work, options, args.jobs):
+            status = 1
+    except KeyboardInterrupt:
+        print("visible-ocr.py: interrupted", file=sys.stderr)
+        exit_now(130)
+    except Exception:  # ruff: ignore[blind-except] Exit without waiting for worker threads.
+        traceback.print_exc()
+        exit_now(1)
     return status
+
+
+def exit_now(status: int) -> NoReturn:
+    """Exit with `status`, without waiting for the requests that worker threads are making.
+
+    Args:
+        status: the exit status
+    """
+    with contextlib.suppress(OSError):
+        sys.stdout.flush()
+        sys.stderr.flush()
+    os._exit(status)
 
 
 if __name__ == "__main__":
