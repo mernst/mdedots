@@ -413,14 +413,17 @@
 # commit, that HEAD contains, that the parent of the oldest of the pull request's own
 # commits does not contain, and that is not one of the pull request's own commits.  If
 # this cannot compute the merged commits, it says why on standard error.  This does not
-# name the merged commits if `rerun-failed-ci` shows that the failure comes from the
-# pull request's own changes:  if it says when at least one job last succeeded, and each
-# job of which it says so first failed after that at one of the pull request's own
-# commits, with no merge commit in between.  Instead, this tells Claude Code that the
-# failure comes from the pull request's own changes.  (For example, the job's line can
-# be followed by "    last succeeded at commit 9e246778e (2 tested commits earlier;
-# failed at the tested commit since; first failed after that at commit 57dd1f1bf)",
-# where 57dd1f1bf is one of the pull request's own commits and is a child of 9e246778e.)
+# name the merged commits if `rerun-failed-ci` shows that no merged commit caused the
+# failure:  if it reports at least one job that a rerun does not fix, and for each such
+# job it says at which commit the job last succeeded, and each commit that HEAD contains
+# and that commit does not contain is one of the pull request's own commits and is not a
+# merge commit.  Instead, this tells Claude Code that the failure probably comes from
+# the pull request's own changes, or from a change to the base branch that a GitHub
+# Actions run of the pull request merged.  (For example, the job's line can be followed
+# by "    last succeeded at commit 9e246778e (2 tested commits earlier; failed at the
+# tested commit since; first failed after that at commit 57dd1f1bf)", where 9e246778e is
+# an ancestor of HEAD and each commit after it is one of the pull request's own
+# commits.)
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
@@ -1210,31 +1213,50 @@ set_pr_base() {
   pr_base_status=0
 }
 
-# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, says when at least one
-# job last succeeded, and if, for each job of which it says so, the job first failed
-# after that at one of the pull request's own commits, $1, and no merge commit lies
-# between the two commits.  Then the failure comes from the pull request's own changes,
-# not from a commit that the pull request's branch merged.  Returns 1 otherwise.  A line
-# that says when a job last succeeded has the form "    last succeeded at commit
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
+# that a rerun does not fix (a line that not_transient_line_re matches), and if, for each
+# such job, it says at which commit the job last succeeded, and at least one commit
+# follows that commit, and each commit that HEAD contains and that commit does not
+# contain is one of the pull request's own commits, $1, and is not a merge commit.  Then
+# no commit that the pull request's branch merged caused the failure.  Returns 1
+# otherwise, as for a CircleCI job or a job whose line is followed by "    no success in
+# the 5 most recent earlier runs of the branch".  A line that says when a job last
+# succeeded follows the job's line, and has the form "    last succeeded at commit
 # 9e246778e (2 tested commits earlier; failed at the tested commit since; first failed
-# after that at commit 57dd1f1bf)".  This ignores a job for which `rerun-failed-ci`
-# prints no such line, such as a CircleCI job.
+# after that at commit 57dd1f1bf)".
 #
 # $1: the pull request's own commits, one full SHA per line
-failed_first_at_own_commit() {
-  local own=$1 line last first found=false
+only_own_commits_since_success() {
+  local own=$1 line last since in_job=false has_success=false found=false
   while IFS= read -r line; do
-    if ! [[ $line =~ ^\ +last\ succeeded\ at\ commit\ ([0-9a-f]+)\ .*\;\ first\ failed\ after\ that\ at\ commit\ ([0-9a-f]+)\)$ ]]; then
+    if [[ $line == "    "* ]]; then
+      if [ "$in_job" = true ] \
+        && [[ $line =~ ^\ {4}last\ succeeded\ at\ commit\ ([0-9a-f]+)\ \( ]]; then
+        last=$(git rev-parse -q --verify "${BASH_REMATCH[1]}^{commit}" 2> /dev/null) \
+          && git merge-base --is-ancestor "$last" HEAD \
+          && since=$(git rev-list HEAD "^$last") \
+          && [ -n "$since" ] \
+          && [ -z "$(git rev-list --merges HEAD "^$last")" ] \
+          && ! grep -qvxF -e "$own" <<< "$since" \
+          || return 1
+        has_success=true
+      fi
+      continue
+    fi
+    # The line ends the lines of the previous job.
+    if [ "$in_job" = true ] && [ "$has_success" = false ]; then
       return 1
     fi
-    last=$(git rev-parse -q --verify "${BASH_REMATCH[1]}^{commit}" 2> /dev/null) \
-      && first=$(git rev-parse -q --verify "${BASH_REMATCH[2]}^{commit}" 2> /dev/null) \
-      && grep -qxF -e "$first" <<< "$own" \
-      && git merge-base --is-ancestor "$last" "$first" \
-      && [ -z "$(git rev-list --merges "$first" "^$last")" ] \
-      || return 1
-    found=true
-  done < <(grep -E -e '^ +last succeeded at commit ' <<< "${rerun_output:-}")
+    in_job=false
+    if [[ $line =~ $not_transient_line_re ]]; then
+      in_job=true
+      has_success=false
+      found=true
+    fi
+  done <<< "${rerun_output:-}"
+  if [ "$in_job" = true ] && [ "$has_success" = false ]; then
+    return 1
+  fi
   [ "$found" = true ]
 }
 
@@ -1268,13 +1290,16 @@ set_merged_context() {
     echo "$PROGRAM: the base branch contains HEAD, $skipped" >&2
     return 0
   fi
-  if failed_first_at_own_commit "$own"; then
+  if only_own_commits_since_success "$own"; then
     merged_context="
 
-\`rerun-failed-ci\` says that each job whose last success it names first failed at one \
-of the pull request's own commits, and that no merge commit lies between that success \
-and that failure.  So the failure comes from the pull request's own changes, not from \
-a commit that the pull request's branch merged from another branch."
+For each job that a rerun does not fix, \`rerun-failed-ci\` says at which commit the \
+job last succeeded, and each commit since then is one of the pull request's own commits \
+and is not a merge commit.  So no commit that the pull request's branch merged from \
+another branch caused the failure:  the failure probably comes from the pull request's \
+own changes.  A GitHub Actions run of a pull request tests the merge of the pull \
+request's head into its base branch as of the run, though, so a change to the base \
+branch since the job last succeeded can also cause the failure."
     return 0
   fi
   oldest=$(tail -n 1 <<< "$own")
