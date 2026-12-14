@@ -6003,6 +6003,58 @@ If some failure is not transient, fix all non-transient failures, commit, and pu
 and do not rerun any job, not even one that failed \
 transiently, because the push starts a new CI run.
 
+A failure's fix might belong in another repository that a CI job clones, such as a \
+downstream project whose code the pull request's change makes fail; \
+\`rerun-failed-ci\` reports such a failure with a line such as \"error is in a file of \
+ORG/REPO at 31627429c, which the job cloned\".  Such a line also appears when a new \
+commit in ORG/REPO, not the pull request's change, broke the job.  So first determine \
+whether the pull request's change causes the failure, for example by checking whether \
+the same job fails on the base branch or on other pull requests.  If it does not, do \
+not change ORG/REPO; tell me that the default branch of ORG/REPO breaks the job.
+
+Next, check in the job's log that the job cloned ORG/REPO with \`git-clone-related\`, \
+which clones the branch whose name is that of the pull request's branch, if one \
+exists, rather than the default branch.  If the job cloned ORG/REPO some other way, \
+such as a \`git clone\` of a fixed branch, then a new branch in ORG/REPO does not \
+change what the job builds:  do not push one, and do not rerun the job; tell me what \
+change to the CI script would let the job build the fix.
+
+Otherwise, commit the fix on a new branch, whose name is that of the pull request's \
+branch, in the repository HEAD_ORG/NAME, where HEAD_ORG is the owner of the pull \
+request's head repository (the repository that holds the pull request's branch, such \
+as mernst/checker-framework) and NAME is the name of the cloned repository, such as \
+plume-util in plume-lib/plume-util.  If HEAD_ORG has no repository named NAME, put \
+the branch in ORG/REPO itself.  \`git-clone-related\` looks for the branch in \
+HEAD_ORG/NAME and then in ORG/REPO, and nowhere else.  Start the branch at the commit \
+that the line names (31627429c in the example), which is the commit that the job \
+built, not at the default branch of HEAD_ORG/NAME, which can lag far behind ORG/REPO.  \
+Push the branch.
+
+If the pull request's own branch then has nothing to push, no new CI run starts, so \
+rerun the failed jobs that the fix affects.  \`rerun-failed-ci\` does not rerun them, \
+because it reruns only a job whose failure it judges transient.  Rerun them directly:
+- GitHub Actions:  \`gh run rerun RUN_ID --failed --repo PR_SLUG\`, where PR_SLUG is \
+the GitHub slug of the pull request's repository, in the form ORG/REPO, and RUN_ID is \
+the run's id, such as 47487443055.
+- Azure Pipelines:  for the first stage that has a failed job, send a PATCH request to \
+https://dev.azure.com/AZ_ORG/AZ_PROJECT/_apis/build/builds/BUILD_ID/stages/STAGE?api-version=7.1 \
+with the body {\"state\": \"retry\", \"forceRetryAllJobs\": false}, where BUILD_ID is \
+the build's id from the build's URL and STAGE is the stage's name; function \
+\`azure_headers\` in \`ci_build.py\` of plume-lib/manage-git-branches shows how to \
+obtain credentials.  After the build finishes, do the same for the next stage that \
+has a failed job.
+- CircleCI:  send a POST request, with the header \"Circle-Token: \$CIRCLECI_CLI_TOKEN\" \
+(after \`source ~/private/tokens.sh\`) and the body {\"from_failed\": true}, to \
+https://circleci.com/api/v2/workflow/UUID/rerun , where UUID is the workflow's id from \
+the check's details URL, https://app.circleci.com/workflow/UUID .
+A job that has already run the maximum number of times that \`rerun-failed-ci\` allows \
+(its \`--max-attempts\`) can still be rerun this way, because the fix changes the code \
+that the job builds.  If a CI service refuses the rerun, then commit an empty commit \
+(\`git commit --allow-empty\`) to the pull request's branch and push it, to start a new \
+CI run.
+
+Tell me that the other repository needs a pull request that lands before this one.
+
 If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
 jobs rather than changing the code.${rerun_context}${logs_context}${lint_diff_context}\
