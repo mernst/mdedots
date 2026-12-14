@@ -2805,13 +2805,15 @@ ci_failure_lines() {
 
 # Deletes each jtreg work directory of the working copy, which is a directory named
 # "jtreg" in a "build" directory, such as "checker/build/jtreg", at most 4 levels below
-# the top-level directory of the working copy, and prints the name of each one that it
-# deletes.  jtreg reuses the test classes in such a directory if their sources have not
-# changed, even if a newer JDK compiled them than the JDK that runs the tests.
+# the top-level directory of the working copy and that git ignores, and prints the name
+# of each one that it deletes.  It does not delete a directory that holds a tracked file.
+# jtreg reuses the test classes in such a directory if their sources have not changed,
+# even if a newer JDK compiled them than the JDK that runs the tests.
 remove_jtreg_work_directories() {
   local toplevel dir
   toplevel=$(git rev-parse --show-toplevel)
   while IFS= read -r -d '' dir; do
+    git -C "$toplevel" check-ignore -q -- "$dir" || continue
     echo "$PROGRAM: deleting the jtreg work directory $dir" >&2
     rm -rf -- "$dir"
   done < <(find "$toplevel" -maxdepth 4 -type d -path '*/build/jtreg' -prune -print0)
