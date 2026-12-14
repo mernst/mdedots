@@ -30,12 +30,21 @@ box for a mark with no words, such as a check mark, describes the mark, as in "(
 mark)".  The script makes no box for a drawing, such as a diagram, an arrow, an
 underline, or a circle.
 
-Each box is just big enough for its transcription.  The script puts each box in empty
-space near its handwriting, so that the box hides no handwriting, printed text, or
-drawing, and it draws a thin line from the box to the handwriting if they are apart.
-When no empty space near the handwriting is big enough, the script puts the box where
-it hides the least, preferring to hide the box's own handwriting and to use a smaller
-font.
+Each box is just big enough for its transcription, in one font size.  The script puts
+each box where a reader sees which handwriting it transcribes.  The script avoids
+hiding handwriting, printed text, and drawings, but it can hide a rule, such as a line
+on which to write an answer.  Where exactly the script puts each box depends on the
+mode:
+  --mode exam (the default), for answers on a scanned exam:  The box is level with the
+    start of its answer, preferably in empty space to its right.  The box has as few
+    lines as possible, and it leaves the lines below its answer for the next answer's
+    box.  To do so, the box can hide the end of its own answer.
+  --mode feedback, for handwritten comments on a document:  If possible, the box is in
+    empty space to the right of its comment.  Otherwise, if possible, it is in empty
+    space elsewhere beside its comment.  Otherwise, if possible, it is in empty space
+    within 1.5 inches of its comment, and a thin line connects the box to the comment.
+    Otherwise, the script puts the box beside or over the comment, where it hides the
+    least, preferring to hide the comment itself.
 
 Each transcription is faithful to what the writer wrote, so that a grader can grade from
 it:  it keeps each misspelling and error, it strikes through crossed-out text, it puts
@@ -55,12 +64,12 @@ Examples:
     visible-ocr.py scanned.pdf ./output
     visible-ocr.py ./scanned_exams ./output
     visible-ocr.py "./scanned_exams/2026-*.pdf" ./output
-    visible-ocr.py --context handwriting-notes.md marked-up.pdf
+    visible-ocr.py --mode feedback --context handwriting-notes.md marked-up.pdf
 
 Notes:
     - The script sends an image of each page to Anthropic.
-    - Each page costs two requests to Claude.  The Anthropic Console's usage page
-      shows what a run cost.
+    - Each page costs two requests to Claude, about 10 cents in all with the default
+      model and effort.  The Anthropic Console's usage page shows what a run cost.
     - The script processes several files at once, one worker process per file; --jobs
       sets the number of worker processes.
     - When Claude declines to read a page, the script puts a box saying so at the top
@@ -137,33 +146,59 @@ CLOSE_UPS_PER_REQUEST = 20
 # unavailable.
 MAX_RETRIES = 8
 
-# The font size of a transcription, in points, and the smaller fraction of it that the
-# script uses when no empty space is big enough for a box at full size.
-FONT_SIZE = 11
-MIN_FONT_SCALE = 0.7
+# The font size of each transcription, in points.
+FONT_SIZE = 10
 # The space, in points, between a box's edge and its text.
 TEXT_INSET = 1.5
 # The widths, in points, of the text of a box that the script tries, in addition to
-# widths that depend on the width of the handwriting.
+# widths that depend on the handwriting.
 TEXT_WIDTHS = (72, 108, 144, 216, 288, 432)
+# The narrowest text, in points, of a box to the right of its handwriting.
+MIN_RIGHT_WIDTH = 40
 
 # The size, in points, of each cell of the grid in which the script looks for empty space.
 GRID_CELL = 2
 # A cell of the grid holds ink if it is darker than the page's background by more than
 # this, on a scale from 0 (black) to 255 (white).
 INK_CONTRAST = 12
-# How far, in points, from its handwriting the script puts a box.
-SEARCH_RADIUS = 108
-# The cost of hiding one cell of the box's own handwriting, of other ink, and of another
-# box, and the cost of each point of distance between a box and its handwriting.  The
-# script uses these costs only when no empty space is big enough for a box.
-OWN_INK_COST = 1
-OTHER_INK_COST = 3
+# A thin horizontal line of ink at least this long, in points, is a rule (such as a line
+# on which to write an answer), which a box can hide.
+MIN_RULE_LENGTH = 36
+# A box is beside its handwriting if they are at most this far apart, in points.
+BESIDE_GAP = 6
+# The cost of hiding one cell of another box and of ink other than the box's own
+# handwriting.
 OTHER_BOX_COST = 20
-DISTANCE_COST = 0.05
-# The script draws a line from a box to its handwriting when they are farther apart than
-# this, in points.
-LEADER_GAP = 6
+OTHER_INK_COST = 3
+# In feedback mode, the cost of hiding one cell of the box's own handwriting, and the cost
+# of each point of distance between a box and its handwriting.  The script uses these
+# costs only when no empty space near the handwriting is big enough for a box.
+FEEDBACK_OWN_INK_COST = 1
+FEEDBACK_DISTANCE_COST = 0.05
+# In feedback mode, how far, in points, from its handwriting the script puts a box in
+# empty space; it draws a line from a box that is not beside its handwriting.
+FEEDBACK_SEARCH_RADIUS = 108
+# In exam mode, the cost of hiding one cell of the box's own handwriting, and the costs of
+# each point by which a box's top is above the top of its handwriting, of each point by
+# which a box's top is below the top of its handwriting, of each point of a box's height,
+# of each point by which a box extends below its handwriting (where it can take the place
+# of the box of the next answer), and of each point by which a box extends to the left of
+# its handwriting.
+EXAM_OWN_INK_COST = 0.15
+EXAM_ABOVE_COST = 3
+EXAM_LOWER_COST = 1
+EXAM_HEIGHT_COST = 1
+EXAM_BELOW_COST = 2
+EXAM_LEFT_COST = 1
+# In exam mode, how far up, down, left, or right, in points, the script can move a box to
+# hide less ink.
+EXAM_NUDGE = 15
+
+# The description of the pages that Claude reads, for each mode.
+MODE_PROMPTS = {
+    "exam": "The pages are an exam on which students wrote answers by hand.",
+    "feedback": "The pages are a document on which an instructor wrote comments by hand.",
+}
 
 SYSTEM_PROMPT = """\
 You transcribe the handwriting on scanned pages, so that a reader who struggles to read \
@@ -267,6 +302,8 @@ class Options(NamedTuple):
     """How hard Claude works on each request:  "low", "medium", "high", "xhigh", or "max"."""
     context: str = ""
     """Text that helps Claude read the handwriting, or the empty string."""
+    mode: str = "exam"
+    """ "exam" for answers on an exam, or "feedback" for comments on a document."""
     color: tuple[float, float, float] = (1, 0, 0)
     """The color of each transcription and each box's border, as RGB components from 0 to 1."""
 
@@ -323,7 +360,7 @@ class Reader:
         self.options = options
         self.name = name
         self.page_count = page_count
-        system = SYSTEM_PROMPT
+        system = SYSTEM_PROMPT + "\n\n" + MODE_PROMPTS[options.mode]
         if options.context:
             system += (
                 "\n\nContext that the user supplied about the handwriting:\n<context>\n"
@@ -633,19 +670,18 @@ def chunk_html(chunk: Chunk) -> str:
     return text
 
 
-def chunk_css(color: tuple[float, float, float], font_size: float) -> str:
+def chunk_css(color: tuple[float, float, float]) -> str:
     """Return the CSS of the transcription in a box.
 
     Args:
         color: the text color, as RGB components from 0 to 1
-        font_size: the font size, in points
 
     Returns:
         the CSS
     """
     hex_color = "#" + "".join(f"{round(255 * c):02x}" for c in color)
     return (
-        f"* {{font-family: sans-serif; font-size: {font_size}pt; color: {hex_color};"
+        f"* {{font-family: sans-serif; font-size: {FONT_SIZE}pt; color: {hex_color};"
         " white-space: pre-wrap; margin: 0; padding: 0}"
         " .code {font-family: monospace}"
     )
@@ -670,17 +706,6 @@ class BoxSize(NamedTuple):
 
     width: float
     height: float
-    font_size: float
-    """The font size of the transcription, in points."""
-
-
-class Placement(NamedTuple):
-    """A box that holds a transcription, where the script draws it."""
-
-    rect: pymupdf.Rect
-    """The box, in the coordinates of the displayed page."""
-    font_size: float
-    """The font size of the transcription, in points."""
 
 
 def text_extent(text_html: str, css: str, width: float, max_height: float) -> pymupdf.Point | None:
@@ -704,76 +729,76 @@ def text_extent(text_html: str, css: str, width: float, max_height: float) -> py
     return pymupdf.Rect(filled).br
 
 
-def box_sizes(
-    chunk: Chunk, text_html: str, color: tuple[float, float, float], page_rect: pymupdf.Rect
-) -> list[BoxSize]:
+def box_sizes(chunk: Chunk, text_html: str, css: str, page_rect: pymupdf.Rect) -> list[BoxSize]:
     """Return the sizes of box that are just big enough for `text_html`, in several shapes.
 
     Args:
         chunk: a chunk of handwriting
         text_html: the HTML of the chunk's transcription
-        color: the text color, as RGB components from 0 to 1
+        css: the CSS of `text_html`
         page_rect: the rectangle of the displayed page that holds the chunk
 
     Returns:
-        the sizes, each at most the size of the page, at the full font size and at a
-        smaller font size
+        the sizes, each at most the size of the page
     """
     max_width = page_rect.width - 2 * TEXT_INSET
     max_height = page_rect.height - 2 * TEXT_INSET
-    widths = {chunk.rect.width / 2, chunk.rect.width, chunk.rect.width * 3 / 2, *TEXT_WIDTHS}
-    sizes: set[BoxSize] = set()
-    for font_size in (FONT_SIZE, FONT_SIZE * MIN_FONT_SCALE):
-        css = chunk_css(color, font_size)
 
-        def shrink(width: float, css: str = css) -> tuple[float, float] | None:
-            """Return the narrowest text size that is no taller than at `width`.
+    def shrink(width: float) -> tuple[float, float] | None:
+        """Return the narrowest text size that is no taller than at `width`.
 
-            Returns:
-                the width and height of the text, or None if it does not fit on the page
-            """
-            extent = text_extent(text_html, css, width, max_height)
-            if extent is None:
-                return None
-            # A binary search, in which `hi` is always a width at which the text is no
-            # taller than at `width`.
-            lo, hi = 0.0, width
-            while hi - lo > 1:
-                mid = (lo + hi) / 2
-                narrower = text_extent(text_html, css, mid, max_height)
-                if narrower is not None and narrower.y <= extent.y + 0.1:
-                    hi = mid
-                else:
-                    lo = mid
-            # A word wider than `hi` makes the text wider than `hi`.
-            narrowest = text_extent(text_html, css, hi, max_height) or extent
-            return max(hi, narrowest.x), extent.y
+        Returns:
+            the width and height of the text, or None if it does not fit on the page
+        """
+        extent = text_extent(text_html, css, width, max_height)
+        if extent is None:
+            return None
+        # A binary search, in which `hi` is always a width at which the text is no taller
+        # than at `width`.
+        lo, hi = 0.0, width
+        while hi - lo > 1:
+            mid = (lo + hi) / 2
+            narrower = text_extent(text_html, css, mid, max_height)
+            if narrower is not None and narrower.y <= extent.y + 0.1:
+                hi = mid
+            else:
+                lo = mid
+        # A word wider than `hi` makes the text wider than `hi`.
+        narrowest = text_extent(text_html, css, hi, max_height) or extent
+        return max(hi, narrowest.x), extent.y
 
-        # The size of the text when the script wraps only lines wider than the page.
-        natural = shrink(max_width)
-        if natural is None:
-            continue
-        candidates = [natural]
-        # The script does not wrap the lines of code, and it does not wrap prose that is
-        # narrower than the narrowest of TEXT_WIDTHS.
-        if not chunk.code:
-            narrowest = min(natural[0], TEXT_WIDTHS[0])
-            candidates.extend(shrink(w) for w in widths if narrowest <= w < natural[0])
-        for candidate in candidates:
-            if candidate is not None and candidate[0] <= max_width:
-                text_width, text_height = candidate
-                sizes.add(
-                    BoxSize(
-                        round(text_width + 2 * TEXT_INSET + 0.5, 1),
-                        round(text_height + 2 * TEXT_INSET + 0.5, 1),
-                        font_size,
-                    )
-                )
-    return sorted(sizes)
+    # The size of the text when the script wraps only lines wider than the page.
+    natural = shrink(max_width)
+    if natural is None:
+        return []
+    candidates = [natural]
+    # The script does not wrap the lines of code.  It wraps prose that is narrower than
+    # the narrowest of TEXT_WIDTHS only to fit it to the right of its handwriting.
+    if not chunk.code:
+        right_width = page_rect.x1 - chunk.rect.x1 - BESIDE_GAP - 2 * TEXT_INSET - 1
+        widths = {chunk.rect.width / 2, chunk.rect.width, *TEXT_WIDTHS}
+        narrowest = min(natural[0], TEXT_WIDTHS[0])
+        if right_width >= MIN_RIGHT_WIDTH:
+            widths.add(right_width)
+            narrowest = min(narrowest, right_width)
+        candidates.extend(shrink(w) for w in widths if narrowest <= w < natural[0])
+    return sorted(
+        {
+            BoxSize(
+                round(text_width + 2 * TEXT_INSET + 0.5, 1),
+                round(text_height + 2 * TEXT_INSET + 0.5, 1),
+            )
+            for text_width, text_height in filter(None, candidates)
+            if text_width <= max_width
+        }
+    )
 
 
 def ink_map(page: pymupdf.Page) -> tuple[np.ndarray, float]:
     """Return a grid that shows where `page` holds ink, such as text or a drawing.
+
+    The grid omits each rule, such as a line on which to write an answer, because a box
+    can hide a rule without hiding anything that a reader needs.
 
     Args:
         page: a page
@@ -785,7 +810,31 @@ def ink_map(page: pymupdf.Page) -> tuple[np.ndarray, float]:
     """
     pixmap = page.get_pixmap(dpi=round(72 / GRID_CELL), colorspace=pymupdf.csGRAY, alpha=False)
     gray = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width)
+    cell = page.rect.width / pixmap.width
     ink = gray.astype(np.int16) < np.median(gray) - INK_CONTRAST
+    # Omit each speck of dust or noise:  a cell of ink with fewer than two neighbors of ink.
+    padded = np.pad(ink.astype(np.int8), 1)
+    neighborhood = sum(
+        padded[1 + dy : 1 + dy + ink.shape[0], 1 + dx : 1 + dx + ink.shape[1]]
+        for dy in (-1, 0, 1)
+        for dx in (-1, 0, 1)
+    )
+    ink &= neighborhood >= 3
+
+    # A cell is part of a rule if it is in a long horizontal run of ink and the cells two
+    # rows above and below it hold no ink, so that the run is thin.
+    in_long_run = np.zeros_like(ink)
+    min_run = math.ceil(MIN_RULE_LENGTH / cell)
+    for row in range(ink.shape[0]):
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], ink[row].view(np.int8), [0]))))
+        for start, end in zip(edges[::2], edges[1::2], strict=True):
+            if end - start >= min_run:
+                in_long_run[row, start:end] = True
+    thick = np.zeros_like(ink)
+    thick[2:, :] |= ink[:-2, :]
+    thick[:-2, :] |= ink[2:, :]
+    ink &= ~(in_long_run & ~thick)
+
     # Mark the neighbors of each cell of ink, so that a box keeps a small gap from ink.
     near = ink.copy()
     near[1:, :] |= ink[:-1, :]
@@ -793,18 +842,153 @@ def ink_map(page: pymupdf.Page) -> tuple[np.ndarray, float]:
     ink = near.copy()
     ink[:, 1:] |= near[:, :-1]
     ink[:, :-1] |= near[:, 1:]
-    return ink, page.rect.width / pixmap.width
+    return ink, cell
 
 
-def place_box(
+def box_costs(
+    anchor: pymupdf.Rect, size: BoxSize, table: np.ndarray, cell: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the cost and position of each place for a box of `size`.
+
+    Args:
+        anchor: the box of a chunk of handwriting, in the coordinates of the displayed page
+        size: the size of a box that holds the chunk's transcription
+        table: the summed-area table of the cost of covering each cell of the displayed
+            page, with a row and a column of zeros first
+        cell: the size of each cell, in points
+
+    Returns:
+        four 2-D arrays, indexed by the row and column of the box's top left cell:  the
+        total cost of the cells that the box covers; the top of the box, in points (one
+        column); the left of the box, in points (one row); and the distance from the box
+        to `anchor`, in points
+    """
+    height = math.ceil(size.height / cell)
+    width = math.ceil(size.width / cell)
+    covered = (
+        table[height:, width:]
+        - table[:-height, width:]
+        - table[height:, :-width]
+        + table[:-height, :-width]
+    )
+    tops = np.arange(table.shape[0] - height)[:, None] * cell
+    lefts = np.arange(table.shape[1] - width)[None, :] * cell
+    dx = np.maximum(0, np.maximum(anchor.x0 - (lefts + size.width), lefts - anchor.x1))
+    dy = np.maximum(0, np.maximum(anchor.y0 - (tops + size.height), tops - anchor.y1))
+    return covered, tops, lefts, np.hypot(dx, dy)
+
+
+def summed_area_table(cost: np.ndarray) -> np.ndarray:
+    """Return the summed-area table of `cost`, with a row and a column of zeros first.
+
+    Args:
+        cost: a 2-D array
+
+    Returns:
+        an array whose element [r, c] is the sum of `cost[:r, :c]`
+    """
+    table = np.zeros((cost.shape[0] + 1, cost.shape[1] + 1))
+    table[1:, 1:] = cost.cumsum(axis=0).cumsum(axis=1)
+    return table
+
+
+def place_exam_box(
+    anchor: pymupdf.Rect,
+    sizes: list[BoxSize],
+    cost: np.ndarray,
+    hidden: np.ndarray,
+    cell: float,
+) -> pymupdf.Rect | None:
+    """Return where to put a box for the handwritten answer in `anchor`, in exam mode.
+
+    The box is beside `anchor` or overlaps it.  First, the script finds the box that
+    minimizes a score:  the total cost of the cells that it covers plus EXAM_ABOVE_COST
+    times the distance by which its top is above the top of `anchor`, EXAM_LOWER_COST
+    times the distance by which its top is below the top of `anchor`, EXAM_HEIGHT_COST
+    times its height, EXAM_BELOW_COST times the distance by which it extends below
+    `anchor`, and EXAM_LEFT_COST times the distance by which it extends to the left of
+    `anchor`.  So the box is level with the start of the answer, has few lines, and
+    leaves the lines below the answer for the next answer's box; it can hide the end of
+    its own answer to do so.  Then the script nudges the box:  among the boxes of the
+    same size whose top and left are each at most EXAM_NUDGE from that box's, the result
+    hides the least ink, and among those, it has the lowest score.
+
+    Args:
+        anchor: the box of a chunk of handwriting, in the coordinates of the displayed page
+        sizes: the sizes that the box can have
+        cost: a 2-D array that gives the cost of covering each cell of the displayed page
+        hidden: a 2-D array that gives, for each cell of the displayed page, how much ink
+            or how many other boxes it holds
+        cell: the size of each cell of `cost` and `hidden`, in points
+
+    Returns:
+        the box, or None if no size fits on the page
+    """
+    cost_table = summed_area_table(cost)
+    hidden_table = summed_area_table(hidden)
+
+    def best_box(
+        nudge_from: tuple[BoxSize, pymupdf.Rect] | None,
+    ) -> tuple[BoxSize, pymupdf.Rect] | None:
+        """Return the best box, or the best nudge of `nudge_from` if it is not None.
+
+        Returns:
+            the box's size and the box, or None if no size fits on the page
+        """
+        best: tuple[float, BoxSize, pymupdf.Rect] | None = None
+        for size in [nudge_from[0]] if nudge_from is not None else sizes:
+            if size.height > cost.shape[0] * cell or size.width > cost.shape[1] * cell:
+                continue
+            covered, tops, lefts, distance = box_costs(anchor, size, cost_table, cell)
+            score = (
+                covered
+                + EXAM_ABOVE_COST * np.maximum(0, anchor.y0 - tops)
+                + EXAM_LOWER_COST * np.maximum(0, tops - anchor.y0)
+                + EXAM_HEIGHT_COST * size.height
+                + EXAM_BELOW_COST * np.maximum(0, tops + size.height - anchor.y1)
+                + EXAM_LEFT_COST * np.maximum(0, anchor.x0 - lefts)
+            )
+            allowed = distance <= BESIDE_GAP
+            if nudge_from is not None:
+                allowed &= np.abs(tops - nudge_from[1].y0) <= EXAM_NUDGE
+                allowed &= np.abs(lefts - nudge_from[1].x0) <= EXAM_NUDGE
+                hidden_cells, _, _, _ = box_costs(anchor, size, hidden_table, cell)
+                # The hidden ink outweighs any difference in score.
+                score = score + 1e6 * hidden_cells
+            score = np.where(allowed, score, np.inf)
+            index = np.unravel_index(np.argmin(score), score.shape)
+            if not math.isfinite(score[index]):
+                continue
+            top = float(tops[index[0], 0])
+            left = float(lefts[0, index[1]])
+            if best is None or score[index] < best[0]:
+                best = (
+                    float(score[index]),
+                    size,
+                    pymupdf.Rect(left, top, left + size.width, top + size.height),
+                )
+        return None if best is None else (best[1], best[2])
+
+    first = best_box(None)
+    nudged = None if first is None else best_box(first)
+    return None if nudged is None else nudged[1]
+
+
+def place_feedback_box(
     anchor: pymupdf.Rect, sizes: list[BoxSize], cost: np.ndarray, cell: float
-) -> Placement | None:
-    """Return where to put a box for the handwriting in `anchor`.
+) -> pymupdf.Rect | None:
+    """Return where to put a box for the handwritten comment in `anchor`, in feedback mode.
 
-    The box covers no cell of nonzero cost, if possible, and it is as close to `anchor` as
-    possible.  If every place within SEARCH_RADIUS of `anchor` covers a cell of nonzero
-    cost, the box minimizes the total cost of the cells that it covers plus its distance
-    from `anchor` times DISTANCE_COST.
+    In order of preference, the box is:
+     1. to the right of `anchor`, covering no cell of nonzero cost, with its top as near
+        the top of `anchor` as possible and at most FONT_SIZE above it;
+     2. elsewhere beside `anchor`, covering no cell of nonzero cost, as near `anchor` as
+        possible;
+     3. within FEEDBACK_SEARCH_RADIUS of `anchor`, covering no cell of nonzero cost, as
+        near `anchor` as possible; or
+     4. anywhere beside or over `anchor`, minimizing the total cost of the cells that it
+        covers plus its distance from `anchor` times FEEDBACK_DISTANCE_COST.
+    Among equally good places, the box with the fewest lines of text wins.
 
     Args:
         anchor: the box of a chunk of handwriting, in the coordinates of the displayed page
@@ -815,49 +999,42 @@ def place_box(
     Returns:
         the box, or None if no size fits on the page
     """
-    rows, columns = cost.shape
-    table = np.zeros((rows + 1, columns + 1))
-    table[1:, 1:] = cost.cumsum(axis=0).cumsum(axis=1)
-    best: tuple[tuple[float, ...], Placement] | None = None
+    table = summed_area_table(cost)
+    best: tuple[tuple[float, ...], pymupdf.Rect] | None = None
     for size in sizes:
-        height = math.ceil(size.height / cell)
-        width = math.ceil(size.width / cell)
-        if height > rows or width > columns:
+        if size.height > cost.shape[0] * cell or size.width > cost.shape[1] * cell:
             continue
-        # The cost of the box whose top left cell is each cell.
-        covered = (
-            table[height:, width:]
-            - table[:-height, width:]
-            - table[height:, :-width]
-            + table[:-height, :-width]
+        covered, tops, lefts, distance = box_costs(anchor, size, table, cell)
+        beside = distance <= BESIDE_GAP
+        empty = covered < 0.5
+        free = beside & empty
+        nearby = (distance <= FEEDBACK_SEARCH_RADIUS) & empty
+        right = (
+            free
+            & (lefts >= anchor.x1 - cell)
+            & (tops >= anchor.y0 - FONT_SIZE)
+            & (tops < anchor.y1)
         )
-        tops = np.arange(rows - height + 1)[:, None] * cell
-        lefts = np.arange(columns - width + 1)[None, :] * cell
-        dx = np.maximum(0, np.maximum(anchor.x0 - (lefts + size.width), lefts - anchor.x1))
-        dy = np.maximum(0, np.maximum(anchor.y0 - (tops + size.height), tops - anchor.y1))
-        distance = np.hypot(dx, dy)
-        nearby = distance <= SEARCH_RADIUS
-        free = nearby & (covered < 0.5)
-        if free.any():
+        if right.any():
+            score = np.where(right, np.abs(tops - anchor.y0) + (lefts - anchor.x1), np.inf)
+            tier = 1
+        elif free.any():
             score = np.where(free, distance, np.inf)
-            index = np.unravel_index(np.argmin(score), score.shape)
-            key: tuple[float, ...] = (
-                0,
-                size.font_size != FONT_SIZE,
-                float(score[index]),
-                size.width * size.height,
-            )
+            tier = 2
+        elif nearby.any():
+            score = np.where(nearby, distance, np.inf)
+            tier = 3
         else:
-            score = np.where(nearby, covered + DISTANCE_COST * distance, np.inf)
-            index = np.unravel_index(np.argmin(score), score.shape)
-            key = (1, float(score[index]), size.width * size.height)
-        if not math.isfinite(key[-2]):
+            score = np.where(beside, covered + FEEDBACK_DISTANCE_COST * distance, np.inf)
+            tier = 4
+        index = np.unravel_index(np.argmin(score), score.shape)
+        if not math.isfinite(score[index]):
             continue
+        key = (tier, float(score[index]), size.height)
         top = float(tops[index[0], 0])
         left = float(lefts[0, index[1]])
-        rect = pymupdf.Rect(left, top, left + size.width, top + size.height)
         if best is None or key < best[0]:
-            best = (key, Placement(rect, size.font_size))
+            best = (key, pymupdf.Rect(left, top, left + size.width, top + size.height))
     return None if best is None else best[1]
 
 
@@ -880,18 +1057,22 @@ def leader_line(rect: pymupdf.Rect, anchor: pymupdf.Rect) -> tuple[pymupdf.Point
     return start, nearest(start, anchor)
 
 
-def stamp_page(page: pymupdf.Page, chunks: list[Chunk], color: tuple[float, float, float]) -> None:
+def stamp_page(
+    page: pymupdf.Page, chunks: list[Chunk], color: tuple[float, float, float], mode: str
+) -> None:
     """Put beside each of `chunks` on `page` a white box that holds its transcription.
 
     Args:
         page: a page
-        chunks: chunks of handwriting on the page
+        chunks: chunks of handwriting on the page, in reading order
+        mode: "exam" or "feedback", which says where to put each box
         color: the color of each transcription, each box's border, and each line from a box
             to its handwriting, as RGB components from 0 to 1
     """
     ink, cell = ink_map(page)
     rows, columns = ink.shape
     boxes = np.zeros_like(ink)
+    css = chunk_css(color)
 
     def cells(rect: pymupdf.Rect) -> tuple[slice, slice]:
         """Return the rows and columns of the cells that `rect` overlaps.
@@ -904,34 +1085,39 @@ def stamp_page(page: pymupdf.Page, chunks: list[Chunk], color: tuple[float, floa
             slice(max(0, math.floor(rect.x0 / cell)), min(columns, math.ceil(rect.x1 / cell))),
         )
 
-    placed: list[tuple[Chunk, str, Placement]] = []
+    # The box of each chunk's handwriting, the HTML of its transcription, and its box.
+    placed: list[tuple[pymupdf.Rect, str, pymupdf.Rect]] = []
     for chunk in chunks:
         text_html = chunk_html(chunk)
         own = np.zeros_like(ink)
         own[cells(chunk.rect)] = True
-        cost = (np.where(own, OWN_INK_COST, OTHER_INK_COST) * ink + OTHER_BOX_COST * boxes).astype(
-            float
-        )
-        sizes = box_sizes(chunk, text_html, color, page.rect)
-        placement = place_box(chunk.rect, sizes, cost, cell)
-        if placement is None:
-            # The transcription does not fit on the page at a readable size.
-            placement = Placement(chunk.rect & page.rect, FONT_SIZE)
-        boxes[cells(placement.rect)] = True
-        placed.append((chunk, text_html, placement))
+        sizes = box_sizes(chunk, text_html, css, page.rect)
+        if mode == "exam":
+            cost = np.where(own, EXAM_OWN_INK_COST, OTHER_INK_COST) * ink + OTHER_BOX_COST * boxes
+            hidden = ink + OTHER_BOX_COST * boxes
+            rect = place_exam_box(chunk.rect, sizes, cost, hidden.astype(float), cell)
+        else:
+            cost = np.where(own, FEEDBACK_OWN_INK_COST, OTHER_INK_COST) * ink
+            cost = cost + OTHER_BOX_COST * boxes
+            rect = place_feedback_box(chunk.rect, sizes, cost.astype(float), cell)
+        if rect is None:
+            # The transcription does not fit on the page at FONT_SIZE, so the script draws
+            # it smaller, over the handwriting.
+            rect = chunk.rect & page.rect
+        boxes[cells(rect)] = True
+        placed.append((chunk.rect, text_html, rect))
 
     # Drawing uses the coordinates of the unrotated page, but each box is in the
     # coordinates of the displayed page.
     derotation = page.derotation_matrix
     # Draw each line first, so that no line crosses a box.
-    for chunk, _, placement in placed:
-        start, end = leader_line(placement.rect, chunk.rect)
-        if abs(start - end) > LEADER_GAP:
+    for anchor, _, rect in placed:
+        start, end = leader_line(rect, anchor)
+        if abs(start - end) > BESIDE_GAP:
             page.draw_line(start * derotation, end * derotation, color=color, width=0.5)
-    for _, text_html, placement in placed:
-        unrotated = placement.rect * derotation
+    for _, text_html, rect in placed:
+        unrotated = rect * derotation
         page.draw_rect(unrotated, color=color, fill=(1, 1, 1), width=0.5, overlay=True)
-        css = chunk_css(color, placement.font_size)
         inner = grow(unrotated, -TEXT_INSET)
         page.insert_htmlbox(inner, text_html, css=css, scale_low=0, rotate=page.rotation)
 
@@ -970,7 +1156,7 @@ def process_file(input_pdf: str, output_pdf: str, options: Options) -> None:
                 chunks = [
                     Chunk(pymupdf.Rect(width / 4, 10, 3 * width / 4, 30), "mark", notice, False)
                 ]
-            stamp_page(page, chunks, options.color)
+            stamp_page(page, chunks, options.color, options.mode)
         # Embed only the glyphs that the transcriptions use.  subset_fonts also subsets each
         # font that the input embeds, so a failure need not involve the transcriptions' fonts.
         try:
@@ -1170,6 +1356,13 @@ def main() -> int:
         " writer's handwriting quirks",
     )
     parser.add_argument(
+        "--mode",
+        choices=["exam", "feedback"],
+        default="exam",
+        help='"exam" for answers on a scanned exam, or "feedback" for comments on a document'
+        " (default: exam)",
+    )
+    parser.add_argument(
         "--color", type=parse_color, default=(1, 0, 0), help='text color, such as "1,0,0"'
     )
     parser.add_argument(
@@ -1229,7 +1422,9 @@ def main() -> int:
             work.append((f, str(out_path)))
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    options = Options(model=args.model, effort=args.effort, context=context, color=args.color)
+    options = Options(
+        model=args.model, effort=args.effort, context=context, mode=args.mode, color=args.color
+    )
     if not process_files(work, options, args.jobs):
         status = 1
     return status
