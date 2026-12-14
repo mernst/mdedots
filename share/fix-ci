@@ -1285,7 +1285,12 @@ Since the pull request's first commit, its branch has merged commits from other 
 branches, such as the upstream repository's default branch.  A CI failure can come from \
 an interaction between such a commit and the pull request's changes, as when the commit \
 changes a diagnostic that a test of the pull request expects; then adapt the pull \
-request to that commit.  These merged commits$shown change a file in a directory in \
+request to that commit.  But a failure that first appears after a merge can also come \
+from the pull request's own commits, because CI does not run at every commit of a push.  \
+Before you blame a merged commit, check whether the pull request added the code that \
+fails, such as a failed test, as with \`git log -S\`; \`rerun-failed-ci\` prints a line \
+\"... was added by commit ...\" when the pull request added the first failed test.  \
+These merged commits$shown change a file in a directory in \
 which the pull request changes a file, most recent first:
 
 $(head -n 20 <<< "$related")"
