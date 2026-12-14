@@ -36,7 +36,11 @@ Notes:
       document that it is writing, which grows by the stamped text of each page,
       until it saves the document.
     - When the script fails on a file, it reports the failure and continues with the
-      next file.  It exits with status 1 if it failed on any file.
+      next file.  It exits with status 1 if it failed on any file.  If a worker process
+      dies (for example, because it runs out of memory), the script retries the file
+      that it is stamping, alone, in a new set of worker processes.
+    - The script writes each output file under a temporary name, and renames it when
+      it is complete, so a failure or an interruption leaves no partial output file.
     - The stamped text uses Noto Sans, which covers Latin, Greek, and Cyrillic
       characters.  For other scripts, pass --font with a TrueType font file.
 
@@ -56,6 +60,8 @@ import functools
 import glob
 import os
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -89,7 +95,7 @@ class WordPlacement(NamedTuple):
     width: float
     """The width of the word's box in the scan."""
     fontsize: float
-    """The font size that makes the stamped text as tall as the word's line in the scan."""
+    """The font size of the word's line in the scan, as Tesseract estimates it."""
 
 
 class Options(NamedTuple):
@@ -126,7 +132,6 @@ def load_font(font: str) -> pymupdf.Font:
 
 # The state of a worker process, which init_worker sets.
 _worker_options: Options
-_worker_font: pymupdf.Font
 # The file name of the document that _worker_doc holds, or None if it holds none.
 _worker_doc_path: str | None = None
 _worker_doc: pymupdf.Document | None = None
@@ -140,11 +145,10 @@ def init_worker(options: Options, limit_threads: bool) -> None:
         limit_threads: true if each Tesseract run should use one thread, because other
             processes are also running Tesseract
     """
-    global _worker_options, _worker_font
+    global _worker_options
     if limit_threads:
         os.environ["OMP_THREAD_LIMIT"] = "1"
     _worker_options = options
-    _worker_font = load_font(options.font)
 
 
 def ocr_page(input_pdf: str, page_number: int) -> list[WordPlacement]:
@@ -175,70 +179,80 @@ def ocr_page(input_pdf: str, page_number: int) -> list[WordPlacement]:
     pix = page.get_pixmap(dpi=options.dpi, colorspace=pymupdf.csGRAY, alpha=False)
     image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
     del pix
-    data = pytesseract.image_to_data(image, lang=options.lang, output_type=pytesseract.Output.DICT)
-    return place_words(data, 72.0 / options.dpi, options.min_confidence, _worker_font)
+    hocr = pytesseract.image_to_pdf_or_hocr(image, lang=options.lang, extension="hocr")
+    return place_words(hocr, 72.0 / options.dpi, options.min_confidence)
 
 
-def place_words(
-    data: dict[str, list], scale: float, min_confidence: float, font: pymupdf.Font
-) -> list[WordPlacement]:
-    """Return where to draw each confident word of Tesseract's output `data`.
+# The hOCR classes of an element that holds one line of text.
+HOCR_LINE_CLASSES = frozenset({"ocr_line", "ocr_header", "ocr_caption", "ocr_textfloat"})
 
-    All the words of a line get the same font size and baseline, so that the stamped
-    line looks like a line of text.
+
+def place_words(hocr: bytes, scale: float, min_confidence: float) -> list[WordPlacement]:
+    """Return where to draw each confident word of Tesseract's hOCR output `hocr`.
+
+    hOCR (https://kba.github.io/hocr-spec/1.2/) is XHTML in which each line and each word
+    is an element whose "title" attribute holds properties such as
+    "bbox 210 271 880 335; baseline 0.003 -2; x_size 82.2".  Each word takes its line's
+    baseline and font size, so that a line with no descenders (such as "TOTAL 4500") gets
+    the same size and baseline as a line with them.
 
     Args:
-        data: the output of `pytesseract.image_to_data` with `Output.DICT`: a dict with
-            keys such as "level", "line_num", "text", "conf", "left", and "height", each
-            of which maps to a list with one element per box that Tesseract found
+        hocr: the hOCR output of Tesseract for one page image
         scale: the number of points per pixel of the image that Tesseract read
         min_confidence: the lowest confidence (0 to 100) of a word to place
-        font: the font in which to draw the words
 
     Returns:
         the placement of each word whose confidence is at least `min_confidence`, in
         points
     """
-    # Tesseract's levels: 4 is a line of text, and 5 is a word.
-    line_boxes: dict[tuple[int, int, int, int], tuple[int, int]] = {}
-    for i, level in enumerate(data["level"]):
-        if level == 4:
-            line_boxes[line_key(data, i)] = (data["top"][i], data["height"][i])
-
-    # The font size that makes the font's ascender-to-descender height 1 point.
-    size_per_point = 1.0 / (font.ascender - font.descender)
-
     placements = []
-    for i, level in enumerate(data["level"]):
-        text = data["text"][i].strip()
-        if level != 5 or not text or float(data["conf"][i]) < min_confidence:
+    for line in ET.fromstring(hocr).iter():
+        if line.get("class") not in HOCR_LINE_CLASSES:
             continue
-        top, height = line_boxes.get(line_key(data, i), (data["top"][i], data["height"][i]))
-        fontsize = height * scale * size_per_point
-        baseline = (top + height) * scale + font.descender * fontsize
-        placements.append(
-            WordPlacement(
-                text=text,
-                left=data["left"][i] * scale,
-                baseline=baseline,
-                width=data["width"][i] * scale,
-                fontsize=fontsize,
+        line_props = hocr_properties(line.get("title", ""))
+        line_x0, line_y0, _, line_y1 = (float(v) for v in line_props["bbox"])
+        # The baseline's slope, and its offset from the bottom left corner of the line's box.
+        slope, offset = (float(v) for v in line_props.get("baseline", ["0", "0"]))
+        # x_size is Tesseract's estimate of the font size, in pixels.
+        size = float(line_props.get("x_size", [line_y1 - line_y0])[0])
+        for word in line.iter():
+            if word.get("class") != "ocrx_word":
+                continue
+            text = "".join(word.itertext()).strip()
+            word_props = hocr_properties(word.get("title", ""))
+            confidence = float(word_props.get("x_wconf", ["0"])[0])
+            if not text or confidence < min_confidence:
+                continue
+            x0, _, x1, _ = (float(v) for v in word_props["bbox"])
+            baseline = line_y1 + offset + slope * (x0 - line_x0)
+            placements.append(
+                WordPlacement(
+                    text=text,
+                    left=x0 * scale,
+                    baseline=baseline * scale,
+                    width=(x1 - x0) * scale,
+                    fontsize=size * scale,
+                )
             )
-        )
     return placements
 
 
-def line_key(data: dict[str, list], i: int) -> tuple[int, int, int, int]:
-    """Return the numbers that identify the line of the box at index `i` of `data`.
+def hocr_properties(title: str) -> dict[str, list[str]]:
+    """Return the properties in the hOCR "title" attribute `title`.
 
     Args:
-        data: the output of `pytesseract.image_to_data` with `Output.DICT`
-        i: the index of a box in the lists of `data`
+        title: an hOCR "title" attribute, such as "bbox 210 271 880 335; x_wconf 96"
 
     Returns:
-        the page, block, paragraph, and line numbers of the box
+        a map from each property's name to its values, such as
+        {"bbox": ["210", "271", "880", "335"], "x_wconf": ["96"]}
     """
-    return (data["page_num"][i], data["block_num"][i], data["par_num"][i], data["line_num"][i])
+    properties = {}
+    for item in title.split(";"):
+        name, *values = item.split()
+        if values:
+            properties[name] = values
+    return properties
 
 
 def stamp_page(
@@ -327,6 +341,10 @@ def submit_pages(
 def stamp_file(input_pdf: str, output_pdf: str, page_jobs: list[PageJob], options: Options) -> None:
     """Write to `output_pdf` a copy of `input_pdf` with recognized text drawn on each page.
 
+    The function writes a temporary file in the directory of `output_pdf` and renames it
+    to `output_pdf` only when it is complete, so a failure or an interruption leaves no
+    partial output file.
+
     Args:
         input_pdf: the file name of a PDF file
         output_pdf: the file name to write; it must differ from `input_pdf`
@@ -358,7 +376,17 @@ def stamp_file(input_pdf: str, output_pdf: str, page_jobs: list[PageJob], option
             )
         # garbage=1 removes unused objects; higher levels also deduplicate objects, which
         # is slow and memory-hungry on a large file and saves little here.
-        doc.save(output_pdf, garbage=1, deflate=True)
+        output_dir = Path(output_pdf).parent
+        with tempfile.NamedTemporaryFile(
+            dir=output_dir, prefix=".visible-ocr-", suffix=".pdf", delete=False
+        ) as temporary:
+            temporary_pdf = temporary.name
+        try:
+            doc.save(temporary_pdf, garbage=1, deflate=True)
+            Path(temporary_pdf).replace(output_pdf)
+        except BaseException:
+            Path(temporary_pdf).unlink(missing_ok=True)
+            raise
     finally:
         doc.close()
 
@@ -407,30 +435,65 @@ def stamp_files(work: list[tuple[str, str]], options: Options, jobs: int) -> boo
             succeeded = False
     total_pages = sum(count for _, _, count in page_counts)
 
-    executor = None
-    if jobs > 1 and total_pages > 1:
-        executor = concurrent.futures.ProcessPoolExecutor(
+    def new_executor() -> concurrent.futures.ProcessPoolExecutor | None:
+        if jobs == 1 or total_pages <= 1:
+            return None
+        return concurrent.futures.ProcessPoolExecutor(
             max_workers=min(jobs, total_pages), initializer=init_worker, initargs=(options, True)
         )
-    else:
+
+    executor = new_executor()
+    if executor is None:
         init_worker(options, limit_threads=False)
+    # The jobs of each file whose pages have been submitted, indexed like page_counts.
+    pending: dict[int, list[PageJob]] = {}
+
+    def submit(indices: range) -> None:
+        for i in indices:
+            if i not in pending:
+                input_pdf, _, count = page_counts[i]
+                pending[i] = submit_pages(executor, input_pdf, count)
+
     try:
         # Submit every page before stamping any file, so that the worker processes stay busy
         # however the pages are divided among the files.
-        submitted = [
-            (input_pdf, output_pdf, submit_pages(executor, input_pdf, count))
-            for input_pdf, output_pdf, count in page_counts
-        ]
-        for input_pdf, output_pdf, page_jobs in submitted:
+        submit(range(len(page_counts)))
+        for i, (input_pdf, output_pdf, _) in enumerate(page_counts):
             print(f"Processing {input_pdf} -> {output_pdf}", flush=True)
-            try:
-                stamp_file(input_pdf, output_pdf, page_jobs, options)
-            except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
-                # Do not wait for the rest of the failed file's pages.
-                for job in page_jobs:
-                    job.cancel()
-                report_failure(input_pdf, e)
-                succeeded = False
+            retried = False
+            while True:
+                page_jobs = pending.pop(i)
+                try:
+                    stamp_file(input_pdf, output_pdf, page_jobs, options)
+                except concurrent.futures.BrokenExecutor as e:
+                    # A worker process died, perhaps on a page of a later file, and the
+                    # pool can run nothing more.  Retry this file alone in a new pool, so
+                    # that a second death shows that this file is the cause.
+                    if executor is not None:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                    executor = new_executor()
+                    pending.clear()
+                    if retried:
+                        report_failure(input_pdf, e)
+                        succeeded = False
+                        break
+                    retried = True
+                    print(
+                        f"visible-ocr.py: a worker process died; retrying {input_pdf} alone",
+                        file=sys.stderr,
+                    )
+                    submit(range(i, i + 1))
+                except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
+                    # Do not wait for the rest of the failed file's pages.
+                    for job in page_jobs:
+                        job.cancel()
+                    report_failure(input_pdf, e)
+                    succeeded = False
+                    break
+                else:
+                    break
+            # After a retry, resubmit the later files' pages.
+            submit(range(i + 1, len(page_counts)))
     finally:
         if executor is not None:
             # On an exception such as KeyboardInterrupt, do not wait for the pending pages.
@@ -534,6 +597,10 @@ def main() -> int:
         parser.error("--jobs must be at least 1")
     if not 0 <= args.opacity <= 1:
         parser.error("--opacity must be from 0 to 1")
+    try:
+        load_font(args.font)
+    except Exception as e:  # ruff: ignore[blind-except] PyMuPDF raises several types.
+        parser.error(f"cannot load --font {args.font!r}: {e}")
 
     files = input_files(args.input)
     if not files:

@@ -42,7 +42,15 @@ LINES = [
     (100, "Quarterly report for the eastern region"),
     (160, "Revenue increased by twelve percent"),
     (220, "Shipping costs declined in October"),
+    # A line with no descenders, whose box in the scan ends at its baseline.
+    (280, "TOTAL DUE 4500"),
 ]
+
+# The font size of the scanned text, in points.
+SCAN_FONT_SIZE = 20
+
+# The height of the upright page, in points.
+PAGE_HEIGHT = 340
 
 TOOLS_MISSING = shutil.which("uv") is None or shutil.which("tesseract") is None
 
@@ -80,6 +88,15 @@ class VisibleOcrTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("no PDF files match", result.stderr)
 
+    def test_bad_font(self) -> None:
+        """Checks that a font that does not exist is a usage error, not a traceback."""
+        result = run(
+            "uv", "run", "--quiet", "--script", SCRIPT, "--font", "nosuchfont", "a.pdf", "out"
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("cannot load --font", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_missing_argument(self) -> None:
         """Checks that a missing argument is an error, not a request for help."""
         result = run("uv", "run", "--quiet", "--script", SCRIPT, "input.pdf")
@@ -114,15 +131,15 @@ def make_scan(path: Path, rotation: int, crop: bool, pages: int = 1) -> None:
     import pymupdf  # ty: ignore[import-not-found]
 
     upright = pymupdf.open()
-    upright_page = upright.new_page(width=612, height=300)
+    upright_page = upright.new_page(width=612, height=PAGE_HEIGHT)
     for baseline, text in LINES:
-        upright_page.insert_text((50, baseline), text, fontsize=20, fontname="helv")
+        upright_page.insert_text((50, baseline), text, fontsize=SCAN_FONT_SIZE, fontname="helv")
     image = upright_page.get_pixmap(dpi=200, colorspace=pymupdf.csGRAY)
 
     doc = pymupdf.open()
     margin = 40 if crop else 0
     for _ in range(pages):
-        width, height = (300, 612) if rotation in (90, 270) else (612, 300)
+        width, height = (PAGE_HEIGHT, 612) if rotation in (90, 270) else (612, PAGE_HEIGHT)
         page = doc.new_page(width=width + 2 * margin, height=height + 2 * margin)
         if crop:
             page.set_cropbox(pymupdf.Rect(margin, margin, margin + width, margin + height))
@@ -148,23 +165,30 @@ def check_output(path: Path, label: str) -> list[str]:
     problems = []
     doc = pymupdf.open(path)
     for page in doc:
-        # Each word as (x0, y0, x1, y1, text) in the displayed page's coordinates.
+        # Each span of stamped text as (x, baseline, font size, text), in the displayed page's
+        # coordinates.  A span holds one or more words.  The span's "size" mixes the font
+        # size with the horizontal stretch, so the font size comes from the span's height.
         words = []
-        for w in page.get_text("words"):
-            rect = pymupdf.Rect(w[:4]) * page.rotation_matrix
-            words.append((rect.x0, rect.y0, rect.x1, rect.y1, w[4]))
+        for block in page.get_text("dict")["blocks"]:
+            for line in block.get("lines", []):
+                for span in line["spans"]:
+                    origin = pymupdf.Point(span["origin"]) * page.rotation_matrix
+                    height = (pymupdf.Rect(span["bbox"]) * page.rotation_matrix).height
+                    size = height / (span["ascender"] - span["descender"])
+                    words.append((origin.x, origin.y, size, span["text"].strip()))
         for baseline, text in LINES:
-            line_words = sorted(w for w in words if abs(w[3] - baseline) < 12)
-            got = " ".join(w[4] for w in line_words)
+            line_words = sorted(w for w in words if abs(w[1] - baseline) < 12)
+            got = " ".join(" ".join(w[3] for w in line_words).split())
             if got != text:
                 problems.append(f"{label} page {page.number}: expected {text!r}, got {got!r}")
                 continue
-            # The scanned text starts at x=50 and is 20 points tall.
             if abs(line_words[0][0] - 50) > 4:
                 problems.append(f"{label}: {text!r} starts at x={line_words[0][0]:.1f}, not 50")
-            heights = [w[3] - w[1] for w in line_words]
-            if max(heights) - min(heights) > 0.5:
-                problems.append(f"{label}: the words of {text!r} differ in size: {heights}")
+            for _, y, size, word in line_words:
+                if abs(y - baseline) > 1.5:
+                    problems.append(f"{label}: {word!r} has baseline {y:.1f}, not {baseline}")
+                if abs(size - SCAN_FONT_SIZE) > 0.1 * SCAN_FONT_SIZE:
+                    problems.append(f"{label}: {word!r} has size {size:.1f}, not {SCAN_FONT_SIZE}")
     return problems
 
 
