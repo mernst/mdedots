@@ -29,6 +29,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import types
 
 SCRIPT_DIRECTORY = Path(__file__).parent
 SCRIPT = SCRIPT_DIRECTORY / "visible-ocr.py"
@@ -182,16 +186,20 @@ def check_command_line(input_dir: Path, output_dir: Path) -> list[str]:
     locked.new_page()
     locked.save(input_dir / "a-locked.pdf", encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="pw")
     make_scan(input_dir / "multi.pdf", rotation=90, crop=True, pages=3)
+    # One-page files, one of whose names ends in upper case.
+    make_scan(input_dir / "one-a.pdf", rotation=0, crop=False)
+    make_scan(input_dir / "one-b.PDF", rotation=180, crop=True)
     command = [sys.executable, str(SCRIPT), "--jobs", "3", str(input_dir), str(output_dir)]
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if result.returncode != 1 or "failed on" not in result.stderr:
         problems.append(
             f"expected a failure on a-locked.pdf, got status {result.returncode}: {result.stderr}"
         )
-    if (output_dir / "multi.pdf").exists():
-        problems += check_output(output_dir / "multi.pdf", "multi-page")
-    else:
-        problems.append(f"visible-ocr.py did not write multi.pdf: {result.stderr}")
+    for name in ("multi.pdf", "one-a.pdf", "one-b.PDF"):
+        if (output_dir / name).exists():
+            problems += check_output(output_dir / name, name)
+        else:
+            problems.append(f"visible-ocr.py did not write {name}: {result.stderr}")
 
     # Without Tesseract on the path, the script must say so.
     result = subprocess.run(
@@ -204,13 +212,46 @@ def check_command_line(input_dir: Path, output_dir: Path) -> list[str]:
     return problems
 
 
+def check_subset_failure(
+    visible_ocr: types.ModuleType, input_dir: Path, output_dir: Path
+) -> list[str]:
+    """Return a description of each problem when the fonts of the output cannot be subset.
+
+    Args:
+        visible_ocr: the visible-ocr.py module
+        input_dir: a directory in which to write the input file
+        output_dir: an existing directory in which to write the output file
+
+    Returns:
+        a description of each problem
+    """
+    import pymupdf  # ty: ignore[import-not-found]
+
+    def fail(_self: object) -> None:
+        message = "simulated subsetting failure"
+        raise RuntimeError(message)
+
+    make_scan(input_dir / "subset.pdf", rotation=0, crop=False)
+    work = [(str(input_dir / "subset.pdf"), str(output_dir / "subset.pdf"))]
+    original = pymupdf.Document.subset_fonts
+    pymupdf.Document.subset_fonts = fail
+    try:
+        succeeded = visible_ocr.stamp_files(work, visible_ocr.Options(), jobs=1)
+    finally:
+        pymupdf.Document.subset_fonts = original
+    if not succeeded:
+        return ["stamp_files failed when subset_fonts raised"]
+    return check_output(output_dir / "subset.pdf", "subset.pdf")
+
+
 def script_main() -> int:
     """Run visible-ocr.py on scanned files and report each problem with its output.
 
     With the argument "--command-line", run visible-ocr.py's command line, with several
-    worker processes, on a directory that holds an encrypted file and a multi-page file,
-    and then run it without Tesseract.  Otherwise, call visible-ocr.py's stamp_visible_ocr
-    function on a page of each rotation, with and without a CropBox.
+    worker processes, on a directory that holds an encrypted file, a multi-page file, and
+    one-page files, and then run it without Tesseract.  Otherwise, call visible-ocr.py's
+    stamp_files function on a page of each rotation, with and without a CropBox, and on a
+    file whose fonts cannot be subset.
 
     Returns:
         the exit status: 0 if there are no problems, 1 otherwise
@@ -228,12 +269,18 @@ def script_main() -> int:
             problems += check_command_line(input_dir, output_dir)
         else:
             output_dir.mkdir()
+            names = []
             for rotation in (0, 90, 180, 270):
                 for crop in (False, True):
                     name = f"rotate{rotation}{'-crop' if crop else ''}.pdf"
                     make_scan(input_dir / name, rotation, crop)
-                    visible_ocr.stamp_visible_ocr(str(input_dir / name), str(output_dir / name))
-                    problems += check_output(output_dir / name, name)
+                    names.append(name)
+            work = [(str(input_dir / name), str(output_dir / name)) for name in names]
+            if not visible_ocr.stamp_files(work, visible_ocr.Options(), jobs=1):
+                problems.append("stamp_files failed")
+            for name in names:
+                problems += check_output(output_dir / name, name)
+            problems += check_subset_failure(visible_ocr, input_dir, output_dir)
     for problem in problems:
         print(problem)
     return 1 if problems else 0

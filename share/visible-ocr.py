@@ -14,7 +14,8 @@
 Usage:
     visible-ocr.py [options] INPUT OUTPUT_DIR
 
-INPUT is a PDF file, a directory (meaning each *.pdf file in it), or a glob pattern
+INPUT is a PDF file, a directory (meaning each file in it whose name ends in ".pdf",
+in any case), or a glob pattern
 (quote it so that the shell does not expand it).  For each input PDF file, the script
 writes a PDF file of the same name in OUTPUT_DIR.  Each output page shows the scanned
 page with the text that Tesseract recognized drawn on top of it, in red by default,
@@ -28,11 +29,14 @@ Examples:
     visible-ocr.py --lang deu+eng --jobs 4 scanned.pdf ./output
 
 Notes:
-    - The script runs Tesseract on the pages of each file in parallel, one worker
-      process per page at a time; --jobs sets the number of worker processes.
+    - The script runs Tesseract on the pages of all the files in parallel, one worker
+      process per page at a time; --jobs sets the number of worker processes.  The
+      main process stamps the files in order.
     - Each worker holds one rendered page at a time.  The main process holds the
       document that it is writing, which grows by the stamped text of each page,
       until it saves the document.
+    - When the script fails on a file, it reports the failure and continues with the
+      next file.  It exits with status 1 if it failed on any file.
     - The stamped text uses Noto Sans, which covers Latin, Greek, and Cyrillic
       characters.  For other scripts, pass --font with a TrueType font file.
 
@@ -48,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import glob
 import os
 import sys
@@ -59,7 +64,7 @@ import pytesseract  # ty: ignore[import-not-found]
 from PIL import Image  # ty: ignore[import-not-found]
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable
 
 # The name under which each output page refers to the stamped font.
 FONT_RESOURCE_NAME = "ocrfont"
@@ -87,19 +92,21 @@ class WordPlacement(NamedTuple):
     """The font size that makes the stamped text as tall as the word's line in the scan."""
 
 
-class OcrSettings(NamedTuple):
-    """The settings that each worker process uses to recognize the text of a page."""
+class Options(NamedTuple):
+    """The settings for recognizing and stamping text, which each worker process also uses."""
 
-    input_pdf: str
-    """The file name of the PDF file to recognize."""
-    dpi: int
+    dpi: int = 300
     """The resolution at which to render each page for Tesseract."""
-    lang: str
+    lang: str = "eng"
     """Tesseract's language specification, such as "eng" or "deu+eng"."""
-    min_confidence: float
+    min_confidence: float = 50
     """The lowest Tesseract confidence (0 to 100) of a word to stamp."""
-    font: str
+    font: str = DEFAULT_FONT
     """A pymupdf-fonts font name such as "notos", or the file name of a TrueType font."""
+    color: tuple[float, float, float] = (1, 0, 0)
+    """The color of the stamped text, as RGB components from 0 to 1."""
+    opacity: float = 1.0
+    """The opacity of the stamped text, from 0 (invisible) to 1 (opaque)."""
 
 
 def load_font(font: str) -> pymupdf.Font:
@@ -118,47 +125,58 @@ def load_font(font: str) -> pymupdf.Font:
 
 
 # The state of a worker process, which init_worker sets.
-_worker_settings: OcrSettings
-_worker_doc: pymupdf.Document
+_worker_options: Options
 _worker_font: pymupdf.Font
+# The file name of the document that _worker_doc holds, or None if it holds none.
+_worker_doc_path: str | None = None
+_worker_doc: pymupdf.Document | None = None
 
 
-def init_worker(settings: OcrSettings) -> None:
-    """Open the input document and the font in this process, for ocr_page to use.
-
-    Each worker process opens its own copy of the document, because a PyMuPDF document
-    cannot be shared between processes.
+def init_worker(options: Options, limit_threads: bool) -> None:
+    """Set this process's state, for ocr_page to use.
 
     Args:
-        settings: the settings for recognizing text
+        options: the settings for recognizing text
+        limit_threads: true if each Tesseract run should use one thread, because other
+            processes are also running Tesseract
     """
-    global _worker_settings, _worker_doc, _worker_font
-    # Tesseract's own threads would compete with the other worker processes.
-    os.environ["OMP_THREAD_LIMIT"] = "1"
-    _worker_settings = settings
-    _worker_doc = pymupdf.open(settings.input_pdf)
-    _worker_font = load_font(settings.font)
+    global _worker_options, _worker_font
+    if limit_threads:
+        os.environ["OMP_THREAD_LIMIT"] = "1"
+    _worker_options = options
+    _worker_font = load_font(options.font)
 
 
-def ocr_page(page_number: int) -> list[WordPlacement]:
-    """Return where to draw each recognized word of the page numbered `page_number`.
+def ocr_page(input_pdf: str, page_number: int) -> list[WordPlacement]:
+    """Return where to draw each recognized word of page `page_number` of `input_pdf`.
 
-    The worker process must have run init_worker.
+    The process must have run init_worker.  The process keeps the document open for the
+    next call, because a worker usually receives consecutive pages of one document.  Each
+    worker process opens its own copy of the document, because a PyMuPDF document cannot
+    be shared between processes.
 
     Args:
+        input_pdf: the file name of a PDF file
         page_number: a page number, counted from 0
 
     Returns:
         the placement of each word whose confidence is at least the minimum confidence,
         in the displayed page's coordinates
     """
-    settings = _worker_settings
+    global _worker_doc_path, _worker_doc
+    if _worker_doc_path != input_pdf or _worker_doc is None:
+        if _worker_doc is not None:
+            _worker_doc.close()
+        _worker_doc = None
+        _worker_doc = pymupdf.open(input_pdf)
+        _worker_doc_path = input_pdf
+    options = _worker_options
     page = _worker_doc[page_number]
-    pix = page.get_pixmap(dpi=settings.dpi, colorspace=pymupdf.csGRAY, alpha=False)
+    pix = page.get_pixmap(dpi=options.dpi, colorspace=pymupdf.csGRAY, alpha=False)
     image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
     del pix
-    data = pytesseract.image_to_data(image, lang=settings.lang, output_type=pytesseract.Output.DICT)
-    return place_words(data, 72.0 / settings.dpi, settings.min_confidence, _worker_font)
+    data = pytesseract.image_to_data(image, lang=options.lang, output_type=pytesseract.Output.DICT)
+    return place_words(data, 72.0 / options.dpi, options.min_confidence, _worker_font)
 
 
 def place_words(
@@ -271,63 +289,73 @@ def stamp_page(
     shape.commit(overlay=True)
 
 
-def ocr_pages(settings: OcrSettings, page_count: int, jobs: int) -> Iterator[list[WordPlacement]]:
-    """Yield the word placements of each page of a document, in page order.
+class PageJob(NamedTuple):
+    """The recognition of the text of one page, which might run in another process."""
+
+    result: Callable[[], list[WordPlacement]]
+    """Return the placement of each word of the page, waiting for it if necessary."""
+    cancel: Callable[[], object]
+    """Cancel the recognition if it has not started."""
+
+
+def submit_pages(
+    executor: concurrent.futures.Executor | None, input_pdf: str, page_count: int
+) -> list[PageJob]:
+    """Return a job that recognizes the text of each page of `input_pdf`.
 
     Args:
-        settings: the settings for recognizing text, including the document
-        page_count: the number of pages of the document
-        jobs: the number of worker processes; 1 means to recognize text in this process
+        executor: an executor whose worker processes ran init_worker, or None to recognize
+            the text of each page in this process when its job's result is requested
+        input_pdf: the file name of a PDF file
+        page_count: the number of pages of the PDF file
 
-    Yields:
-        the word placements of each page, in the displayed page's coordinates
+    Returns:
+        the job of each page, in page order
     """
-    if jobs == 1 or page_count <= 1:
-        init_worker(settings)
-        for page_number in range(page_count):
-            yield ocr_page(page_number)
-        return
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=min(jobs, page_count), initializer=init_worker, initargs=(settings,)
-    ) as executor:
-        yield from executor.map(ocr_page, range(page_count))
+    if executor is None:
+        return [
+            PageJob(functools.partial(ocr_page, input_pdf, i), lambda: False)
+            for i in range(page_count)
+        ]
+    jobs = []
+    for i in range(page_count):
+        future = executor.submit(ocr_page, input_pdf, i)
+        jobs.append(PageJob(future.result, future.cancel))
+    return jobs
 
 
-def stamp_visible_ocr(
-    input_pdf: str,
-    output_pdf: str,
-    *,
-    dpi: int = 300,
-    lang: str = "eng",
-    min_confidence: float = 50,
-    color: tuple[float, float, float] = (1, 0, 0),
-    opacity: float = 1.0,
-    font: str = DEFAULT_FONT,
-    jobs: int = 1,
-) -> None:
+def stamp_file(input_pdf: str, output_pdf: str, page_jobs: list[PageJob], options: Options) -> None:
     """Write to `output_pdf` a copy of `input_pdf` with recognized text drawn on each page.
 
     Args:
         input_pdf: the file name of a PDF file
         output_pdf: the file name to write; it must differ from `input_pdf`
-        dpi: the resolution at which to render each page for Tesseract
-        lang: Tesseract's language specification, such as "eng" or "deu+eng"
-        min_confidence: the lowest Tesseract confidence (0 to 100) of a word to stamp
-        color: the color of the stamped text, as RGB components from 0 to 1
-        opacity: the opacity of the stamped text, from 0 (invisible) to 1 (opaque)
-        font: a pymupdf-fonts font name such as "notos", or the file name of a TrueType
-            font
-        jobs: the number of worker processes that run Tesseract
+        page_jobs: the recognition of each page of the PDF file
+        options: the settings for stamping text
     """
-    settings = OcrSettings(input_pdf, dpi, lang, min_confidence, font)
-    stamp_font = load_font(font)
+    stamp_font = load_font(options.font)
     font_buffer = stamp_font.buffer
     doc = pymupdf.open(input_pdf)
     try:
-        for page_number, placements in enumerate(ocr_pages(settings, doc.page_count, jobs)):
-            stamp_page(doc[page_number], placements, stamp_font, font_buffer, color, opacity)
-        # Embed only the glyphs that the stamped text uses.
-        doc.subset_fonts()
+        for page_number, job in enumerate(page_jobs):
+            stamp_page(
+                doc[page_number],
+                job.result(),
+                stamp_font,
+                font_buffer,
+                options.color,
+                options.opacity,
+            )
+        # Embed only the glyphs that the stamped text uses.  subset_fonts also subsets
+        # each font that the input embeds, so a failure need not involve the stamped font.
+        try:
+            doc.subset_fonts()
+        except Exception as e:  # ruff: ignore[blind-except] The output is fine, only larger.
+            print(
+                f"visible-ocr.py: warning: {input_pdf}: cannot subset fonts, so the output"
+                f" embeds whole fonts: {type(e).__name__}: {e}",
+                file=sys.stderr,
+            )
         # garbage=1 removes unused objects; higher levels also deduplicate objects, which
         # is slow and memory-hungry on a large file and saves little here.
         doc.save(output_pdf, garbage=1, deflate=True)
@@ -335,18 +363,106 @@ def stamp_visible_ocr(
         doc.close()
 
 
+def page_count_of(input_pdf: str) -> int:
+    """Return the number of pages of `input_pdf`.
+
+    Args:
+        input_pdf: the file name of a PDF file
+
+    Returns:
+        the number of pages
+
+    Raises:
+        ValueError: if the PDF file is encrypted
+    """
+    with pymupdf.open(input_pdf) as doc:
+        if doc.needs_pass:
+            message = "the PDF file is encrypted"
+            raise ValueError(message)
+        return doc.page_count
+
+
+def stamp_files(work: list[tuple[str, str]], options: Options, jobs: int) -> bool:
+    """Write a copy of each input file with recognized text drawn on each page.
+
+    The worker processes recognize the pages of all the files, while this process stamps
+    the files in order.  The function reports each failure on standard error and
+    continues with the next file.
+
+    Args:
+        work: the file name of each input PDF file, and the file name to write for it
+        options: the settings for recognizing and stamping text
+        jobs: the number of worker processes; 1 means to recognize text in this process
+
+    Returns:
+        true if every file succeeded
+    """
+    succeeded = True
+    page_counts: list[tuple[str, str, int]] = []
+    for input_pdf, output_pdf in work:
+        try:
+            page_counts.append((input_pdf, output_pdf, page_count_of(input_pdf)))
+        except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
+            report_failure(input_pdf, e)
+            succeeded = False
+    total_pages = sum(count for _, _, count in page_counts)
+
+    executor = None
+    if jobs > 1 and total_pages > 1:
+        executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=min(jobs, total_pages), initializer=init_worker, initargs=(options, True)
+        )
+    else:
+        init_worker(options, limit_threads=False)
+    try:
+        # Submit every page before stamping any file, so that the worker processes stay busy
+        # however the pages are divided among the files.
+        submitted = [
+            (input_pdf, output_pdf, submit_pages(executor, input_pdf, count))
+            for input_pdf, output_pdf, count in page_counts
+        ]
+        for input_pdf, output_pdf, page_jobs in submitted:
+            print(f"Processing {input_pdf} -> {output_pdf}", flush=True)
+            try:
+                stamp_file(input_pdf, output_pdf, page_jobs, options)
+            except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
+                # Do not wait for the rest of the failed file's pages.
+                for job in page_jobs:
+                    job.cancel()
+                report_failure(input_pdf, e)
+                succeeded = False
+    finally:
+        if executor is not None:
+            # On an exception such as KeyboardInterrupt, do not wait for the pending pages.
+            executor.shutdown(wait=False, cancel_futures=True)
+    return succeeded
+
+
+def report_failure(input_pdf: str, error: Exception) -> None:
+    """Print to standard error that the script failed on `input_pdf` because of `error`.
+
+    Args:
+        input_pdf: the file name of an input PDF file
+        error: the exception that the failure raised
+    """
+    message = f"failed on {input_pdf}: {type(error).__name__}: {error}"
+    print(f"visible-ocr.py: {message}", file=sys.stderr)
+
+
 def input_files(input_spec: str) -> list[str]:
     """Return the PDF files that `input_spec` names.
 
     Args:
-        input_spec: a PDF file name, a directory name (meaning each *.pdf file in it), or a
-            glob pattern
+        input_spec: a PDF file name, a directory name (meaning each file in it whose name
+            ends in ".pdf", in any case), or a glob pattern
 
     Returns:
         the file names, sorted
     """
     if Path(input_spec).is_dir():
-        return sorted(str(p) for p in Path(input_spec).glob("*.pdf"))
+        return sorted(
+            str(p) for p in Path(input_spec).iterdir() if p.suffix.lower() == ".pdf" and p.is_file()
+        )
     if Path(input_spec).is_file():
         return [input_spec]
     # Path.glob does not accept an absolute pattern.
@@ -432,7 +548,7 @@ def main() -> int:
     output_dir = Path(args.output_dir)
     status = 0
     planned: dict[Path, str] = {}
-    work = []
+    work: list[tuple[str, str]] = []
     for f in files:
         out_path = output_dir / Path(f).name
         resolved = out_path.resolve()
@@ -445,26 +561,19 @@ def main() -> int:
             status = 1
         else:
             planned[resolved] = f
-            work.append((f, out_path))
+            work.append((f, str(out_path)))
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    for f, out_path in work:
-        print(f"Processing {f} -> {out_path}")
-        try:
-            stamp_visible_ocr(
-                f,
-                str(out_path),
-                dpi=args.dpi,
-                lang=args.lang,
-                min_confidence=args.min_confidence,
-                color=args.color,
-                opacity=args.opacity,
-                font=args.font,
-                jobs=args.jobs,
-            )
-        except Exception as e:  # ruff: ignore[blind-except] A bad file must not stop the batch.
-            print(f"visible-ocr.py: failed on {f}: {type(e).__name__}: {e}", file=sys.stderr)
-            status = 1
+    options = Options(
+        dpi=args.dpi,
+        lang=args.lang,
+        min_confidence=args.min_confidence,
+        font=args.font,
+        color=args.color,
+        opacity=args.opacity,
+    )
+    if not stamp_files(work, options, args.jobs):
+        status = 1
     return status
 
 
