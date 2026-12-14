@@ -572,45 +572,69 @@
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
 # Annotation @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same
 # as the default at this location".  Removing the annotation changes no type, so this
-# removes it, if every one of the following holds:
+# removes it.  Another frequent failure is a Nullness Checker error about a call of
+# `equals` whose argument is possibly null, as in "Foo.java:12: error:
+# [nullness:argument] incompatible argument for parameter arg0 of Element.equals.".
+# Rewriting the call `x.equals(y)` as `Objects.equals(x, y)` preserves its result when
+# `x` is non-null, so this rewrites it.  This makes these fixes if every one of the
+# following holds:
 #  * This ran the command that writes each FILE, as described above, in the top-level
 #    directory of the working copy, not in a temporary worktree, each command finished
 #    within the time limit, and `lint-diff.py` succeeded on the output of each command.
-#  * Each diagnostic that `lint-diff.py` selected reports a redundant annotation.  A
-#    diagnostic is a line that contains ": warning: " or ": error: ", and a diagnostic
-#    that reports a redundant annotation is a warning whose message key is
-#    "redundant.anno", with or without a checker's prefix such as "nullness:", as in the
-#    example above.
-#  * For each such diagnostic, the line that it names is in a file that git tracks; the
-#    line contains exactly one "@", which starts the annotation, as in "@Nullable" or
+#  * Each diagnostic that `lint-diff.py` selected reports a redundant annotation or a
+#    possibly-null argument of `equals`.  A diagnostic is a line that contains
+#    ": warning: " or ": error: ".  A diagnostic that reports a redundant annotation is
+#    a warning whose message key is "redundant.anno", with or without a checker's
+#    prefix such as "nullness:", as in the first example above.  A diagnostic that
+#    reports a possibly-null argument of `equals` is an error whose message key is
+#    "argument", with no prefix or with the prefix "nullness:", and whose message is
+#    "incompatible argument for parameter P of C.equals.", as in the second example
+#    above.
+#  * For each such diagnostic, the line that it names is in a file that git tracks, and
+#    no other diagnostic names the same line.
+#  * For each diagnostic that reports a redundant annotation, the line contains exactly
+#    one "@", which starts the annotation, as in "@Nullable" or
 #    "@org.checkerframework.checker.nullness.qual.Nullable"; the annotation is followed
 #    by a space, not by arguments; and the diagnostic's message names the annotation by
 #    its simple name, as "@Nullable" in the example above.
-# This removes the annotation and the space after it.  Then, if a file imports
-# an annotation that this removed, and the file, outside its comments and
-# string and character literals, no longer uses that annotation by its simple
-# name, this restores the files to HEAD, because the import would be unused.
-# Otherwise, if `compile-project` is on the PATH, this reformats the project with
-# `compile-project --format`, because the removal can let the formatter join lines,
-# as google-java-format does for a parameter list that now fits on one line; it keeps
+#  * For each diagnostic that reports a possibly-null argument of `equals`, the line
+#    contains exactly one ".equals(".  Its receiver is a name, such as "x" or
+#    "this.field", that a "." does not follow, and that no identifier character, ".",
+#    ")", "]", ">", or quotation mark precedes; the last component of the name is not
+#    "super".  The argument ends on the same line, and contains no quotation mark.  The
+#    file imports `java.util.Objects` or `java.util.*`.  No Java file that git tracks
+#    declares a method `boolean equals` whose first parameter's type is not `Object`,
+#    because the call `x.equals(y)` might resolve to such an overload, which
+#    `Objects.equals(x, y)` would not call.  (This does not detect such an overload in
+#    a library that the project uses.)
+# For a redundant annotation, this removes the annotation and the space after it.  For
+# a possibly-null argument of `equals`, this replaces `x.equals(y)` by
+# `Objects.equals(x, y)`.  Then, if a file imports an annotation that this removed,
+# and the file, outside its comments and string and character literals, no longer uses
+# that annotation by its simple name, this restores the files to HEAD, because the
+# import would be unused.  Otherwise, if `compile-project` is on the PATH, this
+# reformats the project with `compile-project --format`, because a fix can let the
+# formatter join lines, as google-java-format does for a parameter list that now fits
+# on one line, or can make a line too long; it keeps
 # the formatter's changes to the files that it edited, and discards the formatter's
 # changes to other files.  If the formatter fails, this restores the files to HEAD.
 # Then it runs each command again, and runs `lint-diff.py` on its output and on the
-# output of `git diff --merge-base BASE`, which now includes the removals.  If no
+# output of `git diff --merge-base BASE`, which now includes the fixes.  If no
 # command ran longer than the time limit or failed without reporting a diagnostic,
-# and `lint-diff.py` selects no line, this commits the removals with the message
-# "Remove redundant annotations".  If the pull request is not blocked by an open
-# prerequisite, the commit before that commit is the head commit of the pull request,
-# and the pull request's branch, in the remote that `git push` pushes to, is at
-# that head commit, this pushes the commit, which starts a new CI run.  If the push
+# and `lint-diff.py` selects no line, this commits the fixes with the message
+# "Remove redundant annotations", "Use Objects.equals for a possibly-null argument", or
+# "Remove redundant annotations; use Objects.equals for a possibly-null argument".  If
+# the pull request is not blocked by an open prerequisite, the commit before that
+# commit is the head commit of the pull request, and the pull request's branch, in the
+# remote that `git push` pushes to, is at that head commit, this pushes the commit, which starts a new CI run.  If the push
 # succeeds, every failure that `rerun-failed-ci` reports as not transient is an error
 # that `ci-lint-diff` reported from a file that this ran the command of, and neither
 # `git-pull-upstream` nor the rerunning of the failed steps left something for Claude
 # Code to do, then this exits without running Claude Code, and you can run this command
 # again after the new CI run finishes.  Otherwise, this tells Claude Code what it
-# did, and runs Claude Code.  If any of the conditions above fails, this removes no
-# annotation; if a command fails or `lint-diff.py` selects some line after the removal,
-# or the commit fails, this restores the files to HEAD.
+# did, and runs Claude Code.  If any of the conditions above fails, this makes no fix;
+# if a command fails or `lint-diff.py` selects some line after the fixes, or the commit
+# fails, this restores the files to HEAD.
 #
 # When this runs Claude Code, it also asks Claude Code to suggest changes to this
 # command, to `rerun-failed-ci`, and to the other scripts that this command runs, that
@@ -2294,7 +2318,7 @@ to $output_file.  "
         "$lint_diff_selected" "$toplevel"
     fi
   done <<< "$lint_diff_paths"
-  # remove_redundant_annotations edits and commits the working copy, so it needs one
+  # fix_simple_diagnostics edits and commits the working copy, so it needs one
   # without uncommitted changes.
   local in_worktree=false
   if [ "$run_dir" != "$toplevel" ]; then
@@ -2308,28 +2332,15 @@ To check your fix, run each command again after your edits, as described above."
   fi
   if [ "$n" -gt 0 ] && [ "$skipped" -eq 0 ] && [ "$all_selected_ok" = true ] \
     && [ -n "$all_selected" ] && [ "$in_worktree" = false ]; then
-    remove_redundant_annotations "$base" "$toplevel" "$all_selected" "$n"
+    fix_simple_diagnostics "$base" "$toplevel" "$all_selected" "$n"
   fi
 }
 
-# Prints the file and line that diagnostic $1 names and the simple name of the annotation
-# that it reports as redundant, as "FILE<TAB>LINE<TAB>NAME", such as
-# "/src/Foo.java<TAB>12<TAB>Nullable", where FILE is an absolute path, and returns status
-# 0, if this can remove that annotation, as the header comment of this file describes.
-# Otherwise prints why not, and returns status 1.  $1 is a line that `lint-diff.py`
-# selected, such as "/src/Foo.java:12: warning: [nullness:redundant.anno] Annotation
-# @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same as the
-# default at this location", and $2 is the top-level directory of the working copy.
-redundant_annotation_fix() {
-  local diagnostic=$1 toplevel=$2
-  # The message key has a checker's prefix, such as "nullness:", only if the checker
-  # ran with -AshowPrefixInWarningMessages or -ArequirePrefixInWarningSuppressions.
-  local diagnostic_re='^(.+):([0-9]+): warning: \[([A-Za-z0-9_]+:)?redundant\.anno\] Annotation (.+) is redundant'
-  if ! [[ $diagnostic =~ $diagnostic_re ]]; then
-    echo "it does not report a redundant annotation"
-    return 1
-  fi
-  local file=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]} type=${BASH_REMATCH[4]}
+# Prints the absolute path of file $1, which a diagnostic names, and returns status 0, if
+# git tracks the file; otherwise prints why not, and returns status 1.  $1 is an absolute
+# path, or a path relative to $2, the top-level directory of the working copy.
+diagnostic_tracked_file() {
+  local file=$1 toplevel=$2
   if [[ $file != /* ]]; then
     file=$toplevel/$file
   fi
@@ -2339,6 +2350,46 @@ redundant_annotation_fix() {
     echo "git does not track $file"
     return 1
   fi
+  printf '%s\n' "$file"
+}
+
+# Prints the fix of diagnostic $1, as "FILE<TAB>LINE<TAB>KIND<TAB>NAME", and returns
+# status 0, if this can fix the diagnostic, as the header comment of this file
+# describes.  Otherwise prints why not, and returns status 1.  FILE is the absolute path
+# of the file that the diagnostic names, and LINE is the line that it names.  KIND is
+# "annotation" for a redundant annotation, and NAME is the annotation's simple name, as
+# in "/src/Foo.java<TAB>12<TAB>annotation<TAB>Nullable".  KIND is "equals" for a
+# possibly-null argument of `equals`, and NAME is "Objects", the simple name of the
+# class whose method replaces the call, as in
+# "/src/Foo.java<TAB>12<TAB>equals<TAB>Objects".  $1 is a line that `lint-diff.py`
+# selected, such as "/src/Foo.java:12: warning: [nullness:redundant.anno] Annotation
+# @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same as the
+# default at this location", and $2 is the top-level directory of the working copy.
+simple_diagnostic_fix() {
+  local diagnostic=$1 toplevel=$2
+  # The message key has a checker's prefix, such as "nullness:", only if the checker
+  # ran with -AshowPrefixInWarningMessages or -ArequirePrefixInWarningSuppressions.
+  local annotation_re='^(.+):([0-9]+): warning: \[([A-Za-z0-9_]+:)?redundant\.anno\] Annotation (.+) is redundant'
+  local equals_re='^(.+):([0-9]+): error: \[(nullness:)?argument\] incompatible argument for parameter [A-Za-z0-9_$]+ of [A-Za-z0-9_$.]+\.equals\.$'
+  if [[ $diagnostic =~ $annotation_re ]]; then
+    redundant_annotation_fix "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}" "$toplevel"
+  elif [[ $diagnostic =~ $equals_re ]]; then
+    objects_equals_fix "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$toplevel"
+  else
+    echo "it reports neither a redundant annotation nor a possibly-null argument of equals"
+    return 1
+  fi
+}
+
+# Prints the fix of a diagnostic that reports a redundant annotation, as
+# simple_diagnostic_fix does, and returns status 0, if this can remove the annotation.
+# Otherwise prints why not, and returns status 1.  $1 is the file that the diagnostic
+# names, $2 is the line that it names, $3 is the type that its message names, such as
+# "@UnknownInitialization @Nullable ExpressionTree", and $4 is the top-level directory of
+# the working copy.
+redundant_annotation_fix() {
+  local file=$1 line=$2 type=$3 toplevel=$4
+  file=$(diagnostic_tracked_file "$file" "$toplevel") || { echo "$file"; return 1; }
   local text annotation simple
   text=$(sed -n "${line}p" "$file")
   if [ "$(tr -cd @ <<< "$text")" != @ ]; then
@@ -2356,21 +2407,85 @@ redundant_annotation_fix() {
     echo "it does not name annotation @$simple of line $line"
     return 1
   fi
-  printf '%s\t%s\t%s\n' "$file" "$line" "$simple"
+  printf '%s\t%s\t%s\t%s\n' "$file" "$line" annotation "$simple"
 }
 
-# Removes each annotation that a diagnostic of $3 reports as redundant, checks the
-# removal by running the commands of run_lint_diff_writers again, commits the removals,
-# and pushes the commit, as the header comment of this file describes.  Then exits with
-# status 0 if no other failure needs Claude Code; otherwise, if this removed some
-# annotation, appends text to lint_diff_run_context that reports what this did.  $1 is
-# the head commit of the pull request's base branch, $2 is the top-level directory of
-# the working copy, $3 is the lines that `lint-diff.py` selected from the output of the
-# commands, and $4 is the number of commands, as in the arrays ran_texts and ran_paths
-# of run_lint_diff_writers.  Exits with status 1 if a command changes the working copy
-# other than by the removals, HEAD, the branch that HEAD names, or the repository's
-# configuration file.
-remove_redundant_annotations() {
+# Reads a line of Java code on standard input and, if the line contains a call
+# `x.equals(y)` that the header comment of this file permits rewriting, prints the line
+# with `Objects.equals(x, y)` in place of the call, and exits with status 0.  Otherwise
+# prints nothing, and exits with status 1.
+# shellcheck disable=SC2016 # The variables are Perl's, not the shell's.
+objects_equals_rewrite='
+  my $s = <STDIN>;
+  chomp $s;
+  my $count = () = $s =~ /\.equals\(/g;
+  exit 1 unless $count == 1;
+  $s =~ /(?<![\w\$.)\]>"\x27])([A-Za-z_\$][\w\$]*(?:\.[A-Za-z_\$][\w\$]*)*)\.equals\(/
+    or exit 1;
+  my ($receiver, $start, $open) = ($1, $-[0], $+[0]);
+  exit 1 if $receiver =~ /(^|\.)super$/;
+  my ($depth, $i) = (1, $open);
+  for (; $i < length($s); $i++) {
+    my $c = substr($s, $i, 1);
+    exit 1 if $c eq "\"" || $c eq "\x27";
+    $depth++ if $c eq "(";
+    $depth-- if $c eq ")";
+    last if $depth == 0;
+  }
+  exit 1 if $depth != 0;
+  my $argument = substr($s, $open, $i - $open);
+  exit 1 if $argument !~ /\S/;
+  print substr($s, 0, $start), "Objects.equals($receiver, $argument)", substr($s, $i + 1), "\n";
+'
+
+# Matches a declaration of a method `boolean equals` whose first parameter's type is not
+# `Object` or `java.lang.Object`, as in "public boolean equals(Foo other) {".  The
+# parameter's modifiers, such as "final" and "@Nullable", can precede its type; the
+# possessive "*+" keeps the type from matching a modifier such as "final".
+equals_overload_re='\bboolean\s+equals\s*\(\s*(?:(?:final|@[\w$.]+(?:\([^)]*\))?)\s+)*+(?!(?:java\.lang\.)?Object\b)[\w$]'
+
+# Prints the fix of a diagnostic that reports a possibly-null argument of `equals`, as
+# simple_diagnostic_fix does, and returns status 0, if this can rewrite the call.
+# Otherwise prints why not, and returns status 1.  $1 is the file that the diagnostic
+# names, $2 is the line that it names, and $3 is the top-level directory of the working
+# copy.
+objects_equals_fix() {
+  local file=$1 line=$2 toplevel=$3
+  file=$(diagnostic_tracked_file "$file" "$toplevel") || { echo "$file"; return 1; }
+  if ! sed -n "${line}p" "$file" | perl -e "$objects_equals_rewrite" > /dev/null; then
+    echo "line $line of $file does not contain exactly one call x.equals(y) that this can rewrite as Objects.equals(x, y)"
+    return 1
+  fi
+  if ! grep -q -E '^[[:space:]]*import[[:space:]]+java\.util\.(Objects|\*)[[:space:]]*;' "$file"; then
+    echo "$file does not import java.util.Objects"
+    return 1
+  fi
+  local overloads status
+  overloads=$(git -C "$toplevel" grep -n -P "$equals_overload_re" -- '*.java')
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "a call x.equals(y) might call an overload of equals that Objects.equals(x, y) would not call, such as at ${overloads%%$'\n'*}"
+    return 1
+  elif [ "$status" -ne 1 ]; then
+    echo "git grep failed to search for overloads of equals"
+    return 1
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$file" "$line" equals Objects
+}
+
+# Makes the fix of each diagnostic of $3 (removes each annotation that a diagnostic
+# reports as redundant, and rewrites each call of `equals` that a diagnostic reports a
+# possibly-null argument of), checks the fixes by running the commands of
+# run_lint_diff_writers again, commits the fixes, and pushes the commit, as the header
+# comment of this file describes.  Then exits with status 0 if no other failure needs
+# Claude Code; otherwise, if this made some fix, appends text to lint_diff_run_context
+# that reports what this did.  $1 is the head commit of the pull request's base branch,
+# $2 is the top-level directory of the working copy, $3 is the lines that `lint-diff.py`
+# selected from the output of the commands, and $4 is the number of commands, as in the
+# arrays ran_texts and ran_paths of run_lint_diff_writers.  Exits with status 1 if a
+# command changes the working copy other than by the fixes, HEAD, the branch that HEAD
+# names, or the repository's configuration file.
+fix_simple_diagnostics() {
   local base=$1 toplevel=$2 selected=$3 count=$4
   # The diagnostics among the selected lines, each once, such as
   # "/src/Foo.java:12: warning: [nullness:redundant.anno] Annotation ...".
@@ -2379,32 +2494,63 @@ remove_redundant_annotations() {
   if [ -z "$diagnostics" ]; then
     return 0
   fi
-  # For each diagnostic, the file, the line number, and the simple name of the annotation
-  # to remove, as "FILE<TAB>LINE<TAB>NAME", each line once.
+  # The fix of each diagnostic, as "FILE<TAB>LINE<TAB>KIND<TAB>NAME", each line once.
   local diagnostic result fixes=""
   while IFS= read -r diagnostic; do
-    if ! result=$(redundant_annotation_fix "$diagnostic" "$toplevel"); then
-      echo "$PROGRAM: this removes no redundant annotation, because of this diagnostic on a changed line:  $result." >&2
+    if ! result=$(simple_diagnostic_fix "$diagnostic" "$toplevel"); then
+      echo "$PROGRAM: this makes no fix, because of this diagnostic on a changed line:  $result." >&2
       echo "  $diagnostic" >&2
       return 0
     fi
     fixes+=$result$'\n'
   done <<< "$diagnostics"
   fixes=$(sort -u <<< "$fixes" | grep .)
-  local file line name
+  local duplicate
+  duplicate=$(cut -f 1,2 <<< "$fixes" | uniq -d | head -n 1)
+  if [ -n "$duplicate" ]; then
+    echo "$PROGRAM: this makes no fix, because two diagnostics on a changed line name the same line, ${duplicate/$'\t'/:}." >&2
+    return 0
+  fi
+  # What this did, for the messages, such as "removed the annotations that the
+  # diagnostics above report as redundant", and the commit message.
+  local done_text message
+  if ! grep -q -P '\tequals\t' <<< "$fixes"; then
+    done_text="removed the annotations that the diagnostics above report as redundant"
+    message="Remove redundant annotations"
+  elif ! grep -q -P '\tannotation\t' <<< "$fixes"; then
+    done_text="rewrote as \`Objects.equals(x, y)\` each call \`x.equals(y)\` that a \
+diagnostic above reports"
+    message="Use Objects.equals for a possibly-null argument"
+  else
+    done_text="removed the annotations that the diagnostics above report as redundant, \
+and rewrote as \`Objects.equals(x, y)\` each call \`x.equals(y)\` that a diagnostic \
+above reports"
+    message="Remove redundant annotations; use Objects.equals for a possibly-null argument"
+  fi
+  local file line kind name new_text
   # The files that this changed, each once.
   local edited=()
-  while IFS=$'\t' read -r file line name; do
-    # The line has exactly one "@", which starts the annotation.
-    if ! sed -i -E "${line}s/@[A-Za-z_][A-Za-z0-9_.]* //" "$file"; then
-      echo "$PROGRAM: could not remove @$name from $file:$line, so this restores the files." >&2
-      git restore --source=HEAD --worktree -- "$file" "${edited[@]}"
-      return 0
+  while IFS=$'\t' read -r file line kind name; do
+    if [ "$kind" = annotation ]; then
+      # The line has exactly one "@", which starts the annotation.
+      if ! sed -i -E "${line}s/@[A-Za-z_][A-Za-z0-9_.]* //" "$file"; then
+        echo "$PROGRAM: could not remove @$name from $file:$line, so this restores the files." >&2
+        git restore --source=HEAD --worktree -- "$file" "${edited[@]}"
+        return 0
+      fi
+      echo "$PROGRAM: removed @$name, which a diagnostic reports as redundant, from $file:$line." >&2
+    else
+      if ! new_text=$(sed -n "${line}p" "$file" | perl -e "$objects_equals_rewrite") \
+        || ! NEW_TEXT=$new_text perl -i -pe "\$_ = \"\$ENV{NEW_TEXT}\\n\" if \$. == $line" "$file"; then
+        echo "$PROGRAM: could not rewrite the call of equals in $file:$line, so this restores the files." >&2
+        git restore --source=HEAD --worktree -- "$file" "${edited[@]}"
+        return 0
+      fi
+      echo "$PROGRAM: rewrote the call of equals, whose argument a diagnostic reports as possibly null, in $file:$line." >&2
     fi
     if [[ " ${edited[*]} " != *" $file "* ]]; then
       edited+=("$file")
     fi
-    echo "$PROGRAM: removed @$name, which a diagnostic reports as redundant, from $file:$line." >&2
   done <<< "$fixes"
   # An import of a removed annotation must still be used, outside the comments and the
   # string and character literals of the file.  The Perl program replaces each comment,
@@ -2417,16 +2563,16 @@ remove_redundant_annotations() {
     if grep -q -E "^[[:space:]]*import[[:space:]]+[A-Za-z0-9_.]+\\.${name}[[:space:]]*;" "$file" \
       && ! perl -0777 -pe "$strip_comments_and_literals" "$file" \
         | grep -q -E "@$name([^A-Za-z0-9_]|\$)"; then
-      echo "$PROGRAM: after the removal of the redundant annotations, $file would not use its import of $name, so this restores the files." >&2
+      echo "$PROGRAM: after the fixes, $file would not use its import of $name, so this restores the files." >&2
       git restore --source=HEAD --worktree -- "${edited[@]}"
       return 0
     fi
-  done < <(cut -f 1,3 <<< "$fixes" | sort -u)
-  # The working copy had no uncommitted change before the removals, because
+  done < <(grep -P '\tannotation\t' <<< "$fixes" | cut -f 1,4 | sort -u)
+  # The working copy had no uncommitted change before the fixes, because
   # run_lint_diff_writers calls this only then, so every change to a tracked file is
-  # either a removal or the formatter's.
+  # either a fix or the formatter's.
   if command -v compile-project > /dev/null; then
-    echo "$PROGRAM: reformatting, after removing the redundant annotations." >&2
+    echo "$PROGRAM: reformatting, after the fixes." >&2
     if ! compile-project --format "$toplevel"; then
       echo "$PROGRAM: the formatter failed, so this restores the files." >&2
       git -C "$toplevel" restore --source=HEAD --staged --worktree -- .
@@ -2440,7 +2586,7 @@ remove_redundant_annotations() {
       fi
     done < <(git -C "$toplevel" diff --name-only HEAD)
     if [ ${#reformatted_others[@]} -gt 0 ]; then
-      echo "$PROGRAM: the formatter also changed these files, which do not belong in the commit of the removals, so this discards their changes:" >&2
+      echo "$PROGRAM: the formatter also changed these files, which do not belong in the commit of the fixes, so this discards their changes:" >&2
       printf '  %s\n' "${reformatted_others[@]}" >&2
       git restore --source=HEAD --staged --worktree -- "${reformatted_others[@]}"
     fi
@@ -2460,7 +2606,7 @@ remove_redundant_annotations() {
     log_file=$tmp_dir/lint-diff-fixed-$((i + 1)).log
     errors_file=$tmp_dir/lint-diff-fixed-$((i + 1)).errors
     command=${ran_texts[i]//"${ran_paths[i]}"/"$(printf '%q' "$output_file")"}
-    echo "$PROGRAM: running this command again, after removing the redundant annotations:" >&2
+    echo "$PROGRAM: running this command again, after the fixes:" >&2
     echo "  $command" >&2
     start_seconds=$SECONDS
     run_step "$log_file" "$toplevel" "${step_runner[@]}" bash -c "$command"
@@ -2485,27 +2631,27 @@ lines or failed"
     fi
   done
   if [ -n "$remaining" ]; then
-    echo "$PROGRAM: after the removal of the redundant annotations, $remaining, so this restores the files." >&2
+    echo "$PROGRAM: after the fixes, $remaining, so this restores the files." >&2
     git restore --source=HEAD --worktree -- "${edited[@]}"
     lint_diff_run_context+="
 
-\`fix-ci\` removed the annotations that the diagnostics above report as redundant, but \
+\`fix-ci\` $done_text, but \
 after that, $remaining.  So \`fix-ci\` restored the files to HEAD."
     return 0
   fi
-  if ! git commit -q -m "Remove redundant annotations" -- "${edited[@]}"; then
-    echo "$PROGRAM: could not commit the removal of the redundant annotations, so this restores the files." >&2
+  if ! git commit -q -m "$message" -- "${edited[@]}"; then
+    echo "$PROGRAM: could not commit the fixes, so this restores the files." >&2
     git restore --source=HEAD --staged --worktree -- "${edited[@]}"
     lint_diff_run_context+="
 
-\`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
+\`fix-ci\` $done_text, ran \
 each command again, and \`lint-diff.py\` selected no line from its output, but \
 \`git commit\` failed.  So \`fix-ci\` restored the files to HEAD."
     return 0
   fi
   local commit
   commit=$(git rev-parse --short=12 HEAD)
-  echo "$PROGRAM: committed the removal of the redundant annotations as commit $commit." >&2
+  echo "$PROGRAM: committed the fixes as commit $commit." >&2
   # Why this did not push the commit, or the empty string if it pushed it.
   local not_pushed="" pr_head pr_branch branch_ref push_remote push_output
   if [ -n "$blocked_context" ]; then
@@ -2531,14 +2677,14 @@ or that remote could not be read"
     echo "$PROGRAM: did not push commit $commit, because $not_pushed." >&2
     lint_diff_run_context+="
 
-\`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
+\`fix-ci\` $done_text, ran \
 each command again, and \`lint-diff.py\` selected no line from its output.  \`fix-ci\` \
-committed the removal as commit $commit, but did not push that commit, because \
+committed the fixes as commit $commit, but did not push that commit, because \
 $not_pushed.  So the diagnostics above no longer need a fix, but the commit does need \
 to be pushed."
     return 0
   fi
-  echo "$PROGRAM: pushed commit $commit, which removes the redundant annotations." >&2
+  echo "$PROGRAM: pushed commit $commit, which makes the fixes." >&2
   # Each failure that `rerun-failed-ci` reports as not transient and that is not an
   # error that `ci-lint-diff` reported, one per line.  It omits the lines of a job's run
   # history.
@@ -2547,15 +2693,15 @@ to be pushed."
     <<< "$rerun_output" | grep -v -e '; ci-lint-diff reported it, from the diagnostics in ')
   if [ -z "$other_failures" ] && [ "$count" -eq "$(grep -c . <<< "$lint_diff_paths")" ] \
     && [ -z "$pull_upstream_context" ] && [ -z "$rerun_steps_context" ]; then
-    echo "$PROGRAM: removing the redundant annotations fixed every failure that was not transient." >&2
+    echo "$PROGRAM: the fixes fixed every failure that was not transient." >&2
     echo "Run $PROGRAM again after the CI finishes." >&2
     exit 0
   fi
   lint_diff_run_context+="
 
-\`fix-ci\` removed the annotations that the diagnostics above report as redundant, ran \
+\`fix-ci\` $done_text, ran \
 each command again, and \`lint-diff.py\` selected no line from its output.  \`fix-ci\` \
-committed the removal as commit $commit, and pushed that commit, which started a new CI \
+committed the fixes as commit $commit, and pushed that commit, which started a new CI \
 run.  So rerun no job, and do not fix the diagnostics above again.  Fix each other \
 failure that is not transient, commit, and push."
 }
