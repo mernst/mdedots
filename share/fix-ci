@@ -394,11 +394,13 @@
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
-# consumed 30% of CPU during the past 60 seconds.]", as an unexpected diagnostic.  The
-# warning appears when the machine is short of memory, as when several builds run at
-# once, but also when a change makes the tool use much more memory.  So this tells
-# Claude Code to rerun such a test while no other build runs, and to ignore the failure
-# only if the test then passes.
+# consumed 30% of CPU during the past 60 seconds.]", or that type-checking a file was
+# slow, as in "A.java:20: warning: [slow.typechecking] typechecking took 59 seconds;
+# consider making inferred type variables explicit", as an unexpected diagnostic.  Such
+# a warning appears when the machine is short of memory or busy, as when several builds
+# run at once, but also when a change makes the tool use much more memory or time.  So
+# this tells Claude Code to rerun such a test while no other build runs, and to ignore
+# the failure only if the test then passes.
 #
 # This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
 # repository's jobs without credentials, and which `gh` commands print the log of a
@@ -5945,10 +5947,12 @@ If every failure is transient, such \
 as a network error or a CI runner that was lost or never started, then rerun the failed \
 jobs rather than changing the code.
 
-A test can fail only because of an unexpected warning such as \":0: warning: \
-[Garbage collection consumed 30% of CPU during the past 60 seconds.]\".  That warning \
-appears when the machine is short of memory, as when several builds run at once, or \
-when a change makes the tool under test use much more memory.  To tell which, rerun the \
+A test can fail only because of unexpected warnings such as \":0: warning: \
+[Garbage collection consumed 30% of CPU during the past 60 seconds.]\" and \
+\"A.java:20: warning: [slow.typechecking] typechecking took 59 seconds; consider \
+making inferred type variables explicit\".  Such a warning appears when the machine is \
+short of memory or busy, as when several builds run at once, or when a change makes the \
+tool under test use much more memory or time.  To tell which, rerun the \
 test while no other build runs on this machine (\`ps\` shows other builds).  If the \
 test then passes, ignore that failure.  If it fails again with the same warning, treat \
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
