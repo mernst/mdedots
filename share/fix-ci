@@ -5750,7 +5750,10 @@ ci_log_diff_files() {
     log=$(gh api "repos/$slug/actions/jobs/$job_id/logs" 2> /dev/null) || return 1
   fi
   # The sed command removes the color codes of a colored diff and trailing whitespace.
-  diff_lines=$(sed -E 's/\x1b\[[0-9;]*m//g; s/[[:space:]]+$//' <<< "$log" \
+  # A color code starts with an escape character, as in the output of `gh api`, or with
+  # the two characters "^[", as in the output of `gh run view --log-failed`, which
+  # prints "diff --git a/A.java b/A.java^[[m" for a colored diff.
+  diff_lines=$(sed -E 's/(\x1b|\^\[)\[[0-9;]*m//g; s/[[:space:]]+$//' <<< "$log" \
     | grep -o -E -e 'diff --git .*')
   if grep -v -x -E -e 'diff --git a/([^ "]+) b/\1' <<< "$diff_lines" | grep -q .; then
     return 1
