@@ -25,10 +25,10 @@ For each input PDF file, the script writes a PDF file in OUTPUT_DIR whose name a
 OUTPUT_DIR/foo-ocr.pdf.  On each output page, the script puts, beside each chunk of
 handwriting, a box that has a solid white background and holds a typed transcription
 of the chunk, in blue by default.  A chunk is the handwriting that a reader reads as one
-unit, such as one margin comment or one answer to one part of an exam question.  A
-box for a mark with no words, such as a check mark, describes the mark, as in "(check
-mark)".  The script makes no box for a drawing, such as a diagram, an arrow, an
-underline, or a circle.
+unit, such as one margin comment or one answer to one part of an exam question.  The
+script makes no box for a mark with no words, such as a check mark, an X, or a dash, and
+no box for a drawing, such as a diagram, an arrow, an underline, or a circle:  a reader
+sees each mark and each drawing, and a box would only hide handwriting.
 
 Each box is just big enough for its transcription, in one font size.  The script puts
 each box where a reader sees which handwriting it transcribes.  The script avoids
@@ -354,9 +354,10 @@ class Chunk(NamedTuple):
     apply.  Its origin is the top left corner, and its unit is the point (1/72 inch).
     """
     kind: str
-    """ "text" for words, numbers, mathematics, or code; "mark" for a symbol such as ✓."""
+    """ "text" for handwritten words, numbers, mathematics, or code; "mark" for a notice
+    from the script, such as that Claude declined to read the page."""
     text: str
-    """The transcription, or a description of a mark such as "(check mark)"."""
+    """The transcription, or the notice."""
     code: bool
     """True if the chunk is program code."""
 
@@ -453,8 +454,7 @@ class Reader:
         prints a warning and returns Claude's first transcriptions and boxes.
 
         Returns:
-            each chunk of kind "text" or "mark" whose transcription is not empty, in
-            reading order
+            each chunk of kind "text" whose transcription is not empty, in reading order
         """
         rendered = page.rendered
         overview = rendered.resize(fit_size(*rendered.size), Image.Resampling.LANCZOS)
@@ -468,7 +468,7 @@ class Reader:
             right = min(overview.width, max(c.left, c.right)) * x_scale
             top = max(0, min(c.top, c.bottom)) * y_scale
             bottom = min(overview.height, max(c.top, c.bottom)) * y_scale
-            if c.kind == "drawing" or right <= left or bottom <= top or not c.text.strip():
+            if c.kind != "text" or right <= left or bottom <= top or not c.text.strip():
                 continue
             chunks.append(
                 c._replace(
