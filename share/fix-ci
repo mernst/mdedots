@@ -413,7 +413,12 @@
 # repository's jobs without credentials, and which `gh` commands print the log of a
 # GitHub Actions job using `gh`'s own stored login, so that Claude Code does not read a
 # file that holds a token in order to read a log.  Claude Code gets these instructions
-# whether or not `rerun-failed-ci` is on the PATH.
+# whether or not `rerun-failed-ci` is on the PATH.  If `rerun-failed-ci` wrote the
+# failed steps, then this also saves, for each GitHub Actions job that did not fail
+# transiently (at most 10 of them), the log of the job's failed steps, as `gh run view
+# --log-failed` prints it, or else, as when the run is still in progress and that command
+# refuses, the job's whole log, as `gh api .../logs` prints it.  This tells Claude Code
+# which file holds the log of which job, so that Claude Code need not fetch the logs.
 #
 # This tells Claude Code which commits that the pull request's branch merged from other
 # branches, such as the upstream repository's default branch, change a file in a
@@ -6316,6 +6321,43 @@ ci_log_diff_files() {
   sed -E 's|^diff --git a/([^ ]+) b/.*$|\1|' <<< "$diff_lines" | sort -u
 }
 
+# The most GitHub Actions jobs whose logs save_failed_job_logs saves.
+MAX_SAVED_JOB_LOGS=10
+
+# Saves the log of each GitHub Actions job that the failed steps in file $1 name (at
+# most MAX_SAVED_JOB_LOGS of them), into a file in directory $2, and prints one line for
+# each saved log, such as "- misc_jdk25
+# (https://github.com/ORG/REPO/actions/runs/123/job/456):  DIR/job-456.log, the log of
+# the job's failed steps".  $1 is a file that `rerun-failed-ci --failed-steps-file`
+# wrote.  The log is the one that `gh run view --log-failed` prints, or, if that command
+# prints nothing, as when the job's run is still in progress, the job's whole log, as
+# `gh api repos/ORG/REPO/actions/jobs/JOB_ID/logs` prints it; then the line ends with
+# "the job's whole log".  This skips a job whose log `gh` cannot read, and a job of
+# another CI service.  Prints nothing if file $1 does not exist or is empty.
+save_failed_job_logs() {
+  [ -s "$1" ] || return 0
+  local job url slug job_id log_file kind count=0
+  while IFS=$'\t' read -r job url; do
+    [[ $url =~ $GITHUB_JOB_URL_RE ]] || continue
+    slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[3]}
+    log_file=$2/job-$job_id.log
+    if gh run view --log-failed --job "$job_id" -R "$slug" > "$log_file" 2> /dev/null \
+      && [ -s "$log_file" ]; then
+      kind="the log of the job's failed steps"
+    elif gh api "repos/$slug/actions/jobs/$job_id/logs" > "$log_file" 2> /dev/null \
+      && [ -s "$log_file" ]; then
+      kind="the job's whole log"
+    else
+      rm -f "$log_file"
+      continue
+    fi
+    printf -- '- %s (%s):  %s, %s\n' "$job" "$url" "$log_file" "$kind"
+    count=$((count + 1))
+    [ "$count" -lt "$MAX_SAVED_JOB_LOGS" ] || break
+  done < <(jq -r '[.[] | select(.url != null) | [.job, .url]] | unique | .[] | @tsv' "$1" \
+    2> /dev/null)
+}
+
 # Pushes the commit of the formatter's changes that reformat_and_push made but did not
 # push (reformat_held_hash), and exits with status 0, if the hooks that failed in CI
 # succeed on it and it changes each file that they modified in CI.  Returns 0 without
@@ -6465,6 +6507,17 @@ refuses because the run is still in progress, then \
 
 Write a long log to a file in a scratch directory and search it, rather than printing \
 it whole."
+saved_logs=""
+if [ -n "$failed_steps_file" ] && mkdir -p "$tmp_dir/ci-logs"; then
+  saved_logs=$(save_failed_job_logs "$failed_steps_file" "$tmp_dir/ci-logs")
+fi
+if [ -n "$saved_logs" ]; then
+  logs_context+="
+
+These files already hold the logs of failed GitHub Actions jobs; search them rather \
+than fetching those logs again:
+$saved_logs"
+fi
 
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
