@@ -1,0 +1,24 @@
+#!/bin/sh
+# Hide the F5 VPN status window:  remove it from the Alt-Tab switcher, the
+# overview, and the dock, and minimize it.
+# Wait up to $timeout seconds for the window to appear, because this script
+# runs when the VPN client starts, before the client opens its window.
+# Requires wmctrl (`sudo apt install wmctrl`).
+#
+# Usage: f5vpn-hide-window [TITLE-SUBSTRING]
+
+title="${1:-huskyonnet-notsplit_na_res}"
+timeout=300
+
+i=0
+while [ "$i" -lt "$timeout" ]; do
+  if wmctrl -l | grep -q -F -- "$title"; then
+    wmctrl -r "$title" -b add,skip_taskbar,skip_pager
+    wmctrl -r "$title" -b add,hidden
+    exit 0
+  fi
+  sleep 1
+  i=$((i + 1))
+done
+echo "$0: no window whose title contains \"$title\" appeared within $timeout seconds" >&2
+exit 1

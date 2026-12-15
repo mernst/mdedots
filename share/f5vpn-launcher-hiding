@@ -1,0 +1,10 @@
+#!/bin/sh
+# Start the F5 VPN client, and hide its status window once the window appears.
+# A user-level desktop entry and D-Bus service file run this script in place of
+# /usr/bin/f5vpn-launcher:
+#   ~/.local/share/applications/f5vpn-ng.desktop
+#   ~/.local/share/dbus-1/services/com.f5.f5vpn.service
+
+# Use a full path, because D-Bus activation does not run this with the login PATH.
+"$HOME/bin/share/f5vpn-hide-window" >/dev/null 2>&1 &
+exec /usr/bin/f5vpn-launcher "$@"
