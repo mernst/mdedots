@@ -142,9 +142,9 @@ resolve_in_dirs "$h" "$inv" "$pl" "$t" "$test" ~/bin/src
 
 ## Notify about files that require attention
 
-find "${HOME}" -name AGENT-TODO.md -o -name AGENTS-TODO.md -o -name SKIP-REQUIRE-JAVADOC
+find "${HOME}" -type d -name .cache -prune -o \( -name AGENT-TODO.md -o -name AGENTS-TODO.md -o -name SKIP-REQUIRE-JAVADOC \) -print
 if [ -d /scratch/mernst/clones ]; then
-  find /scratch/mernst/clones -name checker-framework-fork-opprop -prune -o \( -name AGENT-TODO.md -o -name AGENTS-TODO.md -o -name SKIP-REQUIRE-JAVADOC \) -print
+  find /scratch/mernst/clones -type d -name .cache -prune -o -name checker-framework-fork-opprop -prune -o \( -name AGENT-TODO.md -o -name AGENTS-TODO.md -o -name SKIP-REQUIRE-JAVADOC \) -print
 fi
 for dir in ~/sync ~/private ~/public_html/tmp72112; do
   # Not every machine has every directory.
