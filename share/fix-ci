@@ -6193,12 +6193,19 @@ task."
 
 A \`-P\` option in a command makes Gradle use the JDK of the CI job that failed.  Keep \
 that option whenever you run the task, because the failure might not occur on another \
-JDK.  If you run a test without Gradle, run it with the \`java\` of that JDK.  A test \
+JDK.  The exception is a JDK that is not installed on this machine:  if Gradle fails \
+because it finds no such JDK, as in \"Cannot find a Java installation on your machine\" \
+or \"No matching toolchains found\", run the command without its \`-P\` option.  Then \
+the task uses another JDK, so if the task passes, do not conclude that the failure is \
+fixed or is transient; tell the user that you could not run the task on the JDK of the \
+CI job.  \
+If you run a test without Gradle, run it with the \`java\` of the JDK that the task uses.  A test \
 can fail on this machine only because an earlier run on a newer JDK left \
 class files in a directory of the test resources, such as \`build/resources/test\`; then \
 the output contains \"class file has wrong version\" or \"UnsupportedClassVersionError\".  \
-To delete those files, run the \`cleanProcessTestResources\` task of the project before \
-the test task, as in \`./gradlew :cleanProcessTestResources :test\`."
+To delete those files, insert the \`cleanProcessTestResources\` task of the project before \
+the test task in the command, and keep the command's \`-P\` option, as in \
+\`./gradlew :cleanProcessTestResources :test -PPROPERTY=VERSION\`."
     fi
     # A test task's name ends in "test" or "Test", as in "`./gradlew :framework:test`".  The
     # backquotes are literal.
