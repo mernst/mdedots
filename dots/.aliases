@@ -211,7 +211,7 @@ function claude-agent-todo {
   local todo_file
   for todo_file in AGENT-TODO.md AGENTS-TODO.md; do
     if [ -f "$todo_file" ]; then
-      claude-unless-agent-working "See @$todo_file .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session)."
+      claude-unless-agent-working "See @$todo_file .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session).  Commit and push any work."
       return
     fi
   done
