@@ -1,0 +1,73 @@
+#!/bin/bash
+# Prints the runtime classpath of a Gradle test task, as a list of paths separated by
+# colons, so that a test or other code can run with `java` or `jshell` without Gradle.
+#
+# Usage:
+#   gradle-test-classpath [TASK]
+#
+# TASK is the path of the test task, as in ":test" or ":framework:test"; the default is
+# ":test".  Run this in the top-level directory of a Gradle project, which has an
+# executable `gradlew`.  The classpath includes the directories into which Gradle
+# compiles the classes, so a Gradle run of the task, or of its compilation tasks, must
+# precede a use of the classpath.  This runs `./gradlew` once, without compiling
+# anything; on a machine that is short of memory, run it under `build-slot`.
+#
+# Example:
+#   gradle-test-classpath :test > cp.txt
+#   java -cp "$(cat cp.txt)" org.junit.runner.JUnitCore org.example.ValueTest
+#
+# The exit status is 0 if this printed the classpath, 1 if the project has no such test
+# task, and 2 for a usage error or a failure of Gradle.
+
+set -o pipefail
+
+usage() {
+  sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+}
+if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  usage
+  exit 0
+fi
+if [ $# -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+task=${1:-:test}
+# A task of the root project can be named without its leading colon, as in "test".
+[[ $task == :* ]] || task=":$task"
+if [ ! -x ./gradlew ]; then
+  echo "gradle-test-classpath: no executable ./gradlew in $PWD" >&2
+  exit 2
+fi
+
+init_script=$(mktemp --suffix=.gradle)
+output=$(mktemp)
+trap 'rm -f "$init_script" "$output"' EXIT
+# The init script adds to each project a task printTestClasspath that prints a line
+# "TASKPATH CLASSPATH" for each test task of the project, as in ":test /a.jar:/b.jar".
+# It copies the test tasks before reading them, because reading a task's classpath can
+# create other tasks.
+cat > "$init_script" << 'EOF'
+allprojects {
+  tasks.register("printTestClasspath") {
+    def testTasks = new ArrayList<Test>(project.tasks.withType(Test))
+    def lines = testTasks.collect { t -> "${t.path} ${t.classpath.asPath}" }
+    doLast { lines.each { println(it) } }
+  }
+}
+EOF
+
+# The project of the task, as in ":framework" for ":framework:test", or "" for ":test".
+project=${task%:*}
+if ! ./gradlew -q --no-configuration-cache --init-script "$init_script" \
+  "$project:printTestClasspath" > "$output"; then
+  echo "gradle-test-classpath: ./gradlew failed" >&2
+  exit 2
+fi
+classpath=$(awk -v task="$task" '$1 == task { print $2 }' "$output")
+if [ -z "$classpath" ]; then
+  echo "gradle-test-classpath: no test task $task; the test tasks are:" \
+    "$(awk '{ print $1 }' "$output" | paste -s -d ' ' -)" >&2
+  exit 1
+fi
+echo "$classpath"

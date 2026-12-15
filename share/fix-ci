@@ -404,7 +404,11 @@
 # -PjdkTestVersion=11`, because a failure can occur on only some JDKs.  Then this also
 # tells Claude Code how to delete the class files that a test compiled, in an earlier run
 # on a newer JDK, into the directory of the test resources, because they can make a test
-# fail on this machine only.  gradle_jdk_option says how this finds the property.
+# fail on this machine only.  gradle_jdk_option says how this finds the property.  If one
+# of the tasks is a test task, whose name ends in "test" or "Test", and
+# `gradle-test-classpath` is on the PATH, this also tells Claude Code to run and debug a
+# test with `java`, `jshell`, and `javac` on the classpath that `gradle-test-classpath`
+# prints, which avoids a wait for `build-slot` at each step.
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -6189,11 +6193,30 @@ task."
 
 A \`-P\` option in a command makes Gradle use the JDK of the CI job that failed.  Keep \
 that option whenever you run the task, because the failure might not occur on another \
-JDK.  A test can fail on this machine only because an earlier run on a newer JDK left \
+JDK.  If you run a test without Gradle, run it with the \`java\` of that JDK.  A test \
+can fail on this machine only because an earlier run on a newer JDK left \
 class files in a directory of the test resources, such as \`build/resources/test\`; then \
 the output contains \"class file has wrong version\" or \"UnsupportedClassVersionError\".  \
 To delete those files, run the \`cleanProcessTestResources\` task of the project before \
 the test task, as in \`./gradlew :cleanProcessTestResources :test\`."
+    fi
+    # A test task's name ends in "test" or "Test", as in "`./gradlew :framework:test`".  The
+    # backquotes are literal.
+    # shellcheck disable=SC2016
+    if command -v gradle-test-classpath > /dev/null \
+      && grep -q -E '`\./gradlew [^ `]*[Tt]est[ `]' <<< "$gradle_commands"; then
+      gradle_context+="
+
+Each Gradle run waits for \`build-slot\` and can take minutes.  To run or debug a test \
+many times, run Gradle less:  after a Gradle run of a test task has compiled the \
+classes, write the task's classpath to a file in a scratch directory, once, with \
+\`build-slot gradle-test-classpath TASK > CPFILE\` in the top-level directory of the \
+working copy, where TASK is the task, as in \`:test\`.  Then run a JUnit 4 test class \
+with \`java -cp \"\$(cat CPFILE)\" org.junit.runner.JUnitCore CLASS\`, and try other code \
+with \`jshell --class-path \"\$(cat CPFILE)\"\`.  After you edit a source file, compile \
+each edited file into another scratch directory with \`javac -d DIR -cp \"\$(cat CPFILE)\" \
+SOURCE.java ...\` and put DIR first on the classpath, as in \`java -cp \"DIR:\$(cat \
+CPFILE)\"\`.  Confirm the fix with Gradle before you commit, as described above."
     fi
   fi
   # Set lint_diff_paths from lines of the output of `rerun-failed-ci` such as "  build:
