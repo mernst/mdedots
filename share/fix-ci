@@ -397,7 +397,14 @@
 # --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
 # class named alone selects every test of that class.  A filter can select no test, as
 # when the test belongs to a task other than the one that the line names, so this tells
-# Claude Code to check that the command runs every test that the line names.
+# Claude Code to check that the command runs every test that the line names.  If the
+# job's name names a JDK, as in "nonSystemTest_jdk11", and the CI configuration sets a
+# Gradle property for the JDK to that version, as in "ORG_GRADLE_PROJECT_jdkTestVersion=11",
+# then the command sets the property too, as in `./gradlew :test --tests ValueTest.testFoo
+# -PjdkTestVersion=11`, because a failure can occur on only some JDKs.  Then this also
+# tells Claude Code how to delete the class files that a test compiled, in an earlier run
+# on a newer JDK, into the directory of the test resources, because they can make a test
+# fail on this machine only.  gradle_jdk_option says how this finds the property.
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -1393,6 +1400,32 @@ only_own_commits_since_success() {
     return 1
   fi
   [ "$found" = true ]
+}
+
+# Prints the Gradle option that makes Gradle use the same JDK as CI job $1 does, such as
+# "-PjdkTestVersion=11" for the job "nonSystemTest_jdk11", or nothing if this finds no
+# such option.  The JDK is the number that follows the last "jdk" in the job's name.  The
+# option sets a Gradle property whose name contains "jdk", in any case, and that a CI
+# configuration file of the repository sets to that number through an environment
+# variable, as in "ORG_GRADLE_PROJECT_jdkTestVersion=11" or
+# "ORG_GRADLE_PROJECT_jdkTestVersion: "11"".  This prints nothing if the files set two such
+# properties to the number, because then this cannot tell which one the job sets.
+#
+# $1: the name of a CI job
+gradle_jdk_option() {
+  local toplevel properties
+  if ! [[ $1 =~ .*[Jj][Dd][Kk][-_]?([0-9]+) ]]; then
+    return 0
+  fi
+  local jdk=${BASH_REMATCH[1]}
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  properties=$(git -C "$toplevel" grep -h -i -o -E \
+    "ORG_GRADLE_PROJECT_[a-z0-9_]*jdk[a-z0-9_]*(=|: *)[\"']?$jdk([^0-9.]|\$)" \
+    -- .azure .circleci .github 'azure-pipelines*.yml' \
+    | sed -E -e 's/^ORG_GRADLE_PROJECT_//' -e 's/[=:].*//' | sort -u)
+  if [ -n "$properties" ] && [[ $properties != *$'\n'* ]]; then
+    echo "-P$properties=$jdk"
+  fi
 }
 
 # Text for Claude Code that names the commits that the pull request's branch merged and
@@ -6111,10 +6144,12 @@ job that was cancelled; fix only the failures that are not transient."
   # tests, because `rerun-failed-ci` names the first task that failed, but the failed
   # tests of every task.  For the same reason, a `--tests` filter can name a test of
   # another task and select no test, and Gradle reports no error if another filter of
-  # the command selects a test.
-  gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\3\t\4/p' \
+  # the command selects a test.  The command ends with the option that gradle_jdk_option
+  # prints for the job, if any, as in "`./gradlew :test --tests ATest.testFoo
+  # -PjdkTestVersion=11`", so a task that fails on two JDKs yields two commands.
+  gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +(.*): (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\1\t\4\t\5/p' \
     <<< "$rerun_output" \
-    | while IFS=$'\t' read -r task rest; do
+    | while IFS=$'\t' read -r job task rest; do
       tests=""
       if [[ $task == *[Tt]est ]] \
         && [[ $rest =~ \;\ failed\ tests:\ ([A-Za-z0-9_., ]+)$ ]] \
@@ -6124,7 +6159,8 @@ job that was cancelled; fix only the failures that are not transient."
           tests+=" --tests $filter"
         done
       fi
-      echo "\`./gradlew $task$tests\`"
+      jdk_option=$(gradle_jdk_option "$job")
+      echo "\`./gradlew $task$tests${jdk_option:+ $jdk_option}\`"
     done | sort -u | paste -s -d , - | sed 's/,/, /g')
   gradle_context=""
   if [ -n "$gradle_commands" ]; then
@@ -6148,6 +6184,17 @@ run, run the test's class in the task that contains the test, or run that whole 
 After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task."
+    if [[ $gradle_commands == *" -P"* ]]; then
+      gradle_context+="
+
+A \`-P\` option in a command makes Gradle use the JDK of the CI job that failed.  Keep \
+that option whenever you run the task, because the failure might not occur on another \
+JDK.  A test can fail on this machine only because an earlier run on a newer JDK left \
+class files in a directory of the test resources, such as \`build/resources/test\`; then \
+the output contains \"class file has wrong version\" or \"UnsupportedClassVersionError\".  \
+To delete those files, run the \`cleanProcessTestResources\` task of the project before \
+the test task, as in \`./gradlew :cleanProcessTestResources :test\`."
+    fi
   fi
   # Set lint_diff_paths from lines of the output of `rerun-failed-ci` such as "  build:
   # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
