@@ -455,6 +455,12 @@
 # can rely on behavior that the pull request changes.  failed_test_files says how this
 # finds the source file of a test.
 #
+# This also tells Claude Code which other open pull requests of the base repository have
+# a branch that contains some of the pull request's own commits, as when one pull request
+# builds on another.  The code that Claude Code fixes can be in such a branch too, so this
+# tells Claude Code to report each such pull request that needs the fix, but not to change
+# its branch.
+#
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
 # that contains "; ci-lint-diff reported it, from the diagnostics in FILE"), then this
@@ -1525,6 +1531,74 @@ request changes no file in the test's directory:
 
 $(head -n 20 <<< "$test_related")"
   fi
+}
+
+# Text for Claude Code that names the other open pull requests whose branches contain
+# some of the pull request's own commits, as the header comment of this file describes
+# them, or the empty string if there is no such pull request or if this cannot compute
+# them.
+other_prs_context=""
+
+# Sets other_prs_context.  It names each pull request by its number, its branch, and the
+# abbreviated hash of its head commit, as in "#2085 (branch class-type-subtyping, at
+# 9f51fe10f)".  This fetches the head commits that this repository lacks, without asking
+# for a username or password, and creates no ref.  Call it only after pull_upstream, for
+# the reason that set_pr_base gives.
+set_other_prs_context() {
+  local own own_count pr_number prs number branch oid missing lines=""
+  local skipped="so this does not name the other pull requests that contain the pull request's commits."
+  # set_merged_context reports a failure of set_pr_base.
+  set_pr_base || return 0
+  own=$(git rev-list --first-parent HEAD "^$pr_base_oid")
+  if [ -z "$own" ]; then
+    return 0
+  fi
+  own_count=$(wc -l <<< "$own")
+  # Each line is the number, head commit, and branch of an open pull request other than
+  # this one, separated by spaces.  A branch's name contains no space.
+  if ! pr_number=$(gh pr view --json number --jq .number 2> /dev/null) \
+    || ! prs=$(gh pr list --repo "$pr_base_url" --state open --limit 1000 \
+      --json number,headRefOid,headRefName \
+      --jq ".[] | select(.number != $pr_number) | \"\(.number) \(.headRefOid) \(.headRefName)\"" \
+      2> /dev/null); then
+    echo "$PROGRAM: the open pull requests could not be read, $skipped" >&2
+    return 0
+  fi
+  if [ -z "$prs" ]; then
+    return 0
+  fi
+  missing=$(while read -r _ oid _; do
+    git cat-file -e "$oid^{commit}" 2> /dev/null || echo "$oid"
+  done <<< "$prs")
+  if [ -n "$missing" ]; then
+    local -a missing_oids
+    mapfile -t missing_oids <<< "$missing"
+    if ! GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git fetch -q --no-write-fetch-head \
+      "$pr_base_url" "${missing_oids[@]}" 2> /dev/null; then
+      echo "$PROGRAM: the head commits of some open pull requests could not be fetched, so this might not name every other pull request that contains the pull request's commits." >&2
+    fi
+  fi
+  while read -r number oid branch; do
+    if git cat-file -e "$oid^{commit}" 2> /dev/null \
+      && [ "$(git rev-list --count --first-parent HEAD "^$pr_base_oid" "^$oid")" -lt "$own_count" ]; then
+      lines+="
+- #$number (branch $branch, at ${oid:0:9})"
+    fi
+  done <<< "$prs"
+  if [ -z "$lines" ]; then
+    return 0
+  fi
+  other_prs_context="
+
+The branches of these other open pull requests contain some of this pull request's own \
+commits:
+$lines
+
+If you fix code that this pull request's own commits added, then for each of these pull \
+requests, check whether its branch contains that code too, as with \`git merge-base \
+--is-ancestor COMMIT HEAD_COMMIT\`, where COMMIT is the commit that added the code and \
+HEAD_COMMIT is the commit after \"at\" above.  Tell me which of these pull requests need the \
+fix.  Do not change their branches."
 }
 
 # Prints an extended regular expression that matches $1 literally:  $1, with a backslash
@@ -6453,6 +6527,7 @@ if [ "$rewrap_pushed" = true ] \
   exit 0
 fi
 set_merged_context
+set_other_prs_context
 set_lint_diff_context
 echo "$PROGRAM: running Claude." >&2
 
@@ -6603,7 +6678,7 @@ test then passes, ignore that failure.  If it fails again with the same warning,
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${pull_upstream_context}${rerun_steps_context}\
 ${failed_hooks_context}${rewrap_context}${reformat_context}\
-${merged_context}
+${merged_context}${other_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \
