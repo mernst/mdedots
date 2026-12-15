@@ -397,7 +397,11 @@
 # --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
 # class named alone selects every test of that class.  A filter can select no test, as
 # when the test belongs to a task other than the one that the line names, so this tells
-# Claude Code to check that the command runs every test that the line names.
+# Claude Code to check that the command runs every test that the line names.  If one of
+# the tasks is a test task, whose name ends in "test" or "Test", and `gradle-test-classpath`
+# is on the PATH, this also tells Claude Code to run and debug a test with `java`,
+# `jshell`, and `javac` on the classpath that `gradle-test-classpath` prints, which
+# avoids a wait for `build-slot` at each step.
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -6148,6 +6152,24 @@ run, run the test's class in the task that contains the test, or run that whole 
 After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task."
+    # A test task's name ends in "test" or "Test", as in "`./gradlew :framework:test`".  The
+    # backquotes are literal.
+    # shellcheck disable=SC2016
+    if command -v gradle-test-classpath > /dev/null \
+      && grep -q -E '`\./gradlew [^ `]*[Tt]est[ `]' <<< "$gradle_commands"; then
+      gradle_context+="
+
+Each Gradle run waits for \`build-slot\` and can take minutes.  To run or debug a test \
+many times, run Gradle less:  after a Gradle run of a test task has compiled the \
+classes, write the task's classpath to a file in a scratch directory, once, with \
+\`build-slot gradle-test-classpath TASK > CPFILE\` in the top-level directory of the \
+working copy, where TASK is the task, as in \`:test\`.  Then run a JUnit 4 test class \
+with \`java -cp \"\$(cat CPFILE)\" org.junit.runner.JUnitCore CLASS\`, and try other code \
+with \`jshell --class-path \"\$(cat CPFILE)\"\`.  After you edit a source file, compile \
+each edited file into another scratch directory with \`javac -d DIR -cp \"\$(cat CPFILE)\" \
+SOURCE.java ...\` and put DIR first on the classpath, as in \`java -cp \"DIR:\$(cat \
+CPFILE)\"\`.  Confirm the fix with Gradle before you commit, as described above."
+    fi
   fi
   # Set lint_diff_paths from lines of the output of `rerun-failed-ci` such as "  build:
   # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
