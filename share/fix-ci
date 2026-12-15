@@ -30,10 +30,12 @@
 # `git push` pushes to, if the current branch is behind it, as when another clone or a
 # reviewer pushed to that branch.  This fast-forwards even when it does not run
 # `git-pull-upstream`, as when the pull request is blocked by an open prerequisite.  Then
-# the builds that this runs, and Claude Code, see the commit that the CI tested.  If the
-# two branches have diverged, or if the fast-forward fails, as when uncommitted changes
-# conflict with it, this says so, tells Claude Code to bring the current branch up to
-# date before it commits, and continues.
+# the builds that this runs, and Claude Code, see the commit that the CI tested.  If git
+# refuses the fast-forward because a file that the remote commits change has uncommitted
+# changes, this applies the changes of the remote commits to the uncommitted changes and
+# moves the current branch to the remote branch's head.  If the two branches have
+# diverged, or if those changes do not apply cleanly, this says so, tells Claude Code to
+# bring the current branch up to date before it commits, and continues.
 #
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
@@ -901,24 +903,25 @@ discard_formatter_changes() {
   fi
 }
 
-# Moves the current branch from HEAD to commit $1, whose parent is HEAD, and keeps the
-# uncommitted changes, both staged and unstaged, in place:  applies the changes of commit
-# $1 to the index and to the files in the working copy, with `git apply`, then runs
-# `git reset --soft $1`.  Unlike `git merge --ff-only`, this succeeds when a file that
-# commit $1 changes has uncommitted changes, so long as the changes of commit $1 apply
-# cleanly to both the index and the files.  Each change of commit $1 applies cleanly only
-# if the 3 lines before it and the 3 lines after it are unchanged.  This runs `git apply`
-# in the top-level directory, because from a subdirectory `git apply` skips each path
-# outside that subdirectory, and it applies the added lines exactly as commit $1 has
-# them, whatever the setting of `apply.whitespace`.  Returns 0 on success.  Returns 1, and changes
-# nothing, if the parent of commit $1 is not HEAD or the changes do not apply cleanly to
-# both.  If a step fails after the checks pass, this undoes the earlier steps and
-# returns 1; if the undoing fails, this exits with status 1.
+# Moves the current branch from HEAD to commit $1, a descendant of HEAD, and keeps the
+# uncommitted changes, both staged and unstaged, in place:  applies the changes from HEAD
+# to commit $1 (the changes of every commit between them) to the index and to the files
+# in the working copy, with `git apply`, then runs `git reset --soft $1`.  Unlike `git
+# merge --ff-only`, this succeeds when a file that those commits change has uncommitted
+# changes, so long as the changes from HEAD to commit $1 apply cleanly to both the index
+# and the files.  Each change applies cleanly only if the 3 lines before it and the 3
+# lines after it are unchanged.  This runs `git apply` in the top-level directory,
+# because from a subdirectory `git apply` skips each path outside that subdirectory, and
+# it applies the added lines exactly as commit $1 has them, whatever the setting of
+# `apply.whitespace`.  Returns 0 on success.  Returns 1, and changes nothing, if commit
+# $1 is not a descendant of HEAD or the changes do not apply cleanly to both.  If a step
+# fails after the checks pass, this undoes the earlier steps and returns 1; if the
+# undoing fails, this exits with status 1.
 apply_commit_under_uncommitted_changes() {
-  local patch=$tmp_dir/apply-commit.diff head parent toplevel
+  local patch=$tmp_dir/apply-commit.diff head toplevel
   head=$(git rev-parse -q --verify HEAD)
-  parent=$(git rev-parse -q --verify "$1^")
-  if [ -z "$head" ] || [ "$head" != "$parent" ] \
+  if [ -z "$head" ] || [ "$head" = "$(git rev-parse -q --verify "$1^{commit}")" ] \
+    || ! git merge-base --is-ancestor "$head" "$1" 2> /dev/null \
     || ! toplevel=$(git rev-parse --show-toplevel); then
     return 1
   fi
@@ -2735,10 +2738,14 @@ fast_forward_context=""
 # Fast-forwards the current branch to the pull request's branch in the remote that `git
 # push` pushes to, if that branch holds commits that the current branch lacks and the
 # current branch holds none that it lacks.  Fetches that branch into its remote-tracking
-# branch, such as origin/my-feature, first.  Prints a message if this fast-forwards.  If
-# the two branches have diverged or the fast-forward fails, prints a message and sets
-# fast_forward_context.  Does nothing if HEAD is detached, if `git push` has no remote to
-# push to, or if the pull request or its branch cannot be read.
+# branch, such as origin/my-feature, first.  If git refuses the fast-forward, as when a
+# file that the remote commits change has uncommitted changes, applies the changes of the
+# remote commits to the uncommitted changes and moves the current branch to that branch's
+# head (see apply_commit_under_uncommitted_changes).  Prints a message if this
+# fast-forwards or applies.  If the two branches have diverged or the changes do not
+# apply cleanly, prints a message and sets fast_forward_context.  Does nothing if HEAD is
+# detached, if `git push` has no remote to push to, or if the pull request or its branch
+# cannot be read.
 fast_forward_to_pr_branch() {
   local branch_ref push_remote pr_branch tracking_ref remote_commit short_commit merge_output
   branch_ref=$(git symbolic-ref -q HEAD) || return 0
@@ -2772,7 +2779,13 @@ the current branch, and resolve any conflicts."
     echo "$PROGRAM: fast-forwarded the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote." >&2
     return 0
   fi
-  echo "$PROGRAM: could not fast-forward the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote:" >&2
+  # Git refused because a file that the remote commits change has uncommitted changes, or
+  # for another reason, such as an untracked file that the remote commits would overwrite.
+  if apply_commit_under_uncommitted_changes "$remote_commit"; then
+    echo "$PROGRAM: applied the changes up to $short_commit, the head of branch $pr_branch in remote $push_remote, to the uncommitted changes and moved the current branch to $short_commit." >&2
+    return 0
+  fi
+  echo "$PROGRAM: could not fast-forward the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote, nor apply the changes up to it to the uncommitted changes:" >&2
   printf '%s\n' "$merge_output" >&2
   # Each file that has uncommitted changes and that the remote commits change, one per
   # line.
@@ -2792,7 +2805,8 @@ $merge_output"
 
 The current branch is behind branch $pr_branch in remote $push_remote, whose head is \
 commit $short_commit, which is the commit that the CI tested.  \`fix-ci\` could not \
-fast-forward the current branch to commit $short_commit, because $reason
+fast-forward the current branch to commit $short_commit, nor apply the changes up to it \
+cleanly to the uncommitted changes, because $reason
 
 Before you commit anything, bring the current branch up to date with commit \
 $short_commit, for example by setting the uncommitted changes aside, running \
