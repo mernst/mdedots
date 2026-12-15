@@ -459,7 +459,8 @@
 # a branch that contains some of the pull request's own commits, as when one pull request
 # builds on another.  The code that Claude Code fixes can be in such a branch too, so this
 # tells Claude Code to report each such pull request that needs the fix, but not to change
-# its branch.
+# its branch.  This omits a pull request whose head branch is the pull request's own head
+# branch, because pushing the fix also fixes that pull request.
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
@@ -1539,27 +1540,46 @@ $(head -n 20 <<< "$test_related")"
 # them.
 other_prs_context=""
 
-# Sets other_prs_context.  It names each pull request by its number, its branch, and the
-# abbreviated hash of its head commit, as in "#2085 (branch class-type-subtyping, at
-# 9f51fe10f)".  This fetches the head commits that this repository lacks, without asking
-# for a username or password, and creates no ref.  Call it only after pull_upstream, for
-# the reason that set_pr_base gives.
+# Sets other_prs_context.  It names each pull request by its number and the abbreviated
+# hash of its head commit, as in "#2085 (at 9f51fe10f)".  It omits the branch's name,
+# because anyone who can open a pull request chooses that name, and Claude Code, which
+# runs without permission checks, could obey an instruction in the name.
+# The pull request's own commits are those in neither its base branch nor the base
+# repository's default branch.  The base branch can lag behind the default branch, and
+# then a commit that the base branch lacks can be an ordinary commit of the default
+# branch, which many unrelated pull requests contain.
+# This fetches the commits that this repository lacks, without asking for a username or
+# password, and creates no ref.  Call it only after pull_upstream, for the reason that
+# set_pr_base gives.
 set_other_prs_context() {
-  local own own_count pr_number prs number branch oid missing lines=""
+  local default_oid own own_count pr_head prs number oid missing lines=""
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
-  own=$(git rev-list --first-parent HEAD "^$pr_base_oid")
+  # In the output of `git ls-remote`, HEAD is the head commit of the default branch.
+  default_oid=$(GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git ls-remote "$pr_base_url" HEAD 2> /dev/null \
+    | awk '$2 == "HEAD" { print $1 }')
+  if [ -z "$default_oid" ] \
+    || { ! git cat-file -e "$default_oid^{commit}" 2> /dev/null \
+      && ! GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git fetch -q --no-write-fetch-head "$pr_base_url" "$default_oid" 2> /dev/null; }; then
+    echo "$PROGRAM: the head of the base repository's default branch could not be read, $skipped" >&2
+    return 0
+  fi
+  own=$(git rev-list --first-parent HEAD "^$pr_base_oid" "^$default_oid")
   if [ -z "$own" ]; then
     return 0
   fi
   own_count=$(wc -l <<< "$own")
-  # Each line is the number, head commit, and branch of an open pull request other than
-  # this one, separated by spaces.  A branch's name contains no space.
-  if ! pr_number=$(gh pr view --json number --jq .number 2> /dev/null) \
-    || ! prs=$(gh pr list --repo "$pr_base_url" --state open --limit 1000 \
-      --json number,headRefOid,headRefName \
-      --jq ".[] | select(.number != $pr_number) | \"\(.number) \(.headRefOid) \(.headRefName)\"" \
+  # pr_head is the id of the pull request's head repository and the name of its head
+  # branch, as a JSON array.
+  # Each line of prs is the number and head commit, separated by a space, of an open pull
+  # request with a different head repository or head branch, and thus not this one.
+  if ! pr_head=$(gh pr view --json headRepository,headRefName \
+    --jq '[.headRepository.id, .headRefName] | tojson' 2> /dev/null) \
+    || ! prs=$(PR_HEAD=$pr_head gh pr list --repo "$pr_base_url" --state open --limit 1000 \
+      --json number,headRefOid,headRepository,headRefName \
+      --jq '.[] | select(([.headRepository.id, .headRefName] | tojson) != env.PR_HEAD)
+        | "\(.number) \(.headRefOid)"' \
       2> /dev/null); then
     echo "$PROGRAM: the open pull requests could not be read, $skipped" >&2
     return 0
@@ -1567,7 +1587,7 @@ set_other_prs_context() {
   if [ -z "$prs" ]; then
     return 0
   fi
-  missing=$(while read -r _ oid _; do
+  missing=$(while read -r _ oid; do
     git cat-file -e "$oid^{commit}" 2> /dev/null || echo "$oid"
   done <<< "$prs")
   if [ -n "$missing" ]; then
@@ -1578,11 +1598,11 @@ set_other_prs_context() {
       echo "$PROGRAM: the head commits of some open pull requests could not be fetched, so this might not name every other pull request that contains the pull request's commits." >&2
     fi
   fi
-  while read -r number oid branch; do
+  while read -r number oid; do
     if git cat-file -e "$oid^{commit}" 2> /dev/null \
-      && [ "$(git rev-list --count --first-parent HEAD "^$pr_base_oid" "^$oid")" -lt "$own_count" ]; then
+      && [ "$(git rev-list --count --first-parent HEAD "^$pr_base_oid" "^$default_oid" "^$oid")" -lt "$own_count" ]; then
       lines+="
-- #$number (branch $branch, at ${oid:0:9})"
+- #$number (at ${oid:0:9})"
     fi
   done <<< "$prs"
   if [ -z "$lines" ]; then
