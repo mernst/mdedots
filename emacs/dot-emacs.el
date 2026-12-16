@@ -21,6 +21,7 @@
 (package-activate-all)
 
 (setq load-prefer-newer t)
+(setq use-package-always-ensure t) 
 
 (add-to-list 'load-path "~/emacs")
 (add-to-list 'load-path "~/emacs/mew/elisp")
