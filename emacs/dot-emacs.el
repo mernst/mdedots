@@ -1889,10 +1889,7 @@ This can make comparisons easier."
  ;; If there is more than one, they won't work right.
  '(jdee-server-dir (expand-file-name "~/.emacs.d/jdee-server"))
  '(package-selected-packages
-   '(0blayout ;; apheleia
-     atomic-chrome
-	      ;; auto-compile
-	      cargo claude-code
+   '(0blayout apheleia atomic-chrome auto-compile cargo claude-code
               dtrt-indent eat editorconfig eglot faceup flycheck
               groovy-mode idlwave kotlin-mode lsp-java lsp-ui magit
               org python python-mode recompile-on-save rg rustic
