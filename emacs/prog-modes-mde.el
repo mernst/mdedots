@@ -12,6 +12,7 @@
 ;; (require 'tree-sitter)
 ;; (require 'tree-sitter-langs)
 (use-package treesit-auto
+  :ensure t
   ;; :custom
   ;; (treesit-auto-install 'prompt)
   :config
@@ -293,11 +294,11 @@ if point is not in a function."
 ;; (add-hook 'java-mode-hook #'lsp)
 
 ;; TODO: Why is all this at the top level?
-(use-package flycheck)
+(use-package flycheck :ensure t)
 ;; (use-package yasnippet :config (yas-global-mode))
 ;; (use-package lsp-mode :hook ((lsp-mode . lsp-enable-which-key-integration)))
 ;; (use-package lsp-ui)
-(use-package which-key :config (which-key-mode))
+(use-package which-key :ensure t :config (which-key-mode))
 ;; (use-package lsp-treemacs)
 ;; (use-package dap-mode :after lsp-mode :config (dap-auto-configure-mode))
 ;; (use-package dap-java :ensure nil)
