@@ -88,7 +88,10 @@
 # task TASK failed", where the last component of TASK contains "spotless" or "format"
 # (with its first letter in either case), as in ":framework:spotlessJavaCheck".  (The
 # line names the first task that failed in the job's last Gradle build, which can be a
-# task other than the formatting check, such as ":compileJava".)  This runs those Gradle
+# task other than the formatting check, such as ":compileJava".  If that build reports
+# no failure, as when a script such as Randoop's `scripts/test-misc.sh` runs Gradle again
+# after a formatting task fails, the line names the last formatting task that failed in
+# an earlier build.)  This runs those Gradle
 # tasks on HEAD before any step, as in `./gradlew :framework:spotlessJavaCheck`, in the
 # same way that it runs a script, as the script of a step named "formatting check".  If
 # they succeed, this then reruns the failed steps of those jobs too, because a
