@@ -193,7 +193,7 @@ If a branch can be pushed only to a URL, then its directory is the wrong one:  s
 * When I ask whether a pull request can be simplified, I am asking about the code/comments/etc.  I do not care about the size of the diff.
 * When addressing a code review comment from GitHub:
   * If the code review comment is valid and you take action on it, do not reply, but merely click "resolved".
-  * If the code review comment is flawed in some way and you do not take action on it, then reply.
+  * If the code review comment is not worth fixing or is flawed in some way, and you do not take action on it, then reply.
 
 ## Claude Code
 
