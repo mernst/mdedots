@@ -6200,6 +6200,13 @@ another JDK version.  Before you push a fix, check the fix in the configuration 
 job that did not run, such as each JDK version, when this machine can run it.  \
 Otherwise, the push can reveal a new failure of such a job and require another round of \
 CI."
+    if [ -n "$blocked_context" ]; then
+      # On a blocked pull request, `cancel-blocked-ci` cancels jobs, and a "Not run"
+      # line names a cancelled job as one that did not succeed.
+      not_run_context="${not_run_context}  Because \`cancel-blocked-ci\` cancelled some \
+jobs, check only the jobs of a \"Not run, because\" line that names a job that failed \
+for a non-transient reason; ignore a line that names only jobs that were cancelled."
+    fi
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
