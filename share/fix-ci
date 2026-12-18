@@ -157,6 +157,25 @@
 #    for them.  A script can depend on the CI service's environment, such as an
 #    environment variable or a file that an earlier step made, so it can fail on this
 #    machine even where the CI failure does not recur; this tells Claude Code so.
+#    In particular, a script can fail because this machine lacks a program that the CI
+#    machine has, as when one of the last 5 non-blank lines of its output is
+#    "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)"
+#    or "./run.sh: line 3: xvfb-run: command not found" (missing_program_re lists the
+#    forms that this recognizes).  Then the script stopped before the build or the tests
+#    that failed in CI.  So if `rerun-failed-ci` names, for the jobs that ran the
+#    script, a failed Gradle task, with the same arguments for each job (as described
+#    below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`), none of those
+#    jobs has another failed step (whose task it might be), the task does not publish
+#    (which `fix-ci` would not run, as for a script), and the top-level directory of the
+#    working copy has an executable `gradlew`, then this runs that task on HEAD in
+#    place of the script, as in `./gradlew :systemTest --tests
+#    RandoopSystemTest.runJDKTest`, in the same way and in the same environment as it
+#    reruns a script, plus each variable that the script exports with a command `export
+#    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`.  It gives Claude
+#    Code the line that shows the missing program, the command, its exit status, the end
+#    of its output in place of the end of the script's output, and the file that holds
+#    its output.  If this does not run such a task, it gives Claude Code the line and
+#    tells it to determine some other way whether the CI failure recurs.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -409,7 +428,14 @@
 # --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
 # class named alone selects every test of that class.  A filter can select no test, as
 # when the test belongs to a task other than the one that the line names, so this tells
-# Claude Code to check that the command runs every test that the line names.
+# Claude Code to check that the command runs every test that the line names.  If
+# `rerun-failed-ci` wrote the failed steps, the command starts with each variable that
+# the script of a failed step of the job exports with a command `export NAME=VALUE`, as
+# in `ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest` for the script
+# `export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh`,
+# because such a variable can select how the task runs, such as the JDK on which it runs
+# the tests.  It omits a variable whose value contains a character that is special to
+# the shell, such as "$".
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -3471,7 +3497,7 @@ risky_jq='
     "\\bsudo\\b|\\bdoas\\b|--(global|system)(\\s|=|$)|\\b(npm|pnpm|yarn)\\b[^\\n]*\\s-g\\b"
     + "|\\bpip3?\\s+install\\b|\\b(pre-commit|prek)\\s+install\\b"
     + "|\\bgit(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*\\s+(push|clean)\\b"
-    + "|\\bgradlew?\\b[^\\n]*\\spublish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
+    + "|\\bgradlew?\\b[^\\n]*[\\s:]publish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
     + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
     + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";'
 # A jq program that reads the failed steps that `rerun-failed-ci` wrote, a JSON list of
@@ -3772,6 +3798,199 @@ hook_formatting_re="$formatting_line_re"'hook [^ ;]+ modified files'
 # task that failed first in a job, as in "; Gradle task :framework:spotlessJavaCheck
 # failed", and captures the task, as in ":framework:spotlessJavaCheck".
 gradle_task_re='; Gradle task (:?[A-Za-z0-9_][A-Za-z0-9_:.-]*) failed'
+
+# Prints the arguments of `./gradlew` that run the Gradle task that $1, a line of the
+# output of `rerun-failed-ci`, reports as failed, as in ":compileJava" for "  build: not
+# transient; Gradle task :compileJava failed: ...", and returns status 0.  Prints nothing
+# and returns status 1 if $1 names no failed Gradle task, or if $1 is a line of a job's
+# run history, such as "    run 1: not transient; ...", which describes an earlier run,
+# not the latest failure.  If $1 ends with the tests that failed, each named by its class
+# and method or by its class alone, as in "; failed tests: ATest.testFoo,
+# org.example.BTest", the arguments include a `--tests` filter for each name, as in
+# ":test --tests ATest.testFoo --tests org.example.BTest"; the filter of a class named
+# alone selects every test of that class.  The arguments run every test of the task if
+# `rerun-failed-ci` omits some of the tests (with ", and N more") or if some test's name
+# is not made of plain Java names, such as "Outer$Inner", which the shell would expand.
+# They include no `--tests` option for a task whose name does not end in "test" or
+# "Test", such as ":framework:checkInterning", because Gradle rejects that option for a
+# task that does not run tests.  Such a line can name both a task that is not a test
+# task and failed tests, because `rerun-failed-ci` names the first task that failed, but
+# the failed tests of every task.  For the same reason, a `--tests` filter can name a
+# test of another task and select no test, and Gradle reports no error if another filter
+# of the command selects a test.
+gradle_task_arguments() {
+  local line=$1 task rest tests="" filters filter
+  local task_line_re='^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$'
+  if [[ $line =~ ^\ +run\ [0-9]+: ]] || ! [[ $line =~ $task_line_re ]]; then
+    return 1
+  fi
+  task=${BASH_REMATCH[3]}
+  rest=${BASH_REMATCH[4]}
+  if [[ $task == *[Tt]est ]] \
+    && [[ $rest =~ \;\ failed\ tests:\ ([A-Za-z0-9_., ]+)$ ]] \
+    && [[ ${BASH_REMATCH[1]} != *" more" ]]; then
+    read -r -a filters <<< "${BASH_REMATCH[1]//,/ }"
+    for filter in "${filters[@]}"; do
+      tests+=" --tests $filter"
+    done
+  fi
+  printf '%s%s\n' "$task" "$tests"
+}
+
+# Matches a line of a script's output that shows that the script failed because this
+# machine lacks a program that the CI machine has, as in "/sbin/start-stop-daemon:
+# unable to stat /usr/bin/Xvfb (No such file or directory)", "./run.sh: line 3:
+# xvfb-run: command not found", "sh: 1: xvfb-run: not found", "./run.sh: line 3:
+# /usr/bin/Xvfb: No such file or directory", or "/usr/bin/env: 'python2': No such file or
+# directory".  A "not found" line must name, before the program, a line number (as bash
+# and dash do) or the shell, so that this does not match an ordinary error message such
+# as "error: key: not found".
+missing_program_re='unable to stat /(usr/)?s?bin/[^ ]+ \(No such file or directory\)|(: line [0-9]+|: [0-9]+|^(ba|da)?sh): [^ :]+: (command )?not found$|(^|: )/(usr/)?s?bin/[^ :]+: No such file or directory$|^/usr/bin/env: .+: No such file or directory$'
+
+# Prints the line of file $1, the output of a script that failed, that shows that the
+# script failed because this machine lacks a program that the CI machine has, and returns
+# status 0.  That line is the last line that missing_program_re matches among the last 5
+# non-blank lines of file $1.  A script that runs under `set -e` stops at such a failure,
+# so such a line near the end of the output shows that the script stopped before the
+# commands after the missing program, such as the build or the tests that failed in CI.
+# Prints nothing and returns status 1 if file $1 has no such line.
+missing_program_line() {
+  local line
+  line=$(grep -v -E '^[[:space:]]*$' -- "$1" | tail -n 5 \
+    | grep -E -e "$missing_program_re" | tail -n 1)
+  [ -n "$line" ] || return 1
+  printf '%s\n' "$line"
+}
+
+# Prints, one per line, each assignment NAME=VALUE that the script in file $1 exports
+# with a command `export NAME=VALUE`, as "ORG_GRADLE_PROJECT_jdkTestVersion=25" for the
+# script "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh".
+# It omits an assignment whose value contains a character that is special to the shell,
+# such as "$" or a quote, because the shell would change such a value.  It ignores a
+# comment, which starts with a "#" at the beginning of a line or after whitespace, as in
+# "# export ORG_GRADLE_PROJECT_jdkTestVersion=8".
+script_exports() {
+  sed -E -e 's/(^|[[:space:]])#.*$//' -- "$1" \
+    | grep -o -E '(^|[[:space:];&|(])export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:=,+@%-]*([[:space:];&|)]|$)' \
+    | sed -E -e 's/^.*export[[:space:]]+//' -e 's/[[:space:];&|)]$//'
+}
+
+# Prints, separated by spaces and each once, the assignments NAME=VALUE that the scripts
+# of the failed steps of CI job $1, such as "systemTest_jdk25", export, as script_exports
+# prints them, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can
+# select how a Gradle task runs, such as the JDK on which it runs the tests.  Prints
+# nothing if `rerun-failed-ci` did not write the failed steps or if `jq` cannot read them.
+job_exports() {
+  # failed_steps_file is set by the code that runs `rerun-failed-ci`.
+  if [ -z "$failed_steps_file" ] || ! [ -s "$failed_steps_file" ]; then
+    return 0
+  fi
+  script_exports <(jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
+    "$failed_steps_file" 2> /dev/null) | sort -u | paste -s -d ' ' -
+}
+
+# Text for Claude Code that run_failed_task_instead set, which follows the text about a
+# failed step's script, or the empty string.
+missing_program_note=""
+# The file that holds the output of the Gradle task that run_failed_task_instead ran, or
+# the empty string if it ran none.
+missing_program_task_output=""
+
+# Handles a failed step whose script failed on this machine because this machine lacks a
+# program that the CI machine has, as missing_program_line printed it in $3, such as
+# "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)".
+# The script's failure then tells nothing about the CI failure.  $1 is the step, a JSON
+# object with the key "jobs", whose value lists the names of the CI jobs that ran the
+# script, such as ["systemTest_jdk25"]; $2 is the file that holds the script, such as
+# "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh"; $4 is
+# the top-level directory of the working copy; and $5 is a file to which this writes the
+# output of the Gradle task that it runs.
+# If, for the jobs of step $1, `rerun-failed-ci` names failed Gradle tasks that give
+# exactly one distinct list of arguments of `./gradlew` (as gradle_task_arguments gives
+# them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
+# has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
+# of a job, not of a step), the command does not match `risky` (which risky_jq defines,
+# as for a script that publishes), and directory $4 holds an executable `gradlew`, then
+# this runs `./gradlew` with those arguments in directory $4, as rerun_failed_steps runs
+# a script:  under step_runner and in the environment step_env, to which it adds the
+# variables that the script exports (as script_exports prints them).  It sets
+# missing_program_task_output to file $5, and missing_program_note to text that gives the
+# line $3, the command, and its result.  Otherwise, it sets missing_program_task_output
+# to the empty string, and missing_program_note to text that gives the line $3 and tells
+# Claude Code to determine some other way whether the CI failure recurs.  If this shell
+# receives a signal while the Gradle task runs, this exits, as run_step does.
+run_failed_task_instead() {
+  local step_json=$1 script_file=$2 missing_line=$3 toplevel=$4 task_output_file=$5
+  missing_program_task_output=""
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  local job line arguments all_arguments="" job_step_count other_steps=false
+  while IFS= read -r job; do
+    # failed_steps_file is set by the code that runs `rerun-failed-ci`.
+    job_step_count=$(jq --arg job "$job" '[.[]? | select(.job == $job)] | length' \
+      "$failed_steps_file" 2> /dev/null)
+    if [ "$job_step_count" != 1 ]; then
+      other_steps=true
+    fi
+    while IFS= read -r line; do
+      if [[ $line == "  $job: "* ]] && arguments=$(gradle_task_arguments "$line"); then
+        all_arguments+="$arguments"$'\n'
+      fi
+    done <<< "$rerun_output"
+  done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
+  all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u)
+  missing_program_note="  The end of its output shows that it failed because this \
+machine lacks a program that the CI machine has:
+
+  $missing_line
+
+So the script stopped before the commands that follow that program, such as the build or \
+the tests that failed in CI, and its failure tells nothing about the CI failure."
+  local exports=()
+  mapfile -t exports < <(script_exports "$script_file")
+  local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
+  if [ -n "$all_arguments" ] \
+    && [ "$(jq -n --arg script "$command_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
+    missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
+other way.  Do not run \`$command_text\`, the Gradle task that \`rerun-failed-ci\` \
+reports as failed in CI, because it can publish or change this machine's configuration."
+    return 0
+  fi
+  if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
+    || [ "$other_steps" = true ] || ! [ -x "$toplevel/gradlew" ]; then
+    missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
+other way, such as by running the Gradle task that failed in CI, if \`rerun-failed-ci\` \
+names one, with the environment variables that the script sets."
+    return 0
+  fi
+  local task_args=() status start_seconds timeout_note="" result
+  read -r -a task_args <<< "$all_arguments"
+  echo "$PROGRAM: the script failed because this machine lacks a program that the CI machine has:" >&2
+  echo "  $missing_line" >&2
+  echo "$PROGRAM: so this runs the Gradle task that rerun-failed-ci reports as failed in CI instead:  $command_text" >&2
+  start_seconds=$SECONDS
+  run_step "$task_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" \
+    "${exports[@]}" ./gradlew "${task_args[@]}"
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    result="succeeded on HEAD"
+  else
+    if step_timed_out "$status" "$start_seconds"; then
+      timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` \
+stopped it"
+    fi
+    result="failed on HEAD with exit status $status$timeout_note"
+  fi
+  echo "$PROGRAM: \`$command_text\` $result." >&2
+  missing_program_task_output=$task_output_file
+  missing_program_note+="  Therefore, in place of the script, \`fix-ci\` ran the Gradle task \
+that \`rerun-failed-ci\` reports as failed in CI, in the top-level directory of the \
+working copy, in the same environment as the script, to which it added the variables \
+that the script exports:
+
+  $command_text
+
+That command $result.  File $task_output_file holds its output."
+}
 
 # Matches the last component of the name of a Gradle formatting task, as in
 # "spotlessJavaCheck" or "checkFormat".
@@ -4259,7 +4478,7 @@ If no failure recurs, change no code."
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file command=() status
     local script_note="" timeout_note="" hook_note="" hook job start_seconds
-    local tmpdir_note="" macos_tmpdir lint_diff_note
+    local tmpdir_note="" macos_tmpdir lint_diff_note missing_line
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
       skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
@@ -4315,6 +4534,13 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
     fi
     run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" "${command[@]}"
     status=$?
+    missing_program_note=""
+    missing_program_task_output=""
+    if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
+      && missing_line=$(missing_program_line "$step_output_file"); then
+      run_failed_task_instead "$step_json" "$script_file" "$missing_line" "$toplevel" \
+        "$tmp_dir/step-$n-task.out"
+    fi
     if [ "$hook" = true ]; then
       while IFS= read -r job; do
         reran_hook_jobs+="$job"$'\n'
@@ -4354,7 +4580,7 @@ $restored_files
     fi
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
-    failure_output_files+=("$step_output_file")
+    failure_output_files+=("${missing_program_task_output:-$step_output_file}")
     failure_steps+=("$step")
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
@@ -4365,7 +4591,7 @@ environment${tmpdir_note}.  The script${script_note} was:
 $(< "$script_file")
 
 It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
-holds its output.")
+holds its output.${missing_program_note}")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
   # The scripts that this reran, for Claude Code.  If quick_jobs_note is set, this
@@ -6260,44 +6486,28 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   rerun_output=$(< "$output_file")
   # A command that runs each Gradle task that failed, from lines of the output of
   # `rerun-failed-ci` such as "  build: not transient; Gradle task :compileJava failed:
-  # ...", as in "`./gradlew :compileJava`, `./gradlew :test`", or the empty string if no
-  # Gradle task failed.  It omits the lines of a job's run history, such as "    run 1:
-  # not transient; ...", which describe earlier runs, not the latest failure.  If such a
-  # line ends with the tests that failed, each named by its class and method or by its
-  # class alone, as in "; failed tests: ATest.testFoo, org.example.BTest", the command
-  # passes a `--tests` filter for each name, as in "`./gradlew :test --tests
-  # ATest.testFoo --tests org.example.BTest`"; the filter of a class named alone selects
-  # every test of that class.  It runs every test of the task if `rerun-failed-ci` omits
-  # some of the tests (with ", and N more") or if some test's name is not made of plain
-  # Java names, such as "Outer$Inner", which the shell would expand.  It passes no `--tests`
-  # option to a task whose name does not end in "test" or "Test", such as
-  # ":framework:checkInterning", because Gradle rejects that option for a task that does
-  # not run tests.  Such a line can name both a task that is not a test task and failed
-  # tests, because `rerun-failed-ci` names the first task that failed, but the failed
-  # tests of every task.  For the same reason, a `--tests` filter can name a test of
-  # another task and select no test, and Gradle reports no error if another filter of
-  # the command selects a test.
-  gradle_commands=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient(;.*)?; Gradle task ([^ ]+) failed(.*)$/\3\t\4/p' \
-    <<< "$rerun_output" \
-    | while IFS=$'\t' read -r task rest; do
-      tests=""
-      if [[ $task == *[Tt]est ]] \
-        && [[ $rest =~ \;\ failed\ tests:\ ([A-Za-z0-9_., ]+)$ ]] \
-        && [[ ${BASH_REMATCH[1]} != *" more" ]]; then
-        read -r -a filters <<< "${BASH_REMATCH[1]//,/ }"
-        for filter in "${filters[@]}"; do
-          tests+=" --tests $filter"
-        done
-      fi
-      echo "\`./gradlew $task$tests\`"
-    done | sort -u | paste -s -d , - | sed 's/,/, /g')
+  # ...", as in "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or
+  # the empty string if no Gradle task failed.  gradle_task_arguments gives the
+  # arguments of each command.  The command starts with the variables that the job's
+  # failed steps export, as job_exports prints them, as in
+  # "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`", because without them
+  # the task can run differently than in CI, as on another JDK.
+  gradle_commands=$(while IFS= read -r line; do
+    if arguments=$(gradle_task_arguments "$line") \
+      && [[ $line =~ ^\ \ ([^ ].*):\ (timed\ out,\ )?not\ transient ]]; then
+      job_assignments=$(job_exports "${BASH_REMATCH[1]}")
+      echo "\`${job_assignments}${job_assignments:+ }./gradlew $arguments\`"
+    fi
+  done <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
   gradle_context=""
   if [ -n "$gradle_commands" ]; then
     gradle_context="
 
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
-Run each of these commands as written:  a \`--tests\` option in it selects a test \
+Run each of these commands as written:  a variable assignment at its start sets a \
+variable that the job's failed step exports, which can select how the task runs, such \
+as the JDK on which it runs the tests, and a \`--tests\` option in it selects a test \
 that failed, or every test of a class when \`rerun-failed-ci\` names the class alone, \
 and a command without one runs the whole task.  If \
 Gradle reports \"No tests found for given includes\", run the task without any \
