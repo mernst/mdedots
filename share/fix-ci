@@ -6590,7 +6590,12 @@ https://circleci.com/api/v1.1/project/gh/ORG/REPO/JOB_NUMBER , where JOB_NUMBER 
 the job's number, such as 354992 in \
 https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/WORKFLOW/jobs/354992 \
 .  Each step has a list of actions in \"actions\", and each action has its status and \
-the URL of its output in \"output_url\".
+the URL of its output in \"output_url\".  That URL serves at most the last 400,000 \
+characters of each message of the output, and it marks a longer message as \
+\"truncated\":  the beginning of the output, which can hold the error, is then missing.  \
+CircleCI serves the whole output of an action at \
+https://circleci.com/api/private/output/raw/gh/ORG/REPO/JOB_NUMBER/output/INDEX/STEP , \
+where INDEX and STEP are the action's \"index\" and \"step\", such as 0 and 105.
 
 \`gh run view --repo ORG/REPO --log-failed --job JOB_ID\` prints the log of the failed \
 steps of a GitHub Actions job, where ORG/REPO is the GitHub slug of the repository in \
