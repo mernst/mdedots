@@ -426,7 +426,14 @@
 # --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
 # class named alone selects every test of that class.  A filter can select no test, as
 # when the test belongs to a task other than the one that the line names, so this tells
-# Claude Code to check that the command runs every test that the line names.
+# Claude Code to check that the command runs every test that the line names.  If
+# `rerun-failed-ci` wrote the failed steps, the command starts with each variable that
+# the script of a failed step of the job exports with a command `export NAME=VALUE`, as
+# in `ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest` for the script
+# `export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh`,
+# because such a variable can select how the task runs, such as the JDK on which it runs
+# the tests.  It omits a variable whose value contains a character that is special to
+# the shell, such as "$".
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -3861,6 +3868,20 @@ script_exports() {
     | sed -E -e 's/^.*export[[:space:]]+//' -e 's/[[:space:];&|)]$//'
 }
 
+# Prints, separated by spaces and each once, the assignments NAME=VALUE that the scripts
+# of the failed steps of CI job $1, such as "systemTest_jdk25", export, as script_exports
+# prints them, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can
+# select how a Gradle task runs, such as the JDK on which it runs the tests.  Prints
+# nothing if `rerun-failed-ci` did not write the failed steps or if `jq` cannot read them.
+job_exports() {
+  # failed_steps_file is set by the code that runs `rerun-failed-ci`.
+  if [ -z "$failed_steps_file" ] || ! [ -s "$failed_steps_file" ]; then
+    return 0
+  fi
+  script_exports <(jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
+    "$failed_steps_file" 2> /dev/null) | sort -u | paste -s -d ' ' -
+}
+
 # Text for Claude Code that run_failed_task_instead set, which follows the text about a
 # failed step's script, or the empty string.
 missing_program_note=""
@@ -6443,10 +6464,15 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   # `rerun-failed-ci` such as "  build: not transient; Gradle task :compileJava failed:
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or
   # the empty string if no Gradle task failed.  gradle_task_arguments gives the
-  # arguments of each command.
+  # arguments of each command.  The command starts with the variables that the job's
+  # failed steps export, as job_exports prints them, as in
+  # "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`", because without them
+  # the task can run differently than in CI, as on another JDK.
   gradle_commands=$(while IFS= read -r line; do
-    if arguments=$(gradle_task_arguments "$line"); then
-      echo "\`./gradlew $arguments\`"
+    if arguments=$(gradle_task_arguments "$line") \
+      && [[ $line =~ ^\ \ ([^ ].*):\ (timed\ out,\ )?not\ transient ]]; then
+      job_assignments=$(job_exports "${BASH_REMATCH[1]}")
+      echo "\`${job_assignments}${job_assignments:+ }./gradlew $arguments\`"
     fi
   done <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
   gradle_context=""
@@ -6455,7 +6481,9 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
 
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
-Run each of these commands as written:  a \`--tests\` option in it selects a test \
+Run each of these commands as written:  a variable assignment at its start sets a \
+variable that the job's failed step exports, which can select how the task runs, such \
+as the JDK on which it runs the tests, and a \`--tests\` option in it selects a test \
 that failed, or every test of a class when \`rerun-failed-ci\` names the class alone, \
 and a command without one runs the whole task.  If \
 Gradle reports \"No tests found for given includes\", run the task without any \
