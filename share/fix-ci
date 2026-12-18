@@ -67,7 +67,12 @@
 # `./gradlew build` for a GitHub Actions step "Run ./gradlew build".  It runs each
 # distinct script once, in the top-level directory of the working copy, with the shell
 # that CI ran it with, under `build-slot` if `build-slot` is on the PATH, and under
-# `timeout` with a limit of 2 hours if `timeout` is on the PATH.  If the shell's program,
+# `timeout` with a limit of 2 hours if `timeout` is on the PATH.  The script's
+# environment holds only the variables of this process's environment that locate the
+# tools, the home directory, the caches, and the X display, set the locale and the
+# terminal, and select the JDKs (see step_env_var_re), because a CI machine's
+# environment holds none of the user's other variables, such as MAVEN_OPTS, and such a
+# variable can hide a failure that occurs only in CI.  If the shell's program,
 # such as /usr/bin/bash, does not exist on this machine, this runs the program of the
 # same name on the PATH, such as bash.  It reruns every script, even after one fails, so
 # that Claude Code learns of each failure that recurs.  Therefore, the reruns can take
@@ -282,7 +287,8 @@
 # "spotless", "maven", or "mvn", in any case, as `gradle-spotless` does, because the other
 # hooks start no build.  If one command runs the hooks of several jobs, it runs that
 # command once.  Like a rerun of the step that ran the hooks, the run restores to HEAD
-# the files that a hook changed; and if it changes the working copy in another way, HEAD,
+# the files that a hook changed, and like it, the run's environment holds only some of
+# this process's variables; and if it changes the working copy in another way, HEAD,
 # the branch that HEAD names, or the repository's configuration file, this leaves the
 # change in place and exits with a failure status, without running Claude Code.  This
 # gives Claude Code the command, its exit status, the end of its output (at most 100 lines
@@ -2383,7 +2389,7 @@ worktree, in the command's output, to the same path in the working copy"
     echo "$PROGRAM: running the command of $file:$line, which writes the diagnostics in $path, with its output in $output_file:" >&2
     echo "  $command" >&2
     start_seconds=$SECONDS
-    run_step "$log_file" "$run_dir" "${step_runner[@]}" bash -c "$command"
+    run_step "$log_file" "$run_dir" "${step_runner[@]}" "${step_env[@]}" bash -c "$command"
     status=$?
     if [ "$(repository_state)" != "$state_before" ] \
       || [ "$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" != "$status_before" ] \
@@ -2717,7 +2723,7 @@ above reports"
     echo "$PROGRAM: running this command again, after the fixes:" >&2
     echo "  $command" >&2
     start_seconds=$SECONDS
-    run_step "$log_file" "$toplevel" "${step_runner[@]}" bash -c "$command"
+    run_step "$log_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" bash -c "$command"
     status=$?
     if [ "$(repository_state)" != "$state_before" ] \
       || [ "$(git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" != "$status_before" ]; then
@@ -3339,6 +3345,32 @@ if command -v timeout > /dev/null; then
   step_runner+=(timeout --kill-after=1m "${step_time_limit_seconds}s")
   step_time_limited=true
 fi
+
+# The variables of this process's environment that a rerun of a failed step's script
+# keeps:  those that locate the tools and the home directory, and those that set the
+# locale and the terminal.  A CI machine's environment holds none of the user's other
+# variables, such as MAVEN_OPTS or GH_TOKEN, and such a variable can make a script
+# behave differently on this machine, as when it hides a failure that occurs only in CI.
+# JAVA_HOME and the variables JAVA<N>_HOME, such as JAVA17_HOME, select the JDKs, which
+# a CI job's setup selects with variables of the same names.  GRADLE_USER_HOME,
+# PRE_COMMIT_HOME, and XDG_CACHE_HOME locate the caches:  they change where a build
+# keeps its downloads, not how the build behaves, and without them a rerun would
+# download everything again into the home directory, which might lack the space.
+# XAUTHORITY holds the location of the cookie that a test needs in order to connect to
+# the X server that DISPLAY names, when that cookie is not in ~/.Xauthority.
+step_env_var_re='^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|LC_[A-Z]+|TZ|TERM|TMPDIR|DISPLAY|XAUTHORITY|JAVA_HOME|JAVA[0-9]+_HOME|GRADLE_USER_HOME|PRE_COMMIT_HOME|XDG_CACHE_HOME)$'
+# The words that follow step_runner in a rerun of a failed step's script, such as
+# "env -i HOME=/home/me PATH=/usr/bin:/bin":  `env -i` with the variables of this
+# process's environment whose names match step_env_var_re.
+step_env=(env -i)
+while IFS= read -r step_env_var; do
+  if [[ $step_env_var =~ $step_env_var_re ]]; then
+    step_env+=("$step_env_var=${!step_env_var}")
+  fi
+done < <(compgen -e)
+unset step_env_var
+# The names of the variables that step_env keeps, for Claude Code, such as "HOME, PATH".
+step_env_names=$(printf '%s\n' "${step_env[@]:2}" | sed 's/=.*//' | LC_ALL=C sort | paste -s -d, - | sed 's/,/, /g')
 
 # Returns status 0 if `timeout` stopped a command that started with step_runner, because
 # it ran longer than $step_time_limit_seconds seconds, and status 1 otherwise.  $1 is the
@@ -4281,7 +4313,7 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
         touch "$rerun_steps_marker"
       fi
     fi
-    run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${command[@]}"
+    run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" "${command[@]}"
     status=$?
     if [ "$hook" = true ]; then
       while IFS= read -r job; do
@@ -4327,7 +4359,8 @@ $restored_files
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 ${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
-script${tmpdir_note}.  The script${script_note} was:
+script, in an environment that holds only the variables $step_env_names of its own \
+environment${tmpdir_note}.  The script${script_note} was:
 
 $(< "$script_file")
 
@@ -4716,7 +4749,7 @@ might be what makes the hooks succeed on HEAD"
     cat "$script_file" >&2
     state_before=$(repository_state)
     start_seconds=$SECONDS
-    run_step "$output_file" "$toplevel" "${runner[@]}" "${shell_command[@]}"
+    run_step "$output_file" "$toplevel" "${runner[@]}" "${step_env[@]}" "${shell_command[@]}"
     status=$?
     restored_note=""
     if restore_hook_changes "$state_before" \
@@ -4778,7 +4811,8 @@ $(output_end_without_nested_trace "$output_file" 100 | tail -c 16384)"
 Before you started, \`fix-ci\` ran on HEAD, in the top-level directory of the working \
 copy, the hooks that \`rerun-failed-ci\` reports as failed in these CI jobs:  \
 ${script_jobs[i]}.  It ran \`${shells[i]}\`, in which {0} stands for a file that holds \
-this script:
+this script, in an environment that holds only the variables $step_env_names of its own \
+environment:
 
 ${scripts[i]}
 
@@ -5964,7 +5998,7 @@ $unfixed_text reported as too long, because $not_rewrapped."
       set_shell_command "${run_shells[k]}" "$script_file"
       echo "$PROGRAM: running the hooks again, after rewrapping $what:" >&2
       cat "$script_file" >&2
-      run_step "$check_file" "$toplevel" "${runner[@]}" "${shell_command[@]}"
+      run_step "$check_file" "$toplevel" "${runner[@]}" "${step_env[@]}" "${shell_command[@]}"
       status=$?
       if [ "$(repository_state)" != "$state_before" ]; then
         echo "$PROGRAM: the hooks changed HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
