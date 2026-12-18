@@ -22,8 +22,11 @@
 # such a job needs a fix whatever the running checks conclude; otherwise, this exits, so
 # that Claude Code does not act on incomplete CI results, and you can run this command
 # again after the CI finishes.  Each CLAUDE-OPTION is passed to `claude`.  If the
-# checks cannot be read, as when the current branch has no pull request, this runs
-# `rerun-failed-ci` and Claude Code anyway.
+# checks cannot be read, this runs `rerun-failed-ci` anyway.  If `rerun-failed-ci` finds
+# no pull request for the current branch, not even one in the parent of a fork, this
+# exits, because there is no CI to examine; otherwise, this runs Claude Code.  (With a
+# version of `rerun-failed-ci` that lacks `--exit-6-if-no-pr`, this runs Claude Code even
+# then.)
 #
 # If no AI agent is working in the working copy, then before it runs `git-pull-upstream`,
 # this fast-forwards the current branch to the pull request's branch in the remote that
@@ -6133,6 +6136,10 @@ if command -v rerun-failed-ci > /dev/null; then
     echo "Update it from https://github.com/plume-lib/manage-git-branches ." >&2
     exit 1
   fi
+  no_pr_option=()
+  if grep -q -e --exit-6-if-no-pr <<< "$rerun_help"; then
+    no_pr_option=(--exit-6-if-no-pr)
+  fi
   failed_steps_option=()
   if grep -q -e --failed-steps-file <<< "$rerun_help"; then
     failed_steps_file=$tmp_dir/failed-steps.json
@@ -6143,11 +6150,15 @@ if command -v rerun-failed-ci > /dev/null; then
   # a new CI run, so rerunning the jobs that failed transiently would waste CI time.
   # Show the output as it is printed, and also keep it for Claude.
   rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
-    --exit-5-if-blocked "${failed_steps_option[@]}" 2>&1 \
+    --exit-5-if-blocked "${no_pr_option[@]}" "${failed_steps_option[@]}" 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
     echo "$PROGRAM: reran transiently failed CI jobs." >&2
+    exit 0
+  fi
+  if [ "$status" -eq 6 ]; then
+    echo "$PROGRAM: the current branch has no pull request, so there is no CI to examine." >&2
     exit 0
   fi
   if [ "$status" -eq 5 ]; then
