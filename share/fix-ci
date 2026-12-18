@@ -164,9 +164,11 @@
 #    forms that this recognizes).  Then the script stopped before the build or the tests
 #    that failed in CI.  So if `rerun-failed-ci` names, for the jobs that ran the
 #    script, a failed Gradle task, with the same arguments for each job (as described
-#    below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`), and the
-#    top-level directory of the working copy has an executable `gradlew`, then this runs
-#    that task on HEAD in place of the script, as in `./gradlew :systemTest --tests
+#    below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`), none of those
+#    jobs has another failed step (whose task it might be), the task does not publish
+#    (which `fix-ci` would not run, as for a script), and the top-level directory of the
+#    working copy has an executable `gradlew`, then this runs that task on HEAD in
+#    place of the script, as in `./gradlew :systemTest --tests
 #    RandoopSystemTest.runJDKTest`, in the same way and in the same environment as it
 #    reruns a script, plus each variable that the script exports with a command `export
 #    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`.  It gives Claude
@@ -3495,7 +3497,7 @@ risky_jq='
     "\\bsudo\\b|\\bdoas\\b|--(global|system)(\\s|=|$)|\\b(npm|pnpm|yarn)\\b[^\\n]*\\s-g\\b"
     + "|\\bpip3?\\s+install\\b|\\b(pre-commit|prek)\\s+install\\b"
     + "|\\bgit(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*\\s+(push|clean)\\b"
-    + "|\\bgradlew?\\b[^\\n]*\\spublish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
+    + "|\\bgradlew?\\b[^\\n]*[\\s:]publish\\w*|\\bmvnw?\\b[^\\n]*\\sdeploy\\b"
     + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
     + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";'
 # A jq program that reads the failed steps that `rerun-failed-ci` wrote, a JSON list of
@@ -3840,8 +3842,10 @@ gradle_task_arguments() {
 # unable to stat /usr/bin/Xvfb (No such file or directory)", "./run.sh: line 3:
 # xvfb-run: command not found", "sh: 1: xvfb-run: not found", "./run.sh: line 3:
 # /usr/bin/Xvfb: No such file or directory", or "/usr/bin/env: 'python2': No such file or
-# directory".
-missing_program_re='unable to stat /(usr/)?s?bin/[^ ]+ \(No such file or directory\)|(^|: )[^ :]+: (command )?not found$|(^|: )/(usr/)?s?bin/[^ :]+: No such file or directory$|^/usr/bin/env: .+: No such file or directory$'
+# directory".  A "not found" line must name, before the program, a line number (as bash
+# and dash do) or the shell, so that this does not match an ordinary error message such
+# as "error: key: not found".
+missing_program_re='unable to stat /(usr/)?s?bin/[^ ]+ \(No such file or directory\)|(: line [0-9]+|: [0-9]+|^(ba|da)?sh): [^ :]+: (command )?not found$|(^|: )/(usr/)?s?bin/[^ :]+: No such file or directory$|^/usr/bin/env: .+: No such file or directory$'
 
 # Prints the line of file $1, the output of a script that failed, that shows that the
 # script failed because this machine lacks a program that the CI machine has, and returns
@@ -3862,9 +3866,12 @@ missing_program_line() {
 # with a command `export NAME=VALUE`, as "ORG_GRADLE_PROJECT_jdkTestVersion=25" for the
 # script "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh".
 # It omits an assignment whose value contains a character that is special to the shell,
-# such as "$" or a quote, because the shell would change such a value.
+# such as "$" or a quote, because the shell would change such a value.  It ignores a
+# comment, which starts with a "#" at the beginning of a line or after whitespace, as in
+# "# export ORG_GRADLE_PROJECT_jdkTestVersion=8".
 script_exports() {
-  grep -o -E '(^|[[:space:];&|(])export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:=,+@%-]*([[:space:];&|)]|$)' -- "$1" \
+  sed -E -e 's/(^|[[:space:]])#.*$//' -- "$1" \
+    | grep -o -E '(^|[[:space:];&|(])export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:=,+@%-]*([[:space:];&|)]|$)' \
     | sed -E -e 's/^.*export[[:space:]]+//' -e 's/[[:space:];&|)]$//'
 }
 
@@ -3900,7 +3907,10 @@ missing_program_task_output=""
 # output of the Gradle task that it runs.
 # If, for the jobs of step $1, `rerun-failed-ci` names failed Gradle tasks that give
 # exactly one distinct list of arguments of `./gradlew` (as gradle_task_arguments gives
-# them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), and directory $4 holds an executable `gradlew`, then
+# them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
+# has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
+# of a job, not of a step), the command does not match `risky` (which risky_jq defines,
+# as for a script that publishes), and directory $4 holds an executable `gradlew`, then
 # this runs `./gradlew` with those arguments in directory $4, as rerun_failed_steps runs
 # a script:  under step_runner and in the environment step_env, to which it adds the
 # variables that the script exports (as script_exports prints them).  It sets
@@ -3913,8 +3923,14 @@ run_failed_task_instead() {
   local step_json=$1 script_file=$2 missing_line=$3 toplevel=$4 task_output_file=$5
   missing_program_task_output=""
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line arguments all_arguments=""
+  local job line arguments all_arguments="" job_step_count other_steps=false
   while IFS= read -r job; do
+    # failed_steps_file is set by the code that runs `rerun-failed-ci`.
+    job_step_count=$(jq --arg job "$job" '[.[]? | select(.job == $job)] | length' \
+      "$failed_steps_file" 2> /dev/null)
+    if [ "$job_step_count" != 1 ]; then
+      other_steps=true
+    fi
     while IFS= read -r line; do
       if [[ $line == "  $job: "* ]] && arguments=$(gradle_task_arguments "$line"); then
         all_arguments+="$arguments"$'\n'
@@ -3929,17 +3945,25 @@ machine lacks a program that the CI machine has:
 
 So the script stopped before the commands that follow that program, such as the build or \
 the tests that failed in CI, and its failure tells nothing about the CI failure."
+  local exports=()
+  mapfile -t exports < <(script_exports "$script_file")
+  local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
+  if [ -n "$all_arguments" ] \
+    && [ "$(jq -n --arg script "$command_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
+    missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
+other way.  Do not run \`$command_text\`, the Gradle task that \`rerun-failed-ci\` \
+reports as failed in CI, because it can publish or change this machine's configuration."
+    return 0
+  fi
   if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
-    || ! [ -x "$toplevel/gradlew" ]; then
+    || [ "$other_steps" = true ] || ! [ -x "$toplevel/gradlew" ]; then
     missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
 other way, such as by running the Gradle task that failed in CI, if \`rerun-failed-ci\` \
 names one, with the environment variables that the script sets."
     return 0
   fi
-  local exports=() task_args=() status start_seconds timeout_note="" result
-  mapfile -t exports < <(script_exports "$script_file")
+  local task_args=() status start_seconds timeout_note="" result
   read -r -a task_args <<< "$all_arguments"
-  local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
   echo "$PROGRAM: the script failed because this machine lacks a program that the CI machine has:" >&2
   echo "  $missing_line" >&2
   echo "$PROGRAM: so this runs the Gradle task that rerun-failed-ci reports as failed in CI instead:  $command_text" >&2
