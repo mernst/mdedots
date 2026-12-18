@@ -418,9 +418,13 @@
 # in FILE.covgoals)" or "Excluded methods that are covered (given lines adjust goals in
 # FILE.covgoals)"), and the top-level directory of the working copy has an executable
 # `scripts/update-coverage-goals.sh`, then this tells Claude Code to regenerate the goals
-# by running, in the background, `build-slot scripts/update-coverage-goals.sh --test
-# TESTMETHOD` (without `build-slot` if it is not on the PATH) for each failed test
-# method, such as runJDKTest, and to check the resulting diff.  It also tells Claude Code
+# by running, in one background job, `build-slot scripts/update-coverage-goals.sh --test
+# TESTMETHOD --parallel 1` (without `build-slot` and `--parallel 1` if `build-slot` is
+# not on the PATH) for each failed test method, such as runJDKTest, one after another,
+# and to check the resulting diff.  The runs are sequential, and `--parallel 1` makes
+# each run start one Gradle build at a time rather than the script's default of 3,
+# because `build-slot` admits each run as a single build and because too many builds at
+# once make Randoop time out, which changes its coverage.  It also tells Claude Code
 # that the script keeps the old goals for each JDK that it cannot find, such as JDK 27
 # when no variable JAVA27_HOME names it, so that a range such as `exclude25-` might need
 # to become `exclude`.  This does not run the script itself, which takes 20 minutes or
@@ -6377,12 +6381,14 @@ task."
   if [ -n "$covgoals_toplevel" ] && [ -x "$covgoals_toplevel/scripts/update-coverage-goals.sh" ] \
     && covgoals_methods=$(coverage_goals_test_methods "$rerun_output"); then
     covgoals_runner=""
+    covgoals_options=""
     if command -v build-slot > /dev/null; then
       covgoals_runner="build-slot "
+      covgoals_options=" --parallel 1"
     fi
-    covgoals_commands=$(while IFS= read -r method; do
-      echo "\`${covgoals_runner}scripts/update-coverage-goals.sh --test $method\`"
-    done <<< "$covgoals_methods" | paste -s -d , - | sed 's/,/, /g')
+    covgoals_command=$(while IFS= read -r method; do
+      echo "${covgoals_runner}scripts/update-coverage-goals.sh --test $method$covgoals_options"
+    done <<< "$covgoals_methods" | sed ':a;N;$!ba;s/\n/ \&\& /g')
     covgoals_context="
 
 Each failure that \`rerun-failed-ci\` reports as not transient is a mismatch between \
@@ -6391,8 +6397,10 @@ message begins \"Expected methods not covered\" or \"Excluded methods that are \
 covered\" and names the test's file of goals, a \`.covgoals\` file.  If the pull \
 request's changes explain the mismatch, as when they change which methods Randoop \
 calls, then the fix is new goals, not a change to the code, and you need not reproduce \
-the failure first.  To regenerate the goals, run in the background $covgoals_commands, \
-which measures the coverage of the test on each JDK at HEAD (so commit first) and \
+the failure first.  To regenerate the goals, run in the background, as one job, \`$covgoals_command\`.  \
+Do not run measurements in separate jobs at the same time:  too many builds at once \
+make Randoop time out, which changes its coverage.  Each run of the script measures \
+the coverage of its test on each JDK at HEAD (so commit first) and \
 rewrites its file of goals; a run takes 20 minutes or more.  Then check the resulting \
 diff of the file of goals, as with \`git diff\`:  each change should follow from the \
 pull request's changes.  The script measures only each JDK that it finds, through a \
