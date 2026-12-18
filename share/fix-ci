@@ -88,7 +88,10 @@
 # task TASK failed", where the last component of TASK contains "spotless" or "format"
 # (with its first letter in either case), as in ":framework:spotlessJavaCheck".  (The
 # line names the first task that failed in the job's last Gradle build, which can be a
-# task other than the formatting check, such as ":compileJava".)  This runs those Gradle
+# task other than the formatting check, such as ":compileJava".  If that build reports
+# no failure, as when a script such as Randoop's `scripts/test-misc.sh` runs Gradle again
+# after a formatting task fails, the line names the last formatting task that failed in
+# an earlier build.)  This runs those Gradle
 # tasks on HEAD before any step, as in `./gradlew :framework:spotlessJavaCheck`, in the
 # same way that it runs a script, as the script of a step named "formatting check".  If
 # they succeed, this then reruns the failed steps of those jobs too, because a
@@ -6185,6 +6188,29 @@ The pull request is blocked by an open prerequisite, so \`cancel-blocked-ci\` ca
 its CI jobs, and it would cancel any rerun too.  Rerun no job, and do not try to fix a \
 job that was cancelled; fix only the failures that are not transient."
   fi
+  # Text about the CircleCI jobs that did not run because a job that they require failed,
+  # from lines of the output of `rerun-failed-ci` such as "  Not run, because
+  # systemTest-jdk25 did not succeed: systemTest-jdk11, systemTest-jdk17", or the empty
+  # string if there is no such line.
+  not_run_context=""
+  if grep -q "^  Not run, because " "$output_file"; then
+    not_run_context="
+
+Some CI jobs did not run, because a job that they require failed:  \`rerun-failed-ci\` \
+names them in its lines that begin \"Not run, because\".  Such a job tests nothing, but \
+it can fail the same way as the job that failed, as when it runs the same test on \
+another JDK version.  Before you push a fix, check the fix in the configuration of each \
+job that did not run, such as each JDK version, when this machine can run it.  \
+Otherwise, the push can reveal a new failure of such a job and require another round of \
+CI."
+    if [ -n "$blocked_context" ]; then
+      # On a blocked pull request, `cancel-blocked-ci` cancels jobs, and a "Not run"
+      # line names a cancelled job as one that did not succeed.
+      not_run_context="${not_run_context}  Because \`cancel-blocked-ci\` cancelled some \
+jobs, check only the jobs of a \"Not run, because\" line that names a job that failed \
+for a non-transient reason; ignore a line that names only jobs that were cancelled."
+    fi
+  fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
   # A command that runs each Gradle task that failed, from lines of the output of
@@ -6263,7 +6289,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${pending_context}${gradle_context}"
+to recognize it.${blocked_context}${not_run_context}${pending_context}${gradle_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
