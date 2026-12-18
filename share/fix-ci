@@ -437,6 +437,25 @@
 # the tests.  It omits a variable whose value contains a character that is special to
 # the shell, such as "$".
 #
+# Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
+# mismatch between the methods that a Randoop system test covers and the test's coverage
+# goals (as coverage_goals_test_methods defines it:  a single failed test whose
+# AssertionError message begins "Expected methods not covered (given lines adjust goals
+# in FILE.covgoals)" or "Excluded methods that are covered (given lines adjust goals in
+# FILE.covgoals)"), and the top-level directory of the working copy has an executable
+# `scripts/update-coverage-goals.sh`, then this tells Claude Code to regenerate the goals
+# by running, in one background job, `build-slot scripts/update-coverage-goals.sh --test
+# TESTMETHOD --parallel 1` (without `build-slot` and `--parallel 1` if `build-slot` is
+# not on the PATH) for each failed test method, such as runJDKTest, one after another,
+# and to check the resulting diff.  The runs are sequential, and `--parallel 1` makes
+# each run start one Gradle build at a time rather than the script's default of 3,
+# because `build-slot` admits each run as a single build and because too many builds at
+# once make Randoop time out, which changes its coverage.  It also tells Claude Code
+# that the script keeps the old goals for each JDK that it cannot find, such as JDK 27
+# when no variable JAVA27_HOME names it, so that a range such as `exclude25-` might need
+# to become `exclude`.  This does not run the script itself, which takes 20 minutes or
+# more.
+#
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
 # consumed 30% of CPU during the past 60 seconds.]", or that type-checking a file was
@@ -3996,6 +4015,46 @@ That command $result.  File $task_output_file holds its output."
 # "spotlessJavaCheck" or "checkFormat".
 formatting_task_re='[Ss]potless|[Ff]ormat'
 
+# Prints, one per line and each once, the test method of each failure that $1, the
+# output of `rerun-failed-ci`, reports as not transient, such as "runJDKTest", and returns
+# status 0, if each such failure is a mismatch between the methods that a Randoop system
+# test covers and the test's coverage goals.  That is, each line that reports a job that
+# a rerun does not fix (a line that not_transient_line_re matches) names exactly one
+# failed test, as in "; failed tests: RandoopSystemTest.runJDKTest", and reports no
+# failed formatting check or hook, no compiler error, and no crash of the Checker
+# Framework; and the line after it that starts with "    first test failure: " reports
+# an AssertionError whose message begins "Expected methods not covered (given lines
+# adjust goals in FILE.covgoals)" or "Excluded methods that are covered (given lines
+# adjust goals in FILE.covgoals)", as in "    first test failure: RandoopSystemTest >
+# runJDKTest: java.lang.AssertionError: Expected methods not covered (given lines adjust
+# goals in src/systemTest/resources/test-covgoals/JDKTest.covgoals): ...".  Prints
+# nothing and returns status 1 otherwise, or if $1 reports no such job.
+coverage_goals_test_methods() {
+  local line methods="" awaiting_failure=false
+  local failed_test_re='; failed tests: [A-Za-z0-9_.]+($|; )'
+  local covgoals_re='^    first test failure: [A-Za-z0-9_.$]+ > ([A-Za-z0-9_]+)(\(\))?: java\.lang\.AssertionError: (Expected methods not covered|Excluded methods that are covered) \(given lines adjust goals in [^()]*\.covgoals\)'
+  while IFS= read -r line; do
+    if [[ $line =~ $not_transient_line_re ]]; then
+      if [ "$awaiting_failure" = true ] || ! [[ $line =~ $failed_test_re ]] \
+        || [[ $line == *"; formatting check failed: "* || $line == *"; failed hooks: "* \
+          || $line == *"; error: "* || $line == *"; Checker Framework crashed: "* ]]; then
+        return 1
+      fi
+      awaiting_failure=true
+    elif [ "$awaiting_failure" = true ] && [[ $line == "    first test failure: "* ]]; then
+      if ! [[ $line =~ $covgoals_re ]]; then
+        return 1
+      fi
+      methods+="${BASH_REMATCH[1]}"$'\n'
+      awaiting_failure=false
+    fi
+  done <<< "$1"
+  if [ "$awaiting_failure" = true ] || [ -z "$methods" ]; then
+    return 1
+  fi
+  sed '/^$/d' <<< "$methods" | sort -u
+}
+
 # Text for Claude Code that says that the pull request's branch changed while
 # `git-pull-upstream` ran and describes the rerun of the failed steps, or the empty
 # string if rerun_failed_steps did not run.
@@ -6524,6 +6583,44 @@ After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task."
   fi
+  # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
+  # tests, or the empty string, as the header comment of this file describes under
+  # "Coverage goals".
+  covgoals_context=""
+  covgoals_toplevel=$(git rev-parse --show-toplevel 2> /dev/null)
+  if [ -n "$covgoals_toplevel" ] && [ -x "$covgoals_toplevel/scripts/update-coverage-goals.sh" ] \
+    && covgoals_methods=$(coverage_goals_test_methods "$rerun_output"); then
+    covgoals_runner=""
+    covgoals_options=""
+    if command -v build-slot > /dev/null; then
+      covgoals_runner="build-slot "
+      covgoals_options=" --parallel 1"
+    fi
+    covgoals_command=$(while IFS= read -r method; do
+      echo "${covgoals_runner}scripts/update-coverage-goals.sh --test $method$covgoals_options"
+    done <<< "$covgoals_methods" | sed ':a;N;$!ba;s/\n/ \&\& /g')
+    covgoals_context="
+
+Each failure that \`rerun-failed-ci\` reports as not transient is a mismatch between \
+the methods that a Randoop system test covers and the test's coverage goals:  its \
+message begins \"Expected methods not covered\" or \"Excluded methods that are \
+covered\" and names the test's file of goals, a \`.covgoals\` file.  If the pull \
+request's changes explain the mismatch, as when they change which methods Randoop \
+calls, then the fix is new goals, not a change to the code, and you need not reproduce \
+the failure first.  To regenerate the goals, run in the background, as one job, \`$covgoals_command\`.  \
+Do not run measurements in separate jobs at the same time:  too many builds at once \
+make Randoop time out, which changes its coverage.  Each run of the script measures \
+the coverage of its test on each JDK at HEAD (so commit first) and \
+rewrites its file of goals; a run takes 20 minutes or more.  Then check the resulting \
+diff of the file of goals, as with \`git diff\`:  each change should follow from the \
+pull request's changes.  The script measures only each JDK that it finds, through a \
+variable JAVAN_HOME, such as JAVA27_HOME, or a directory \
+/usr/lib/jvm/java-N-openjdk-*, and it keeps the old goals for each other JDK.  So \
+check each goal whose range includes a JDK that the script did not measure, such as \
+JDK 27:  for example, if the script measured that a method is now excluded on every JDK \
+that it measured, then a range such as \`exclude25-\` might need to become \
+\`exclude\`."
+  fi
   # Set lint_diff_paths from lines of the output of `rerun-failed-ci` such as "  build:
   # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
   # /tmp/warnings.txt".  Like `gradle_commands`, it omits the lines of a job's run
@@ -6544,7 +6641,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${not_run_context}${pending_context}${gradle_context}"
+to recognize it.${blocked_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
