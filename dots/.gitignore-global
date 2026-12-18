@@ -71,3 +71,6 @@ nohup.out
 
 # Diffs
 [0-9][0-9][0-9]*.diff
+
+# Git merge driver creates these.
+.merge_file_*
