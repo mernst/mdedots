@@ -38,7 +38,10 @@
 # changes, this applies the changes of the remote commits to the uncommitted changes and
 # moves the current branch to the remote branch's head.  If the two branches have
 # diverged, or if those changes do not apply cleanly, this says so, tells Claude Code to
-# bring the current branch up to date before it commits, and continues.
+# bring the current branch up to date before it commits, and continues.  If the branches
+# have diverged and a merge is in progress of a commit that the remote branch already
+# contains, this also tells Claude Code to abort that merge, unless Claude Code has
+# already resolved some of its conflicts, and to merge the remote branch's head instead.
 #
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
@@ -258,7 +261,9 @@
 # If a failed job's only failure is an error that `ci-lint-diff` reported, as
 # `rerun-failed-ci` reports it with a line such as "  build: not transient; error:
 # src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported it, from the
-# diagnostics in FILE" that reports no failed formatting check, hook, Gradle task, or
+# diagnostics in FILE" (or "...; ci-lint-diff reported it and 1 other diagnostic (0
+# errors, 1 warning), from the diagnostics in FILE", if `ci-lint-diff` reported other
+# diagnostics from FILE) that reports no failed formatting check, hook, Gradle task, or
 # test, then in place of the script of each of the job's failed steps, this runs a
 # shorter script, with the shell `bash -e {0}`.  The step's script, such as
 # `./checker/bin-devel/test-typecheck-part2.sh`, can run other long tasks before the
@@ -548,7 +553,9 @@
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
-# that contains "; ci-lint-diff reported it, from the diagnostics in FILE"), then this
+# that contains "; ci-lint-diff reported it, from the diagnostics in FILE", or "and",
+# the number of other diagnostics that it reported, and their kinds, between "it" and
+# ","), then this
 # tells Claude Code that FILE was on the CI runner, and that the command that wrote
 # FILE also prints diagnostics on lines that the pull request does not change, which
 # did not cause the failure.  It tells Claude Code to use `lint-diff.py` (also from
@@ -2876,7 +2883,7 @@ to be pushed."
   # history.
   local other_failures
   other_failures=$(sed -n -E -e '/^ +run [0-9]+:/d' -e '/^ +.*: (timed out, )?not transient/p' \
-    <<< "$rerun_output" | grep -v -e '; ci-lint-diff reported it, from the diagnostics in ')
+    <<< "$rerun_output" | grep -v -E -e "$lint_diff_reported_ere")
   if [ -z "$other_failures" ] && [ "$count" -eq "$(grep -c . <<< "$lint_diff_paths")" ] \
     && [ -z "$pull_upstream_context" ] && [ -z "$rerun_steps_context" ]; then
     echo "$PROGRAM: the fixes fixed every failure that was not transient." >&2
@@ -2918,6 +2925,61 @@ upstream repository's default branch."
 # diverged or could not fast-forward, or the empty string otherwise.
 fast_forward_context=""
 
+# Text for Claude Code that lists the commits that only one of the current branch and
+# the pull request's branch holds, when fast_forward_to_pr_branch found that the two
+# branches have diverged, or the empty string otherwise.
+diverged_commits_context=""
+
+# Sets diverged_commits_context to list the commits that only one of HEAD and commit $1
+# holds, the head of the branch that $2 names, such as "my-feature in remote origin".
+# Each list omits merge commits, and each commit that a remote-tracking branch of the
+# pull request's base branch holds, such as upstream/main, so that it shows the commits
+# that were made on each branch itself, including the commits that a merge of the two
+# branches, as by `git pull`, put under the merge's second parent.  If the base branch
+# cannot be read or has no remote-tracking branch, each list instead omits each commit
+# that the branch reached only through a merge.  Each list holds at most 20
+# commits, most recent first, each with its date, as in "a1b2c3d4e5 2026-12-13 Fix a
+# bug".  When both lists are nonempty, the two branches might hold different changes for
+# the same purpose, as when two sessions implemented the same feature in different ways;
+# then combining them is a design decision, so the text tells Claude Code to ask the
+# user how to combine them.
+set_diverged_commits_context() {
+  local remote_commit=$1 branch_description=$2 local_commits remote_commits base_name
+  local log_format='%h %ad %s'
+  # Arguments to `git log` that omit the commits of the base branch.  `--first-parent`
+  # omits them, but it also omits each commit of the branch itself that a merge of the
+  # two branches put under the merge's second parent.
+  local base_args=(--first-parent)
+  base_name=$(gh pr view --json baseRefName --jq .baseRefName 2> /dev/null)
+  if [ -n "$base_name" ] \
+    && [ -n "$(git for-each-ref --count=1 "refs/remotes/*/$base_name" 2> /dev/null)" ]; then
+    base_args=(--not --remotes="*/$base_name")
+  fi
+  local_commits=$(git log --no-merges --date=short --format="$log_format" \
+    "$remote_commit..HEAD" "${base_args[@]}" 2> /dev/null | head -n 20)
+  remote_commits=$(git log --no-merges --date=short --format="$log_format" \
+    "HEAD..$remote_commit" "${base_args[@]}" 2> /dev/null | head -n 20)
+  if [ -z "$local_commits" ] || [ -z "$remote_commits" ]; then
+    return 0
+  fi
+  diverged_commits_context="
+
+The current branch holds these commits, which branch $branch_description lacks (at \
+most 20, most recent first, without merge commits and the commits of the base \
+branch):
+
+$local_commits
+
+Branch $branch_description holds these commits, which the current branch lacks:
+
+$remote_commits
+
+Before you merge, compare the changes of the two lists.  If commits on the two sides \
+make different changes for the same purpose, as when two sessions implemented the same \
+feature in different ways, then combining them is a design decision:  ask me how to \
+combine them, and describe how the two sides differ, before you resolve the conflicts."
+}
+
 # Fast-forwards the current branch to the pull request's branch in the remote that `git
 # push` pushes to, if that branch holds commits that the current branch lacks and the
 # current branch holds none that it lacks.  Fetches that branch into its remote-tracking
@@ -2926,7 +2988,9 @@ fast_forward_context=""
 # remote commits to the uncommitted changes and moves the current branch to that branch's
 # head (see apply_commit_under_uncommitted_changes).  Prints a message if this
 # fast-forwards or applies.  If the two branches have diverged or the changes do not
-# apply cleanly, prints a message and sets fast_forward_context.  Does nothing if HEAD is
+# apply cleanly, prints a message and sets fast_forward_context.  If the two branches
+# have diverged, also sets diverged_commits_context (see set_diverged_commits_context).
+# Does nothing if HEAD is
 # detached, if `git push` has no remote to push to, or if the pull request or its branch
 # cannot be read.
 fast_forward_to_pr_branch() {
@@ -2949,6 +3013,7 @@ fast_forward_to_pr_branch() {
   fi
   short_commit=${remote_commit:0:12}
   if ! git merge-base --is-ancestor HEAD "$remote_commit"; then
+    set_diverged_commits_context "$remote_commit" "$pr_branch in remote $push_remote"
     echo "$PROGRAM: the current branch and branch $pr_branch in remote $push_remote have diverged, so this does not fast-forward the current branch." >&2
     fast_forward_context="
 
@@ -2956,6 +3021,35 @@ The current branch and branch $pr_branch in remote $push_remote (whose head is c
 $short_commit) have diverged:  each has commits that the other lacks.  So \
 \`git push\` will fail.  Before you commit anything, merge commit $short_commit into \
 the current branch, and resolve any conflicts."
+    # A merge in progress of a commit that the remote branch already contains, as when an
+    # earlier `git pull` of the remote branch stopped at a conflict, merges a subset of
+    # the commits that merging the remote branch's head does.  Finishing it and then merging
+    # the remote branch's head can mean resolving the same conflict twice.
+    local merge_head other_changes
+    if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD) \
+      && git merge-base --is-ancestor "$merge_head" "$remote_commit"; then
+      # Each file that differs from HEAD but that the merge in progress does not change,
+      # one per line.  `git merge --abort` resets each such file, losing its changes.
+      # (Git refuses to start a merge that changes a file with uncommitted changes, so each
+      # uncommitted change that predates the merge is in such a file.)
+      other_changes=$(comm -23 <(git diff --name-only HEAD | sort) \
+        <(git diff --name-only "$(git merge-base HEAD "$merge_head")" "$merge_head" | sort))
+      if [ -z "$other_changes" ]; then
+        fast_forward_context+="  The merge in progress merges commit ${merge_head:0:12}, \
+which commit $short_commit already contains.  So, unless you have already resolved some \
+of its conflicts, abort it with \`git merge --abort\` and merge commit $short_commit \
+instead; that merge finishes the merge in progress too."
+      else
+        fast_forward_context+="  The merge in progress merges commit ${merge_head:0:12}, \
+which commit $short_commit already contains.  Do not abort it with \`git merge --abort\`, \
+which would discard the uncommitted changes to these files, which the merge does not \
+change:
+
+$other_changes
+
+Instead, finish the merge in progress, then merge commit $short_commit."
+      fi
+    fi
     return 0
   fi
   if merge_output=$(git merge --ff-only --no-autostash --quiet "$remote_commit" 2>&1); then
@@ -3547,11 +3641,16 @@ risky_jq='
     + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
     + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";'
 # A jq program that reads the failed steps that `rerun-failed-ci` wrote, a JSON list of
-# objects with keys "job", "url", "step", "shell", and "script", such as {"job": "build",
-# "url": "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew
-# build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build"}, in which "step",
-# "shell", and "script" can be null, and to which formatting_jq has added the key
-# "formatting" and hook_steps_jq has added the keys "hook" and "hook_reason" to some
+# objects with keys "job", "url", "step", "shell", "script", "timed_out", and
+# "last_lines", such as {"job": "build", "url":
+# "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew build",
+# "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "timed_out": false,
+# "last_lines": null}, in which "step", "shell", "script", and "last_lines" can be null.
+# For a step that ran longer than its time limit, "timed_out" is true and "last_lines"
+# is a list of the last lines of the step's output, such as ["SIGHUP received.",
+# "Redirecting output to 'wget-log'."], or null if no output is known.  An older
+# `rerun-failed-ci` writes no "last_lines".  formatting_jq has added the key
+# "formatting", and hook_steps_jq has added the keys "hook" and "hook_reason", to some
 # steps.  It prints, as "JOB: STEP (REASON)", each failed step that
 # rerun_failed_steps does not rerun.  unrunnable_urls_jq reads the same input and prints
 # the URL of the job of each such step, once for each distinct job, or an empty line for
@@ -3581,8 +3680,13 @@ unrunnable_steps_jq="$risky_jq"'
     | if .formatting == "unknown" then
       "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, and rerun-failed-ci does not report that the formatting check of each of them failed, so fix-ci cannot tell whether this step'"'"'s job is one whose formatting check failed"
     elif .hook_reason != null then .hook_reason
+    elif .timed_out == true then
+      "it ran longer than its time limit, so its script would probably hang again"
+      + (if (.last_lines // []) == [] then ""
+         else "; the last lines of its output were: " + (.last_lines | map("`\(.)`") | join(", "))
+         end)
     elif .shell == null or .script == null then
-      "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
+      "it ran an action rather than a script, or its script is unknown"
     elif (.shell | test("^(\\S*/)?(env\\s+(\\S*/)?)?(ba|da|k)?sh(\\s|$)")
           and contains("{0}") and (test("[\"'"'"'\\\\]") | not)) | not then
       "it ran in shell `\(.shell)`, which is not a POSIX shell that fix-ci can run"
@@ -4110,14 +4214,6 @@ rerun_steps_marker=""
 # no such step.
 reran_hook_jobs=""
 
-# Matches the report, in the output of `rerun-failed-ci`, of a failed job whose only
-# failure is an error that `ci-lint-diff` reported, after the job's name, as in "not
-# transient; error: src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported
-# it, from the diagnostics in /tmp/warnings.txt; commit d3cf9464bf (Fix a bug) last
-# changed line 12", and captures the file of diagnostics, as in "/tmp/warnings.txt".  A
-# report also of a failed formatting check or hook precedes "error: " with that failure,
-# and a report also of a failed Gradle task or test follows the file with it, which
-# substitute_lint_diff_scripts rejects separately.
 # For each file of diagnostics, such as "/tmp/warnings.txt", whose command
 # substitute_lint_diff_scripts substituted for the script of a failed step, the file in
 # the temporary directory to which that command writes the diagnostics instead, such as
@@ -4125,7 +4221,23 @@ reran_hook_jobs=""
 # another user or to a concurrent run of this program.
 declare -A lint_diff_step_files=()
 
-lint_diff_only_re='^not transient; error: .*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+)(; commit .*)?$'
+# Matches the text, in a report of the output of `rerun-failed-ci`, that says that
+# `ci-lint-diff` reported a diagnostic, up to the file of diagnostics, as in ";
+# ci-lint-diff reported it, from the diagnostics in " or "; ci-lint-diff reported it and
+# 6 other diagnostics (2 errors, 4 warnings), from the diagnostics in ".  It has one
+# group, the text about the other diagnostics.
+lint_diff_reported_ere='; ci-lint-diff reported it( and [0-9]+ other diagnostics? \([0-9]+ errors?, [0-9]+ warnings?\))?, from the diagnostics in '
+
+# Matches the report, in the output of `rerun-failed-ci`, of a failed job whose only
+# failure is an error that `ci-lint-diff` reported, after the job's name, as in "not
+# transient; error: src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported
+# it, from the diagnostics in /tmp/warnings.txt; commit d3cf9464bf (Fix a bug) last
+# changed line 12", and captures the file of diagnostics, as in "/tmp/warnings.txt", in
+# its second group (its first group is that of lint_diff_reported_ere).  A
+# report also of a failed formatting check or hook precedes "error: " with that failure,
+# and a report also of a failed Gradle task or test follows the file with it, which
+# substitute_lint_diff_scripts rejects separately.
+lint_diff_only_re="^not transient; error: .*${lint_diff_reported_ere}([^ ;]+)(; commit .*)?\$"
 
 # Changes the failed steps in file $1 (a JSON list of objects, each with the keys "job",
 # "url", "step", "shell", and "script", as unrunnable_steps_jq describes them) so that
@@ -4178,13 +4290,13 @@ substitute_lint_diff_scripts() {
       fi
       report_count=$((report_count + 1))
       if ! [[ $result =~ $lint_diff_only_re ]] \
-        || { [ -n "$path" ] && [ "$path" != "${BASH_REMATCH[1]}" ]; } \
+        || { [ -n "$path" ] && [ "$path" != "${BASH_REMATCH[2]}" ]; } \
         || [[ $result == *"; Gradle task "* || $result == *"; Gradle build failed"* \
           || $result == *"; failed tests: "* ]]; then
         lint_only=false
         break
       fi
-      path=${BASH_REMATCH[1]}
+      path=${BASH_REMATCH[2]}
     done <<< "$rerun_output"
     job_count=$(jq --arg job "$job" '[.[] | select(.job == $job) | .url] | unique | length' \
       "$steps_file") || return 1
@@ -6736,9 +6848,9 @@ that it measured, then a range such as \`exclude25-\` might need to become \
   # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
   # /tmp/warnings.txt".  Like `gradle_commands`, it omits the lines of a job's run
   # history.
-  lint_diff_paths=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+).*/\2/p' \
+  lint_diff_paths=$(sed -n -E -e '/^ +run [0-9]+:/d' -e "s/^ +.*: (timed out, )?not transient;.*${lint_diff_reported_ere}([^ ;]+).*/\\3/p" \
     <<< "$rerun_output" | sort -u)
-  lint_diff_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +(.*): (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in .*/\1/p' \
+  lint_diff_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' -e "s/^ +(.*): (timed out, )?not transient;.*${lint_diff_reported_ere}.*/\\1/p" \
     <<< "$rerun_output" | sort -u)
   rerun_context="
 
@@ -7367,7 +7479,8 @@ tool under test use much more memory or time.  To tell which, rerun the \
 test while no other build runs on this machine (\`ps\` shows other builds).  If the \
 test then passes, ignore that failure.  If it fails again with the same warning, treat \
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
-${fast_forward_context}${pull_upstream_context}${rerun_steps_context}\
+${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
+${rerun_steps_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${reformat_context}\
 ${merged_context}${other_prs_context}
 
