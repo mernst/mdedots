@@ -261,7 +261,9 @@
 # If a failed job's only failure is an error that `ci-lint-diff` reported, as
 # `rerun-failed-ci` reports it with a line such as "  build: not transient; error:
 # src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported it, from the
-# diagnostics in FILE" that reports no failed formatting check, hook, Gradle task, or
+# diagnostics in FILE" (or "...; ci-lint-diff reported it and 1 other diagnostic (0
+# errors, 1 warning), from the diagnostics in FILE", if `ci-lint-diff` reported other
+# diagnostics from FILE) that reports no failed formatting check, hook, Gradle task, or
 # test, then in place of the script of each of the job's failed steps, this runs a
 # shorter script, with the shell `bash -e {0}`.  The step's script, such as
 # `./checker/bin-devel/test-typecheck-part2.sh`, can run other long tasks before the
@@ -524,7 +526,9 @@
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
-# that contains "; ci-lint-diff reported it, from the diagnostics in FILE"), then this
+# that contains "; ci-lint-diff reported it, from the diagnostics in FILE", or "and",
+# the number of other diagnostics that it reported, and their kinds, between "it" and
+# ","), then this
 # tells Claude Code that FILE was on the CI runner, and that the command that wrote
 # FILE also prints diagnostics on lines that the pull request does not change, which
 # did not cause the failure.  It tells Claude Code to use `lint-diff.py` (also from
@@ -2852,7 +2856,7 @@ to be pushed."
   # history.
   local other_failures
   other_failures=$(sed -n -E -e '/^ +run [0-9]+:/d' -e '/^ +.*: (timed out, )?not transient/p' \
-    <<< "$rerun_output" | grep -v -e '; ci-lint-diff reported it, from the diagnostics in ')
+    <<< "$rerun_output" | grep -v -E -e "$lint_diff_reported_ere")
   if [ -z "$other_failures" ] && [ "$count" -eq "$(grep -c . <<< "$lint_diff_paths")" ] \
     && [ -z "$pull_upstream_context" ] && [ -z "$rerun_steps_context" ]; then
     echo "$PROGRAM: the fixes fixed every failure that was not transient." >&2
@@ -4173,14 +4177,6 @@ rerun_steps_marker=""
 # no such step.
 reran_hook_jobs=""
 
-# Matches the report, in the output of `rerun-failed-ci`, of a failed job whose only
-# failure is an error that `ci-lint-diff` reported, after the job's name, as in "not
-# transient; error: src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported
-# it, from the diagnostics in /tmp/warnings.txt; commit d3cf9464bf (Fix a bug) last
-# changed line 12", and captures the file of diagnostics, as in "/tmp/warnings.txt".  A
-# report also of a failed formatting check or hook precedes "error: " with that failure,
-# and a report also of a failed Gradle task or test follows the file with it, which
-# substitute_lint_diff_scripts rejects separately.
 # For each file of diagnostics, such as "/tmp/warnings.txt", whose command
 # substitute_lint_diff_scripts substituted for the script of a failed step, the file in
 # the temporary directory to which that command writes the diagnostics instead, such as
@@ -4188,7 +4184,23 @@ reran_hook_jobs=""
 # another user or to a concurrent run of this program.
 declare -A lint_diff_step_files=()
 
-lint_diff_only_re='^not transient; error: .*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+)(; commit .*)?$'
+# Matches the text, in a report of the output of `rerun-failed-ci`, that says that
+# `ci-lint-diff` reported a diagnostic, up to the file of diagnostics, as in ";
+# ci-lint-diff reported it, from the diagnostics in " or "; ci-lint-diff reported it and
+# 6 other diagnostics (2 errors, 4 warnings), from the diagnostics in ".  It has one
+# group, the text about the other diagnostics.
+lint_diff_reported_ere='; ci-lint-diff reported it( and [0-9]+ other diagnostics? \([0-9]+ errors?, [0-9]+ warnings?\))?, from the diagnostics in '
+
+# Matches the report, in the output of `rerun-failed-ci`, of a failed job whose only
+# failure is an error that `ci-lint-diff` reported, after the job's name, as in "not
+# transient; error: src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported
+# it, from the diagnostics in /tmp/warnings.txt; commit d3cf9464bf (Fix a bug) last
+# changed line 12", and captures the file of diagnostics, as in "/tmp/warnings.txt", in
+# its second group (its first group is that of lint_diff_reported_ere).  A
+# report also of a failed formatting check or hook precedes "error: " with that failure,
+# and a report also of a failed Gradle task or test follows the file with it, which
+# substitute_lint_diff_scripts rejects separately.
+lint_diff_only_re="^not transient; error: .*${lint_diff_reported_ere}([^ ;]+)(; commit .*)?\$"
 
 # Changes the failed steps in file $1 (a JSON list of objects, each with the keys "job",
 # "url", "step", "shell", and "script", as unrunnable_steps_jq describes them) so that
@@ -4241,13 +4253,13 @@ substitute_lint_diff_scripts() {
       fi
       report_count=$((report_count + 1))
       if ! [[ $result =~ $lint_diff_only_re ]] \
-        || { [ -n "$path" ] && [ "$path" != "${BASH_REMATCH[1]}" ]; } \
+        || { [ -n "$path" ] && [ "$path" != "${BASH_REMATCH[2]}" ]; } \
         || [[ $result == *"; Gradle task "* || $result == *"; Gradle build failed"* \
           || $result == *"; failed tests: "* ]]; then
         lint_only=false
         break
       fi
-      path=${BASH_REMATCH[1]}
+      path=${BASH_REMATCH[2]}
     done <<< "$rerun_output"
     job_count=$(jq --arg job "$job" '[.[] | select(.job == $job) | .url] | unique | length' \
       "$steps_file") || return 1
@@ -6715,9 +6727,9 @@ that it measured, then a range such as \`exclude25-\` might need to become \
   # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
   # /tmp/warnings.txt".  Like `gradle_commands`, it omits the lines of a job's run
   # history.
-  lint_diff_paths=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in ([^ ;]+).*/\2/p' \
+  lint_diff_paths=$(sed -n -E -e '/^ +run [0-9]+:/d' -e "s/^ +.*: (timed out, )?not transient;.*${lint_diff_reported_ere}([^ ;]+).*/\\3/p" \
     <<< "$rerun_output" | sort -u)
-  lint_diff_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' -e 's/^ +(.*): (timed out, )?not transient;.*; ci-lint-diff reported it, from the diagnostics in .*/\1/p' \
+  lint_diff_jobs=$(sed -n -E -e '/^ +run [0-9]+:/d' -e "s/^ +(.*): (timed out, )?not transient;.*${lint_diff_reported_ere}.*/\\1/p" \
     <<< "$rerun_output" | sort -u)
   rerun_context="
 
