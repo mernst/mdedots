@@ -3614,11 +3614,16 @@ risky_jq='
     + "|\\b(npm|pnpm|yarn)\\s+publish\\b|\\bgh\\s+release\\b|\\btwine\\s+upload\\b"
     + "|>[>|]?\\s*(~|\"?\\$\\{?HOME\\b)|\\|\\s*(sudo\\s+)?(ba)?sh\\b";'
 # A jq program that reads the failed steps that `rerun-failed-ci` wrote, a JSON list of
-# objects with keys "job", "url", "step", "shell", and "script", such as {"job": "build",
-# "url": "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew
-# build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build"}, in which "step",
-# "shell", and "script" can be null, and to which formatting_jq has added the key
-# "formatting" and hook_steps_jq has added the keys "hook" and "hook_reason" to some
+# objects with keys "job", "url", "step", "shell", "script", "timed_out", and
+# "last_lines", such as {"job": "build", "url":
+# "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew build",
+# "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "timed_out": false,
+# "last_lines": null}, in which "step", "shell", "script", and "last_lines" can be null.
+# For a step that ran longer than its time limit, "timed_out" is true and "last_lines"
+# is a list of the last lines of the step's output, such as ["SIGHUP received.",
+# "Redirecting output to 'wget-log'."], or null if no output is known.  An older
+# `rerun-failed-ci` writes no "last_lines".  formatting_jq has added the key
+# "formatting", and hook_steps_jq has added the keys "hook" and "hook_reason", to some
 # steps.  It prints, as "JOB: STEP (REASON)", each failed step that
 # rerun_failed_steps does not rerun.  unrunnable_urls_jq reads the same input and prints
 # the URL of the job of each such step, once for each distinct job, or an empty line for
@@ -3648,8 +3653,13 @@ unrunnable_steps_jq="$risky_jq"'
     | if .formatting == "unknown" then
       "the formatting check of a failed job named `\(.job)` failed, but more than one failed job has that name, and rerun-failed-ci does not report that the formatting check of each of them failed, so fix-ci cannot tell whether this step'"'"'s job is one whose formatting check failed"
     elif .hook_reason != null then .hook_reason
+    elif .timed_out == true then
+      "it ran longer than its time limit, so its script would probably hang again"
+      + (if (.last_lines // []) == [] then ""
+         else "; the last lines of its output were: " + (.last_lines | map("`\(.)`") | join(", "))
+         end)
     elif .shell == null or .script == null then
-      "it ran an action rather than a script, or its script is unknown, or its job ran longer than its time limit"
+      "it ran an action rather than a script, or its script is unknown"
     elif (.shell | test("^(\\S*/)?(env\\s+(\\S*/)?)?(ba|da|k)?sh(\\s|$)")
           and contains("{0}") and (test("[\"'"'"'\\\\]") | not)) | not then
       "it ran in shell `\(.shell)`, which is not a POSIX shell that fix-ci can run"
