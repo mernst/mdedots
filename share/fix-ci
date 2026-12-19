@@ -2898,29 +2898,41 @@ diverged_commits_context=""
 
 # Sets diverged_commits_context to list the commits that only one of HEAD and commit $1
 # holds, the head of the branch that $2 names, such as "my-feature in remote origin".
-# Each list omits merge commits, and each commit that the branch reached only through a
-# merge, such as a commit of the upstream repository's default branch, so that it shows
-# the commits that were made on each branch itself.  Each list holds at most 20
+# Each list omits merge commits, and each commit that a remote-tracking branch of the
+# pull request's base branch holds, such as upstream/main, so that it shows the commits
+# that were made on each branch itself, including the commits that a merge of the two
+# branches, as by `git pull`, put under the merge's second parent.  If the base branch
+# cannot be read or has no remote-tracking branch, each list instead omits each commit
+# that the branch reached only through a merge.  Each list holds at most 20
 # commits, most recent first, each with its date, as in "a1b2c3d4e5 2026-12-13 Fix a
 # bug".  When both lists are nonempty, the two branches might hold different changes for
 # the same purpose, as when two sessions implemented the same feature in different ways;
 # then combining them is a design decision, so the text tells Claude Code to ask the
 # user how to combine them.
 set_diverged_commits_context() {
-  local remote_commit=$1 branch_description=$2 local_commits remote_commits
+  local remote_commit=$1 branch_description=$2 local_commits remote_commits base_name
   local log_format='%h %ad %s'
-  local_commits=$(git log --first-parent --no-merges --date=short --format="$log_format" \
-    "$remote_commit..HEAD" 2> /dev/null | head -n 20)
-  remote_commits=$(git log --first-parent --no-merges --date=short --format="$log_format" \
-    "HEAD..$remote_commit" 2> /dev/null | head -n 20)
+  # Arguments to `git log` that omit the commits of the base branch.  `--first-parent`
+  # omits them, but it also omits each commit of the branch itself that a merge of the
+  # two branches put under the merge's second parent.
+  local base_args=(--first-parent)
+  base_name=$(gh pr view --json baseRefName --jq .baseRefName 2> /dev/null)
+  if [ -n "$base_name" ] \
+    && [ -n "$(git for-each-ref --count=1 "refs/remotes/*/$base_name" 2> /dev/null)" ]; then
+    base_args=(--not --remotes="*/$base_name")
+  fi
+  local_commits=$(git log --no-merges --date=short --format="$log_format" \
+    "$remote_commit..HEAD" "${base_args[@]}" 2> /dev/null | head -n 20)
+  remote_commits=$(git log --no-merges --date=short --format="$log_format" \
+    "HEAD..$remote_commit" "${base_args[@]}" 2> /dev/null | head -n 20)
   if [ -z "$local_commits" ] || [ -z "$remote_commits" ]; then
     return 0
   fi
   diverged_commits_context="
 
 The current branch holds these commits, which branch $branch_description lacks (at \
-most 20, most recent first, without merge commits and the commits that merges brought \
-in):
+most 20, most recent first, without merge commits and the commits of the base \
+branch):
 
 $local_commits
 
