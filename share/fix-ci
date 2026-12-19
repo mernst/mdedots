@@ -38,7 +38,10 @@
 # changes, this applies the changes of the remote commits to the uncommitted changes and
 # moves the current branch to the remote branch's head.  If the two branches have
 # diverged, or if those changes do not apply cleanly, this says so, tells Claude Code to
-# bring the current branch up to date before it commits, and continues.
+# bring the current branch up to date before it commits, and continues.  If the branches
+# have diverged and a merge is in progress of a commit that the remote branch already
+# contains, this also tells Claude Code to abort that merge, unless Claude Code has
+# already resolved some of its conflicts, and to merge the remote branch's head instead.
 #
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
@@ -2929,6 +2932,35 @@ The current branch and branch $pr_branch in remote $push_remote (whose head is c
 $short_commit) have diverged:  each has commits that the other lacks.  So \
 \`git push\` will fail.  Before you commit anything, merge commit $short_commit into \
 the current branch, and resolve any conflicts."
+    # A merge in progress of a commit that the remote branch already contains, as when an
+    # earlier `git pull` of the remote branch stopped at a conflict, merges a subset of
+    # the commits that merging the remote branch's head does.  Finishing it and then merging
+    # the remote branch's head can mean resolving the same conflict twice.
+    local merge_head other_changes
+    if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD) \
+      && git merge-base --is-ancestor "$merge_head" "$remote_commit"; then
+      # Each file that differs from HEAD but that the merge in progress does not change,
+      # one per line.  `git merge --abort` resets each such file, losing its changes.
+      # (Git refuses to start a merge that changes a file with uncommitted changes, so each
+      # uncommitted change that predates the merge is in such a file.)
+      other_changes=$(comm -23 <(git diff --name-only HEAD | sort) \
+        <(git diff --name-only "$(git merge-base HEAD "$merge_head")" "$merge_head" | sort))
+      if [ -z "$other_changes" ]; then
+        fast_forward_context+="  The merge in progress merges commit ${merge_head:0:12}, \
+which commit $short_commit already contains.  So, unless you have already resolved some \
+of its conflicts, abort it with \`git merge --abort\` and merge commit $short_commit \
+instead; that merge finishes the merge in progress too."
+      else
+        fast_forward_context+="  The merge in progress merges commit ${merge_head:0:12}, \
+which commit $short_commit already contains.  Do not abort it with \`git merge --abort\`, \
+which would discard the uncommitted changes to these files, which the merge does not \
+change:
+
+$other_changes
+
+Instead, finish the merge in progress, then merge commit $short_commit."
+      fi
+    fi
     return 0
   fi
   if merge_output=$(git merge --ff-only --no-autostash --quiet "$remote_commit" 2>&1); then
