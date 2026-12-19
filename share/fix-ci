@@ -423,6 +423,35 @@
 # handles a failed push of the formatter's changes, described below, and tells Claude
 # Code to rewrap the lines too.
 #
+# Committing the changes of hooks:  A hook that fixes files, such as the formatter
+# `ruff-format`, fails in CI by modifying files, and `rerun-failed-ci` reports such a
+# failure with a line such as "  prek: not transient; formatting check failed: hook
+# ruff-format modified files; failed hooks: ruff-format".  When the run of the failed
+# hooks on HEAD (described above) changes only tracked files, does not time out, and runs
+# only the hooks of jobs whose lines have that form and name as failed only the hook that
+# modified files, this saves the hooks' changes before it restores the files to HEAD.
+# After it runs the failed hooks of every job, this applies the saved changes of every
+# such run, and checks, for each such job, that the changed files include each file that
+# the job's CI log shows a diff of (as for pushing a held commit of the formatter's
+# changes, described below), because CI can run another version of a hook.  Then it
+# runs those hooks again, with the same command, under `timeout` and, if a hook's id
+# names a build tool, under `build-slot`.  If they succeed and change no file, this
+# commits the changes with the message "Apply the changes of hook HOOK-ID", as in "Apply
+# the changes of hook ruff-format", and pushes the commit to the pull request's branch,
+# which starts a new CI run, and tells Claude Code so.  If the push succeeds,
+# `git-pull-upstream` did not fail, the rerunning of the failed steps left nothing for
+# Claude Code to do, and each job that a rerun does not fix is one whose hooks' changes
+# the commit holds, then this exits without running Claude Code, and you can run this
+# command again after the new CI run finishes.  This does not commit the changes if it
+# pushed a commit that rewraps long lines, if the working copy has uncommitted changes
+# or untracked files, or under the conditions under which it does not rewrap.  It applies
+# the changes of two runs that make the same changes only once.  If `git apply` cannot
+# apply the changes of a run, if the changes of two runs conflict, if it cannot read the
+# CI log or the log shows a diff of another file, if the hooks fail or change files
+# again, or if the commit fails, this restores the files to HEAD and tells Claude Code
+# why.  If the push fails, it handles the failure as it handles a failed push of the
+# rewrapped lines.
+#
 # If `rerun-failed-ci` reports that a Gradle task failed (with a line that contains
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
 # and to confirm its fix, by running that task, as in `./gradlew
@@ -946,6 +975,19 @@ remove_lint_worktree() {
     remove_worktree_directory "$lint_worktree"
     lint_worktree=""
   fi
+}
+
+# Writes to standard output, as a patch that `git apply --binary` in the top-level
+# directory can apply, the differences between the working tree and the commit named by
+# the arguments (such as "HEAD"), or between the working tree and the index if there is
+# no argument.  The options override each user setting that would make `git apply`
+# reject the patch:  color.diff and color.ui ("always" adds escape sequences),
+# diff.noprefix and diff.mnemonicPrefix (which change the "a/" and "b/" prefixes),
+# diff.relative (which omits each file outside the current directory and shortens each
+# name), diff.external, textconv drivers, and diff.submodule.
+diff_for_apply() {
+  git diff --no-color --no-relative --no-ext-diff --no-textconv --submodule=short \
+    --src-prefix=a/ --dst-prefix=b/ --binary "$@"
 }
 
 # Returns success if a merge, rebase, cherry-pick, or revert is in progress, or if the
@@ -4993,6 +5035,41 @@ failed_hooks_context=""
 # string if there is no such job.
 hooks_succeeded_jobs=""
 
+# For each run of run_failed_hooks whose changes commit_hook_changes can commit:  a file
+# that holds the changes, as `diff_for_apply HEAD` printed them before
+# restore_hook_changes restored the files, the script and the shell of the run, the ids
+# of its hooks, separated by spaces, such as "ruff-format", and the names of the jobs
+# whose hooks it ran, one per line.  A run qualifies if it changed only tracked files,
+# did not time out, and ran only the hooks of jobs whose lines in the output of
+# `rerun-failed-ci` match hook_only_formatting_line_re and name as failed only the hook
+# that modified files.
+hook_change_patches=()
+hook_change_scripts=()
+hook_change_shells=()
+hook_change_hooks=()
+hook_change_jobs=()
+
+# Returns 0 if each job named in $1, one per line, has a line in the output of
+# `rerun-failed-ci`, $rerun_output, that matches hook_only_formatting_line_re and whose
+# failed hooks are only the hook that modified files, as in "  prek: not transient;
+# formatting check failed: hook ruff-format modified files; failed hooks: ruff-format".
+# Returns 1 otherwise.
+only_hook_modified_files() {
+  local job line found
+  while IFS= read -r job; do
+    [ -n "$job" ] || continue
+    found=false
+    while IFS= read -r line; do
+      if [[ $line =~ $hook_only_formatting_line_re ]] && [ "${BASH_REMATCH[1]}" = "$job" ] \
+        && [ "${BASH_REMATCH[2]}" = "${BASH_REMATCH[3]}" ]; then
+        found=true
+        break
+      fi
+    done <<< "$rerun_output"
+    [ "$found" = true ] || return 1
+  done <<< "$1"
+}
+
 # Prints the script that runs the hooks whose ids are $2, $3, and so on, given the script
 # $1 that runs every hook, such as "prek run --all-files --show-diff-on-failure".  With
 # no hook, it prints $1.  `pre-commit run` runs at most one hook, so if $1 starts with
@@ -5149,6 +5226,9 @@ might be what makes the hooks succeed on HEAD"
     run_step "$output_file" "$toplevel" "${runner[@]}" "${step_env[@]}" "${shell_command[@]}"
     status=$?
     restored_note=""
+    # The hooks' changes, which commit_hook_changes can reapply after restore_hook_changes
+    # restores the files.
+    diff_for_apply HEAD > "$tmp_dir/hooks-$((i + 1)).patch"
     if restore_hook_changes "$state_before" \
       "the run of the hooks that failed in ${script_jobs[i]} (exit status $status)"; then
       echo "$PROGRAM: the hooks changed these files, which this restored to HEAD:" >&2
@@ -5168,6 +5248,14 @@ $restored_files
     timeout_note=""
     if step_timed_out "$status" "$start_seconds"; then
       timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` stopped it"
+    fi
+    if [ -n "$restored_note" ] && [ -z "$timeout_note" ] && [ -n "${script_hooks[i]}" ] \
+      && only_hook_modified_files "${script_job_lines[i]}"; then
+      hook_change_patches+=("$tmp_dir/hooks-$((i + 1)).patch")
+      hook_change_scripts+=("${scripts[i]}")
+      hook_change_shells+=("${shells[i]}")
+      hook_change_hooks+=("${script_hooks[i]}")
+      hook_change_jobs+=("${script_job_lines[i]}")
     fi
     if [ "$status" -eq 0 ] && [ -z "$restored_note" ]; then
       echo "$PROGRAM: the hooks that failed in ${script_jobs[i]} succeeded on HEAD." >&2
@@ -6219,13 +6307,91 @@ rewrap_used_runs=0
 # pushed no commit.
 rewrap_fixed_hooks=""
 
-# Restores the tracked files to HEAD, after rewrap_long_lines rewrapped them.  The
-# working copy was clean before.  If the restoration fails, exits with status 1.
-restore_rewrapped_files() {
+# Restores the tracked files to HEAD, after rewrap_long_lines or commit_hook_changes
+# changed them.  The working copy was clean before.  If the restoration fails, exits with
+# status 1.
+restore_tracked_files() {
   if ! git restore --source=HEAD --staged --worktree -- :/; then
     echo "$PROGRAM: could not restore the tracked files; \`git status\` shows what changed." >&2
     exit 1
   fi
+}
+
+# The pull request's branch, such as "my-feature", and the remote that `git push` pushes
+# it to, such as "origin", as set_fix_push_target sets them.
+fix_pr_branch=""
+fix_push_remote=""
+
+# Sets fix_pr_branch and fix_push_remote and returns 0 if this can push to the pull
+# request's branch a commit that fixes a failure:  the pull request is not blocked by an
+# open prerequisite, no merge, rebase, cherry-pick, or revert is in progress, HEAD is the
+# head commit of the pull request, and the pull request's branch, in the remote that `git
+# push` pushes to, is at HEAD.  Otherwise, says why this did not $1, such as "rewrap long
+# lines", and returns 1.
+set_fix_push_target() {
+  # blocked_context is set by the code that runs `rerun-failed-ci`.
+  if [ -n "$blocked_context" ]; then
+    echo "$PROGRAM: the pull request is blocked by an open prerequisite, so this did not $1." >&2
+    return 1
+  fi
+  if git_operation_in_progress; then
+    echo "$PROGRAM: a merge, rebase, cherry-pick, or revert is in progress, so this did not $1." >&2
+    return 1
+  fi
+  local pr_head pr_branch branch_ref push_remote
+  if ! read -r pr_head pr_branch < <(gh pr view --json headRefOid,headRefName \
+    --jq '.headRefOid + " " + .headRefName' 2> /dev/null) \
+    || [ -z "$pr_branch" ] \
+    || [ "$(git rev-parse HEAD)" != "$pr_head" ]; then
+    echo "$PROGRAM: HEAD is not the head commit of the pull request, or the pull request could not be read, so this did not $1." >&2
+    return 1
+  fi
+  if ! branch_ref=$(git symbolic-ref -q HEAD) \
+    || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
+    || [ -z "$push_remote" ]; then
+    echo "$PROGRAM: HEAD is detached, or \`git push\` has no remote to push to, so this did not $1." >&2
+    return 1
+  fi
+  if [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
+    echo "$PROGRAM: branch $pr_branch in remote $push_remote is not at HEAD, or $push_remote could not be read, so this did not $1." >&2
+    return 1
+  fi
+  fix_pr_branch=$pr_branch
+  fix_push_remote=$push_remote
+}
+
+# The output of the `git push` that push_fix_commit ran, if the push failed.
+fix_push_output=""
+
+# Pushes HEAD, a commit that fixes a failure, to branch $fix_pr_branch in remote
+# $fix_push_remote, as set_fix_push_target set them.  $1 says what the commit does, as
+# in "rewraps long Markdown lines"; used for diagnostics.  Returns 0 if the push
+# succeeds, or if it fails but the remote branch then holds the commit.  If the push
+# fails and the remote branch is at another commit, undoes the commit with `git reset
+# --keep HEAD~1`, sets fix_push_output to the output of `git push`, and returns 1.  If
+# the remote branch cannot be read, or the undoing fails, exits with status 1.
+push_fix_commit() {
+  local commit hash remote_commit
+  commit=$(git rev-parse --short HEAD)
+  hash=$(git rev-parse HEAD)
+  if ! fix_push_output=$(git push -q "$fix_push_remote" "HEAD:refs/heads/$fix_pr_branch" 2>&1); then
+    printf '%s\n' "$fix_push_output" >&2
+    remote_commit=$(remote_branch_commit "$fix_push_remote" "$fix_pr_branch")
+    if [ -z "$remote_commit" ]; then
+      echo "$PROGRAM: could not push commit $commit, which $1, nor read branch $fix_pr_branch in remote $fix_push_remote to see whether the push succeeded anyway." >&2
+      echo "Run \`git push $fix_push_remote HEAD:$fix_pr_branch\` to push it, or \`git reset --keep HEAD~1\` to undo it." >&2
+      exit 1
+    fi
+    if [ "$remote_commit" != "$hash" ]; then
+      if ! git reset -q --keep HEAD~1; then
+        echo "$PROGRAM: could not push commit $commit, which $1, or undo it; run \`git reset --keep HEAD~1\` to undo it." >&2
+        exit 1
+      fi
+      echo "$PROGRAM: could not push commit $commit, which $1, so this undid it." >&2
+      return 1
+    fi
+  fi
+  echo "$PROGRAM: pushed commit $commit, which $1." >&2
 }
 
 # Rewraps long lines in the working copy in directory $1.  The arguments after $1 come in
@@ -6253,31 +6419,7 @@ rewrap_long_lines() {
   shift
   # For each linter, the output file, base script, and shell of its run.
   local outputs=("$1" "$4") run_bases=("$2" "$5") run_shells=("$3" "$6")
-  # blocked_context is set by the code that runs `rerun-failed-ci`.
-  if [ -n "$blocked_context" ]; then
-    echo "$PROGRAM: the pull request is blocked by an open prerequisite, so this did not rewrap long lines." >&2
-    return 0
-  fi
-  if git_operation_in_progress; then
-    echo "$PROGRAM: a merge, rebase, cherry-pick, or revert is in progress, so this did not rewrap long lines." >&2
-    return 0
-  fi
-  local pr_head pr_branch branch_ref push_remote
-  if ! read -r pr_head pr_branch < <(gh pr view --json headRefOid,headRefName \
-    --jq '.headRefOid + " " + .headRefName' 2> /dev/null) \
-    || [ -z "$pr_branch" ] \
-    || [ "$(git rev-parse HEAD)" != "$pr_head" ]; then
-    echo "$PROGRAM: HEAD is not the head commit of the pull request, or the pull request could not be read, so this did not rewrap long lines." >&2
-    return 0
-  fi
-  if ! branch_ref=$(git symbolic-ref -q HEAD) \
-    || ! push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref") \
-    || [ -z "$push_remote" ]; then
-    echo "$PROGRAM: HEAD is detached, or \`git push\` has no remote to push to, so this did not rewrap long lines." >&2
-    return 0
-  fi
-  if [ "$(remote_branch_commit "$push_remote" "$pr_branch")" != "$pr_head" ]; then
-    echo "$PROGRAM: branch $pr_branch in remote $push_remote is not at HEAD, or $push_remote could not be read, so this did not rewrap long lines." >&2
+  if ! set_fix_push_target "rewrap long lines"; then
     return 0
   fi
   # For each kind of file that this rewraps:  the program that rewraps it, the name of the
@@ -6303,7 +6445,7 @@ rewrap_long_lines() {
   for k in "${!programs[@]}"; do
     # The lines that the programs before this one rewrapped, which a failure of this one
     # keeps.
-    git diff --no-ext-diff --binary > "$patch_file"
+    diff_for_apply > "$patch_file"
     if [ -z "${outputs[k]}" ]; then
       continue
     fi
@@ -6317,9 +6459,9 @@ rewrap_long_lines() {
       unfixed_linters+=("${linters[k]}")
       # The program changes no file when it exits with status 1, but it could have
       # changed some before it failed in another way.
-      restore_rewrapped_files
+      restore_tracked_files
       if [ -s "$patch_file" ] && ! git apply --binary "$patch_file"; then
-        restore_rewrapped_files
+        restore_tracked_files
         not_fixed="it could not reapply the lines that it rewrapped before it tried to rewrap the ${kinds[k]}"
         break
       fi
@@ -6368,7 +6510,7 @@ $unfixed_text reported as too long, because $not_rewrapped."
     for id in "${ids[@]}"; do
       if ! [[ $id =~ $hook_id_re ]]; then
         not_fixed="the id of hook \"$id\" contains a character that the shell treats specially"
-        restore_rewrapped_files
+        restore_tracked_files
         break
       fi
     done
@@ -6409,14 +6551,14 @@ $unfixed_text reported as too long, because $not_rewrapped."
     done
     if [ "$status" -ne 0 ]; then
       not_fixed="the hooks still failed after it rewrapped them (exit status $status)"
-      restore_rewrapped_files
+      restore_tracked_files
     elif [ "$(git diff --no-ext-diff --binary | sha256sum)" != "$diff_before" ] \
       || git status --porcelain | grep -q '^??'; then
       not_fixed="the hooks changed files after it rewrapped them"
-      restore_rewrapped_files
+      restore_tracked_files
     elif ! git commit -q -a -m "Rewrap ${what}"; then
       not_fixed="\`git commit\` failed"
-      restore_rewrapped_files
+      restore_tracked_files
     fi
   fi
   if [ -n "$not_fixed" ]; then
@@ -6427,35 +6569,19 @@ $unfixed_text reported as too long, because $not_rewrapped."
 long, but it changed nothing, because $not_fixed.$unfixed_context"
     return 0
   fi
-  local commit hash push_output remote_commit
+  local commit
   commit=$(git rev-parse --short HEAD)
-  hash=$(git rev-parse HEAD)
-  if ! push_output=$(git push -q "$push_remote" "HEAD:refs/heads/$pr_branch" 2>&1); then
-    printf '%s\n' "$push_output" >&2
-    remote_commit=$(remote_branch_commit "$push_remote" "$pr_branch")
-    if [ -z "$remote_commit" ]; then
-      echo "$PROGRAM: could not push commit $commit, which rewraps $what, nor read branch $pr_branch in remote $push_remote to see whether the push succeeded anyway." >&2
-      echo "Run \`git push $push_remote HEAD:$pr_branch\` to push it, or \`git reset --keep HEAD~1\` to undo it." >&2
-      exit 1
-    fi
-    if [ "$remote_commit" != "$hash" ]; then
-      if ! git reset -q --keep HEAD~1; then
-        echo "$PROGRAM: could not push commit $commit, which rewraps $what, or undo it; run \`git reset --keep HEAD~1\` to undo it." >&2
-        exit 1
-      fi
-      echo "$PROGRAM: could not push commit $commit, which rewraps $what, so this undid it." >&2
-      rewrap_context="
+  if ! push_fix_commit "rewraps $what"; then
+    rewrap_context="
 
 \`fix-ci\` rewrapped the paragraphs whose lines $linters_text reported as too long, and \
 the hooks then succeeded, but \`fix-ci\` could not push its commit of the change, so it \
 undid the commit.  Rewrap those lines, too, when you fix the failures.$unfixed_context  \
-The output of \`git push $push_remote HEAD:$pr_branch\` was:
+The output of \`git push $fix_push_remote HEAD:$fix_pr_branch\` was:
 
-$push_output"
-      return 0
-    fi
+$fix_push_output"
+    return 0
   fi
-  echo "$PROGRAM: pushed commit $commit, which rewraps $what." >&2
   rewrap_pushed=true
   rewrap_fixed_hooks=$hooks
   rewrap_context="
@@ -7015,6 +7141,188 @@ push_held_reformat() {
   exit 0
 }
 
+# Text for Claude Code that describes what commit_hook_changes did, or the empty string
+# if it did nothing.
+hook_change_context=""
+
+# True if commit_hook_changes pushed a commit of the changes of hooks.
+hook_change_pushed=false
+
+# The names of the CI jobs whose failures the commit that commit_hook_changes pushed
+# fixes, one per line, or the empty string if it pushed no commit.
+hook_change_fixed_jobs=""
+
+# Commits and pushes the changes that hooks of prek or pre-commit made when
+# run_failed_hooks ran them, for each run that hook_change_patches records.  Applies those
+# changes, runs the same hooks again, and if they then succeed and change no file, and
+# the commit changes each file that the hooks modified in CI, commits the changes with
+# a message such as "Apply the changes of hook ruff-format" and pushes the commit to the
+# pull request's branch.  Sets hook_change_context, and if the push succeeds,
+# hook_change_pushed and hook_change_fixed_jobs.  "Committing the changes of hooks" in
+# the header comment of this file gives the details.  If a step fails, restores the
+# files to HEAD.  If the push fails and the push remote does not report the branch's
+# commit, or if the restoration fails, exits with status 1.
+commit_hook_changes() {
+  if [ "${#hook_change_patches[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$rewrap_pushed" = true ]; then
+    echo "$PROGRAM: this pushed a commit that rewraps long lines, which started a new CI run, so this did not commit the changes of the hooks." >&2
+    return 0
+  fi
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, so this did not commit the changes of the hooks." >&2
+    return 0
+  fi
+  if ! set_fix_push_target "commit the changes of the hooks"; then
+    return 0
+  fi
+  local toplevel i job url log_files commit_files missing
+  # The jobs, one per line, and why this did not commit the changes, or the empty string
+  # if it did.
+  local jobs="" not_fixed=""
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  # The command that applies a patch, followed by its options.
+  local -a apply=(git -C "$toplevel" apply --binary --whitespace=nowarn)
+  local apply_errors=$tmp_dir/hook-apply.errors
+  for i in "${!hook_change_patches[@]}"; do
+    jobs+=${hook_change_jobs[i]}$'\n'
+    if "${apply[@]}" "${hook_change_patches[i]}" 2> "$apply_errors"; then
+      continue
+    fi
+    # Two runs that run the same hook, as with different options, make the same changes.
+    if [ "$i" -gt 0 ] \
+      && "${apply[@]}" --check --reverse "${hook_change_patches[i]}" 2> /dev/null; then
+      continue
+    fi
+    cat "$apply_errors" >&2
+    if [ "$i" -eq 0 ]; then
+      not_fixed="\`git apply\` could not apply the changes that the hooks made on HEAD"
+    else
+      not_fixed="the changes of the hooks of different runs conflict"
+    fi
+    break
+  done
+  # The hooks, such as "ruff-format" or "ruff-format, yamlfmt", and "hook" or "hooks".
+  local hooks_text hook_word=hook
+  hooks_text=$(printf '%s\n' "${hook_change_hooks[@]}" | tr ' ' '\n' | sort -u \
+    | paste -s -d ',' | sed 's/,/, /g')
+  if [[ $hooks_text == *,* ]]; then
+    hook_word=hooks
+  fi
+  # The run of the hooks in CI could have modified files that the run on HEAD did not,
+  # as when CI runs another version of a hook.
+  if [ -z "$not_fixed" ]; then
+    commit_files=$(git diff --name-only HEAD | sort -u)
+    while IFS= read -r job; do
+      [ -n "$job" ] || continue
+      url=""
+      if [ -n "$failed_steps_file" ] && [ -f "$failed_steps_file" ]; then
+        url=$(jq -r --arg job "$job" 'first(.[] | select(.job == $job) | .url) // ""' \
+          "$failed_steps_file" 2> /dev/null)
+      fi
+      if ! log_files=$(ci_log_diff_files "$url") || [ -z "$log_files" ]; then
+        not_fixed="it could not read or parse from the log of job $job which files its hooks modified in CI"
+        break
+      fi
+      missing=$(comm -23 <(printf '%s\n' "$log_files") <(printf '%s\n' "$commit_files"))
+      if [ -n "$missing" ]; then
+        not_fixed="the hooks of job $job modified files in CI that they did not modify on \
+this machine:  $(paste -s -d ' ' <<< "$missing")"
+        break
+      fi
+    done <<< "$jobs"
+  fi
+  local script_file=$tmp_dir/hook-changes.sh check_file=$tmp_dir/hook-changes.out
+  local state_before diff_before runner=() status=0
+  if [ -z "$not_fixed" ]; then
+    state_before=$(repository_state)
+    diff_before=$(git diff --no-ext-diff --binary | sha256sum)
+    for i in "${!hook_change_scripts[@]}"; do
+      printf '%s\n' "${hook_change_scripts[i]}" > "$script_file"
+      set_shell_command "${hook_change_shells[i]}" "$script_file"
+      runner=("${step_runner[@]}")
+      if [ "${runner[0]:-}" = build-slot ] \
+        && ! grep -q -i -E -e "$build_hook_re" <<< "${hook_change_hooks[i]}"; then
+        runner=("${runner[@]:1}")
+      fi
+      echo "$PROGRAM: running the hooks again, after applying their changes:" >&2
+      cat "$script_file" >&2
+      run_step "$check_file" "$toplevel" "${runner[@]}" "${step_env[@]}" "${shell_command[@]}"
+      status=$?
+      if [ "$(repository_state)" != "$state_before" ]; then
+        echo "$PROGRAM: the hooks changed HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+        git status --short --branch >&2
+        echo "This left the changes in place.  Inspect them, as with \`git status\`, \`git log\`, and \`git diff\`, undo them, and run $PROGRAM again." >&2
+        exit 1
+      fi
+      if [ "$status" -ne 0 ]; then
+        not_fixed="the hooks still failed after it applied their changes (exit status $status)"
+        break
+      fi
+    done
+  fi
+  if [ -z "$not_fixed" ]; then
+    if [ "$(git diff --no-ext-diff --binary | sha256sum)" != "$diff_before" ] \
+      || git status --porcelain | grep -q '^??'; then
+      not_fixed="the hooks changed files again after it applied their changes"
+    elif ! git commit -q -a -m "Apply the changes of $hook_word $hooks_text"; then
+      not_fixed="\`git commit\` failed"
+    fi
+  fi
+  if [ -n "$not_fixed" ]; then
+    restore_tracked_files
+    echo "$PROGRAM: did not commit the changes of $hook_word $hooks_text, because $not_fixed." >&2
+    hook_change_context="
+
+\`fix-ci\` tried to commit the changes that $hook_word $hooks_text made, but it changed \
+nothing, because $not_fixed."
+    return 0
+  fi
+  local commit
+  commit=$(git rev-parse --short HEAD)
+  if ! push_fix_commit "applies the changes of $hook_word $hooks_text"; then
+    hook_change_context="
+
+\`fix-ci\` applied the changes that $hook_word $hooks_text made, and the hooks then \
+succeeded, but \`fix-ci\` could not push its commit of the changes, so it undid the \
+commit.  Apply those changes, too, when you fix the failures.  The output of \`git push \
+$fix_push_remote HEAD:$fix_pr_branch\` was:
+
+$fix_push_output"
+    return 0
+  fi
+  hook_change_pushed=true
+  hook_change_fixed_jobs=$jobs
+  hook_change_context="
+
+Before you started, \`fix-ci\` applied the changes that $hook_word $hooks_text made to these \
+files:
+
+  ${commit_files//$'\n'/$'\n'  }
+
+The hooks then succeeded, so \`fix-ci\` committed the changes as commit $commit and \
+pushed that commit, which started a new CI run.  So rerun no job, and do not make those \
+changes again.  Fix each other failure that is not transient, commit, and push."
+}
+
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
+# that a rerun does not fix, and each such job is in $hook_change_fixed_jobs.  That is,
+# each line that not_transient_line_re matches, and there is at least one, names such a
+# job.  run_failed_hooks recorded a job only if its line matches
+# hook_only_formatting_line_re and names no other failed hook.  Returns 1 otherwise.
+only_hook_change_failures() {
+  local line found=false
+  while IFS= read -r line; do
+    if ! [[ $line =~ $hook_only_formatting_line_re ]] \
+      || ! grep -q -x -F -e "${BASH_REMATCH[1]}" <<< "$hook_change_fixed_jobs"; then
+      return 1
+    fi
+    found=true
+  done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
+  [ "$found" = true ]
+}
+
 fast_forward_to_pr_branch
 pull_upstream
 reformat_and_push
@@ -7034,6 +7342,15 @@ if [ "$rewrap_pushed" = true ] \
   && only_rewrapped_failures; then
   echo "$PROGRAM: the only failures that are not transient are of hooks $rewrap_fixed_hooks, and the push of the rewrapped lines fixes them, so this does not run Claude." >&2
   echo "Run $PROGRAM again after the new CI run finishes." >&2
+  exit 0
+fi
+commit_hook_changes
+if [ "$hook_change_pushed" = true ] \
+  && [ -z "$pull_upstream_context" ] \
+  && [ -z "$rerun_steps_context" ] \
+  && only_hook_change_failures; then
+  echo "$PROGRAM: the only failures that are not transient are of hooks that modified files, and the push of their changes fixes them, so this does not run Claude." >&2
+  echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that those failures hid." >&2
   exit 0
 fi
 set_merged_context
@@ -7193,7 +7510,7 @@ test then passes, ignore that failure.  If it fails again with the same warning,
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}\
-${failed_hooks_context}${rewrap_context}${reformat_context}\
+${failed_hooks_context}${rewrap_context}${hook_change_context}${reformat_context}\
 ${merged_context}${other_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
