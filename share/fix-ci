@@ -77,7 +77,8 @@
 # machine's environment holds none of the user's other variables, such as MAVEN_OPTS,
 # and such a variable can hide a failure that occurs only in CI.  The environment also
 # sets GIT_SSH_COMMAND, so that an ssh command that git runs fails rather than prompts
-# for a passphrase or password (see step_env).  If the shell's program,
+# for a passphrase or password (see step_env); GIT_SSH_COMMAND keeps the ssh command
+# that git would otherwise run, such as one that core.sshCommand names.  If the shell's program,
 # such as /usr/bin/bash, does not exist on this machine, this runs the program of the
 # same name on the PATH, such as bash.  It reruns every script, even after one fails, so
 # that Claude Code learns of each failure that recurs.  Therefore, the reruns can take
@@ -3561,11 +3562,26 @@ step_env_names=$(printf '%s\n' "${step_env[@]:2}" | sed 's/=.*//' | LC_ALL=C sor
 # no ssh agent holds the key, opens the terminal to prompt for a passphrase.  The
 # script does not run in the terminal's foreground process group, so the kernel stops
 # ssh, and the script hangs until `timeout` kills it.  With BatchMode, ssh fails at once.
-step_env+=("GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+# git uses GIT_SSH_COMMAND in preference to core.sshCommand and GIT_SSH, so
+# GIT_SSH_COMMAND starts with the command that git would otherwise run, such as
+# "ssh -i ~/.ssh/work_key", to keep the identity file, port, or proxy that it names.
+if [ -n "${GIT_SSH_COMMAND:-}" ]; then
+  step_ssh_command=$GIT_SSH_COMMAND
+elif step_ssh_command=$(git config --get core.sshCommand 2>/dev/null) \
+  && [ -n "$step_ssh_command" ]; then
+  :
+elif [ -n "${GIT_SSH:-}" ]; then
+  step_ssh_command=$(printf '%q' "$GIT_SSH")
+else
+  step_ssh_command=ssh
+fi
+step_ssh_command+=" -o BatchMode=yes"
+step_env+=("GIT_SSH_COMMAND=$step_ssh_command")
 # What the environment step_env holds, for Claude Code, such as "only the variables
 # HOME, PATH of its own environment, and GIT_SSH_COMMAND=...".
 step_env_description="only the variables $step_env_names of its own environment, and \
-GIT_SSH_COMMAND=\"ssh -o BatchMode=yes\""
+GIT_SSH_COMMAND=\"$step_ssh_command\""
+unset step_ssh_command
 
 # Returns status 0 if `timeout` stopped a command that started with step_runner, because
 # it ran longer than $step_time_limit_seconds seconds, and status 1 otherwise.  $1 is the
