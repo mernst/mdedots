@@ -2891,6 +2891,49 @@ upstream repository's default branch."
 # diverged or could not fast-forward, or the empty string otherwise.
 fast_forward_context=""
 
+# Text for Claude Code that lists the commits that only one of the current branch and
+# the pull request's branch holds, when fast_forward_to_pr_branch found that the two
+# branches have diverged, or the empty string otherwise.
+diverged_commits_context=""
+
+# Sets diverged_commits_context to list the commits that only one of HEAD and commit $1
+# holds, the head of the branch that $2 names, such as "my-feature in remote origin".
+# Each list omits merge commits, and each commit that the branch reached only through a
+# merge, such as a commit of the upstream repository's default branch, so that it shows
+# the commits that were made on each branch itself.  Each list holds at most 20
+# commits, most recent first, each with its date, as in "a1b2c3d4e5 2026-12-13 Fix a
+# bug".  When both lists are nonempty, the two branches might hold different changes for
+# the same purpose, as when two sessions implemented the same feature in different ways;
+# then combining them is a design decision, so the text tells Claude Code to ask the
+# user how to combine them.
+set_diverged_commits_context() {
+  local remote_commit=$1 branch_description=$2 local_commits remote_commits
+  local log_format='%h %ad %s'
+  local_commits=$(git log --first-parent --no-merges --date=short --format="$log_format" \
+    "$remote_commit..HEAD" 2> /dev/null | head -n 20)
+  remote_commits=$(git log --first-parent --no-merges --date=short --format="$log_format" \
+    "HEAD..$remote_commit" 2> /dev/null | head -n 20)
+  if [ -z "$local_commits" ] || [ -z "$remote_commits" ]; then
+    return 0
+  fi
+  diverged_commits_context="
+
+The current branch holds these commits, which branch $branch_description lacks (at \
+most 20, most recent first, without merge commits and the commits that merges brought \
+in):
+
+$local_commits
+
+Branch $branch_description holds these commits, which the current branch lacks:
+
+$remote_commits
+
+Before you merge, compare the changes of the two lists.  If commits on the two sides \
+make different changes for the same purpose, as when two sessions implemented the same \
+feature in different ways, then combining them is a design decision:  ask me how to \
+combine them, and describe how the two sides differ, before you resolve the conflicts."
+}
+
 # Fast-forwards the current branch to the pull request's branch in the remote that `git
 # push` pushes to, if that branch holds commits that the current branch lacks and the
 # current branch holds none that it lacks.  Fetches that branch into its remote-tracking
@@ -2899,7 +2942,9 @@ fast_forward_context=""
 # remote commits to the uncommitted changes and moves the current branch to that branch's
 # head (see apply_commit_under_uncommitted_changes).  Prints a message if this
 # fast-forwards or applies.  If the two branches have diverged or the changes do not
-# apply cleanly, prints a message and sets fast_forward_context.  Does nothing if HEAD is
+# apply cleanly, prints a message and sets fast_forward_context.  If the two branches
+# have diverged, also sets diverged_commits_context (see set_diverged_commits_context).
+# Does nothing if HEAD is
 # detached, if `git push` has no remote to push to, or if the pull request or its branch
 # cannot be read.
 fast_forward_to_pr_branch() {
@@ -2922,6 +2967,7 @@ fast_forward_to_pr_branch() {
   fi
   short_commit=${remote_commit:0:12}
   if ! git merge-base --is-ancestor HEAD "$remote_commit"; then
+    set_diverged_commits_context "$remote_commit" "$pr_branch in remote $push_remote"
     echo "$PROGRAM: the current branch and branch $pr_branch in remote $push_remote have diverged, so this does not fast-forward the current branch." >&2
     fast_forward_context="
 
@@ -7079,7 +7125,8 @@ tool under test use much more memory or time.  To tell which, rerun the \
 test while no other build runs on this machine (\`ps\` shows other builds).  If the \
 test then passes, ignore that failure.  If it fails again with the same warning, treat \
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
-${fast_forward_context}${pull_upstream_context}${rerun_steps_context}\
+${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
+${rerun_steps_context}\
 ${failed_hooks_context}${rewrap_context}${reformat_context}\
 ${merged_context}${other_prs_context}
 
