@@ -72,10 +72,13 @@
 # that CI ran it with, under `build-slot` if `build-slot` is on the PATH, and under
 # `timeout` with a limit of 2 hours if `timeout` is on the PATH.  The script's
 # environment holds only the variables of this process's environment that locate the
-# tools, the home directory, the caches, and the X display, set the locale and the
-# terminal, and select the JDKs (see step_env_var_re), because a CI machine's
-# environment holds none of the user's other variables, such as MAVEN_OPTS, and such a
-# variable can hide a failure that occurs only in CI.  If the shell's program,
+# tools, the home directory, the caches, the X display, and the ssh agent, set the
+# locale and the terminal, and select the JDKs (see step_env_var_re), because a CI
+# machine's environment holds none of the user's other variables, such as MAVEN_OPTS,
+# and such a variable can hide a failure that occurs only in CI.  The environment also
+# sets GIT_SSH_COMMAND, so that an ssh command that git runs fails rather than prompts
+# for a passphrase or password (see step_env); GIT_SSH_COMMAND keeps the ssh command
+# that git would otherwise run, such as one that core.sshCommand names.  If the shell's program,
 # such as /usr/bin/bash, does not exist on this machine, this runs the program of the
 # same name on the PATH, such as bash.  It reruns every script, even after one fails, so
 # that Claude Code learns of each failure that recurs.  Therefore, the reruns can take
@@ -3539,10 +3542,13 @@ fi
 # download everything again into the home directory, which might lack the space.
 # XAUTHORITY holds the location of the cookie that a test needs in order to connect to
 # the X server that DISPLAY names, when that cookie is not in ~/.Xauthority.
-step_env_var_re='^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|LC_[A-Z]+|TZ|TERM|TMPDIR|DISPLAY|XAUTHORITY|JAVA_HOME|JAVA[0-9]+_HOME|GRADLE_USER_HOME|PRE_COMMIT_HOME|XDG_CACHE_HOME)$'
+# SSH_AUTH_SOCK holds the location of the socket of the ssh agent, which supplies the
+# key that ssh needs in order to authenticate, as when a script runs `git pull` in a
+# clone whose remote is "git@github.com:ORG/REPO.git".
+step_env_var_re='^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|LC_[A-Z]+|TZ|TERM|TMPDIR|DISPLAY|XAUTHORITY|SSH_AUTH_SOCK|JAVA_HOME|JAVA[0-9]+_HOME|GRADLE_USER_HOME|PRE_COMMIT_HOME|XDG_CACHE_HOME)$'
 # The words that follow step_runner in a rerun of a failed step's script, such as
 # "env -i HOME=/home/me PATH=/usr/bin:/bin":  `env -i` with the variables of this
-# process's environment whose names match step_env_var_re.
+# process's environment whose names match step_env_var_re, and GIT_SSH_COMMAND.
 step_env=(env -i)
 while IFS= read -r step_env_var; do
   if [[ $step_env_var =~ $step_env_var_re ]]; then
@@ -3552,6 +3558,30 @@ done < <(compgen -e)
 unset step_env_var
 # The names of the variables that step_env keeps, for Claude Code, such as "HOME, PATH".
 step_env_names=$(printf '%s\n' "${step_env[@]:2}" | sed 's/=.*//' | LC_ALL=C sort | paste -s -d, - | sed 's/,/, /g')
+# Without BatchMode, an ssh command that git runs and that cannot authenticate, as when
+# no ssh agent holds the key, opens the terminal to prompt for a passphrase.  The
+# script does not run in the terminal's foreground process group, so the kernel stops
+# ssh, and the script hangs until `timeout` kills it.  With BatchMode, ssh fails at once.
+# git uses GIT_SSH_COMMAND in preference to core.sshCommand and GIT_SSH, so
+# GIT_SSH_COMMAND starts with the command that git would otherwise run, such as
+# "ssh -i ~/.ssh/work_key", to keep the identity file, port, or proxy that it names.
+if [ -n "${GIT_SSH_COMMAND:-}" ]; then
+  step_ssh_command=$GIT_SSH_COMMAND
+elif step_ssh_command=$(git config --get core.sshCommand 2>/dev/null) \
+  && [ -n "$step_ssh_command" ]; then
+  :
+elif [ -n "${GIT_SSH:-}" ]; then
+  step_ssh_command=$(printf '%q' "$GIT_SSH")
+else
+  step_ssh_command=ssh
+fi
+step_ssh_command+=" -o BatchMode=yes"
+step_env+=("GIT_SSH_COMMAND=$step_ssh_command")
+# What the environment step_env holds, for Claude Code, such as "only the variables
+# HOME, PATH of its own environment, and GIT_SSH_COMMAND=...".
+step_env_description="only the variables $step_env_names of its own environment, and \
+GIT_SSH_COMMAND=\"$step_ssh_command\""
+unset step_ssh_command
 
 # Returns status 0 if `timeout` stopped a command that started with step_runner, because
 # it ran longer than $step_time_limit_seconds seconds, and status 1 otherwise.  $1 is the
@@ -4798,8 +4828,7 @@ $restored_files
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 ${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
-script, in an environment that holds only the variables $step_env_names of its own \
-environment${tmpdir_note}.  The script${script_note} was:
+script, in an environment that holds $step_env_description${tmpdir_note}.  The script${script_note} was:
 
 $(< "$script_file")
 
@@ -5296,8 +5325,7 @@ $(output_end_without_nested_trace "$output_file" 100 | tail -c 16384)"
 Before you started, \`fix-ci\` ran on HEAD, in the top-level directory of the working \
 copy, the hooks that \`rerun-failed-ci\` reports as failed in these CI jobs:  \
 ${script_jobs[i]}.  It ran \`${shells[i]}\`, in which {0} stands for a file that holds \
-this script, in an environment that holds only the variables $step_env_names of its own \
-environment:
+this script, in an environment that holds $step_env_description:
 
 ${scripts[i]}
 
