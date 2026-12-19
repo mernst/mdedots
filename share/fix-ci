@@ -444,11 +444,13 @@
 # the commit holds, then this exits without running Claude Code, and you can run this
 # command again after the new CI run finishes.  This does not commit the changes if it
 # pushed a commit that rewraps long lines, if the working copy has uncommitted changes
-# or untracked files, or under the conditions under which it does not rewrap.  If the
-# changes of two runs conflict, if it cannot read the CI log or the log shows a diff of
-# another file, if the hooks fail or change files again, or if the commit fails, this
-# restores the files to HEAD and tells Claude Code why.  If the push fails, it handles
-# the failure as it handles a failed push of the rewrapped lines.
+# or untracked files, or under the conditions under which it does not rewrap.  It applies
+# the changes of two runs that make the same changes only once.  If `git apply` cannot
+# apply the changes of a run, if the changes of two runs conflict, if it cannot read the
+# CI log or the log shows a diff of another file, if the hooks fail or change files
+# again, or if the commit fails, this restores the files to HEAD and tells Claude Code
+# why.  If the push fails, it handles the failure as it handles a failed push of the
+# rewrapped lines.
 #
 # If `rerun-failed-ci` reports that a Gradle task failed (with a line that contains
 # "; Gradle task TASK failed"), then this tells Claude Code to reproduce the failure,
@@ -973,6 +975,19 @@ remove_lint_worktree() {
     remove_worktree_directory "$lint_worktree"
     lint_worktree=""
   fi
+}
+
+# Writes to standard output, as a patch that `git apply --binary` in the top-level
+# directory can apply, the differences between the working tree and the commit named by
+# the arguments (such as "HEAD"), or between the working tree and the index if there is
+# no argument.  The options override each user setting that would make `git apply`
+# reject the patch:  color.diff and color.ui ("always" adds escape sequences),
+# diff.noprefix and diff.mnemonicPrefix (which change the "a/" and "b/" prefixes),
+# diff.relative (which omits each file outside the current directory and shortens each
+# name), diff.external, textconv drivers, and diff.submodule.
+diff_for_apply() {
+  git diff --no-color --no-relative --no-ext-diff --no-textconv --submodule=short \
+    --src-prefix=a/ --dst-prefix=b/ --binary "$@"
 }
 
 # Returns success if a merge, rebase, cherry-pick, or revert is in progress, or if the
@@ -5021,7 +5036,7 @@ failed_hooks_context=""
 hooks_succeeded_jobs=""
 
 # For each run of run_failed_hooks whose changes commit_hook_changes can commit:  a file
-# that holds the changes, as `git diff --binary HEAD` printed them before
+# that holds the changes, as `diff_for_apply HEAD` printed them before
 # restore_hook_changes restored the files, the script and the shell of the run, the ids
 # of its hooks, separated by spaces, such as "ruff-format", and the names of the jobs
 # whose hooks it ran, one per line.  A run qualifies if it changed only tracked files,
@@ -5213,7 +5228,7 @@ might be what makes the hooks succeed on HEAD"
     restored_note=""
     # The hooks' changes, which commit_hook_changes can reapply after restore_hook_changes
     # restores the files.
-    git diff --no-ext-diff --binary HEAD > "$tmp_dir/hooks-$((i + 1)).patch"
+    diff_for_apply HEAD > "$tmp_dir/hooks-$((i + 1)).patch"
     if restore_hook_changes "$state_before" \
       "the run of the hooks that failed in ${script_jobs[i]} (exit status $status)"; then
       echo "$PROGRAM: the hooks changed these files, which this restored to HEAD:" >&2
@@ -6430,7 +6445,7 @@ rewrap_long_lines() {
   for k in "${!programs[@]}"; do
     # The lines that the programs before this one rewrapped, which a failure of this one
     # keeps.
-    git diff --no-ext-diff --binary > "$patch_file"
+    diff_for_apply > "$patch_file"
     if [ -z "${outputs[k]}" ]; then
       continue
     fi
@@ -7167,12 +7182,26 @@ commit_hook_changes() {
   # if it did.
   local jobs="" not_fixed=""
   toplevel=$(git rev-parse --show-toplevel) || return 0
+  # The command that applies a patch, followed by its options.
+  local -a apply=(git -C "$toplevel" apply --binary --whitespace=nowarn)
+  local apply_errors=$tmp_dir/hook-apply.errors
   for i in "${!hook_change_patches[@]}"; do
     jobs+=${hook_change_jobs[i]}$'\n'
-    if ! git -C "$toplevel" apply --binary --whitespace=nowarn "${hook_change_patches[i]}"; then
-      not_fixed="the changes of the hooks of different runs conflict"
-      break
+    if "${apply[@]}" "${hook_change_patches[i]}" 2> "$apply_errors"; then
+      continue
     fi
+    # Two runs that run the same hook, as with different options, make the same changes.
+    if [ "$i" -gt 0 ] \
+      && "${apply[@]}" --check --reverse "${hook_change_patches[i]}" 2> /dev/null; then
+      continue
+    fi
+    cat "$apply_errors" >&2
+    if [ "$i" -eq 0 ]; then
+      not_fixed="\`git apply\` could not apply the changes that the hooks made on HEAD"
+    else
+      not_fixed="the changes of the hooks of different runs conflict"
+    fi
+    break
   done
   # The hooks, such as "ruff-format" or "ruff-format, yamlfmt", and "hook" or "hooks".
   local hooks_text hook_word=hook
