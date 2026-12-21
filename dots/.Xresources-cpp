@@ -17,7 +17,11 @@
 ! XTerm*font:	7x13
 */
 XTerm*faceName: Inconsolata
+#ifdef sl7
+XTerm*faceSize: 20
+#else
 XTerm*faceSize: 10
+#endif
 XTerm*autoWrap:	false
 XTerm*curses:	true
 XTerm*internalBorder:	6

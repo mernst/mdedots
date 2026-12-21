@@ -1,7 +1,7 @@
 .PHONY: all clean test
 
 GENERATED = .hunspell_en_US.sorted .enscriptrc .javadoc-index-files .jsr308-demos.properties .mvc-checkouts \
-	.Xresources-cse .Xresources-laptop .Xresources-mac .Xresources-yogaubuntu
+	.Xresources-cse .Xresources-laptop .Xresources-mac .Xresources-sl7 .Xresources-yogaubuntu
 
 all: $(GENERATED)
 
@@ -54,6 +54,11 @@ test:
 .Xresources-mac: .Xresources-cpp
 	@rm -f $@
 	cpp -P -Dlaptop -Dmac $< $@
+	chmod -w $@
+
+.Xresources-sl7: .Xresources-cpp
+	@rm -f $@
+	cpp -P -Dlaptop -Dsl7 $< $@
 	chmod -w $@
 
 .Xresources-yogaubuntu: .Xresources-cpp

@@ -196,6 +196,15 @@ if [ "$(/bin/hostname)" = "swspm1502" ]; then
   export PATH=${PATH}:/usr/X11R6/bin
 fi
 
+# On sl7, use a larger font in Ptyxis.  (For xterm, ~/.Xdefaults-sl7 is a
+# symbolic link to dots/.Xresources-sl7, which sets a larger faceSize.)
+# Ptyxis stores its font in dconf, not in a dotfile, so set it here.
+if [ "$(hostname -s)" = "sl7" ] && command -v gsettings > /dev/null 2>&1 \
+  && [ "$(gsettings get org.gnome.Ptyxis font-name 2> /dev/null)" != "'Monospace 20'" ]; then
+  gsettings set org.gnome.Ptyxis use-system-font false
+  gsettings set org.gnome.Ptyxis font-name 'Monospace 20'
+fi
+
 if [ -d /opt/libreoffice7.4/program/ ]; then
   export PATH=$PATH:/opt/libreoffice7.4/program/
 fi
