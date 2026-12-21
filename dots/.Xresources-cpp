@@ -41,6 +41,7 @@ XTerm*scrollInput:	true
 XTerm*utmpInhibit:	false
 XTerm.MultiScroll: true
 xterm*selectToClipboard: true
+XTerm.vt100.translations: #override Ctrl Shift <Key>V: insert-selection(CLIPBOARD) \n Ctrl Shift <Key>C: copy-selection(CLIPBOARD)
 
 XLoad*font:	lucidasans-bold
 XLoad*geometry:	50x50
