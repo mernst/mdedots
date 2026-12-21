@@ -7045,7 +7045,10 @@ ci_log_diff_files() {
   slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[2]}
   log=$(gh run view --repo "$slug" --log-failed --job "$job_id" 2> /dev/null)
   if [ -z "$log" ]; then
-    log=$(gh api "repos/$slug/actions/jobs/$job_id/logs" 2> /dev/null) || return 1
+    # `gh api` refuses to print a log that holds terminal escape sequences, such as the
+    # color codes that Gradle writes, without --allow-escape-sequences.
+    log=$(gh api --allow-escape-sequences "repos/$slug/actions/jobs/$job_id/logs" 2> /dev/null) \
+      || return 1
   fi
   # The sed command removes the color codes of a colored diff and trailing whitespace.
   # A color code starts with an escape character, as in the output of `gh api`, or with
@@ -7069,8 +7072,8 @@ MAX_SAVED_JOB_LOGS=10
 # the job's failed steps".  $1 is a file that `rerun-failed-ci --failed-steps-file`
 # wrote.  The log is the one that `gh run view --log-failed` prints, or, if that command
 # prints nothing, as when the job's run is still in progress, the job's whole log, as
-# `gh api repos/ORG/REPO/actions/jobs/JOB_ID/logs` prints it; then the line ends with
-# "the job's whole log".  This skips a job whose log `gh` cannot read, and a job of
+# `gh api --allow-escape-sequences repos/ORG/REPO/actions/jobs/JOB_ID/logs` prints it;
+# then the line ends with "the job's whole log".  This skips a job whose log `gh` cannot read, and a job of
 # another CI service.  Prints nothing if file $1 does not exist or is empty.
 save_failed_job_logs() {
   [ -s "$1" ] || return 0
@@ -7082,8 +7085,8 @@ save_failed_job_logs() {
     if gh run view --log-failed --job "$job_id" -R "$slug" > "$log_file" 2> /dev/null \
       && [ -s "$log_file" ]; then
       kind="the log of the job's failed steps"
-    elif gh api "repos/$slug/actions/jobs/$job_id/logs" > "$log_file" 2> /dev/null \
-      && [ -s "$log_file" ]; then
+    elif gh api --allow-escape-sequences "repos/$slug/actions/jobs/$job_id/logs" \
+      > "$log_file" 2> /dev/null && [ -s "$log_file" ]; then
       kind="the job's whole log"
     else
       rm -f "$log_file"
@@ -7438,7 +7441,8 @@ the job's URL and JOB_ID is the job's id, such as 145572254594 in \
 https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 , not the run's \
 id, such as 47487443055, and not the job's name.  If that command prints nothing, or \
 refuses because the run is still in progress, then \
-\`gh api repos/ORG/REPO/actions/jobs/JOB_ID/logs\` prints the job's whole log.
+\`gh api --allow-escape-sequences repos/ORG/REPO/actions/jobs/JOB_ID/logs\` prints the \
+job's whole log.
 
 Write a long log to a file in a scratch directory and search it, rather than printing \
 it whole."
