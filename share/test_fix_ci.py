@@ -2045,6 +2045,7 @@ class FailingCommitContextTest(unittest.TestCase):
             step_env=(env)
             step_env_description="only some variables"
             test_script_runner=(timeout 2)
+            test_script_time_limit_seconds=2
             test_script_time_limit_text="2 seconds"
             find_failing_commit_seconds=60
             max_failed_test_scripts=3
@@ -2052,6 +2053,7 @@ class FailingCommitContextTest(unittest.TestCase):
             failing_commit_context=""
             pr_base_name=main
             set_pr_base() {{ pr_base_oid=$(git rev-parse main); }}
+            {shell_assignment("risky_jq")}
             {functions}
             {command}
         """
@@ -2173,12 +2175,86 @@ class FailingCommitContextTest(unittest.TestCase):
     def test_succeeds_at_head(self):
         """The text says so if the test script succeeds when run by itself."""
         self.commit("own commit")
-        self.assertIn("`tests/test-a.sh` succeeds at HEAD when", self.context())
+        text = self.context()
+        self.assertIn("`tests/test-a.sh` succeeds at HEAD when", text)
+        self.assertNotIn("HEAD lacks", text)
+
+    def test_succeeds_at_head_that_lacks_base_commits(self):
+        """The text says that a commit of the base branch might cause the failure in CI."""
+        self.commit("own commit")
+        self.git("checkout", "-q", "main")
+        base = self.commit("break main", {"state": "bad\n"})
+        self.git("checkout", "-q", "feature")
+        text = self.context()
+        self.assertIn("`tests/test-a.sh` succeeds at HEAD when", text)
+        self.assertIn(f"HEAD lacks some commits of main, whose head is {base}", text)
+
+    def test_script_not_executable_on_base_branch(self):
+        """A shell script that is not executable at some commit runs as a shell script there."""
+        self.git("checkout", "-q", "main")
+        (self.repository / "tests/test-a.sh").chmod(0o644)
+        self.commit("make the test not executable")
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("make the test executable", {"tests/test-a.sh": self.CHECK_STATE})
+        bad = self.commit("break", {"state": "bad\n"})
+        self.assertIn(f"`tests/test-a.sh` fails at commit {bad} break\n", self.context())
+
+    def test_script_that_exits_with_status_of_timeout(self):
+        """A test script that itself exits with status 124 or 137 fails; it is not unfinished."""
+        for status in (124, 137):
+            with self.subTest(status=status):
+                self.git("checkout", "-q", "-B", "feature", "main")
+                bad = self.commit("break", {"tests/test-a.sh": f"#!/bin/sh\nexit {status}\n"})
+                self.assertIn(f"`tests/test-a.sh` fails at commit {bad} break\n", self.context())
+
+    def test_risky_script(self):
+        """A test script is not run at a commit where it contains a command such as "git push"."""
+        marker = self.directory / "marker"
+        risky = f"#!/bin/sh\ntouch {marker}\ngit push\nexit 1\n"
+        self.commit("risky at HEAD", {"tests/test-a.sh": risky})
+        self.assertIn("at HEAD, it contains a command", self.context())
+        self.assertFalse(marker.exists())
+        self.git("checkout", "-q", "main")
+        self.commit("risky on main", {"tests/test-a.sh": risky})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("break", {"tests/test-a.sh": "#!/bin/sh\nexit 1\n"})
+        self.assertIn("base branch, main, it contains a command", self.context())
+        self.assertFalse(marker.exists())
+
+    def test_rebase_in_progress(self):
+        """During a rebase, when HEAD is an intermediate commit, no test script runs."""
+        self.commit("break", {"state": "bad\n"})
+        (self.repository / ".git/rebase-merge").mkdir()
+        self.assertEqual(self.context(), "")
+
+    def test_files_searched(self):
+        """The output of the rerun steps is searched if a step was rerun, and the logs if not."""
+        match = re.search(
+            r"^if [^\n]*\n  set_failing_commit_context .*?^fi\n",
+            FIX_CI.read_text(encoding="utf-8"),
+            re.DOTALL | re.MULTILINE,
+        )
+        assert match is not None
+        for context, commit, expected in (
+            ("text", "3dc3d19", ["step-1.out"]),
+            ("text", "", ["logs/ci-logs/1.log"]),
+            ("", "", ["logs/ci-logs/1.log"]),
+        ):
+            with self.subTest(context=context, commit=commit):
+                write_files(self.directory, {"logs/ci-logs/1.log": ""})
+                program = f"""
+                    set_failing_commit_context() {{ printf '%s\\n' "$@"; }}
+                    tmp_dir=logs saved_logs=text
+                    rerun_steps_context="{context}" reran_steps_commit="{commit}"
+                    rerun_failure_files=({"step-1.out" if commit else ""})
+                    {match.group()}
+                """
+                self.assertEqual(run_bash(program, cwd=self.directory), expected)
 
     def test_time_limit(self):
         """The text says so if a test script does not finish within the time limit."""
         self.commit("hang", {"tests/test-a.sh": "#!/bin/sh\nexec sleep 20\n"})
-        self.assertIn("did not finish within 2 seconds at HEAD", self.context())
+        self.assertIn("at HEAD, it did not finish within 2 seconds", self.context())
 
     def test_script_that_pull_request_adds(self):
         """A test script that the base branch lacks yields nothing."""
@@ -2231,6 +2307,8 @@ class FailingCommitContextTest(unittest.TestCase):
             {
                 "tests/notes": "",
                 "tests/test-c.py": "",
+                "deploy.sh": self.ALWAYS_SUCCEED,
+                "latest/publish.py": "",
                 "tests/test-dup.sh": self.CHECK_STATE,
                 "other/test-dup.sh": self.CHECK_STATE,
             },
@@ -2239,6 +2317,8 @@ class FailingCommitContextTest(unittest.TestCase):
             ("state", []),
             ("notes", []),
             ("a.sh", []),
+            ("deploy.sh", []),
+            ("publish.py", []),
             ("test-missing.sh", []),
             ("test-dup.sh", []),
             ("other/test-dup.sh", ["other/test-dup.sh"]),
