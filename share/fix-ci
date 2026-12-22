@@ -296,6 +296,26 @@
 # Except for the scripts that this refuses, running a script from CI on this machine runs
 # whatever the repository's CI configuration says, as building the project does.
 #
+# Finding the commit that makes a test fail:  Before it runs Claude Code, this looks for
+# lines such as "FAILED: test-foo.sh", each of which names a tracked file that is
+# executable or whose name ends with ".py", in the output of the scripts that failed when
+# this reran the failed steps, or if it did not rerun them, in the logs of the failed
+# GitHub Actions jobs.  For each such test script that the pull request's base branch also
+# has, this runs the script by itself, in the environment of a rerun of a failed step, in a
+# temporary linked worktree beside the working copy, at HEAD and then at the head of the
+# base branch.  If it fails at HEAD but not on the base branch, this runs it at the commit
+# at which the pull request starts and then does a binary search among the pull request's
+# own commits, including its merge commits, for a commit at which the script fails but at
+# whose first parent it does not.  This tells Claude Code which commit that is, or that the
+# script also fails on the base branch, or that it succeeds at HEAD when run by itself.
+# This runs at most 3 test scripts, each for at most 10 minutes at each commit, and once 30
+# minutes have passed, it starts no other test script and continues no search among the
+# pull request's commits.  It does none of this if
+# `timeout` is not on the PATH or if the head of the base branch cannot be read.  If a
+# script changes the working copy, HEAD, the branch that HEAD names, or the repository's
+# configuration file, this leaves the change in place and exits with a failure status,
+# without running Claude Code.
+#
 # Running the failed hooks:  If `rerun-failed-ci` reports that hooks of prek or
 # pre-commit failed in a job that a rerun does not fix (with a line that contains
 # "; failed hooks: ", as in "  prek: not transient; failed hooks: markdownlint-cli2"),
@@ -987,6 +1007,12 @@ reformat_branch=""
 # `git worktree add` succeeds.  The EXIT trap removes it.
 lint_worktree=""
 
+# The directory of the temporary linked worktree in which set_failing_commit_context runs
+# test scripts, such as /home/me/src/fix-ci-test-AbC123, or the empty string if there is
+# none.  The directory exists as soon as this is set, but it becomes a worktree only when
+# `git worktree add` succeeds.  The EXIT trap removes it.
+test_worktree=""
+
 # Removes the directory $1, such as /home/me/src/fix-ci-reformat-AbC123, and makes git
 # forget the worktree in it, if there is one.  If the directory remains, says so.
 remove_worktree_directory() {
@@ -1041,6 +1067,16 @@ remove_lint_worktree() {
   if [ -n "$lint_worktree" ]; then
     remove_worktree_directory "$lint_worktree"
     lint_worktree=""
+  fi
+}
+
+# Removes the directory $test_worktree, if there is one, and makes git forget the
+# worktree in it, if there is one.  Sets test_worktree to the empty string.  If the
+# directory remains, says so.
+remove_test_worktree() {
+  if [ -n "$test_worktree" ]; then
+    remove_worktree_directory "$test_worktree"
+    test_worktree=""
   fi
 }
 
@@ -5135,6 +5171,9 @@ if the command fails."
     "$steps_file" > "$steps_file.lint" && mv "$steps_file.lint" "$steps_file"
 }
 
+# The files that hold the output of each script that rerun_failed_steps ran and that failed.
+rerun_failure_files=()
+
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
 # "script", as unrunnable_steps_jq describes it), after the pull request's branch changed
@@ -5570,6 +5609,7 @@ $restored_files
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("${missing_program_task_output:-$step_output_file}")
+    rerun_failure_files+=("${missing_program_task_output:-$step_output_file}")
     failure_steps+=("$step")
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
@@ -5767,6 +5807,294 @@ $pushed${quick_jobs_note}${succeeded}"
   fi
   echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
   exit 0
+}
+
+# The words with which a test script that run_test_script_at runs starts:  `build-slot`, if
+# it is on the PATH, and `timeout`, so that the script runs for a limited time.  Empty if
+# `timeout` is not on the PATH, and then set_failing_commit_context does nothing.
+test_script_runner=()
+# The time limit in test_script_runner, in words.
+test_script_time_limit_text="10 minutes"
+if command -v timeout > /dev/null; then
+  if command -v build-slot > /dev/null; then
+    test_script_runner=(build-slot)
+  fi
+  test_script_runner+=(timeout --kill-after=1m 600s)
+fi
+# How long, in seconds, after it starts running test scripts, set_failing_commit_context can
+# start another test script or continue a search among the pull request's commits.
+find_failing_commit_seconds=1800
+# The most test scripts that set_failing_commit_context runs.
+max_failed_test_scripts=3
+
+# Prints the path at HEAD, relative to the top-level directory, of each test script that a
+# line of files $1... reports as failed, one per line and each once, such as
+# "tests/test-foo.sh" for the line "FAILED: test-foo.sh".  Each file holds the output of a
+# script or the log of a GitHub Actions job, in which the job's name, the step's name, and
+# the time can precede "FAILED: ".  The line names the script by the last components of its
+# path.  A test script is a tracked file that is executable or whose name ends with ".py".
+# Ignores a name that is not that of exactly one test script.
+failed_test_scripts() {
+  local names
+  names=$(LC_ALL=C sed -E -n -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\r$//' \
+    -e 's/^([^\t]*\t[^\t]*\t)?(\xef\xbb\xbf)?([0-9T:.-]+Z )?FAILED: ([^[:space:]]+)$/\4/p' "$@" \
+    | LC_ALL=C sort -u)
+  if [ -z "$names" ]; then
+    return 0
+  fi
+  # Each line of the output of `git ls-tree` is "MODE blob HASH\tPATH".  The names go to
+  # awk through the environment, because `awk -v` would interpret backslashes in them.
+  git -c core.quotePath=false ls-tree -r --full-tree HEAD \
+    | NAMES=$names awk '
+      BEGIN { n = split(ENVIRON["NAMES"], names, "\n") }
+      {
+        path = substr($0, index($0, "\t") + 1)
+        if ($1 != "100755" && !($1 == "100644" && path ~ /\.py$/)) { next }
+        for (i = 1; i <= n; i++) {
+          start = length(path) - length(names[i])
+          if (path == names[i] || (start > 0 && substr(path, start) == "/" names[i])) {
+            count[i]++
+            paths[i] = path
+          }
+        }
+      }
+      END { for (i = 1; i <= n; i++) { if (count[i] == 1) { print paths[i] } } }' \
+    | sort -u
+}
+
+# The file that holds the output of the latest run of run_test_script_at, such as
+# "/tmp/tmp.AbC123/tests-test-foo.sh-31627429c.out".
+test_script_output=""
+
+# Runs test script $1, such as "tests/test-foo.sh", at commit $2, in the top-level directory
+# of the temporary worktree $test_worktree, and sets test_script_output.  Returns 0 if the
+# script succeeds, 1 if it fails, 2 if the commit lacks it, and 3 if `timeout` stopped it or
+# the commit could not be checked out.  If the script changes the working copy (that is,
+# not the temporary worktree), HEAD, the branch that HEAD names, or the repository's
+# configuration file, exits with status 1.
+run_test_script_at() {
+  # In the temporary worktree, "HEAD" would name the commit that is checked out there.
+  local script=$1 commit short state_before status
+  commit=$(git rev-parse "$2")
+  short=$(git rev-parse --short "$commit")
+  if ! git cat-file -e "$commit:$script" 2> /dev/null; then
+    return 2
+  fi
+  # An earlier run can have changed files or left files, even ignored ones.
+  if ! git -C "$test_worktree" checkout -q --force --detach "$commit" \
+    || ! git -C "$test_worktree" clean -q -ffdx; then
+    echo "$PROGRAM: could not check out commit $short in $test_worktree." >&2
+    return 3
+  fi
+  test_script_output=$tmp_dir/${script//\//-}-$short.out
+  local command=("./$script")
+  if [ ! -x "$test_worktree/$script" ]; then
+    command=(python3 "$script")
+  fi
+  echo "$PROGRAM: running $script at commit $short in a temporary worktree, $test_worktree:" >&2
+  state_before=$(repository_state && git status --porcelain && git diff --no-ext-diff --binary | sha256sum)
+  run_step "$test_script_output" "$test_worktree" "${test_script_runner[@]}" "${step_env[@]}" "${command[@]}"
+  status=$?
+  if [ "$(repository_state && git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" \
+    != "$state_before" ]; then
+    echo "$PROGRAM: $script, which ran in $test_worktree, changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+    git status --short --branch >&2
+    echo "This left the changes in place.  Inspect them, undo them, and run $PROGRAM again." >&2
+    exit 1
+  fi
+  case "$status" in
+    0) return 0 ;;
+    # `timeout` exits with status 124 when it stops the command, or 137 when it has to
+    # kill it.
+    124 | 137) return 3 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The text for Claude Code that find_failing_commit made, or the empty string.
+failing_commit_text=""
+
+# Sets failing_commit_text to say that test script $1 did not finish at $2, such as "HEAD".
+set_unfinished_text() {
+  failing_commit_text="\`$1\` did not finish within $test_script_time_limit_text at $2, \
+or could not be run there, so \`fix-ci\` does not know which commit makes it fail."
+}
+
+# Finds a commit of the current branch that makes test script $1, such as
+# "tests/test-foo.sh", fail, and sets failing_commit_text to describe it, or to say why
+# there is none.  $2 is the head commit of the pull request's base branch, which has the
+# script; $3 is the value of $SECONDS after which this continues no search; $4 is the commit at
+# which the pull request starts; and $5... are the pull request's own commits (the
+# first-parent ancestors of HEAD that the base branch lacks), oldest first, so that the last
+# is HEAD.
+find_failing_commit() {
+  local script=$1 base=$2 deadline=$3
+  shift 3
+  local commits=("$@")
+  local short_base head_output commit where
+  short_base=$(git rev-parse --short "$base")
+  run_test_script_at "$script" HEAD
+  case $? in
+    0)
+      failing_commit_text="\`$script\` succeeds at HEAD when \`fix-ci\` runs it by \
+itself.  So the failure might be flaky, or might depend on the environment or on what \
+runs before it or at the same time."
+      return
+      ;;
+    1) head_output=$test_script_output ;;
+    *)
+      set_unfinished_text "$script" HEAD
+      return
+      ;;
+  esac
+  where="$short_base, the head of the pull request's base branch, $pr_base_name"
+  run_test_script_at "$script" "$base"
+  case $? in
+    0) ;;
+    1)
+      failing_commit_text="\`$script\` also fails at $where.  Compare \
+$test_script_output, its output there, with $head_output, its output at HEAD.  If the \
+errors are the same, then either the base branch has the failure or the script cannot \
+succeed in the temporary worktree; the pull request does not cause the failure on this \
+machine."
+      return
+      ;;
+    *)
+      set_unfinished_text "$script" "$where"
+      return
+      ;;
+  esac
+  # The script fails at commits[bad].  After the first iteration, it does not fail at
+  # commits[good]:  it succeeds, or if good_status is 2, the commit lacks it.  So the
+  # script starts to fail at some commit between them, even if it fails at some earlier
+  # commit too.  The first iteration tests commits[0], where the pull request starts.
+  local good=0 bad=$((${#commits[@]} - 1)) middle=0 good_status=0 status
+  local bad_output=$head_output
+  while :; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      failing_commit_text="\`$script\` succeeds at $where, but fails at commit \
+$(git log -1 --format='%h %s' "${commits[bad]}").  \`fix-ci\` ran out of time to look for \
+an earlier commit that makes it fail."
+      return
+    fi
+    commit=${commits[middle]}
+    run_test_script_at "$script" "$commit"
+    status=$?
+    if [ "$status" -eq 3 ]; then
+      set_unfinished_text "$script" "$(git rev-parse --short "$commit")"
+      return
+    elif [ "$status" -ne 1 ]; then
+      good=$middle
+      good_status=$status
+    elif [ "$middle" -eq 0 ]; then
+      failing_commit_text="\`$script\` succeeds at $where, but it already fails at \
+$(git rev-parse --short "$commit"), the commit at which the pull request starts (its \
+output there is in $test_script_output).  So a later commit of $pr_base_name might fix \
+the failure, and the pull request's branch might lack that commit or conflict with it."
+      return
+    else
+      bad=$middle
+      bad_output=$test_script_output
+    fi
+    if [ $((bad - good)) -le 1 ]; then
+      break
+    fi
+    middle=$(((good + bad) / 2))
+  done
+  local parent_text="it succeeds at that commit's first parent"
+  if [ "$good_status" -eq 2 ]; then
+    parent_text="it does not exist at that commit's first parent"
+  fi
+  failing_commit_text="\`$script\` fails at commit $(git log -1 --format='%h %s' "${commits[bad]}")
+  (its output there is in $bad_output), but $parent_text, and it succeeds at $where.  "
+  if git rev-parse -q --verify "${commits[bad]}^2" > /dev/null; then
+    failing_commit_text+="That commit is a merge commit, so the failure probably comes \
+from an interaction between the commits that it merges and the pull request's earlier \
+commits, or from the resolution of a conflict."
+  else
+    failing_commit_text+="That commit is one of the pull request's own commits, so its \
+changes probably cause the failure, even if the fix belongs in the test."
+  fi
+}
+
+# Text for Claude Code about the commits that make the failed test scripts fail, or the
+# empty string if set_failing_commit_context ran no test script.
+failing_commit_context=""
+
+# For each test script that files $1... report as failed, as failed_test_scripts finds it,
+# and that the pull request's base branch also has, runs the script at several commits, by
+# calling find_failing_commit, and sets failing_commit_context to say which commit makes it
+# fail.  "Finding the commit that makes a test fail" in the header comment of this file
+# gives the details.
+set_failing_commit_context() {
+  local all_scripts script scripts=() omitted=()
+  if [ "${#test_script_runner[@]}" -eq 0 ] || [ "$#" -eq 0 ]; then
+    return 0
+  fi
+  all_scripts=$(failed_test_scripts "$@")
+  if [ -z "$all_scripts" ]; then
+    return 0
+  fi
+  if ! set_pr_base; then
+    echo "$PROGRAM: the head of the pull request's base branch could not be read, so this does not look for the commit that makes a test fail." >&2
+    return 0
+  fi
+  while IFS= read -r script; do
+    if ! git cat-file -e "$pr_base_oid:$script" 2> /dev/null; then
+      continue
+    elif [ "${#scripts[@]}" -lt "$max_failed_test_scripts" ]; then
+      scripts+=("$script")
+    else
+      omitted+=("$script")
+    fi
+  done <<< "$all_scripts"
+  local commits fork_point toplevel
+  mapfile -t commits < <(git rev-list --first-parent --reverse HEAD "^$pr_base_oid")
+  if [ "${#scripts[@]}" -eq 0 ] || [ "${#commits[@]}" -eq 0 ] \
+    || ! fork_point=$(git rev-parse -q --verify "${commits[0]}^1"); then
+    return 0
+  fi
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  # The directory is beside the working copy, and its name does not start with ".", for the
+  # reasons that run_lint_diff_writers gives.
+  if ! test_worktree=$(mktemp -d "${toplevel%/*}/fix-ci-test-XXXXXX"); then
+    test_worktree=""
+    echo "$PROGRAM: could not make a temporary directory, so this does not look for the commit that makes a test fail." >&2
+    return 0
+  fi
+  if ! git worktree add -q --detach "$test_worktree" HEAD; then
+    remove_test_worktree
+    echo "$PROGRAM: could not make a temporary worktree, so this does not look for the commit that makes a test fail." >&2
+    return 0
+  fi
+  local deadline=$((SECONDS + find_failing_commit_seconds)) texts=""
+  for script in "${scripts[@]}"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      omitted+=("$script")
+      continue
+    fi
+    find_failing_commit "$script" "$pr_base_oid" "$deadline" "$fork_point" "${commits[@]}"
+    echo "$PROGRAM: $failing_commit_text" >&2
+    texts+="
+
+- $failing_commit_text"
+  done
+  remove_test_worktree
+  failing_commit_context="
+
+To find the commit that makes a test fail, \`fix-ci\` ran each of these failed test \
+scripts by itself at several commits, in the top-level directory of a temporary \
+worktree (which \`fix-ci\` has since removed), in an environment that holds \
+$step_env_description.  The worktree had no ignored files, such as build output or \
+local configuration, and no initialized submodules, so a script can fail there for a \
+reason that does not apply in CI:  before you rely on a result, compare the output of \
+the script with the CI log.${texts}"
+  if [ "${#omitted[@]}" -gt 0 ]; then
+    failing_commit_context+="
+
+To limit the time that it takes, \`fix-ci\` did not run these other test scripts that \
+failed:  $(printf '%s\n' "${omitted[@]}" | paste -s -d ',' | sed 's/,/, /g')"
+  fi
 }
 
 # Matches a line of the output of `rerun-failed-ci` that reports a job that a rerun does
@@ -7409,6 +7737,7 @@ lock_dir=""
 cleanup() {
   remove_reformat_worktree
   remove_lint_worktree
+  remove_test_worktree
   rm -rf "$tmp_dir"
   if [ -n "$lock_dir" ]; then
     working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"
@@ -8277,6 +8606,14 @@ than fetching those logs again:
 $saved_logs"
 fi
 
+# If this reran the failed steps, their output shows which tests fail at HEAD.  Otherwise,
+# the CI logs show which tests failed.
+if [ -n "$rerun_steps_context" ]; then
+  set_failing_commit_context "${rerun_failure_files[@]}"
+elif [ -n "$saved_logs" ]; then
+  set_failing_commit_context "$tmp_dir"/ci-logs/*.log
+fi
+
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
 
@@ -8362,7 +8699,7 @@ test while no other build runs on this machine (\`ps\` shows other builds).  If 
 test then passes, ignore that failure.  If it fails again with the same warning, treat \
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
-${rerun_steps_context}\
+${rerun_steps_context}${failing_commit_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${reformat_context}\
 ${merged_context}${jtreg_context}${other_prs_context}${readable_prs_context}
 

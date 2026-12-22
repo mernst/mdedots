@@ -1953,5 +1953,300 @@ class OtherPrsContextTest(unittest.TestCase):
                 self.assertEqual(self.listed(text), numbers)
 
 
+class FailingCommitContextTest(unittest.TestCase):
+    """Tests of set_failing_commit_context and the functions that it calls."""
+
+    CHECK_STATE = '#!/bin/sh\necho checking\n[ "$(cat state)" = good ]\n'
+    """A test script that succeeds if file "state" contains "good"."""
+
+    ALWAYS_SUCCEED = "#!/bin/sh\nexit 0\n"
+    """A test script that succeeds."""
+
+    def setUp(self):
+        """Create a repository whose branch "main" has a test script that succeeds."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name).resolve()
+        self.repository = self.directory / "repository"
+        self.repository.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        self.commit("start", {"state": "good\n", "tests/test-a.sh": self.CHECK_STATE})
+        self.git("checkout", "-q", "-b", "feature")
+
+    def git(self, *args: str) -> str:
+        """Run a git command in the repository.
+
+        Args:
+            args: the arguments of `git`
+
+        Returns:
+            the standard output, without its final newline
+        """
+        return subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str, files: dict[str, str] | None = None) -> str:
+        """Commit to the current branch.
+
+        Args:
+            message: the commit message
+            files: the new contents of each file, indexed by the file's path relative to the
+                top-level directory; a file whose name ends with ".sh" is made executable
+
+        Returns:
+            the abbreviated hash of the commit
+        """
+        for path, contents in (files or {}).items():
+            file = self.repository / path
+            file.parent.mkdir(exist_ok=True)
+            file.write_text(contents, encoding="utf-8")
+            if file.suffix == ".sh":
+                file.chmod(0o755)
+        self.git("add", ".")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "--short", "HEAD")
+
+    def run_functions(self, command: str, log: str) -> subprocess.CompletedProcess[str]:
+        """Run a command that can call the functions under test.
+
+        Args:
+            command: a Bash command, in which "$1" is a file that holds `log`
+            log: the log of a failed CI job
+
+        Returns:
+            the completed process
+        """
+        log_file = self.directory / "job.log"
+        log_file.write_text(log, encoding="utf-8")
+        names = (
+            "remove_worktree_directory",
+            "remove_test_worktree",
+            "repository_state",
+            "run_step",
+            "failed_test_scripts",
+            "run_test_script_at",
+            "set_unfinished_text",
+            "find_failing_commit",
+            "set_failing_commit_context",
+        )
+        functions = "\n".join(function_definition(name) for name in names)
+        program = f"""
+            PROGRAM=fix-ci
+            tmp_dir=$(mktemp -d {self.directory}/tmp.XXXXXX)
+            step_env=(env)
+            step_env_description="only some variables"
+            test_script_runner=(timeout 2)
+            test_script_time_limit_text="2 seconds"
+            find_failing_commit_seconds=60
+            max_failed_test_scripts=3
+            test_worktree=""
+            failing_commit_context=""
+            pr_base_name=main
+            set_pr_base() {{ pr_base_oid=$(git rev-parse main); }}
+            {functions}
+            {command}
+        """
+        return subprocess.run(
+            ["bash", "-c", program, "bash", log_file],
+            capture_output=True,
+            check=False,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=60,
+        )
+
+    def context(self, log: str = "FAILED: test-a.sh\n") -> str:
+        """Return the value to which set_failing_commit_context sets failing_commit_context.
+
+        This also asserts that the function leaves no temporary worktree and does not change the
+        working copy.
+
+        Args:
+            log: the log of a failed CI job
+
+        Returns:
+            the text for Claude Code
+        """
+        head = self.git("rev-parse", "HEAD")
+        result = self.run_functions(
+            'set_failing_commit_context "$1"; printf "%s" "$failing_commit_context"', log
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
+        self.assertEqual(list(self.directory.glob("fix-ci-test-*")), [])
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        return result.stdout
+
+    def failed_test_scripts(self, log: str) -> list[str]:
+        """Return the lines that failed_test_scripts prints.
+
+        Args:
+            log: the log of a failed CI job
+
+        Returns:
+            the path of each test script
+        """
+        result = self.run_functions('failed_test_scripts "$1"', log)
+        self.assertEqual(result.stderr, "")
+        return result.stdout.splitlines()
+
+    def test_own_commit(self):
+        """The text names the pull request's commit that makes the test script fail."""
+        for bad in range(5):
+            with self.subTest(bad=bad):
+                self.git("checkout", "-q", "-B", "feature", "main")
+                hashes = [
+                    self.commit(f"commit {i}", {"state": "good\n" if i < bad else f"bad {i}\n"})
+                    for i in range(5)
+                ]
+                text = self.context()
+                self.assertIn(
+                    f"`tests/test-a.sh` fails at commit {hashes[bad]} commit {bad}\n", text
+                )
+                self.assertIn("one of the pull request's own commits", text)
+                for i, commit in enumerate(hashes):
+                    if i != bad:
+                        self.assertNotIn(f"{commit} commit {i}", text)
+
+    def test_fails_on_base_branch(self):
+        """The text says that a test script fails at the head of the base branch too."""
+        self.commit("own commit")
+        self.git("checkout", "-q", "main")
+        base = self.commit("break main", {"state": "bad\n"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+        text = self.context()
+        self.assertIn(f"`tests/test-a.sh` also fails at {base}, the head of", text)
+        self.assertNotIn("own commit\n", text)
+
+    def test_merge_commit(self):
+        """The text says so if the commit that makes the test script fail is a merge."""
+        self.git("checkout", "-q", "main")
+        self.commit("lax test", {"tests/test-a.sh": self.ALWAYS_SUCCEED})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("change state", {"state": "changed\n"})
+        self.git("checkout", "-q", "main")
+        self.commit("strict test", {"tests/test-a.sh": self.CHECK_STATE})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "-m", "merge main", "main")
+        merge = self.git("rev-parse", "--short", "HEAD")
+        self.commit("later commit")
+        text = self.context()
+        self.assertIn(f"`tests/test-a.sh` fails at commit {merge} merge main\n", text)
+        self.assertIn("is a merge commit", text)
+
+    def test_script_that_merge_adds(self):
+        """The text says so if the test script does not exist at the commit's parent."""
+        self.commit("change state", {"state": "changed\n"})
+        self.git("checkout", "-q", "main")
+        self.commit("add test", {"tests/test-b.sh": self.CHECK_STATE})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "-m", "merge main", "main")
+        merge = self.git("rev-parse", "--short", "HEAD")
+        text = self.context("FAILED: test-b.sh\n")
+        self.assertIn(f"`tests/test-b.sh` fails at commit {merge} merge main\n", text)
+        self.assertIn("does not exist at that commit's first parent", text)
+
+    def test_fails_at_fork_point(self):
+        """The text names no commit if the test script fails where the pull request starts."""
+        self.git("checkout", "-q", "main")
+        fork_point = self.commit("break main", {"state": "bad\n"})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("own commit")
+        self.git("checkout", "-q", "main")
+        self.commit("fix main", {"state": "good\n"})
+        self.git("checkout", "-q", "feature")
+        text = self.context()
+        self.assertIn(f"already fails at {fork_point}, the commit at which", text)
+
+    def test_succeeds_at_head(self):
+        """The text says so if the test script succeeds when run by itself."""
+        self.commit("own commit")
+        self.assertIn("`tests/test-a.sh` succeeds at HEAD when", self.context())
+
+    def test_time_limit(self):
+        """The text says so if a test script does not finish within the time limit."""
+        self.commit("hang", {"tests/test-a.sh": "#!/bin/sh\nexec sleep 20\n"})
+        self.assertIn("did not finish within 2 seconds at HEAD", self.context())
+
+    def test_script_that_pull_request_adds(self):
+        """A test script that the base branch lacks yields nothing."""
+        self.commit("add test", {"tests/test-b.sh": "#!/bin/sh\nexit 1\n"})
+        self.assertEqual(self.context("FAILED: test-b.sh\n"), "")
+
+    def test_no_failed_test_script(self):
+        """A log that names no test script yields nothing."""
+        self.commit("break", {"state": "bad\n"})
+        self.assertEqual(self.context("FAILED: some other thing\nerror: x\n"), "")
+
+    def test_several_scripts(self):
+        """The text describes at most max_failed_test_scripts test scripts, and says so."""
+        self.git("checkout", "-q", "main")
+        self.commit("add tests", {f"tests/test-{c}.sh": self.CHECK_STATE for c in "bcd"})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("break", {"state": "bad\n"})
+        text = self.context("".join(f"FAILED: test-{c}.sh\n" for c in "abcd"))
+        for c in "abc":
+            self.assertIn(f"`tests/test-{c}.sh` fails at commit", text)
+        self.assertNotIn("`tests/test-d.sh` fails", text)
+        self.assertIn("did not run these other test scripts that failed:  tests/test-d.sh", text)
+
+    def test_changed_configuration(self):
+        """If a test script changes the repository's configuration, fix-ci stops."""
+        self.commit("bad test", {"tests/test-a.sh": "#!/bin/sh\ngit config a.b c\nexit 1\n"})
+        result = self.run_functions('set_failing_commit_context "$1"', "FAILED: test-a.sh\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("changed the working copy", result.stderr)
+
+    def test_log_formats(self):
+        """The name of a failed test script is found in each form of a log."""
+        for line in (
+            "FAILED: test-a.sh",
+            "FAILED: tests/test-a.sh",
+            "\x1b[31mFAILED: test-a.sh\x1b[0m\r",
+            "build\tRun tests\t2026-12-22T23:01:40.9347146Z FAILED: test-a.sh",
+            "build\tRun tests\t\ufeff2026-12-22T23:01:40.9347146Z FAILED: test-a.sh",
+            "2026-12-22T23:01:40.9347146Z FAILED: test-a.sh",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.failed_test_scripts(f"x\n{line}\n{line}\n"), ["tests/test-a.sh"]
+                )
+
+    def test_log_names_no_test_script(self):
+        """A name is ignored if it is not that of exactly one test script."""
+        self.commit(
+            "add files",
+            {
+                "tests/notes": "",
+                "tests/test-c.py": "",
+                "tests/test-dup.sh": self.CHECK_STATE,
+                "other/test-dup.sh": self.CHECK_STATE,
+            },
+        )
+        for name, scripts in (
+            ("state", []),
+            ("notes", []),
+            ("a.sh", []),
+            ("test-missing.sh", []),
+            ("test-dup.sh", []),
+            ("other/test-dup.sh", ["other/test-dup.sh"]),
+            ("test-c.py", ["tests/test-c.py"]),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.failed_test_scripts(f"FAILED: {name}\n"), scripts)
+
+
 if __name__ == "__main__":
     unittest.main()
