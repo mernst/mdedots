@@ -1743,6 +1743,7 @@ other_open_prs() {
   # can print the error response.
   viewer=$(gh api graphql -f query='{viewer{id}}' --jq '.data.viewer.id // ""' 2> /dev/null) \
     || viewer=""
+  # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
   PR_HEAD=$pr_head VIEWER=$viewer gh pr list --repo "$pr_base_url" --state open --limit 1000 \
     --json number,headRefOid,headRepository,headRefName,headRepositoryOwner,isCrossRepository \
     --jq '.[] | select([.headRepository.id, .headRefName] != (env.PR_HEAD | fromjson)[0:2])
