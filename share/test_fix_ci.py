@@ -1,9 +1,10 @@
-"""Tests for the shell functions of fix-ci that find the variables that a CI step exports.
+"""Tests for some of the shell functions of fix-ci.
 
 fix-ci cannot be sourced, because it acts on a pull request when it runs.  Therefore, each test
 runs only the definitions of the functions under test, which it extracts from the text of fix-ci.
 """
 
+import os
 import re
 import subprocess
 import tempfile
@@ -32,6 +33,81 @@ def function_definition(name: str) -> str:
         message = f"fix-ci does not define {name}"
         raise AssertionError(message)
     return match.group()
+
+
+class JtregContextTest(unittest.TestCase):
+    """Tests of set_jtreg_context."""
+
+    def jtreg_context(self, version_line: str, test_root: str = "a/TEST.ROOT") -> tuple[str, str]:
+        """Run set_jtreg_context in a repository.
+
+        Args:
+            version_line: the first line that `jtreg -version` prints, such as "jtreg 8.1+1"
+            test_root: the only file in the repository, as a path relative to its top-level
+                directory
+
+        Returns:
+            the value of variable jtreg_context, and the standard error
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory) / "repository"
+            file = repository / test_root
+            file.parent.mkdir(parents=True)
+            file.touch()
+            jtreg = Path(directory) / "bin" / "jtreg"
+            jtreg.parent.mkdir()
+            jtreg.write_text(f"#!/bin/sh\necho '{version_line}'\necho 'Installed in /x'\n")
+            jtreg.chmod(0o755)
+            script = f"""
+                git init -q && git add .
+                PROGRAM=fix-ci
+                jtreg_context=""
+                {function_definition("set_jtreg_context")}
+                set_jtreg_context
+                printf '%s' "$jtreg_context"
+            """
+            result = subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True,
+                check=False,
+                cwd=repository,
+                env={**os.environ, "PATH": f"{jtreg.parent}:{os.environ['PATH']}"},
+                text=True,
+                timeout=30,
+            )
+        return result.stdout, result.stderr
+
+    def test_old_version(self):
+        """A jtreg before version 6.1 yields a text for Claude Code and a warning."""
+        for line, version in (
+            ("jtreg, version 5.1 src b01", "5.1"),
+            ("jtreg, version 4.2 fcs b16", "4.2"),
+            ("jtreg 6+1", "6"),
+        ):
+            with self.subTest(line=line):
+                context, warning = self.jtreg_context(line)
+                self.assertIn(f"PATH is version {version}.  ", context)
+                self.assertIn('/bin/jtreg -vmoption:-Djava.security.manager=allow "$@"`.', context)
+                self.assertIn(f"fix-ci: jtreg {version}, which is on the PATH, cannot", warning)
+
+    def test_new_version(self):
+        """A jtreg of version 6.1 or later yields nothing."""
+        for line in ("jtreg 6.1+1", "jtreg 7.5.2+1", "jtreg 8+2", "jtreg 10.1+1"):
+            with self.subTest(line=line):
+                self.assertEqual(self.jtreg_context(line), ("", ""))
+
+    def test_unknown_version(self):
+        """A jtreg whose version cannot be read yields nothing."""
+        self.assertEqual(self.jtreg_context("jtreg (unknown) (unknown)"), ("", ""))
+
+    def test_no_test_suite(self):
+        """A repository without a jtreg test suite yields nothing."""
+        self.assertEqual(self.jtreg_context("jtreg, version 5.1 src b01", "a/B.java"), ("", ""))
+
+    def test_test_suite_at_top_level(self):
+        """The root directory of the test suite can be the top level of the repository."""
+        context, _ = self.jtreg_context("jtreg, version 5.1 src b01", "TEST.ROOT")
+        self.assertNotEqual(context, "")
 
 
 class StepExportsTest(unittest.TestCase):
