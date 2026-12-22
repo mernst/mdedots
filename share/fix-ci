@@ -487,7 +487,8 @@
 # and to check the resulting diff.  The runs are sequential, and `--parallel 1` makes
 # each run start one Gradle build at a time rather than the script's default of 3,
 # because `build-slot` admits each run as a single build and because too many builds at
-# once make Randoop time out, which changes its coverage.  It also tells Claude Code
+# once make Randoop time out, which changes its coverage.  For the same reason, this
+# tells Claude Code to run no other build during a run.  It also tells Claude Code
 # that the script keeps the old goals for each JDK that it cannot find, such as JDK 27
 # when no variable JAVA27_HOME names it, so that a range such as `exclude25-` might need
 # to become `exclude`.  This does not run the script itself, which takes 20 minutes or
@@ -551,8 +552,10 @@
 #
 # When this tells Claude Code to run a Gradle task, it also tells Claude Code not to run
 # another Gradle command, edit files, or commit in the directory where the task runs,
-# because that can rewrite files that the tests are using, and to run a long task in a
-# separate worktree instead.
+# because that can rewrite files that the tests are using.  To edit files or commit during
+# a long task, Claude Code is to run the task in a separate worktree, to read the task's
+# test reports there, and to start no other build until the task finishes.  Each command
+# runs `./gradlew` under `build-slot` if `build-slot` is on the PATH.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -6821,12 +6824,17 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   # arguments of each command.  The command starts with the variables that the job's
   # failed steps export, as job_exports prints them, as in
   # "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`", because without them
-  # the task can run differently than in CI, as on another JDK.
+  # the task can run differently than in CI, as on another JDK.  If `build-slot` is on the
+  # PATH, the command runs `./gradlew` under it, as in "`build-slot ./gradlew :test`".
+  gradle_runner=""
+  if command -v build-slot > /dev/null; then
+    gradle_runner="build-slot "
+  fi
   gradle_commands=$(while IFS= read -r line; do
     if arguments=$(gradle_task_arguments "$line") \
       && [[ $line =~ ^\ \ ([^ ].*):\ (timed\ out,\ )?not\ transient ]]; then
       job_assignments=$(job_exports "${BASH_REMATCH[1]}")
-      echo "\`${job_assignments}${job_assignments:+ }./gradlew $arguments\`"
+      echo "\`${job_assignments}${job_assignments:+ }${gradle_runner}./gradlew $arguments\`"
     fi
   done <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
   gradle_context=""
@@ -6859,15 +6867,24 @@ same directory, and do not edit files or commit there, because a commit hook can
 Gradle.  Such a command can rewrite a file that the tests are using, such as a jar file, \
 and then tests fail for a reason that has nothing to do with the code, as with a \
 \`NoClassDefFoundError\`.  Disregard the result of a run that was disturbed that way, \
-and run the task again.  To commit, or to run another task, while a long task runs, run \
+and run the task again.
+
+To edit files or commit while a long task runs, run \
 the long task in a separate worktree:  commit your own changes first (but not any \
 uncommitted change that was there before you started), make a worktree with \
 \`git worktree add --detach WORKTREE\`, and run the same command, including its \
 variable assignments and arguments, with \`-p WORKTREE\` added after \
 \`./gradlew\`.  Make WORKTREE a new directory beside the working copy, so \
 that a build that uses a sibling directory of the working copy, such as \`../jdk\`, \
-finds it.  When you no longer need the worktree, remove it with \
-\`git worktree remove --force WORKTREE\`."
+finds it.  Gradle writes the test reports of that run under WORKTREE, as in \
+\`WORKTREE/framework/build/test-results/test\`, so read the reports there; those in the \
+working copy are from an earlier run.  When you no longer need the worktree or its test \
+reports, remove it with \`git worktree remove --force WORKTREE\`.  Even though the long \
+task runs in a separate worktree, do not start another build until the task finishes, \
+except for a build that a commit hook runs.  Another build can change a sibling \
+directory that both builds use, as when each build of the Checker Framework updates \
+\`../jdk\`, and its load can make a test time out or report a warning that \
+type-checking was slow."
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
@@ -6894,7 +6911,8 @@ covered\" and names the test's file of goals, a \`.covgoals\` file.  If the pull
 request's changes explain the mismatch, as when they change which methods Randoop \
 calls, then the fix is new goals, not a change to the code, and you need not reproduce \
 the failure first.  To regenerate the goals, run in the background, as one job, \`$covgoals_command\`.  \
-Do not run measurements in separate jobs at the same time:  too many builds at once \
+While a measurement runs, do not run any other build, such as another measurement or a \
+Gradle task that reproduces another failure:  too many builds at once \
 make Randoop time out, which changes its coverage.  Each run of the script measures \
 the coverage of its test on each JDK at HEAD (so commit first) and \
 rewrites its file of goals; a run takes 20 minutes or more.  Then check the resulting \
