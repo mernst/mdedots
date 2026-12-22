@@ -326,7 +326,10 @@
 # change in place and exits with a failure status, without running Claude Code.  This
 # gives Claude Code the command, its exit status, the end of its output (at most 100 lines
 # and 16384 bytes, omitting nested shell tracing as for a rerun script), and the file
-# that holds its whole output.  If the hooks succeed on HEAD, and HEAD is the head commit
+# that holds its whole output.  If the hook `shellcheck` reported problems, this also gives
+# Claude Code a command that runs that hook on only the files that have the problems,
+# because running it on every file can take minutes.
+# If the hooks succeed on HEAD, and HEAD is the head commit
 # of the pull request, which CI tested, this tells Claude Code that they fail in CI but
 # not on this machine.  If they succeed on HEAD and HEAD is another commit, as when HEAD
 # has a commit that is not pushed, this tells Claude Code that the difference between
@@ -5727,6 +5730,10 @@ failed_hooks_line_re='^  ([^ ].*): (timed out, )?not transient(;.*)?; failed hoo
 # "markdownlint-cli2" or "gradle-spotless".
 hook_id_re='^[A-Za-z0-9_.+@:-]+$'
 
+# Matches a file's path that the shell does not treat specially and that a program does not
+# treat as an option, such as "ci/test.sh".
+plain_path_re='^[A-Za-z0-9_./][A-Za-z0-9_./+@:,-]*$'
+
 # Matches a hook's id that names a hook that runs a build tool, such as
 # "gradle-spotless", whose run waits for build-slot.
 build_hook_re='gradle|spotless|maven|mvn'
@@ -5811,6 +5818,32 @@ hook_script() {
   else
     printf '%s %s\n' "$base" "$*"
   fi
+}
+
+# Prints a command that runs the hook `shellcheck` on only the files in which it reported a
+# problem, such as "prek run shellcheck --files ci/test.sh".  $1 is the script that runs
+# every hook, such as "prek run --all-files --show-diff-on-failure"; file $2 holds the
+# output of a run of the hooks; and $3 is the directory in which the hooks ran.  Prints
+# nothing if the output reports no problem of `shellcheck`, or if some file with a problem
+# does not exist in $3 or has a name that contains a character that the shell might treat
+# specially.
+shellcheck_files_command() {
+  local base=$1 output_file=$2 toplevel=$3 names file
+  local problem_files=()
+  # A line such as "  In ci/test.sh line 12:" starts each problem in the hook's output.
+  # `prek` indents the output further in a repository that has nested configuration files.
+  names=$(strip_ansi "$output_file" \
+    | sed -n -E -e '/^ *- hook id: /h' \
+      -e '/^ *In .+ line [0-9]+:$/{G;s/^ *In (.+) line [0-9]+:\n *- hook id: shellcheck *$/\1/p;}' \
+    | sort -u)
+  [ -n "$names" ] || return 0
+  while IFS= read -r file; do
+    if ! [[ $file =~ $plain_path_re ]] || ! [ -f "$toplevel/$file" ]; then
+      return 0
+    fi
+    problem_files+=("$file")
+  done <<< "$names"
+  printf '%s run shellcheck --files %s\n' "${base%% run *}" "${problem_files[*]}"
 }
 
 # Runs on HEAD the hooks of prek or pre-commit that `rerun-failed-ci` reports as failed
@@ -5918,7 +5951,7 @@ which CI tested.  A difference between them, which \`git diff $pr_head HEAD\` sh
 might be what makes the hooks succeed on HEAD"
   fi
   local script_file output_file runner=() status state_before start_seconds
-  local timeout_note restored_note result
+  local timeout_note restored_note result quick_command
   # For each linter in rewrap_hook_line_res, the index of the first script whose run
   # failed and whose output shows that the linter's hook failed and reported that a line
   # is too long, or the empty string if there is none.
@@ -6010,6 +6043,17 @@ $output_file holds its whole output.  The end of its output (at most 100 lines a
 16384 bytes) was:
 
 $(output_end_without_nested_trace "$output_file" 100 | tail -c 16384)"
+      quick_command=$(shellcheck_files_command "${bases[i]}" "$output_file" "$toplevel")
+      if [ -n "$quick_command" ]; then
+        result+="
+
+Running the hook \`shellcheck\` on every file can take minutes.  To check a fix of the \
+problems that it reported, run this command in the same directory, which checks only the \
+files that have those problems.  If you change another shell script, add its name to the \
+command.
+
+$quick_command"
+      fi
     fi
     failed_hooks_context+="
 

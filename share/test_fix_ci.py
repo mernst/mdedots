@@ -1584,6 +1584,91 @@ class GradleCommandTest(unittest.TestCase):
         self.assertEqual(self.gradle_command("  build: not transient; tests failed", "true"), [])
 
 
+class ShellcheckFilesCommandTest(unittest.TestCase):
+    """Tests of shellcheck_files_command."""
+
+    PREK = "prek run --all-files --show-diff-on-failure"
+    """The script that runs every hook under prek."""
+
+    OUTPUT = """\
+        shellcheck.....................Failed
+        - hook id: shellcheck
+        - exit code: 1
+
+          In ci/test.sh line 12:
+          echo $A
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+
+          In a.sh line 3:
+          echo $B
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+
+          In ci/test.sh line 20:
+          echo $C
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+        """
+    """The output of a run in which `shellcheck` reports problems in ci/test.sh and a.sh."""
+
+    def command(self, output: str, base: str = PREK) -> list[str]:
+        """Return the lines that shellcheck_files_command prints.
+
+        The directory in which the hooks ran contains the files "a.sh", "b c.sh", and "ci/test.sh".
+
+        Args:
+            output: the output of a run of the hooks, which can be indented
+            base: the script that runs every hook
+
+        Returns:
+            the lines that shellcheck_files_command prints
+        """
+        program = variable_definition("plain_path_re") + "\n"
+        program += function_definition("strip_ansi")
+        program += function_definition("shellcheck_files_command")
+        program += 'shellcheck_files_command "$@"'
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repo"
+            write_files(toplevel, {"a.sh": "", "b c.sh": "", "ci/test.sh": ""})
+            output_file = Path(directory) / "hooks-1.out"
+            output_file.write_text(textwrap.dedent(output), encoding="utf-8")
+            return run_bash(program, base, output_file, toplevel)
+
+    def test_files(self):
+        """The command names each file that has a problem once, and uses the same program."""
+        arguments = "run shellcheck --files a.sh ci/test.sh"
+        for base, program in (
+            (self.PREK, "prek"),
+            ("pre-commit run --show-diff-on-failure --color=always --all-files", "pre-commit"),
+        ):
+            with self.subTest(base=base):
+                self.assertEqual(self.command(self.OUTPUT, base), [f"{program} {arguments}"])
+
+    def test_indented(self):
+        """The output can be indented, as `prek` does if there are nested configuration files."""
+        output = "x <workspace>\n" + textwrap.indent(textwrap.dedent(self.OUTPUT), "  ")
+        self.assertEqual(self.command(output), ["prek run shellcheck --files a.sh ci/test.sh"])
+
+    def test_color(self):
+        """An ANSI escape sequence does not hide a file."""
+        output = "- hook id: shellcheck\n\n  \x1b[1mIn a.sh line 3:\x1b[0m\n"
+        self.assertEqual(self.command(output), ["prek run shellcheck --files a.sh"])
+
+    def test_other_hook(self):
+        """The command does not name a file that only another hook reports."""
+        other = "other....Failed\n- hook id: other\n\n  In a.sh line 3:\n"
+        self.assertEqual(self.command(other), [])
+        output = "- hook id: shellcheck\n\n  In ci/test.sh line 3:\n" + other
+        self.assertEqual(self.command(output), ["prek run shellcheck --files ci/test.sh"])
+
+    def test_unusable_file(self):
+        """No command is printed if a file does not exist or its name has a special character."""
+        for name in ("missing.sh", "b c.sh"):
+            with self.subTest(name=name):
+                output = f"- hook id: shellcheck\n\n  In a.sh line 1:\n\n  In {name} line 3:\n"
+                self.assertEqual(self.command(output), [])
+
+
 class CommaSeparatedTest(unittest.TestCase):
     """Tests of comma_separated."""
 
