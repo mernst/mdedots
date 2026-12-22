@@ -498,10 +498,17 @@ class DefaultBranchFailureTest(unittest.TestCase):
     """Tests of the functions that handle a failure that also occurs on the default branch."""
 
     SAME_WAY = (
-        "    on master, the latest build failed the same way (commit 6acf662bd, 2026-12-19), so the"
-        " change under test probably did not cause the failure\n"
+        "    on master, the latest build failed the same way (commit 6acf662bd, 2026-12-19)\n"
     )
-    """The line that rerun-failed-ci prints after the line of a job that also fails on master."""
+    """The line that rerun-failed-ci prints after the line of a job that also fails on master, if
+    the logs show a specific cause, such as a compiler error."""
+
+    POSSIBLY_SAME_WAY = (
+        "    on master, the latest build failed, possibly in the same way (commit 6acf662bd,"
+        " 2026-12-19)\n"
+    )
+    """The line that rerun-failed-ci prints after the line of a job that also fails on master, if
+    the logs show no specific cause, as when only a formatting check or a hook failed."""
 
     COMPILE = "  build: not transient; error: src/A.java:12: error: cannot find symbol\n"
     """The line of a job that a compiler error made fail."""
@@ -517,6 +524,16 @@ class DefaultBranchFailureTest(unittest.TestCase):
         " hooks: ruff-format\n"
     )
     """The line of a job in which a hook modified files."""
+
+    MARKDOWNLINT = "  lint: not transient; failed hooks: markdownlint-cli2\n"
+    """The line of a job in which a hook that modifies no file failed."""
+
+    LINT_DIFF = (
+        "  misc: not transient; error: src/A.java:12: warning: [nullness:redundant.anno] Annotation"
+        " @Nullable is redundant; ci-lint-diff reported it, from the diagnostics in"
+        " /tmp/warnings.txt\n"
+    )
+    """The line of a job in which ci-lint-diff reported a diagnostic."""
 
     def run_shell(self, functions: tuple[str, ...], script: str, rerun_output: str) -> str:
         """Return what a shell script prints on standard output and standard error.
@@ -567,14 +584,16 @@ class DefaultBranchFailureTest(unittest.TestCase):
         )
 
     def test_default_branch_failures(self):
-        """Only a job whose own lines contain the "failed the same way" line is printed."""
+        """Only a job whose own lines say that it fails the same way on master is printed."""
         last_succeeded = "    last succeeded at commit 9e246778e (1 tested commit earlier)\n"
-        self.assertEqual(
-            self.default_branch_failures(
-                self.SPOTLESS + self.COMPILE + last_succeeded + self.SAME_WAY + self.HOOK
-            ),
-            self.COMPILE,
-        )
+        for line in (self.SAME_WAY, self.POSSIBLY_SAME_WAY):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.default_branch_failures(
+                        self.SPOTLESS + self.COMPILE + last_succeeded + line + self.HOOK
+                    ),
+                    self.COMPILE,
+                )
 
     def test_no_default_branch_failure(self):
         """A job that succeeds, or fails in a different way, on master is not printed."""
@@ -585,9 +604,9 @@ class DefaultBranchFailureTest(unittest.TestCase):
             ),
             (
                 "    on master, the latest build succeeded (commit 6b49d9dd6, 2026-12-22), but it"
-                " failed the same way at commit 6acf662bd (2026-12-19), so a commit on master since"
-                " then might have fixed the failure\n"
+                " failed the same way at commit 6acf662bd (2026-12-19)\n"
             ),
+            "    on master, the latest build failed (commit 6acf662bd, 2026-12-19)\n",
         ):
             with self.subTest(line=line):
                 self.assertEqual(self.default_branch_failures(self.COMPILE + line), "")
@@ -609,7 +628,7 @@ class DefaultBranchFailureTest(unittest.TestCase):
             the messages of reformat_and_push, and "REACHED" if it called the stub
         """
         return self.run_shell(
-            ("default_branch_failures", "default_branch_formatting_failure", "reformat_and_push"),
+            ("default_branch_failures", "default_branch_failure_contains", "reformat_and_push"),
             "blocked_context=\ncompile-project() { :; }\n"
             "git_operation_in_progress() { echo REACHED; return 0; }\nreformat_and_push",
             rerun_output,
@@ -620,10 +639,10 @@ class DefaultBranchFailureTest(unittest.TestCase):
         self.assertIn("REACHED", self.reformat(self.SPOTLESS))
         self.assertIn("REACHED", self.reformat(self.SPOTLESS + self.COMPILE + self.SAME_WAY))
         for output in (
-            self.SPOTLESS + self.SAME_WAY,
+            self.SPOTLESS + self.POSSIBLY_SAME_WAY,
             # The hook of a GitHub Actions job, which rerun-failed-ci does not compare, can
             # report the same violation.
-            self.SPOTLESS + self.SAME_WAY + self.HOOK,
+            self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK,
         ):
             with self.subTest(output=output):
                 self.assertNotIn("REACHED", self.reformat(output))
@@ -635,17 +654,79 @@ class DefaultBranchFailureTest(unittest.TestCase):
         functions = ("default_branch_failures", "run_failed_hooks")
         # With reformat_pushed set, run_failed_hooks says so if it has some hook to run.
         self.assertIn("does not run the hooks", self.run_shell(functions, script, self.HOOK))
-        self.assertEqual(self.run_shell(functions, script, self.HOOK + self.SAME_WAY), "")
+        self.assertEqual(self.run_shell(functions, script, self.HOOK + self.POSSIBLY_SAME_WAY), "")
+
+    def rewrap(self, rerun_output: str) -> str:
+        """Return what rewrap_long_lines prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of rewrap_long_lines, and "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            ("default_branch_failures", "default_branch_failure_contains", "rewrap_long_lines"),
+            "set_fix_push_target() { echo REACHED; return 1; }\n"
+            "rewrap_long_lines . hooks.out 'prek run' 'bash {0}' '' '' ''",
+            rerun_output,
+        )
+
+    def test_rewrap_long_lines(self):
+        """rewrap_long_lines stops only if a hook also fails on the default branch."""
+        # A GitHub Actions job, which rerun-failed-ci does not compare to the default branch.
+        prek = "  prek: not transient; failed hooks: markdownlint-cli2\n"
+        self.assertIn("REACHED", self.rewrap(prek))
+        self.assertIn("REACHED", self.rewrap(self.COMPILE + self.SAME_WAY + prek))
+        output = self.rewrap(self.MARKDOWNLINT + self.POSSIBLY_SAME_WAY + prek)
+        self.assertNotIn("REACHED", output)
+        self.assertIn("also fails on the default branch", output)
+
+    def fix_diagnostics(self, rerun_output: str) -> str:
+        """Return what fix_simple_diagnostics prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of fix_simple_diagnostics, which contain "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            (
+                "default_branch_failures",
+                "default_branch_failure_contains",
+                "fix_simple_diagnostics",
+            ),
+            "simple_diagnostic_fix() { echo REACHED; return 1; }\n"
+            "fix_simple_diagnostics base . 'src/A.java:12: warning: [redundant.anno] m' 1",
+            rerun_output,
+        )
+
+    def test_fix_simple_diagnostics(self):
+        """fix_simple_diagnostics stops only if ci-lint-diff also fails on the default branch."""
+        self.assertIn("REACHED", self.fix_diagnostics(self.LINT_DIFF))
+        self.assertIn(
+            "REACHED", self.fix_diagnostics(self.COMPILE + self.SAME_WAY + self.LINT_DIFF)
+        )
+        output = self.fix_diagnostics(self.LINT_DIFF + self.SAME_WAY)
+        self.assertNotIn("REACHED", output)
+        self.assertIn("also fails on the default branch", output)
 
     def test_commit_hook_changes(self):
         """commit_hook_changes stops if a formatting check also fails on the default branch."""
         script = "hook_change_patches=(patch)\nrewrap_pushed=true\ncommit_hook_changes"
         functions = (
             "default_branch_failures",
-            "default_branch_formatting_failure",
+            "default_branch_failure_contains",
             "commit_hook_changes",
         )
-        output = self.run_shell(functions, script, self.SPOTLESS + self.SAME_WAY + self.HOOK)
+        output = self.run_shell(
+            functions, script, self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK
+        )
         self.assertIn("also fails on the default branch", output)
         output = self.run_shell(functions, script, self.SPOTLESS + self.HOOK)
         self.assertNotIn("also fails on the default branch", output)
@@ -667,8 +748,11 @@ class DefaultBranchFailureTest(unittest.TestCase):
 
     def test_context(self):
         """The text tells Claude Code not to fix a failure of the default branch."""
-        context = self.default_branch_context(self.COMPILE + self.SAME_WAY)
-        self.assertIn("do not fix it in this pull request", context)
+        for output in (self.COMPILE + self.SAME_WAY, self.SPOTLESS + self.POSSIBLY_SAME_WAY):
+            with self.subTest(output=output):
+                self.assertIn(
+                    "do not fix it in this pull request", self.default_branch_context(output)
+                )
 
     def test_no_context(self):
         """Without a failure of the default branch, there is no text."""
