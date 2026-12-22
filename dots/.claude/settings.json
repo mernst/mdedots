@@ -165,6 +165,9 @@
   "modelSettings": {
     "claude-opus-5-5": {
       "effortLevel": "medium"
+    },
+    "claude-opus-5-6": {
+      "effortLevel": "high"
     }
   },
   "tui": "fullscreen",
@@ -205,6 +208,5 @@
       "**Working directories**: per global CLAUDE.md, the user's normal working pattern is directories named `<reponame>-fork-mernst` and `<reponame>-fork-mernst-branch-*`, which hold the user's forks under mernst/, and directories named `<reponame>` and `<reponame>-branch-*`, which hold either one of the user's own repositories or an upstream repository that is not under mernst/"
     ]
   },
-  "voiceEnabled": true,
-  "model": "opus"
+  "voiceEnabled": true
 }
