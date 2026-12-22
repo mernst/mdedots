@@ -340,7 +340,8 @@ class ConfigExportsTest(unittest.TestCase):
             directory_name: the name of the top-level directory
 
         Returns:
-            the assignments that config_exports prints, such as ["ORG_GRADLE_PROJECT_a=1"]
+            the assignments that config_exports prints, such as ["ORG_GRADLE_PROJECT_a=1"], or
+            ["failed"] if it fails without printing any
         """
         failed_steps = failed_steps or [FAILED_STEP]
         with tempfile.TemporaryDirectory() as directory:
@@ -349,7 +350,7 @@ class ConfigExportsTest(unittest.TestCase):
             steps_file = Path(directory) / "failed-steps.json"
             steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
             return run_bash(
-                self.program + 'failed_steps_file=$1; config_exports "$2" "$3"',
+                self.program + 'failed_steps_file=$1; config_exports "$2" "$3" || echo failed',
                 steps_file,
                 failed_steps[0]["job"] or "",
                 toplevel,
@@ -601,7 +602,7 @@ class ConfigExportsTest(unittest.TestCase):
         for failed_step, expected in (
             (CIRCLECI_FAILED_STEP, ["ORG_GRADLE_PROJECT_v=circleci"]),
             (FAILED_STEP, ["ORG_GRADLE_PROJECT_v=github"]),
-            (azure_step, []),
+            (azure_step, ["failed"]),
         ):
             with self.subTest(url=failed_step["url"]):
                 self.assertEqual(self.config_exports(files, [failed_step]), expected)
@@ -643,48 +644,63 @@ class ConfigExportsTest(unittest.TestCase):
             self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_v=17"]
         )
 
-    def test_unknown_step(self):
-        """config_exports ignores a failed step whose name and script are not known."""
+    def test_one_unrecognized_step(self):
+        """config_exports fails if it recognizes only one of two failed steps."""
         workflow = """\
             jobs:
               test:
                 steps:
-                  - {run: ./gradlew build, env: {ORG_GRADLE_PROJECT_wrong: 1}}
-                  - {run: ./gradlew test, env: {ORG_GRADLE_PROJECT_right: 1}}
+                  - {run: "./gradlew test -Pn=${{ matrix.n }}", env: {ORG_GRADLE_PROJECT_v: 25}}
+                  - {name: Lint, run: ./lint.sh, env: {ORG_GRADLE_PROJECT_v: 17}}
             """
-        unknown_step = {**FAILED_STEP, "step": None, "script": None}
-        self.assertEqual(
-            self.config_exports({GITHUB_WORKFLOW: workflow}, [unknown_step, FAILED_STEP]),
-            ["ORG_GRADLE_PROJECT_right=1"],
-        )
+        lint_step = {**FAILED_STEP, "step": "Lint", "script": "./lint.sh"}
+        for step, script in (("Run ./gradlew test -Pn=1", "./gradlew test -Pn=1"), (None, None)):
+            with self.subTest(step=step):
+                self.assertEqual(
+                    self.config_exports(
+                        {GITHUB_WORKFLOW: workflow},
+                        [{**FAILED_STEP, "step": step, "script": script}, lint_step],
+                    ),
+                    ["failed"],
+                )
 
-    def test_unrecognized_step(self):
-        """If config_exports recognizes no failed step, it uses what every step of the job has."""
+    def test_step_that_timed_out(self):
+        """config_exports recognizes an unnamed CircleCI step by its name in CI, its command."""
         config = """\
             jobs:
               test:
-                environment: {ORG_GRADLE_PROJECT_same: 1, ORG_GRADLE_PROJECT_v: 17}
+                environment: {ORG_GRADLE_PROJECT_v: 17}
                 steps:
                   - run: ./gradlew build
                   - run:
-                      command: ./gradlew test
-                      environment: {ORG_GRADLE_PROJECT_v: 25, ORG_GRADLE_PROJECT_step: 1}
+                      command: |
+                        ./gradlew test
+                      environment: {ORG_GRADLE_PROJECT_v: 25}
             """
         # `rerun-failed-ci` reports no script for a step that timed out.
-        for step in ("./gradlew test", None):
+        for step, expected in (("./gradlew test", ["ORG_GRADLE_PROJECT_v=25"]), (None, ["failed"])):
             with self.subTest(step=step):
                 failed_step = {**CIRCLECI_FAILED_STEP, "step": step, "script": None}
                 self.assertEqual(
-                    self.config_exports({CIRCLECI_CONFIG: config}, [failed_step]),
-                    [
-                        "ORG_GRADLE_PROJECT_same=1",
-                        "ORG_GRADLE_PROJECT_step",
-                        "ORG_GRADLE_PROJECT_v",
-                    ],
+                    self.config_exports({CIRCLECI_CONFIG: config}, [failed_step]), expected
                 )
 
+    def test_renamed_circleci_job(self):
+        """config_exports fails for a job that a CircleCI workflow renames."""
+        config = """\
+            jobs:
+              test:
+                environment: {ORG_GRADLE_PROJECT_v: << parameters.jdk >>}
+                steps: [{run: ./gradlew test}]
+            workflows:
+              all:
+                jobs: [{test: {name: test_jdk25, jdk: 25}}]
+            """
+        failed_step = {**CIRCLECI_FAILED_STEP, "job": "test_jdk25"}
+        self.assertEqual(self.config_exports({CIRCLECI_CONFIG: config}, [failed_step]), ["failed"])
+
     def test_step_that_contains_steps(self):
-        """If the failed step might be within another step, config_exports omits each value."""
+        """config_exports fails if the failed step is within another step."""
         commands = "commands: {run-tests: {steps: [{run: {name: Run tests, command: x}}]}}"
         nested = "{condition: true, steps: [{run: {name: Run tests, command: x}}]}"
         for step in (
@@ -708,23 +724,42 @@ class ConfigExportsTest(unittest.TestCase):
                     """
                 self.assertEqual(
                     self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
-                    ["ORG_GRADLE_PROJECT_v"],
+                    ["failed"],
                 )
 
-    def test_local_action(self):
-        """config_exports omits each value if the failed step might be in a repository's action."""
-        for action, expected in (
-            ("./.github/actions/test", ["ORG_GRADLE_PROJECT_v"]),
-            ("actions/checkout@v7", ["ORG_GRADLE_PROJECT_v=17"]),
-        ):
+    def test_action(self):
+        """config_exports fails if the failed step runs an action rather than a script."""
+        for action in ("./.github/actions/test", "gradle/actions/setup-gradle@v6"):
             with self.subTest(action=action):
                 workflow = f"""\
                     jobs:
                       test:
                         env: {{ORG_GRADLE_PROJECT_v: 17}}
-                        steps: [{{uses: {action}}}, {{run: echo hello}}]
+                        steps:
+                          - run: echo hello
+                          - {{name: Test, uses: {action}, env: {{ORG_GRADLE_PROJECT_v: 25}}}}
                     """
-                self.assertEqual(self.config_exports({GITHUB_WORKFLOW: workflow}), expected)
+                failed_step = {**FAILED_STEP, "step": "Test", "script": None}
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}, [failed_step]), ["failed"]
+                )
+
+    def test_job_id_that_is_name_of_other_job(self):
+        """config_exports recognizes a job that has a name only by that name, as in CI."""
+        workflow = """\
+            jobs:
+              test:
+                name: Build
+                env: {ORG_GRADLE_PROJECT_v: 1}
+                steps: [{name: Run tests, run: ./gradlew test}]
+              unit:
+                name: test
+                env: {ORG_GRADLE_PROJECT_v: 2}
+                steps: [{run: ./gradlew test}]
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_v=2"]
+        )
 
     def test_recognized_step_beside_step_that_contains_steps(self):
         """config_exports prints the values of a step that it recognizes, whatever the others."""
@@ -784,7 +819,7 @@ class ConfigExportsTest(unittest.TestCase):
         for job, expected in (
             ("test (17)", ["ORG_GRADLE_PROJECT_exact=1"]),
             ("test 17", ["ORG_GRADLE_PROJECT_matrix=1"]),
-            ("retest 17", []),
+            ("retest 17", ["failed"]),
         ):
             with self.subTest(job=job):
                 self.assertEqual(
@@ -897,7 +932,7 @@ class JobExportsTest(unittest.TestCase):
     """Tests of job_exports."""
 
     def job_exports(
-        self, files: dict[str, str], failed_steps: list[dict[str, str | None]]
+        self, files: dict[str, str], failed_steps: list[dict[str, str | None]], setup: str = ""
     ) -> list[str]:
         """Return the lines that job_exports prints for the CI job "test".
 
@@ -906,9 +941,11 @@ class JobExportsTest(unittest.TestCase):
                 to the top-level directory
             failed_steps: the failed steps, each as a dict with the keys "job", "url", "step",
                 and "script"; if it is empty, there is no file of failed steps
+            setup: shell commands to run before job_exports
 
         Returns:
-            the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1", "B=2"]
+            the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1", "B=2"], and then
+            "failed" if it fails
         """
         program = shell_assignment("config_exports_py")
         program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
@@ -920,7 +957,9 @@ class JobExportsTest(unittest.TestCase):
             if failed_steps:
                 steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
             return run_bash(
-                program + "tmp_dir=$1; failed_steps_file=$2; job_exports test",
+                program
+                + setup
+                + "tmp_dir=$1; failed_steps_file=$2; job_exports test || echo failed",
                 directory,
                 steps_file,
                 cwd=toplevel,
@@ -1001,15 +1040,30 @@ class JobExportsTest(unittest.TestCase):
             ["ORG_GRADLE_PROJECT_v"],
         )
 
+    def test_unknown_configuration(self):
+        """job_exports prints the exports of scripts, and fails, if config_exports fails."""
+        failed_step = {**FAILED_STEP, "script": "export A=1"}
+        self.assertEqual(self.job_exports({}, [failed_step]), ["A=1", "failed"])
+
+    def test_no_yaml_module(self):
+        """job_exports fails if the Python program cannot run, as without the module yaml."""
+        files = {GITHUB_WORKFLOW: "jobs: {test: {steps: [{run: ./gradlew test}]}}"}
+        self.assertEqual(self.job_exports(files, [FAILED_STEP]), [])
+        self.assertEqual(
+            self.job_exports(files, [FAILED_STEP], "python3() { return 1; }; "), ["failed"]
+        )
+
     def test_no_failed_steps_file(self):
-        """job_exports prints nothing if `rerun-failed-ci` did not write the failed steps."""
-        self.assertEqual(self.job_exports({}, []), [])
+        """job_exports fails if `rerun-failed-ci` did not write the failed steps."""
+        self.assertEqual(self.job_exports({}, []), ["failed"])
 
 
 class RunFailedTaskInsteadTest(unittest.TestCase):
     """Tests of run_failed_task_instead."""
 
-    def run_failed_task_instead(self, script: str, properties: dict[str, str]) -> list[str]:
+    def run_failed_task_instead(
+        self, script: str, properties: dict[str, str], url: str | None = FAILED_STEP["url"]
+    ) -> list[str]:
         """Return the command that run_failed_task_instead runs for a step that several jobs ran.
 
         This also sets `self.note` to the text for Claude Code that run_failed_task_instead sets.
@@ -1018,6 +1072,7 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             script: the script of the failed step
             properties: the value of the Gradle property "v" in the CI configuration of each job,
                 indexed by the job's name
+            url: the URL of each failed step
 
         Returns:
             a list that contains the command, such as ["ORG_GRADLE_PROJECT_v=1 ./gradlew :test"],
@@ -1029,7 +1084,9 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 for job, value in properties.items()
             }
         }
-        failed_steps = [{**FAILED_STEP, "job": job, "script": script} for job in properties]
+        failed_steps = [
+            {**FAILED_STEP, "job": job, "script": script, "url": url} for job in properties
+        ]
         rerun_output = "\n".join(
             f"  {job}: not transient; Gradle task :test failed" for job in properties
         )
@@ -1088,12 +1145,56 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 self.assertEqual(self.run_failed_task_instead(script, properties), [])
                 self.assertIn("value in CI of `ORG_GRADLE_PROJECT_v`", self.note)
 
+    def test_unknown_configuration(self):
+        """run_failed_task_instead does not run the task if the configuration is unknown."""
+        url = "https://dev.azure.com/ORG/PROJECT/_build/results"
+        self.assertEqual(self.run_failed_task_instead("./gradlew test", {"a": "17"}, url), [])
+        self.assertIn("which Gradle properties the CI configuration sets", self.note)
+
     def test_undetermined_variable(self):
         """run_failed_task_instead omits an undetermined variable that is not a Gradle property."""
         self.assertEqual(
             self.run_failed_task_instead("export A=$B && ./gradlew test", {"a": "17"}),
             ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test"],
         )
+
+
+class GradleCommandTest(unittest.TestCase):
+    """Tests of gradle_command."""
+
+    def gradle_command(self, line: str, job_exports: str) -> list[str]:
+        """Return the lines that gradle_command prints.
+
+        Args:
+            line: a line of the output of `rerun-failed-ci`
+            job_exports: the body of a shell function to use as job_exports
+
+        Returns:
+            the lines that gradle_command prints, such as ["`A=1 ./gradlew :test`"]
+        """
+        program = function_definition("gradle_task_arguments")
+        program += function_definition("gradle_command")
+        return run_bash(program + f'job_exports() {{ {job_exports}; }}; gradle_command "$1"', line)
+
+    def test_gradle_command(self):
+        """gradle_command prints the command, with each assignment whose value is known."""
+        line = "  build: not transient; Gradle task :test failed"
+        for job_exports, expected in (
+            ("true", "`./gradlew :test`"),
+            ("printf '%s\\n' A=1 B \"C=$1\"", "`A=1 C=build ./gradlew :test`"),
+        ):
+            with self.subTest(job_exports=job_exports):
+                self.assertEqual(self.gradle_command(line, job_exports), [expected])
+
+    def test_unknown_configuration(self):
+        """gradle_command says that it does not know the configuration if job_exports fails."""
+        line = "  build (17): timed out, not transient; Gradle task :test failed"
+        (result,) = self.gradle_command(line, "echo A=1; return 1")
+        self.assertRegex(result, r"^`A=1 \./gradlew :test` \(.* CI job `build \(17\)`.*\)$")
+
+    def test_no_gradle_task(self):
+        """gradle_command prints nothing for a line that names no failed Gradle task."""
+        self.assertEqual(self.gradle_command("  build: not transient; tests failed", "true"), [])
 
 
 class CommaSeparatedTest(unittest.TestCase):
