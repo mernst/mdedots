@@ -4212,6 +4212,8 @@ for file in files:
             for name, value in env.items():
                 if isinstance(value, bool):
                     value = str(value).lower()
+                elif value is None:
+                    value = ""
                 values.setdefault(str(name), set()).add(str(value))
 for name, choices in sorted(values.items()):
     if (

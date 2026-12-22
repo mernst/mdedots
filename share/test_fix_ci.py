@@ -432,6 +432,22 @@ class ConfigExportsTest(unittest.TestCase):
             ["ORG_GRADLE_PROJECT_a=true", "ORG_GRADLE_PROJECT_b=false"],
         )
 
+    def test_empty_value(self):
+        """config_exports prints an empty value for a variable that has no value."""
+        workflow = """\
+            jobs:
+              test:
+                env:
+                  ORG_GRADLE_PROJECT_a:
+                  ORG_GRADLE_PROJECT_b: ""
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}),
+            ["ORG_GRADLE_PROJECT_a=", "ORG_GRADLE_PROJECT_b="],
+        )
+
     def test_conflicting_values(self):
         """config_exports omits a property to which two failed steps give different values."""
         workflow = """\
