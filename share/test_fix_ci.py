@@ -546,6 +546,103 @@ END
         )
 
 
+class SameJobsElsewhereTest(unittest.TestCase):
+    """Tests of same_jobs_elsewhere."""
+
+    def same_jobs_elsewhere(self, jobs: list[str], checks: list[dict[str, str]]) -> str:
+        """Return the text that same_jobs_elsewhere prints for a pull request.
+
+        Args:
+            jobs: the names of the jobs to look for, such as ["junit_jdk25"]
+            checks: the checks of the pull request, each a dict in the form of an element of the
+                "statusCheckRollup" list that `gh pr view --json statusCheckRollup` prints
+
+        Returns:
+            the text that same_jobs_elsewhere prints, such as "; there, junit_jdk25 failed"
+        """
+        # This shell function replaces the `gh` program.
+        gh = "gh() { printf '%s' \"$rollup\"; }\n"
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                gh
+                + function_definition("same_jobs_elsewhere")
+                + 'pr_base_url=unused; rollup=$1; same_jobs_elsewhere 1 "$2"',
+                "bash",
+                json.dumps({"statusCheckRollup": checks}),
+                "\n".join(jobs),
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout.rstrip("\n")
+
+    def test_failures(self):
+        """Each failed job is reported, whichever CI service ran the job."""
+        checks = [
+            {"name": "build", "workflowName": "CI", "conclusion": "FAILURE"},
+            {"context": "ci/circleci: lint", "state": "ERROR"},
+            {
+                "name": "randoop.randoop (systemTest)",
+                "conclusion": "TIMED_OUT",
+                "detailsUrl": "https://dev.azure.com/randoop/randoop/_build/results?buildId=1",
+            },
+        ]
+        self.assertEqual(
+            self.same_jobs_elsewhere(["build", "lint", "systemTest"], checks),
+            "; there, build failed and lint failed and systemTest failed",
+        )
+
+    def test_superseded_failure(self):
+        """A failed run of a check is not reported if a later run of the check passed."""
+        checks = [
+            {
+                "name": "build",
+                "workflowName": "CI",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "conclusion": "FAILURE",
+            },
+            {
+                "name": "build",
+                "workflowName": "CI",
+                "startedAt": "2026-01-01T00:00:01Z",
+                "conclusion": "SUCCESS",
+            },
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
+    def test_success_of_same_named_check(self):
+        """A job is not reported as passed, because the check might be of another CI service."""
+        checks = [
+            {"name": "junit", "workflowName": "CI", "conclusion": "SUCCESS"},
+            {"name": "build", "conclusion": "FAILURE"},
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["junit"], checks), "")
+
+    def test_circleci_workflow(self):
+        """The check of a whole CircleCI workflow is not mistaken for a job with its name."""
+        checks = [
+            {
+                "name": "build",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://app.circleci.com/workflow/00000000-0000-0000-0000-000000000000",
+            },
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
+    def test_cancelled(self):
+        """A cancelled job is not reported, even if another check with its name passed."""
+        checks = [
+            {"name": "build", "workflowName": "CI", "conclusion": "CANCELLED"},
+            {"name": "build", "workflowName": "Other", "conclusion": "SUCCESS"},
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
+
 def environment_for_other_repository() -> dict[str, str]:
     """Return the environment variables, without those that tell git which repository to use.
 
