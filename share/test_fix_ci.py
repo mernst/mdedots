@@ -1,9 +1,11 @@
-"""Tests for the shell functions of fix-ci that find the variables that a CI step exports.
+"""Tests for some of the shell functions of fix-ci.
 
 fix-ci cannot be sourced, because it acts on a pull request when it runs.  Therefore, each test
 runs only the definitions of the functions under test, which it extracts from the text of fix-ci.
 """
 
+import json
+import os
 import re
 import subprocess
 import tempfile
@@ -14,6 +16,25 @@ FIX_CI = Path(__file__).parent / "fix-ci"
 
 FUNCTION_NAMES = ("script_exports", "script_gradle_properties", "step_exports")
 """The names of step_exports and of each function of fix-ci that it calls."""
+
+GH_STUB = """
+gh() {
+  local json
+  case "$1 $2" in
+    "pr view") json=$PR ;;
+    "pr list") json=$PRS ;;
+    "api graphql")
+      if [ -z "$VIEWER_RESPONSE" ]; then echo '{"message": "Bad credentials"}'; return 1; fi
+      json=$VIEWER_RESPONSE ;;
+  esac
+  while [ "$1" != --jq ]; do shift; done
+  jq -r "$2" <<< "$json"
+}
+"""
+"""A shell function that replaces the program `gh`.
+
+It applies the `--jq` filter to the JSON that an environment variable holds.
+"""
 
 
 def function_definition(name: str) -> str:
@@ -32,6 +53,91 @@ def function_definition(name: str) -> str:
         message = f"fix-ci does not define {name}"
         raise AssertionError(message)
     return match.group()
+
+
+def pull_request(number: int, owner: str | None, branch: str = "b") -> dict:
+    """Return a pull request, as a dict in the format of `gh pr view --json`.
+
+    The id of the owner of its base repository is "org".
+
+    Args:
+        number: the pull request's number
+        owner: the id of the owner of the head repository, or None if that repository was deleted
+        branch: the name of the head branch
+
+    Returns:
+        the pull request, with keys such as "number" and "headRefOid"
+    """
+    return {
+        "number": number,
+        "headRefOid": f"oid{number}",
+        "headRefName": branch,
+        "headRepository": None if owner is None else {"id": f"{owner}/repository"},
+        "headRepositoryOwner": None if owner is None else {"id": owner},
+        "isCrossRepository": owner != "org",
+    }
+
+
+class OtherOpenPrsTest(unittest.TestCase):
+    """Tests of other_open_prs."""
+
+    def trusted(self, pr: dict, others: list[dict], viewer: str | None) -> dict[int, bool]:
+        """Return whether other_open_prs trusts each pull request that it prints.
+
+        Args:
+            pr: the pull request of the current branch
+            others: the other open pull requests
+            viewer: the id of the logged-in user, or None if it cannot be read
+
+        Returns:
+            a dict from the number of each pull request to True if its head branch is trusted
+        """
+        response = "" if viewer is None else json.dumps({"data": {"viewer": {"id": viewer}}})
+        environment = {
+            "PR": json.dumps(pr),
+            "PRS": json.dumps([pr, *others]),
+            "VIEWER_RESPONSE": response,
+        }
+        result = subprocess.run(
+            ["bash", "-c", GH_STUB + function_definition("other_open_prs") + "other_open_prs"],
+            capture_output=True,
+            check=True,
+            env={**os.environ, "pr_base_url": "https://github.com/org/repository", **environment},
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        lines = [line.split(" ") for line in result.stdout.splitlines()]
+        for number, oid, _ in lines:
+            self.assertEqual(oid, f"oid{number}")
+        return {int(number): trusted == "true" for number, _, trusted in lines}
+
+    def test_branch_in_base_repository(self):
+        """For a branch in the base repository, the logged-in user's own fork is trusted."""
+        others = [
+            pull_request(2, "org", "c"),
+            pull_request(3, "me"),
+            pull_request(4, "stranger"),
+            pull_request(5, None),
+        ]
+        self.assertEqual(
+            self.trusted(pull_request(1, "org"), others, "me"),
+            {2: True, 3: True, 4: False, 5: False},
+        )
+
+    def test_branch_in_fork(self):
+        """For a branch in a fork, every repository of the fork's owner is trusted."""
+        others = [pull_request(2, "org"), pull_request(3, "friend", "c"), pull_request(4, "me")]
+        self.assertEqual(
+            self.trusted(pull_request(1, "friend"), others, "me"), {2: True, 3: True, 4: True}
+        )
+
+    def test_unknown_viewer(self):
+        """If the logged-in user cannot be read, only the other two kinds are trusted."""
+        others = [pull_request(2, "org", "c"), pull_request(3, "me"), pull_request(4, None)]
+        self.assertEqual(
+            self.trusted(pull_request(1, "org"), others, None), {2: True, 3: False, 4: False}
+        )
 
 
 class StepExportsTest(unittest.TestCase):

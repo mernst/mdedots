@@ -1709,6 +1709,39 @@ same_jobs_elsewhere() {
       | if length == 0 then empty else "; there, " + join(" and ") end' 2> /dev/null
 }
 
+# Prints a line for each open pull request of the base repository, $pr_base_url, with a
+# different head repository or head branch than the current branch's pull request, and
+# thus not that pull request.  The line is the pull request's number, its head commit, and
+# "true" or "false", separated by spaces.  The last is "true" if the head branch is
+# trusted, which means that it is in one of these repositories:
+#  * the base repository
+#  * a repository with the same owner as the head repository of the current branch's pull
+#    request, whose CI logs Claude Code reads anyway
+#  * a repository that the user who is logged in to `gh` owns, such as the user's fork
+# If the logged-in user cannot be read, the last kind of repository is not trusted.
+# Returns a nonzero status if the pull requests cannot be read.
+other_open_prs() {
+  local pr_head viewer
+  # pr_head is the id of the pull request's head repository, the name of its head branch,
+  # and the id of the owner of its head repository, as a JSON array.
+  pr_head=$(gh pr view --json headRepository,headRefName,headRepositoryOwner \
+    --jq '[.headRepository.id, .headRefName, .headRepositoryOwner.id] | tojson' 2> /dev/null) \
+    || return 1
+  # The id of the logged-in user, such as "MDQ6VXNlcjU4MzIzMQ==".  When `gh api` fails, it
+  # can print the error response.
+  viewer=$(gh api graphql -f query='{viewer{id}}' --jq '.data.viewer.id // ""' 2> /dev/null) \
+    || viewer=""
+  PR_HEAD=$pr_head VIEWER=$viewer gh pr list --repo "$pr_base_url" --state open --limit 1000 \
+    --json number,headRefOid,headRepository,headRefName,headRepositoryOwner,isCrossRepository \
+    --jq '.[] | select([.headRepository.id, .headRefName] != (env.PR_HEAD | fromjson)[0:2])
+      | (.headRepositoryOwner.id // "") as $owner
+      | .trusted = (.isCrossRepository == false
+          or ($owner != ""
+            and ($owner == (env.PR_HEAD | fromjson)[2] or $owner == env.VIEWER)))
+      | "\(.number) \(.headRefOid) \(.trusted)"' \
+    2> /dev/null
+}
+
 # Text for Claude Code that names the other open pull requests whose branches contain
 # some of the pull request's own commits, as the header comment of this file describes
 # them, or the empty string if there is no such pull request or if this cannot compute
@@ -1728,14 +1761,13 @@ other_prs_context=""
 # that failed or passed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".
 # That text leads Claude Code to read the job's log, and whoever can push to the other
 # pull request's head branch can put instructions in the log.  So this gives that text
-# only if the head branch is in the base repository or in a repository with the same owner
-# as this pull request's head repository, whose logs Claude Code reads anyway.  For any
-# other pull request, this instead tells Claude Code not to read the CI logs.
+# only if other_open_prs says that the head branch is trusted.  For any other pull request,
+# this instead tells Claude Code not to read the CI logs.
 # This fetches the commits that this repository lacks, without asking for a username or
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local default_oid own own_count pr_head prs number oid trusted missing jobs note lines=""
+  local default_oid own own_count prs number oid trusted missing jobs note lines=""
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -1753,23 +1785,7 @@ set_other_prs_context() {
     return 0
   fi
   own_count=$(wc -l <<< "$own")
-  # pr_head is the id of the pull request's head repository, the name of its head branch,
-  # and the id of the owner of its head repository, as a JSON array.
-  # Each line of prs describes an open pull request with a different head repository or
-  # head branch, and thus not this one.  The line is the pull request's number, its head
-  # commit, and "true" or "false", separated by spaces.  The last is "true" if the head
-  # branch is in the base repository or in a repository with the same owner as this pull
-  # request's head repository.
-  if ! pr_head=$(gh pr view --json headRepository,headRefName,headRepositoryOwner \
-    --jq '[.headRepository.id, .headRefName, .headRepositoryOwner.id] | tojson' 2> /dev/null) \
-    || ! prs=$(PR_HEAD=$pr_head gh pr list --repo "$pr_base_url" --state open --limit 1000 \
-      --json number,headRefOid,headRepository,headRefName,headRepositoryOwner,isCrossRepository \
-      --jq '.[] | select([.headRepository.id, .headRefName] != (env.PR_HEAD | fromjson)[0:2])
-        | .trusted = (.isCrossRepository == false
-            or (.headRepositoryOwner.id != null
-              and .headRepositoryOwner.id == (env.PR_HEAD | fromjson)[2]))
-        | "\(.number) \(.headRefOid) \(.trusted)"' \
-      2> /dev/null); then
+  if ! prs=$(other_open_prs); then
     echo "$PROGRAM: the open pull requests could not be read, $skipped" >&2
     return 0
   fi
