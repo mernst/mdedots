@@ -553,7 +553,8 @@
 # a branch that contains some of the pull request's own commits, as when one pull request
 # builds on another.  The code that Claude Code fixes can be in such a branch too, so this
 # tells Claude Code to report each such pull request that needs the fix, but not to change
-# its branch.  This omits a pull request whose head branch is the pull request's own head
+# its branch.  For each such pull request, this says which of the jobs that failed for a
+# non-transient reason also failed, or passed, there.  This omits a pull request whose head branch is the pull request's own head
 # branch, because pushing the fix also fixes that pull request.
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
@@ -1643,6 +1644,37 @@ $(head -n 20 <<< "$test_related")"
   fi
 }
 
+# Prints, one per line and each once, the name of each CI job that $1, the output of
+# `rerun-failed-ci`, reports as failed for a reason that is not transient, such as
+# "junit_part2_jdk25" for the line "  junit_part2_jdk25: not transient; error: ...".
+failed_job_names() {
+  sed -n -E -e 's/^  ([^ :][^:]*): (timed out, )?not transient.*$/\1/p' <<< "$1" | sort -u
+}
+
+# Prints text, such as "; there, junit_jdk25 failed and lint passed", that says which of
+# the CI jobs $2 (names, one per line) are checks that failed or passed at the head commit
+# of pull request number $1.  Prints nothing if there is no such check, or if the checks
+# cannot be read.  This matches a job to a check only by its name.  GitHub shows only one
+# check for a whole CircleCI workflow, so this matches a CircleCI job only if a check of
+# another CI service, such as GitHub Actions, has the same name.  If several
+# checks have the same name, the job failed if any of them failed.
+same_jobs_elsewhere() {
+  local number=$1 jobs=$2
+  [ -n "$jobs" ] || return 0
+  # The names that this prints come from $2, not from the other pull request, whose
+  # author can choose the names of its checks.
+  gh pr view "$number" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
+    | jq -r --arg jobs "$jobs" '
+      ([.statusCheckRollup[]
+        | {name: (.name // .context), result: (.conclusion // .state)}]) as $checks
+      | [$jobs | split("\n")[] as $job
+          | [$checks[] | select(.name == $job) | .result] as $results
+          | if any($results[]; IN("FAILURE", "ERROR", "TIMED_OUT")) then "\($job) failed"
+            elif any($results[]; . == "SUCCESS") then "\($job) passed"
+            else empty end]
+      | if length == 0 then empty else "; there, " + join(" and ") end' 2> /dev/null
+}
+
 # Text for Claude Code that names the other open pull requests whose branches contain
 # some of the pull request's own commits, as the header comment of this file describes
 # them, or the empty string if there is no such pull request or if this cannot compute
@@ -1657,11 +1689,14 @@ other_prs_context=""
 # repository's default branch.  The base branch can lag behind the default branch, and
 # then a commit that the base branch lacks can be an ordinary commit of the default
 # branch, which many unrelated pull requests contain.
+# After a pull request's head commit, this names each failed job of this pull request, as
+# failed_job_names prints them, whose name is that of a check of the other pull request
+# that failed or passed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".
 # This fetches the commits that this repository lacks, without asking for a username or
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local default_oid own own_count pr_head prs number oid missing lines=""
+  local default_oid own own_count pr_head prs number oid missing jobs lines=""
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -1707,11 +1742,13 @@ set_other_prs_context() {
       echo "$PROGRAM: the head commits of some open pull requests could not be fetched, so this might not name every other pull request that contains the pull request's commits." >&2
     fi
   fi
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  jobs=$(failed_job_names "$rerun_output")
   while read -r number oid; do
     if git cat-file -e "$oid^{commit}" 2> /dev/null \
       && [ "$(git rev-list --count --first-parent HEAD "^$pr_base_oid" "^$default_oid" "^$oid")" -lt "$own_count" ]; then
       lines+="
-- #$number (at ${oid:0:9})"
+- #$number (at ${oid:0:9})$(same_jobs_elsewhere "$number" "$jobs")"
     fi
   done <<< "$prs"
   if [ -z "$lines" ]; then
@@ -1726,7 +1763,11 @@ $lines
 If you fix code that this pull request's own commits added, then for each of these pull \
 requests, check whether its branch contains that code too, as with \`git merge-base \
 --is-ancestor COMMIT HEAD_COMMIT\`, where COMMIT is the commit that added the code and \
-HEAD_COMMIT is the commit after \"at\" above.  Tell me which of these pull requests need the \
+HEAD_COMMIT is the commit after \"at\" above.  If the list \
+above says that a job also failed there, that is only weak evidence that the branch \
+contains the code, because the job can fail for another reason, so compare the errors in \
+the two logs.  Likewise, a job that passed there might have tested an earlier version of \
+the code.  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
 }
 
