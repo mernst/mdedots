@@ -19,6 +19,7 @@
 XTerm*faceName: Inconsolata
 #ifdef sl7
 XTerm*faceSize: 20
+XTerm*VT100.geometry: 80x36
 #else
 XTerm*faceSize: 10
 #endif
