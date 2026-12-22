@@ -1648,9 +1648,13 @@ $(head -n 20 <<< "$test_related")"
 
 # Prints, one per line and each once, the name of each CI job that $1, the output of
 # `rerun-failed-ci`, reports as failed for a reason that is not transient, such as
-# "junit_part2_jdk25" for the line "  junit_part2_jdk25: not transient; error: ...".
+# "junit_part2_jdk25" for the line "  junit_part2_jdk25: not transient; error: ...".  A
+# job's name can contain a colon, as in "JDK 25: unit tests".
 failed_job_names() {
-  sed -n -E -e 's/^  ([^ :][^:]*): (timed out, )?not transient.*$/\1/p' <<< "$1" | sort -u
+  # The rest of the line can contain ": not transient" too, so the name ends at the first
+  # occurrence, which is the one that `sed` replaces.
+  grep -E -e "$not_transient_line_re" <<< "$1" \
+    | sed -E -e 's/: (timed out, )?not transient.*$//' -e 's/^  //' | sort -u
 }
 
 # Prints text, such as "; there, junit_jdk25 failed and lint passed", that says which of
@@ -1658,9 +1662,11 @@ failed_job_names() {
 # of pull request number $1.  Prints nothing if there is no such check, or if the checks
 # cannot be read.  This matches a job to a check only by its name.  The name of an Azure
 # Pipelines check is "DEFINITION (JOB)", such as "randoop.randoop (systemTest_jdk25)" for
-# job systemTest_jdk25.  GitHub shows only one check for a whole CircleCI workflow, so
-# this matches a CircleCI job only if a check of another CI service, such as GitHub
-# Actions, has the same name.
+# job systemTest_jdk25.  The name of a CircleCI job's commit status is "ci/circleci: JOB",
+# such as "ci/circleci: prek" for job prek.  In some repositories, GitHub shows only one
+# check for a whole CircleCI workflow and no status for each job; there, this matches a
+# CircleCI job only if a check of another CI service, such as GitHub Actions, has the same
+# name.
 # GitHub can list several runs of a check, as when someone closes and reopens the pull
 # request.  Among the checks with the same name and the same GitHub Actions workflow, this
 # uses only the one that started last.  If several of the remaining checks match a job,
@@ -1679,7 +1685,8 @@ same_jobs_elsewhere() {
         | group_by([.name, .workflow]) | map(max_by(.started))) as $checks
       | [$jobs | split("\n")[] as $job
           | [$checks[]
-              | select(.name == $job or (.is_azure and (.name | endswith(" (\($job))"))))
+              | select(.name == $job or .name == "ci/circleci: \($job)"
+                  or (.is_azure and (.name | endswith(" (\($job))"))))
               | .result] as $results
           | if any($results[]; IN("FAILURE", "ERROR", "TIMED_OUT")) then "\($job) failed"
             elif any($results[]; . == "SUCCESS") then "\($job) passed"
