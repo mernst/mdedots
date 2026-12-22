@@ -497,10 +497,13 @@
 # and to check the resulting diff.  The runs are sequential, and `--parallel 1` makes
 # each run start one Gradle build at a time rather than the script's default of 3,
 # because `build-slot` admits each run as a single build and because too many builds at
-# once make Randoop time out, which changes its coverage.  It tells Claude Code to check
-# first whether the pull request's base branch has the same mismatch, and if so, not to
+# once make Randoop time out, which changes its coverage.  It tells Claude Code to decide
+# first, separately for each failed test, whether to regenerate the test's goals.  If the
+# pull request's base branch has a mismatch in the same test, then Claude Code should not
 # regenerate the goals, because the new goals would conflict with those of the pull
-# request that fixes the base branch.  It also tells Claude Code
+# request that fixes the base branch, unless this pull request is the one that fixes it.
+# If the base branch already has corrected goals, then Claude Code should merge the base
+# branch instead.  It also tells Claude Code
 # that the script keeps the old goals for each JDK that it cannot find, such as JDK 27
 # when no variable JAVA27_HOME names it, so that a range such as `exclude25-` might need
 # to become `exclude`.  This does not run the script itself, which takes 20 minutes or
@@ -7056,26 +7059,52 @@ the methods that a Randoop system test covers and the test's coverage goals:  it
 message begins \"Expected methods not covered\" or \"Excluded methods that are \
 covered\" and names the test's file of goals, a \`.covgoals\` file.
 
-First determine whether the same test fails with the same message on the pull request's \
-base branch, as by reading the log of the job of the same name in the base branch's \
-latest CI builds.  If it does, then do not regenerate the goals:  the pull request's \
-change does not cause the mismatch, and new goals here would conflict with the goals of \
-the pull request that fixes the base branch.  Instead, tell me that the base branch has \
-the mismatch, and tell me which open pull request, if any, changes the file of goals to \
-fix it; check first each pull request that a \"Land after\" line of this pull request's \
-description names.  If the base branch had the mismatch but a later commit on it fixed \
-the goals, then the fix is to merge the base branch into the pull request's branch.
+Before you regenerate any goals, follow these steps separately for each test that fails, \
+because the right action can differ from test to test:
 
-Otherwise, if the pull \
-request's changes explain the mismatch, as when they change which methods Randoop \
-calls, then the fix is new goals, not a change to the code, and you need not reproduce \
-the failure first.  To regenerate the goals, run in the background, as one job, \`$covgoals_command\`.  \
+1. Determine whether the pull request's base branch has a commit that corrects the \
+test's file of goals and that the pull request's branch lacks.  If so, then the fix for \
+that test is to merge the base branch into the pull request's branch.  Do that merge \
+even if text elsewhere in this prompt says not to merge the upstream repository's \
+default branch.
+
+2. Otherwise, determine which of the methods that the test's message lists are also \
+mismatched on the base branch.  Read the log of the job of the same name in the base \
+branch's most recent CI build in which that job ran to completion, and compare the \
+methods that the two messages list.  A job that was skipped or cancelled, or that has \
+not finished, is not evidence that the base branch lacks the mismatch:  CI can skip a \
+job because a different job failed.  If the job ran to completion in no recent build, \
+then run the test, on the JDK that the job uses, in a separate worktree that holds the \
+head of the base branch.
+
+3. If this pull request itself changes the file of goals in order to correct the base \
+branch's mismatch, then its correction is incomplete:  regenerate the test's goals, as \
+described below.
+
+4. Otherwise, if any of the methods is also mismatched on the base branch, then do not \
+regenerate the test's goals:  the script rewrites the whole file of goals, and the new \
+goals would conflict with the goals of the pull request that fixes the base branch.  \
+Instead, tell me which methods are mismatched on the base branch, and tell me which open \
+pull request, if any, changes the file of goals to fix them; check first each pull \
+request that a \"Land after\" line of this pull request's description names.  If the \
+message also lists a method that is not mismatched on the base branch, then tell me \
+which one, and if the pull request's changes explain that method's mismatch, edit by \
+hand only that method's goal, using the line that the message gives for it.
+
+5. Otherwise, if the pull request's changes explain the mismatch, as when they change \
+which methods Randoop calls, then the fix is new goals, not a change to the code, and \
+you need not reproduce the failure first.  Regenerate the test's goals, as described \
+below.
+
+To regenerate the goals of every test that fails, run in the background, as one job, \
+\`$covgoals_command\`.  If the steps above say to regenerate the goals of only some of \
+the tests, then omit the command for each other test.  \
 Do not run measurements in separate jobs at the same time:  too many builds at once \
 make Randoop time out, which changes its coverage.  Each run of the script measures \
 the coverage of its test on each JDK at HEAD (so commit first) and \
 rewrites its file of goals; a run takes 20 minutes or more.  Then check the resulting \
 diff of the file of goals, as with \`git diff\`:  each change should follow from the \
-pull request's changes.  The script measures only each JDK that it finds, through a \
+pull request's changes or, in step 3, from the base branch's mismatch.  The script measures only each JDK that it finds, through a \
 variable JAVAN_HOME, such as JAVA27_HOME, or a directory \
 /usr/lib/jvm/java-N-openjdk-*, and it keeps the old goals for each other JDK.  So \
 check each goal whose range includes a JDK that the script did not measure, such as \
