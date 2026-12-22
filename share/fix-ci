@@ -497,7 +497,10 @@
 # and to check the resulting diff.  The runs are sequential, and `--parallel 1` makes
 # each run start one Gradle build at a time rather than the script's default of 3,
 # because `build-slot` admits each run as a single build and because too many builds at
-# once make Randoop time out, which changes its coverage.  It also tells Claude Code
+# once make Randoop time out, which changes its coverage.  It tells Claude Code to check
+# first whether the pull request's base branch has the same mismatch, and if so, not to
+# regenerate the goals, because the new goals would conflict with those of the pull
+# request that fixes the base branch.  It also tells Claude Code
 # that the script keeps the old goals for each JDK that it cannot find, such as JDK 27
 # when no variable JAVA27_HOME names it, so that a range such as `exclude25-` might need
 # to become `exclude`.  This does not run the script itself, which takes 20 minutes or
@@ -7051,7 +7054,19 @@ finds it.  When you no longer need the worktree, remove it with \
 Each failure that \`rerun-failed-ci\` reports as not transient is a mismatch between \
 the methods that a Randoop system test covers and the test's coverage goals:  its \
 message begins \"Expected methods not covered\" or \"Excluded methods that are \
-covered\" and names the test's file of goals, a \`.covgoals\` file.  If the pull \
+covered\" and names the test's file of goals, a \`.covgoals\` file.
+
+First determine whether the same test fails with the same message on the pull request's \
+base branch, as by reading the log of the job of the same name in the base branch's \
+latest CI builds.  If it does, then do not regenerate the goals:  the pull request's \
+change does not cause the mismatch, and new goals here would conflict with the goals of \
+the pull request that fixes the base branch.  Instead, tell me that the base branch has \
+the mismatch, and tell me which open pull request, if any, changes the file of goals to \
+fix it; check first each pull request that a \"Land after\" line of this pull request's \
+description names.  If the base branch had the mismatch but a later commit on it fixed \
+the goals, then the fix is to merge the base branch into the pull request's branch.
+
+Otherwise, if the pull \
 request's changes explain the mismatch, as when they change which methods Randoop \
 calls, then the fix is new goals, not a change to the code, and you need not reproduce \
 the failure first.  To regenerate the goals, run in the background, as one job, \`$covgoals_command\`.  \
