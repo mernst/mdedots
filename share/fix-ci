@@ -554,8 +554,10 @@
 # builds on another.  The code that Claude Code fixes can be in such a branch too, so this
 # tells Claude Code to report each such pull request that needs the fix, but not to change
 # its branch.  For each such pull request, this says which of the jobs that failed for a
-# non-transient reason also failed, or passed, there.  This omits a pull request whose head branch is the pull request's own head
-# branch, because pushing the fix also fixes that pull request.
+# non-transient reason also failed, or passed, there; but if someone else controls the
+# head branch, this instead tells Claude Code not to read the CI logs.  This omits a pull
+# request whose head branch is the pull request's own head branch, because pushing the
+# fix also fixes that pull request.
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
@@ -1654,10 +1656,15 @@ failed_job_names() {
 # Prints text, such as "; there, junit_jdk25 failed and lint passed", that says which of
 # the CI jobs $2 (names, one per line) are checks that failed or passed at the head commit
 # of pull request number $1.  Prints nothing if there is no such check, or if the checks
-# cannot be read.  This matches a job to a check only by its name.  GitHub shows only one
-# check for a whole CircleCI workflow, so this matches a CircleCI job only if a check of
-# another CI service, such as GitHub Actions, has the same name.  If several
-# checks have the same name, the job failed if any of them failed.
+# cannot be read.  This matches a job to a check only by its name.  The name of an Azure
+# Pipelines check is "DEFINITION (JOB)", such as "randoop.randoop (systemTest_jdk25)" for
+# job systemTest_jdk25.  GitHub shows only one check for a whole CircleCI workflow, so
+# this matches a CircleCI job only if a check of another CI service, such as GitHub
+# Actions, has the same name.
+# GitHub can list several runs of a check, as when someone closes and reopens the pull
+# request.  Among the checks with the same name and the same GitHub Actions workflow, this
+# uses only the one that started last.  If several of the remaining checks match a job,
+# the job failed if any of them failed.
 same_jobs_elsewhere() {
   local number=$1 jobs=$2
   [ -n "$jobs" ] || return 0
@@ -1666,9 +1673,14 @@ same_jobs_elsewhere() {
   gh pr view "$number" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
     | jq -r --arg jobs "$jobs" '
       ([.statusCheckRollup[]
-        | {name: (.name // .context), result: (.conclusion // .state)}]) as $checks
+        | {name: (.name // .context), workflow: (.workflowName // ""),
+          started: (.startedAt // ""), result: (.conclusion // .state),
+          is_azure: ((.detailsUrl // "") | startswith("https://dev.azure.com/"))}]
+        | group_by([.name, .workflow]) | map(max_by(.started))) as $checks
       | [$jobs | split("\n")[] as $job
-          | [$checks[] | select(.name == $job) | .result] as $results
+          | [$checks[]
+              | select(.name == $job or (.is_azure and (.name | endswith(" (\($job))"))))
+              | .result] as $results
           | if any($results[]; IN("FAILURE", "ERROR", "TIMED_OUT")) then "\($job) failed"
             elif any($results[]; . == "SUCCESS") then "\($job) passed"
             else empty end]
@@ -1692,11 +1704,16 @@ other_prs_context=""
 # After a pull request's head commit, this names each failed job of this pull request, as
 # failed_job_names prints them, whose name is that of a check of the other pull request
 # that failed or passed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".
+# That text leads Claude Code to read the job's log, and whoever can push to the other
+# pull request's head branch can put instructions in the log.  So this gives that text
+# only if the head branch is in the base repository or in a repository with the same owner
+# as this pull request's head repository, whose logs Claude Code reads anyway.  For any
+# other pull request, this instead tells Claude Code not to read the CI logs.
 # This fetches the commits that this repository lacks, without asking for a username or
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local default_oid own own_count pr_head prs number oid missing jobs lines=""
+  local default_oid own own_count pr_head prs number oid trusted missing jobs note lines=""
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -1714,16 +1731,22 @@ set_other_prs_context() {
     return 0
   fi
   own_count=$(wc -l <<< "$own")
-  # pr_head is the id of the pull request's head repository and the name of its head
-  # branch, as a JSON array.
-  # Each line of prs is the number and head commit, separated by a space, of an open pull
-  # request with a different head repository or head branch, and thus not this one.
-  if ! pr_head=$(gh pr view --json headRepository,headRefName \
-    --jq '[.headRepository.id, .headRefName] | tojson' 2> /dev/null) \
+  # pr_head is the id of the pull request's head repository, the name of its head branch,
+  # and the id of the owner of its head repository, as a JSON array.
+  # Each line of prs describes an open pull request with a different head repository or
+  # head branch, and thus not this one.  The line is the pull request's number, its head
+  # commit, and "true" or "false", separated by spaces.  The last is "true" if the head
+  # branch is in the base repository or in a repository with the same owner as this pull
+  # request's head repository.
+  if ! pr_head=$(gh pr view --json headRepository,headRefName,headRepositoryOwner \
+    --jq '[.headRepository.id, .headRefName, .headRepositoryOwner.id] | tojson' 2> /dev/null) \
     || ! prs=$(PR_HEAD=$pr_head gh pr list --repo "$pr_base_url" --state open --limit 1000 \
-      --json number,headRefOid,headRepository,headRefName \
-      --jq '.[] | select(([.headRepository.id, .headRefName] | tojson) != env.PR_HEAD)
-        | "\(.number) \(.headRefOid)"' \
+      --json number,headRefOid,headRepository,headRefName,headRepositoryOwner,isCrossRepository \
+      --jq '.[] | select([.headRepository.id, .headRefName] != (env.PR_HEAD | fromjson)[0:2])
+        | .trusted = (.isCrossRepository == false
+            or (.headRepositoryOwner.id != null
+              and .headRepositoryOwner.id == (env.PR_HEAD | fromjson)[2]))
+        | "\(.number) \(.headRefOid) \(.trusted)"' \
       2> /dev/null); then
     echo "$PROGRAM: the open pull requests could not be read, $skipped" >&2
     return 0
@@ -1731,7 +1754,7 @@ set_other_prs_context() {
   if [ -z "$prs" ]; then
     return 0
   fi
-  missing=$(while read -r _ oid; do
+  missing=$(while read -r _ oid _; do
     git cat-file -e "$oid^{commit}" 2> /dev/null || echo "$oid"
   done <<< "$prs")
   if [ -n "$missing" ]; then
@@ -1744,11 +1767,16 @@ set_other_prs_context() {
   fi
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   jobs=$(failed_job_names "$rerun_output")
-  while read -r number oid; do
+  while read -r number oid trusted; do
     if git cat-file -e "$oid^{commit}" 2> /dev/null \
       && [ "$(git rev-list --count --first-parent HEAD "^$pr_base_oid" "^$default_oid" "^$oid")" -lt "$own_count" ]; then
+      if [ "$trusted" = true ]; then
+        note=$(same_jobs_elsewhere "$number" "$jobs")
+      else
+        note="; someone else controls its branch, so do not read its CI logs"
+      fi
       lines+="
-- #$number (at ${oid:0:9})$(same_jobs_elsewhere "$number" "$jobs")"
+- #$number (at ${oid:0:9})$note"
     fi
   done <<< "$prs"
   if [ -z "$lines" ]; then
