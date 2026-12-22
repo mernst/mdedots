@@ -73,6 +73,7 @@ class SettingsTest(unittest.TestCase):
         settings = build_slot.Settings.from_environment({"BUILD_SLOTS": ""})
         self.assertEqual(settings.slots, 6)
         self.assertEqual(settings.min_free_mb, 10000)
+        self.assertEqual(settings.pressure_limit_percent, 5)
         self.assertEqual(settings.ramp_seconds, 60)
         self.assertEqual(settings.lock_dir, Path(f"/tmp/build-slots-{os.geteuid()}"))
 
@@ -82,6 +83,7 @@ class SettingsTest(unittest.TestCase):
             ("BUILD_SLOTS", "0"),
             ("BUILD_SLOTS", "08"),
             ("BUILD_MIN_FREE_MB", "10G"),
+            ("BUILD_PRESSURE_LIMIT", "5%"),
             ("BUILD_RAMP_SECONDS", "-1"),
             ("BUILD_RAMP_SECONDS", "1" * 20),
         ]:
@@ -122,7 +124,11 @@ class LockDirTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.lock_dir = Path(temporary.name) / "locks"
         self.settings = build_slot.Settings(
-            slots=2, min_free_mb=0, ramp_seconds=60, lock_dir=self.lock_dir
+            slots=2,
+            min_free_mb=0,
+            pressure_limit_percent=101,
+            ramp_seconds=60,
+            lock_dir=self.lock_dir,
         )
 
     def hold(self, name: str) -> None:
@@ -244,6 +250,17 @@ class LockDirTest(unittest.TestCase):
         assert isinstance(result, build_slot.Reason)
         self.assertEqual(result.kind, "memory")
 
+    def test_pressure_checked_only_while_a_slot_is_busy(self):
+        """The memory pressure is checked while another slot is busy, but not while none is."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        # No memory pressure is below 0%.
+        self.settings = self.settings._replace(pressure_limit_percent=0)
+        self.assertIsInstance(self.admit(), build_slot.Admission)
+        self.hold("slot1.lock")
+        result = self.admit()
+        assert isinstance(result, build_slot.Reason)
+        self.assertEqual(result.kind, "pressure")
+
     def test_touches_lock_files(self):
         """Taking a slot marks its lock file and the admission lock file as modified."""
         build_slot.prepare_lock_dir(self.lock_dir)
@@ -305,6 +322,7 @@ class CommandTest(unittest.TestCase):
             "BUILD_SLOT_LOCK_DIR": str(self.directory / "locks"),
             "BUILD_SLOTS": "6",
             "BUILD_MIN_FREE_MB": "0",
+            "BUILD_PRESSURE_LIMIT": "101",
             "BUILD_RAMP_SECONDS": "30",
         }
 
@@ -642,6 +660,7 @@ class ScopeTest(unittest.TestCase):
             "BUILD_SLOT_LOCK_DIR": str(self.directory / "locks"),
             "BUILD_SLOTS": "6",
             "BUILD_MIN_FREE_MB": "0",
+            "BUILD_PRESSURE_LIMIT": "101",
             "BUILD_RAMP_SECONDS": "0",
         }
 

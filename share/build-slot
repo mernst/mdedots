@@ -11,8 +11,10 @@ JVMs, from exhausting memory.
 
 While another slot is in use, a command is admitted only if MemAvailable is at least
 $BUILD_MIN_FREE_MB (default 10000) and the 10-second memory pressure ("some avg10" in
-/proc/pressure/memory) is below 5%.  While no slot is in use, a command is admitted regardless
-of memory, so that build-slot never waits forever on a machine that has less memory than that.
+/proc/pressure/memory, a percentage) is below $BUILD_PRESSURE_LIMIT (default 5).  A limit of 101
+admits a command regardless of the memory pressure.  While no slot is in use, a command is
+admitted regardless of memory, so that build-slot never waits forever on a machine that has less
+memory than that.
 Admissions are serialized, and after admitting a command, the next admission waits until
 $BUILD_RAMP_SECONDS (default 60) have passed or the command has exited, so that the memory that
 the admitted command uses is visible to the next check.  If build-slot receives SIGTSTP (as on
@@ -131,9 +133,6 @@ RETRY_SECONDS = 15
 RAMP_POLL_SECONDS = 0.2
 """How often to check, while the ramp lasts, whether the command has exited."""
 
-MAX_PRESSURE_PERCENT = 5
-"""A command is admitted only if the memory pressure is below this percentage."""
-
 
 class SettingsError(Exception):
     """An environment variable that has a value that is not valid."""
@@ -150,6 +149,8 @@ class Settings(NamedTuple):
     """The number of build slots, such as 6."""
     min_free_mb: int
     """The memory, in MB, that must be available to admit a command while another slot is busy."""
+    pressure_limit_percent: int
+    """The memory pressure, in percent, at or above which a busy slot prevents admission."""
     ramp_seconds: int
     """How long, in seconds, an admitted command blocks the next admission."""
     lock_dir: Path
@@ -176,6 +177,7 @@ class Settings(NamedTuple):
         return Settings(
             slots=integer_setting(environ, "BUILD_SLOTS", 6, 1),
             min_free_mb=integer_setting(environ, "BUILD_MIN_FREE_MB", 10000, 0),
+            pressure_limit_percent=integer_setting(environ, "BUILD_PRESSURE_LIMIT", 5, 0),
             ramp_seconds=integer_setting(environ, "BUILD_RAMP_SECONDS", 60, 0),
             lock_dir=lock_dir,
         )
@@ -383,11 +385,12 @@ class Admission(NamedTuple):
     """A file descriptor that holds the slot's lock."""
 
 
-def memory_shortage(min_free_mb: int) -> Reason | None:
+def memory_shortage(min_free_mb: int, pressure_limit_percent: int) -> Reason | None:
     """Return why memory does not permit starting another command.
 
     Args:
         min_free_mb: an amount of memory, in MB, such as 10000, that must be available
+        pressure_limit_percent: a percentage, such as 5, that the memory pressure must be below
 
     Returns:
         the reason, or None if memory permits starting another command
@@ -403,10 +406,10 @@ def memory_shortage(min_free_mb: int) -> Reason | None:
         return Reason(
             "memory", f"{available} MB of memory is available, and {min_free_mb} MB is needed"
         )
-    if pressure >= MAX_PRESSURE_PERCENT:
+    if pressure >= pressure_limit_percent:
         return Reason(
             "pressure",
-            f"memory pressure is {pressure}%, and it must be below {MAX_PRESSURE_PERCENT}%",
+            f"memory pressure is {pressure}%, and it must be below {pressure_limit_percent}%",
         )
     return None
 
@@ -483,7 +486,7 @@ def try_admit(
     if free_slot == 0:
         reason = Reason("slots", f"all {settings.slots} slots are in use")
     elif busy_slots > 0:
-        reason = memory_shortage(settings.min_free_mb)
+        reason = memory_shortage(settings.min_free_mb, settings.pressure_limit_percent)
     if reason is not None:
         if free_slot != 0:
             os.close(free_slot_fd)
