@@ -22,7 +22,7 @@ XTerm*faceSize: 20
 #else
 XTerm*faceSize: 10
 #endif
-XTerm*autoWrap:	false
+XTerm*autoWrap:	true
 XTerm*curses:	true
 XTerm*internalBorder:	6
 XTerm*jumpScroll:	true
