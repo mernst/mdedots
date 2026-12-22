@@ -6876,7 +6876,11 @@ uncommitted change that was there before you started), make a worktree with \
 variable assignments and arguments, with \`-p WORKTREE\` added after \
 \`./gradlew\`.  Make WORKTREE a new directory beside the working copy, so \
 that a build that uses a sibling directory of the working copy, such as \`../jdk\`, \
-finds it.  Gradle writes the test reports of that run under WORKTREE, as in \
+finds it.  The worktree has no ignored files, such as local configuration, and no \
+initialized submodules, so the task might fail there although it succeeds in the working \
+copy.  If the task fails for lack of such a file or submodule, copy the file or \
+initialize the submodule, or run the task in the working copy instead.  \
+Gradle writes the test reports of that run under WORKTREE, as in \
 \`WORKTREE/framework/build/test-results/test\`, so read the reports there; those in the \
 working copy are from an earlier run.  When you no longer need the worktree or its test \
 reports, remove it with \`git worktree remove --force WORKTREE\`.  Even though the long \
