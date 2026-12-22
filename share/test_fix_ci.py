@@ -87,7 +87,9 @@ class JtregContextTest(unittest.TestCase):
             with self.subTest(line=line):
                 context, warning = self.jtreg_context(line)
                 self.assertIn(f"PATH is version {version}.  ", context)
-                self.assertIn("pass `-othervm` to `jtreg` in place of `-agentvm`", context)
+                self.assertIn("23, pass `-vmoption:-Djava.security.manager=allow` to", context)
+                self.assertIn("pass `-othervm` in place of `-agentvm`", context)
+                self.assertIn("`-cpa:PATH`", context)
                 self.assertRegex(context, r"script named `jtreg` that runs `/\S*/bin/jtreg` with")
                 self.assertIn("`--no-daemon`", context)
                 self.assertIn(

@@ -566,7 +566,7 @@
 #
 # If the repository has a jtreg test suite, and the `jtreg` on the PATH is so old that it
 # cannot run tests in `-agentvm` mode with JDK 18 or later, this prints a warning, and it
-# tells Claude Code to run the tests in `-othervm` mode instead.  In `-agentvm` mode, the
+# tells Claude Code which `jtreg` options avoid the problem.  Without those options, the
 # tests fail on this machine, whatever the code under test does.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
@@ -1827,9 +1827,9 @@ fix.  Do not change their branches."
 }
 
 # Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
-# `-agentvm` mode with JDK 18 or later, and how to run them in `-othervm` mode instead.
-# The empty string if that `jtreg` can, if there is no `jtreg` on the PATH, or if the
-# repository has no jtreg test suite.
+# `-agentvm` mode with JDK 18 or later, and which options avoid the problem.  The empty
+# string if that `jtreg` can, if there is no `jtreg` on the PATH, or if the repository has
+# no jtreg test suite.
 jtreg_context=""
 
 # Sets jtreg_context, and prints a warning if it is nonempty.  The root directory of a
@@ -1861,13 +1861,19 @@ communication error\", often along with a java.lang.UnsupportedOperationExceptio
 security manager.  Such a failure says nothing about the code under test, and a CI machine \
 probably has a later version of jtreg.  Any other test failure might be a real one.
 
-To run the tests with JDK 18 or later, pass \`-othervm\` to \`jtreg\` in place of \
-\`-agentvm\` or its synonyms \`-avm\`, \`-samevm\`, \`-svm\`, and \`-s\`.  Do not pass both, \
-because \`jtreg\` rejects that combination.  If a build tool such as Gradle runs \`jtreg\`, \
-do not edit the buildfile.  Instead, put first on the PATH, in a scratch directory, an \
-executable script named \`jtreg\` that runs \`$(command -v jtreg)\` with the script's arguments, \
-after making that replacement.  Run Gradle with \`--no-daemon\`, because a Gradle daemon \
-that is already running does not use the new PATH to find \`jtreg\`."
+To run the tests with JDK 18 through 23, pass \`-vmoption:-Djava.security.manager=allow\` to \
+\`jtreg\`.  JDK 24 and later reject that option.  With them, pass \`-othervm\` in place of \
+\`-agentvm\` or its synonyms \`-avm\`, \`-samevm\`, \`-svm\`, and \`-s\`; \`jtreg\` rejects a \
+command that contains both.  In \`-othervm\` mode, an option \`-vmoptions:-classpath PATH\` \
+makes each test that runs a \`main\` method fail with \"Could not find or load main class \
+com.sun.javatest.regtest.agent.MainWrapper\", so pass \`-cpa:PATH\` in place of that option.  \
+That mode is also slower, so a test might time out.
+
+If a build tool such as Gradle runs \`jtreg\`, do not edit the buildfile.  Instead, put first \
+on the PATH, in a scratch directory, an executable script named \`jtreg\` that runs \
+\`$(command -v jtreg)\` with the script's arguments, changed as above.  Run Gradle with \
+\`--no-daemon\`, because a Gradle daemon that is already running does not use the new PATH to \
+find \`jtreg\`."
 }
 
 # Prints an extended regular expression that matches $1 literally:  $1, with a backslash
