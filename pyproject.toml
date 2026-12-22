@@ -10,6 +10,7 @@ dependencies = []
 dev = [
     "pymarkdownlnt>=0.9.33",
     "pytest>=9.2.0",
+    "pyyaml>=6.0.4",
     "ty>=1.0.0",
 ]
 

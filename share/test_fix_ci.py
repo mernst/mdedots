@@ -1,19 +1,38 @@
-"""Tests for the shell functions of fix-ci that find the variables that a CI step exports.
+"""Tests for the shell functions of fix-ci that find the variables that CI sets for a step.
 
 fix-ci cannot be sourced, because it acts on a pull request when it runs.  Therefore, each test
 runs only the definitions of the functions under test, which it extracts from the text of fix-ci.
 """
 
+import json
 import re
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 FIX_CI = Path(__file__).parent / "fix-ci"
 
-FUNCTION_NAMES = ("script_exports", "script_gradle_properties", "step_exports")
+STEP_EXPORTS_FUNCTIONS = ("script_exports", "script_gradle_properties", "step_exports")
 """The names of step_exports and of each function of fix-ci that it calls."""
+
+JOB_EXPORTS_FUNCTIONS = (
+    *STEP_EXPORTS_FUNCTIONS,
+    "config_exports",
+    "merge_assignments",
+    "job_exports",
+)
+"""The names of job_exports and of each function of fix-ci that it calls."""
+
+CIRCLECI_CONFIG = ".circleci/config.yml"
+"""The path of the CircleCI configuration, relative to the top-level directory."""
+
+GITHUB_WORKFLOW = ".github/workflows/test.yml"
+"""The path of a GitHub Actions workflow, relative to the top-level directory."""
+
+FAILED_STEP = {"job": "test", "step": "Run tests", "script": "./gradlew test"}
+"""A failed step, in the format of `rerun-failed-ci --failed-steps-file`."""
 
 
 def function_definition(name: str) -> str:
@@ -34,13 +53,69 @@ def function_definition(name: str) -> str:
     return match.group()
 
 
+def config_exports_program() -> str:
+    """Return the assignment in fix-ci that sets config_exports_py, which config_exports runs.
+
+    Returns:
+        the text of the assignment, whose value is a Python program
+    """
+    pattern = r"^config_exports_py='\n[^']*'\n"
+    match = re.search(pattern, FIX_CI.read_text(encoding="utf-8"), re.MULTILINE)
+    if match is None:
+        message = "fix-ci does not set config_exports_py"
+        raise AssertionError(message)
+    return match.group()
+
+
+def write_files(toplevel: Path, files: dict[str, str]) -> None:
+    """Write files, creating each directory that does not exist.
+
+    Args:
+        toplevel: the directory that contains the files
+        files: the contents of each file, indexed by the file's path relative to `toplevel`, such
+            as "ci/test.sh"
+    """
+    toplevel.mkdir(exist_ok=True)
+    for path, contents in files.items():
+        file = toplevel / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(textwrap.dedent(contents) + "\n", encoding="utf-8")
+
+
+def run_bash(program: str, *args: str | Path, cwd: Path | None = None) -> list[str]:
+    """Return the lines that a Bash program prints to standard output.
+
+    Args:
+        program: the text of a Bash program
+        args: the arguments of the program, which are "$1", "$2", and so forth
+        cwd: the directory in which to run the program, or None for the current directory
+
+    Returns:
+        the lines of standard output
+
+    Raises:
+        AssertionError: if the program prints anything to standard error
+    """
+    result = subprocess.run(
+        ["bash", "-c", program, "bash", *args],
+        capture_output=True,
+        check=False,
+        cwd=cwd,
+        text=True,
+        timeout=30,
+    )
+    if result.stderr:
+        raise AssertionError(result.stderr)
+    return result.stdout.splitlines()
+
+
 class StepExportsTest(unittest.TestCase):
     """Tests of step_exports."""
 
     @classmethod
     def setUpClass(cls):
         """Extract the functions under test."""
-        cls.functions = "".join(function_definition(name) for name in FUNCTION_NAMES)
+        cls.functions = "".join(function_definition(name) for name in STEP_EXPORTS_FUNCTIONS)
 
     def step_exports(self, step: str, files: dict[str, str] | None = None) -> list[str]:
         """Return the lines that step_exports prints for a CI step.
@@ -55,29 +130,10 @@ class StepExportsTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
-            toplevel.mkdir()
-            for path, contents in (files or {}).items():
-                file = toplevel / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(contents + "\n", encoding="utf-8")
+            write_files(toplevel, files or {})
             step_file = Path(directory) / "step"
             step_file.write_text(step + "\n", encoding="utf-8")
-            result = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    self.functions + 'step_exports "$1" "$2"',
-                    "bash",
-                    step_file,
-                    toplevel,
-                ],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=30,
-            )
-        self.assertEqual(result.stderr, "")
-        return result.stdout.splitlines()
+            return run_bash(self.functions + 'step_exports "$1" "$2"', step_file, toplevel)
 
     def test_step_script(self):
         """step_exports prints each variable that the step's script exports, whatever its name."""
@@ -197,6 +253,296 @@ class StepExportsTest(unittest.TestCase):
             "ci/a.sh": 'if [ "$1" = part2 ]; then export ORG_GRADLE_PROJECT_a=1; fi',
         }
         self.assertEqual(self.step_exports("./ci/a.sh part1", files), ["ORG_GRADLE_PROJECT_a=1"])
+
+
+class ConfigExportsTest(unittest.TestCase):
+    """Tests of config_exports.
+
+    config_exports discards the error output of its Python program, so a program that crashes
+    prints nothing.  Therefore, each test that a property is omitted also expects another property.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Extract the code under test."""
+        cls.program = config_exports_program() + function_definition("config_exports")
+
+    def config_exports(
+        self, files: dict[str, str], failed_steps: list[dict[str, str]] | None = None
+    ) -> list[str]:
+        """Return the lines that config_exports prints for the CI job "test".
+
+        Args:
+            files: the contents of each CI configuration file, indexed by the file's path relative
+                to the top-level directory, such as ".circleci/config.yml"
+            failed_steps: the failed steps, each as a dict with the keys "job", "step", and
+                "script", or None for only FAILED_STEP
+
+        Returns:
+            the assignments that config_exports prints, such as ["ORG_GRADLE_PROJECT_a=1"]
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            write_files(toplevel, files)
+            steps_file = Path(directory) / "failed-steps.json"
+            steps_file.write_text(json.dumps(failed_steps or [FAILED_STEP]), encoding="utf-8")
+            return run_bash(
+                self.program + 'failed_steps_file=$1; config_exports test "$2"',
+                steps_file,
+                toplevel,
+            )
+
+    def test_circleci(self):
+        """config_exports reads the environment of a CircleCI job and of its failed step."""
+        config = """\
+            jobs:
+              test:
+                environment:
+                  ORG_GRADLE_PROJECT_job: 1
+                  ORG_GRADLE_PROJECT_both: job
+                steps:
+                  - checkout
+                  - run:
+                      name: Run tests
+                      command: ./gradlew test
+                      environment:
+                        ORG_GRADLE_PROJECT_both: step
+                        ORG_GRADLE_PROJECT_step: 2
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}),
+            [
+                "ORG_GRADLE_PROJECT_both=step",
+                "ORG_GRADLE_PROJECT_job=1",
+                "ORG_GRADLE_PROJECT_step=2",
+            ],
+        )
+
+    def test_circleci_environment_list(self):
+        """config_exports reads a CircleCI environment that is a list."""
+        config = """\
+            jobs:
+              test:
+                environment:
+                  - ORG_GRADLE_PROJECT_a: 1
+                  - ORG_GRADLE_PROJECT_b: 2
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}),
+            ["ORG_GRADLE_PROJECT_a=1", "ORG_GRADLE_PROJECT_b=2"],
+        )
+
+    def test_github_actions(self):
+        """In GitHub Actions, a step overrides its job, which overrides its workflow."""
+        workflow = """\
+            env:
+              ORG_GRADLE_PROJECT_a: workflow
+              ORG_GRADLE_PROJECT_b: workflow
+              ORG_GRADLE_PROJECT_c: workflow
+            jobs:
+              test:
+                env:
+                  ORG_GRADLE_PROJECT_b: job
+                  ORG_GRADLE_PROJECT_c: job
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Run tests
+                    run: ./gradlew test
+                    env:
+                      ORG_GRADLE_PROJECT_c: step
+            """
+        for path in (GITHUB_WORKFLOW, ".github/workflows/test.yaml"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    self.config_exports({path: workflow}),
+                    [
+                        "ORG_GRADLE_PROJECT_a=workflow",
+                        "ORG_GRADLE_PROJECT_b=job",
+                        "ORG_GRADLE_PROJECT_c=step",
+                    ],
+                )
+
+    def test_job_and_step_recognition(self):
+        """config_exports recognizes a job by id or name, and a step by name or script."""
+        for job, step in (
+            ("test: {", "name: Run tests, run: other"),
+            ("test: {", "run: ./gradlew test"),
+            ("id: {name: test, ", "name: Run tests, run: other"),
+            ("id: {name: test, ", "name: Other, run: ./gradlew test"),
+        ):
+            with self.subTest(job=job, step=step):
+                workflow = f"""\
+                    jobs:
+                      {job}steps: [{{{step}, env: {{ORG_GRADLE_PROJECT_a: 1}}}}]}}
+                    """
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_a=1"]
+                )
+
+    def test_other_jobs_and_steps(self):
+        """config_exports ignores another job, and a step that did not fail."""
+        workflow = """\
+            jobs:
+              other:
+                env: {ORG_GRADLE_PROJECT_other_job: 1}
+                steps:
+                  - {name: Run tests, run: ./gradlew test}
+              test:
+                steps:
+                  - {name: Build, run: ./gradlew build, env: {ORG_GRADLE_PROJECT_other_step: 1}}
+                  - {name: Run tests, run: ./gradlew test, env: {ORG_GRADLE_PROJECT_right: 1}}
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_right=1"]
+        )
+
+    def test_omitted_variables(self):
+        """config_exports omits a non-Gradle variable and a value that is special to the shell."""
+        workflow = """\
+            jobs:
+              test:
+                env:
+                  JAVA_HOME: /jdk21
+                  ORG_GRADLE_PROJECT_bad-name: 1
+                  ORG_GRADLE_PROJECT_secret: ${{ secrets.X }}
+                  ORG_GRADLE_PROJECT_spaces: a b
+                  ORG_GRADLE_PROJECT_command: a;b
+                  ORG_GRADLE_PROJECT_newline: "a\\n"
+                  ORG_GRADLE_PROJECT_right: 1
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_right=1"]
+        )
+
+    def test_boolean(self):
+        """config_exports prints a boolean in lower case, as a CI service does."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_a: true, ORG_GRADLE_PROJECT_b: false}
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}),
+            ["ORG_GRADLE_PROJECT_a=true", "ORG_GRADLE_PROJECT_b=false"],
+        )
+
+    def test_conflicting_values(self):
+        """config_exports omits a property to which two failed steps give different values."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_same: 1}
+                steps:
+                  - {name: Run tests, run: ./gradlew test, env: {ORG_GRADLE_PROJECT_v: 17}}
+                  - {name: Run more, run: ./gradlew more, env: {ORG_GRADLE_PROJECT_v: 25}}
+            """
+        failed_steps = [
+            FAILED_STEP,
+            {"job": "test", "step": "Run more", "script": "./gradlew more"},
+        ]
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}, failed_steps),
+            ["ORG_GRADLE_PROJECT_same=1"],
+        )
+
+    def test_invalid_yaml(self):
+        """config_exports ignores a file that is not valid YAML, but reads the other files."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_a: 1}
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: "jobs: [", GITHUB_WORKFLOW: workflow}),
+            ["ORG_GRADLE_PROJECT_a=1"],
+        )
+
+
+class MergeAssignmentsTest(unittest.TestCase):
+    """Tests of merge_assignments."""
+
+    def test_merge_assignments(self):
+        """An assignment in the first argument overrides one in the second argument."""
+        program = function_definition("merge_assignments") + 'merge_assignments "$1" "$2"'
+        for first, second, expected in (
+            ("A=1\nB=2", "B=3\nC=4", ["A=1", "B=2", "C=4"]),
+            ("A=1", "", ["A=1"]),
+            ("", "A=1", ["A=1"]),
+            ("", "", []),
+            # One name is a prefix or a suffix of the other name.
+            ("AB=1", "A=2\nB=3", ["AB=1", "A=2", "B=3"]),
+            # A value contains the text of an assignment.
+            ("A=B=1", "B=2", ["A=B=1", "B=2"]),
+        ):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(run_bash(program, first, second), expected)
+
+
+class JobExportsTest(unittest.TestCase):
+    """Tests of job_exports."""
+
+    def job_exports(self, files: dict[str, str], failed_steps: list[dict[str, str]]) -> list[str]:
+        """Return the lines that job_exports prints for the CI job "test".
+
+        Args:
+            files: the contents of each file of the repository, indexed by the file's path relative
+                to the top-level directory
+            failed_steps: the failed steps, each as a dict with the keys "job", "step", and
+                "script"; if it is empty, there is no file of failed steps
+
+        Returns:
+            the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1 B=2"]
+        """
+        program = config_exports_program()
+        program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            write_files(toplevel, files)
+            subprocess.run(["git", "init", "--quiet", toplevel], check=True)
+            steps_file = Path(directory) / "failed-steps.json"
+            if failed_steps:
+                steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
+            return run_bash(
+                program + "tmp_dir=$1; failed_steps_file=$2; job_exports test",
+                directory,
+                steps_file,
+                cwd=toplevel,
+            )
+
+    def test_script_overrides_configuration(self):
+        """job_exports combines the exports of a script with those of the CI configuration."""
+        files = {
+            "ci/a.sh": "export ORG_GRADLE_PROJECT_a=script",
+            CIRCLECI_CONFIG: """\
+                jobs:
+                  test:
+                    environment:
+                      ORG_GRADLE_PROJECT_a: configuration
+                      ORG_GRADLE_PROJECT_b: configuration
+                    steps:
+                      - run: ./ci/a.sh
+                """,
+        }
+        failed_steps = [
+            {"job": "test", "step": "./ci/a.sh", "script": "./ci/a.sh"},
+            {"job": "other", "step": "Other", "script": "export OTHER=1"},
+        ]
+        self.assertEqual(
+            self.job_exports(files, failed_steps),
+            ["ORG_GRADLE_PROJECT_a=script ORG_GRADLE_PROJECT_b=configuration"],
+        )
+
+    def test_no_failed_steps_file(self):
+        """job_exports prints nothing if `rerun-failed-ci` did not write the failed steps."""
+        self.assertEqual(self.job_exports({}, []), [])
 
 
 if __name__ == "__main__":
