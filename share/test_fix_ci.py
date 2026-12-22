@@ -87,8 +87,14 @@ class JtregContextTest(unittest.TestCase):
             with self.subTest(line=line):
                 context, warning = self.jtreg_context(line)
                 self.assertIn(f"PATH is version {version}.  ", context)
-                self.assertIn('/bin/jtreg -vmoption:-Djava.security.manager=allow "$@"`.', context)
-                self.assertIn(f"fix-ci: jtreg {version}, which is on the PATH, cannot", warning)
+                self.assertIn("pass `-othervm` to `jtreg` in place of `-agentvm`", context)
+                self.assertRegex(context, r"script named `jtreg` that runs `/\S*/bin/jtreg` with")
+                self.assertIn("`--no-daemon`", context)
+                self.assertIn(
+                    f"fix-ci: jtreg {version}, which is on the PATH, cannot run tests in"
+                    " `-agentvm` mode with JDK 18 or later;",
+                    warning,
+                )
 
     def test_new_version(self):
         """A jtreg of version 6.1 or later yields nothing."""

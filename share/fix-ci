@@ -565,8 +565,9 @@
 # separate worktree instead.
 #
 # If the repository has a jtreg test suite, and the `jtreg` on the PATH is so old that it
-# cannot run tests with JDK 18 or later, this tells Claude Code so, and prints a warning.
-# Then every jtreg test fails on this machine, whatever the code under test does.
+# cannot run tests in `-agentvm` mode with JDK 18 or later, this prints a warning, and it
+# tells Claude Code to run the tests in `-othervm` mode instead.  In `-agentvm` mode, the
+# tests fail on this machine, whatever the code under test does.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -1825,8 +1826,9 @@ the code.  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
 }
 
-# Text for Claude Code that says that the `jtreg` on the PATH cannot run tests with JDK 18
-# or later, or the empty string if it can, if there is no `jtreg` on the PATH, or if the
+# Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
+# `-agentvm` mode with JDK 18 or later, and how to run them in `-othervm` mode instead.
+# The empty string if that `jtreg` can, if there is no `jtreg` on the PATH, or if the
 # repository has no jtreg test suite.
 jtreg_context=""
 
@@ -1834,6 +1836,7 @@ jtreg_context=""
 # jtreg test suite contains a file named TEST.ROOT.
 set_jtreg_context() {
   # The oldest version of jtreg that does not set a security manager with JDK 18 or later.
+  # An older version sets one only in `-agentvm` mode.
   # See https://github.com/openjdk/jtreg/blob/master/CHANGELOG.md .
   local oldest_usable=6.1
   local toplevel version
@@ -1848,19 +1851,23 @@ set_jtreg_context() {
     || [ "$(printf '%s\n' "$version" "$oldest_usable" | sort -V | head -n 1)" = "$oldest_usable" ]; then
     return 0
   fi
-  echo "$PROGRAM: jtreg $version, which is on the PATH, cannot run tests with JDK 18 or later; install jtreg $oldest_usable or later." >&2
+  echo "$PROGRAM: jtreg $version, which is on the PATH, cannot run tests in \`-agentvm\` mode with JDK 18 or later; install jtreg $oldest_usable or later." >&2
   jtreg_context="
 
 The \`jtreg\` on this machine's PATH is version $version.  A version of jtreg before \
-$oldest_usable cannot run tests with JDK 18 or later, because it sets a security manager.  Every \
-test then fails with \"java.lang.UnsupportedOperationException: The Security Manager is \
-deprecated and will be removed in a future release\" and \"Agent communication error\".  \
-Such a failure says nothing about the code under test, and a CI machine probably has a \
-later version of jtreg.  To run the tests with JDK 18 through 23, put first on the PATH, \
-in a scratch directory, an executable script named \`jtreg\` that runs \
-\`$(command -v jtreg) -vmoption:-Djava.security.manager=allow \"\$@\"\`.  That does not work with \
-JDK 24 or later, which has no security manager; tell me which tests you could not run \
-for that reason."
+$oldest_usable cannot run tests in \`-agentvm\` mode with JDK 18 or later, because it sets a \
+security manager in that mode.  Each test that runs in that mode then fails with \"Agent \
+communication error\", often along with a java.lang.UnsupportedOperationException about the \
+security manager.  Such a failure says nothing about the code under test, and a CI machine \
+probably has a later version of jtreg.  Any other test failure might be a real one.
+
+To run the tests with JDK 18 or later, pass \`-othervm\` to \`jtreg\` in place of \
+\`-agentvm\` or its synonyms \`-avm\`, \`-samevm\`, \`-svm\`, and \`-s\`.  Do not pass both, \
+because \`jtreg\` rejects that combination.  If a build tool such as Gradle runs \`jtreg\`, \
+do not edit the buildfile.  Instead, put first on the PATH, in a scratch directory, an \
+executable script named \`jtreg\` that runs \`$(command -v jtreg)\` with the script's arguments, \
+after making that replacement.  Run Gradle with \`--no-daemon\`, because a Gradle daemon \
+that is already running does not use the new PATH to find \`jtreg\`."
 }
 
 # Prints an extended regular expression that matches $1 literally:  $1, with a backslash
