@@ -1688,9 +1688,10 @@ failed_job_names() {
 # "DEFINITION (JOB)", such as "randoop.randoop (systemTest_jdk25)" for job
 # systemTest_jdk25.  The name of a CircleCI job's commit status is "ci/circleci: JOB",
 # such as "ci/circleci: prek" for job prek.  In some repositories, GitHub shows only one
-# check for a whole CircleCI workflow and no status for each job; there, this matches a
-# CircleCI job only if a check of another CI service, such as GitHub Actions, has the same
-# name.
+# check for a whole CircleCI workflow and no status for each job.  This ignores such a
+# check, because its name is that of the workflow, such as "build", which can also be the
+# name of an unrelated job.  In such a repository, this matches a CircleCI job only if a
+# check of another CI service, such as GitHub Actions, has the same name.
 # GitHub can list several runs of a check, as when someone closes and reopens the pull
 # request.  Among the checks with the same name and the same GitHub Actions workflow, this
 # uses only the one that started last, so this can omit a failure, as when a workflow's run
@@ -1704,6 +1705,7 @@ same_jobs_elsewhere() {
   gh pr view "$number" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
     | jq -r --arg jobs "$jobs" '
       ([.statusCheckRollup[]
+        | select((.detailsUrl // "") | startswith("https://app.circleci.com/workflow/") | not)
         | {name: (.name // .context), workflow: (.workflowName // ""),
           started: (.startedAt // ""), result: (.conclusion // .state),
           is_azure: ((.detailsUrl // "") | startswith("https://dev.azure.com/"))}]

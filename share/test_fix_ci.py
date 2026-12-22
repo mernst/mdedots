@@ -277,6 +277,17 @@ class SameJobsElsewhereTest(unittest.TestCase):
         ]
         self.assertEqual(self.same_jobs_elsewhere(["junit"], checks), "")
 
+    def test_circleci_workflow(self):
+        """The check of a whole CircleCI workflow is not mistaken for a job with its name."""
+        checks = [
+            {
+                "name": "build",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://app.circleci.com/workflow/00000000-0000-0000-0000-000000000000",
+            },
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
     def test_cancelled(self):
         """A cancelled job is not reported, even if another check with its name passed."""
         checks = [
