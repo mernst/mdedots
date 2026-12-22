@@ -177,7 +177,8 @@
 #    place of the script, as in `./gradlew :systemTest --tests
 #    RandoopSystemTest.runJDKTest`, in the same way and in the same environment as it
 #    reruns a script, plus each variable that the script exports with a command `export
-#    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`.  It gives Claude
+#    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`, and each Gradle
+#    property that a repository script that it names exports likewise.  It gives Claude
 #    Code the line that shows the missing program, the command, its exit status, the end
 #    of its output in place of the end of the script's output, and the file that holds
 #    its output.  If this does not run such a task, it gives Claude Code the line and
@@ -471,8 +472,17 @@
 # in `ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest` for the script
 # `export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh`,
 # because such a variable can select how the task runs, such as the JDK on which it runs
-# the tests.  It omits a variable whose value contains a character that is special to
-# the shell, such as "$".
+# the tests.  The command also sets each Gradle property that is exported by a shell
+# script of the repository that the step's script names, or that such a script sources or
+# runs, as in `ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew :checker:test` for the
+# script `./checker/bin-devel/test-cftests-junit.sh part2`, which sources
+# `clone-related.sh`, which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.
+# The step's script must name the shell script by a path that ends in ".sh" or ".bash" and
+# is relative to the top-level directory of the working copy.  The command omits a variable
+# whose value contains a character that is special to the shell, such as "$".  If several
+# commands export the same variable, the command sets it once, preferring the value in the
+# step's script.  This does not determine whether CI executed each `export` command, so it
+# tells Claude Code that CI might not have set each variable.
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
@@ -4070,18 +4080,86 @@ script_exports() {
     | sed -E -e 's/^.*export[[:space:]]+//' -e 's/[[:space:];&|)]$//'
 }
 
-# Prints, separated by spaces and each once, the assignments NAME=VALUE that the scripts
-# of the failed steps of CI job $1, such as "systemTest_jdk25", export, as script_exports
-# prints them, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can
-# select how a Gradle task runs, such as the JDK on which it runs the tests.  Prints
-# nothing if `rerun-failed-ci` did not write the failed steps or if `jq` cannot read them.
+# Prints, one per line, each assignment of a Gradle property, such as
+# "ORG_GRADLE_PROJECT_useJdk21Compiler=true", that the shell script $1 exports, as
+# script_exports prints it, after those of each script that $1 sources with `source` or
+# `.`, or runs, directly or indirectly.  $1 is a path relative to $2, the top-level
+# directory of the working copy, such as "checker/bin-devel/test-cftests-junit.sh".  This
+# assumes that a variable or a command substitution at the start of the path of a script
+# gives the directory of the script that contains the path, as in
+# `source "$SCRIPT_DIR"/clone-related.sh`, `. "$(dirname "$0")/../ci/env.sh"`, or
+# `exec "$SCRIPT_DIR"/test-beam.sh part1`, and that the relative path of a sourced script
+# is relative to that directory.  This ignores a script that $1 runs, rather than sources,
+# if its path does not start with a variable or a command substitution or does not end in
+# ".sh" or ".bash".  Prints nothing if $1 is not a file or is in `visited`, an array of
+# the caller, to which this adds $1 and each script that $1 sources or runs.
+# This prints only Gradle properties, because a script of the repository can export
+# another variable, such as JAVA21_HOME, that suits only the CI machine.
+script_gradle_properties() {
+  local path=$1 toplevel=$2 other
+  if ! [ -f "$toplevel/$path" ] || [[ " ${visited[*]} " == *" $path "* ]]; then
+    return 0
+  fi
+  visited+=("$path")
+  # These match the parts of a line that sources or runs a script:  the text before the
+  # command, the directory at the start of the script's path, the rest of the path, and
+  # the text after the path.
+  local before='^(.*[;&|]|(.*[[:space:];])?then[[:space:]])?[[:space:]]*'
+  local dir='(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(.*\))\/'
+  local name='[A-Za-z0-9_.-][A-Za-z0-9_./-]*'
+  local after='([[:space:];&|)].*)?$'
+  while IFS= read -r other; do
+    other=$(realpath -m -s --relative-to="$toplevel" -- "$toplevel/$(dirname -- "$path")/$other")
+    script_gradle_properties "$other" "$toplevel"
+  done < <(sed -E -e 's/(^|[[:space:]])#.*$//' -e 's/"//g' -- "$toplevel/$path" \
+    | sed -n -E -e "s/${before}(source|\.)[[:space:]]+(${dir})?(${name})${after}/\6/p" \
+      -e "s/${before}((exec|bash|sh)[[:space:]]+)*${dir}(${name}\.(sh|bash))${after}/\6/p")
+  script_exports "$toplevel/$path" | grep -E '^ORG_GRADLE_PROJECT_'
+}
+
+# Prints, one per line, the assignments NAME=VALUE that can take effect when a CI step
+# runs the script in file $1, such as "./checker/bin-devel/test-cftests-junit.sh part2":
+# those that the script itself exports, as script_exports prints them, and those that
+# script_gradle_properties prints for each shell script of the repository that the script
+# in file $1 names by a path that contains "/", ends in ".sh" or ".bash", and is relative
+# to $2, the top-level directory of the working copy.  This ignores a script that is named
+# in another way, as in `bash "$PWD/ci/test.sh"`, `cd ci && ./test.sh`, or `./ci/test`.
+# Prints one assignment for each variable:  the last one in the script in file $1 or, if
+# that script does not export the variable, the last one in the repository scripts.  The
+# script in file $1 takes precedence because a repository script often exports a variable
+# only if the variable is not already set.
+# This does not determine whether CI executed an `export` command, as when the command is
+# in an `if` statement, nor whether the step runs a script that it names.
+step_exports() {
+  local script_file=$1 toplevel=$2 path
+  local visited=()
+  {
+    while IFS= read -r path; do
+      script_gradle_properties "$path" "$toplevel"
+    done < <(sed -E -e 's/(^|[[:space:]])#.*$//' -- "$script_file" \
+      | grep -o -E '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+' \
+      | sed -E -e 's,^(\./)+,,' | grep -E '\.(sh|bash)$')
+    script_exports "$script_file"
+  } | tac | awk -F= '!seen[$1]++' | tac
+}
+
+# Prints, separated by spaces, the assignments NAME=VALUE that can take effect in the
+# failed steps of CI job $1, such as "systemTest_jdk25", as step_exports prints them, such
+# as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can select how a
+# Gradle task runs, such as the JDK on which it runs the tests.  Prints nothing if
+# `rerun-failed-ci` did not write the failed steps or if `jq` cannot read them.
 job_exports() {
+  local toplevel step_script
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
   if [ -z "$failed_steps_file" ] || ! [ -s "$failed_steps_file" ]; then
     return 0
   fi
-  script_exports <(jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
-    "$failed_steps_file" 2> /dev/null) | sort -u | paste -s -d ' ' -
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  # step_exports reads its file more than once, so the file cannot be a pipe.
+  step_script=$tmp_dir/job-exports-script
+  jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
+    "$failed_steps_file" > "$step_script" 2> /dev/null
+  step_exports "$step_script" "$toplevel" | paste -s -d ' ' -
 }
 
 # Text for Claude Code that run_failed_task_instead set, which follows the text about a
@@ -4108,7 +4186,7 @@ missing_program_task_output=""
 # as for a script that publishes), and directory $4 holds an executable `gradlew`, then
 # this runs `./gradlew` with those arguments in directory $4, as rerun_failed_steps runs
 # a script:  under step_runner and in the environment step_env, to which it adds the
-# variables that the script exports (as script_exports prints them).  It sets
+# variables that the script exports (as step_exports prints them).  It sets
 # missing_program_task_output to file $5, and missing_program_note to text that gives the
 # line $3, the command, and its result.  Otherwise, it sets missing_program_task_output
 # to the empty string, and missing_program_note to text that gives the line $3 and tells
@@ -4141,7 +4219,7 @@ machine lacks a program that the CI machine has:
 So the script stopped before the commands that follow that program, such as the build or \
 the tests that failed in CI, and its failure tells nothing about the CI failure."
   local exports=()
-  mapfile -t exports < <(script_exports "$script_file")
+  mapfile -t exports < <(step_exports "$script_file" "$toplevel")
   local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
     && [ "$(jq -n --arg script "$command_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
@@ -4180,11 +4258,13 @@ stopped it"
   missing_program_note+="  Therefore, in place of the script, \`fix-ci\` ran the Gradle task \
 that \`rerun-failed-ci\` reports as failed in CI, in the top-level directory of the \
 working copy, in the same environment as the script, to which it added the variables \
-that the script exports:
+that the script, or a repository script that it names, exports:
 
   $command_text
 
-That command $result.  File $task_output_file holds its output."
+That command $result.  File $task_output_file holds its output.  A variable that the \
+command sets might not have been set in CI, because \`fix-ci\` does not determine \
+whether CI executed each \`export\` command, such as one in an \`if\` statement."
 }
 
 # Matches the last component of the name of a Gradle formatting task, as in
@@ -6814,7 +6894,8 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or
   # the empty string if no Gradle task failed.  gradle_task_arguments gives the
   # arguments of each command.  The command starts with the variables that the job's
-  # failed steps export, as job_exports prints them, as in
+  # failed steps export, or that repository scripts that they name export, as job_exports
+  # prints them, as in
   # "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`", because without them
   # the task can run differently than in CI, as on another JDK.
   gradle_commands=$(while IFS= read -r line; do
@@ -6830,9 +6911,13 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
 
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
-Run each of these commands as written:  a variable assignment at its start sets a \
-variable that the job's failed step exports, which can select how the task runs, such \
-as the JDK on which it runs the tests, and a \`--tests\` option in it selects a test \
+Run each of these commands as written, except for a variable that CI did not set:  a \
+variable assignment at its start sets a variable that the job's failed step, or a \
+repository script that the step names, exports, which can select how the task runs, such \
+as the JDK on which it runs the tests.  \`fix-ci\` does not determine whether CI executed \
+each \`export\` command, such as one in an \`if\` statement, so if the failure does not \
+recur, check in the scripts and the CI job's log whether CI set each variable, and omit \
+each one that it did not set.  A \`--tests\` option in a command selects a test \
 that failed, or every test of a class when \`rerun-failed-ci\` names the class alone, \
 and a command without one runs the whole task.  If \
 Gradle reports \"No tests found for given includes\", run the task without any \
