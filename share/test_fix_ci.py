@@ -302,27 +302,33 @@ class ConfigExportsTest(unittest.TestCase):
         cls.program = config_exports_program() + function_definition("config_exports")
 
     def config_exports(
-        self, files: dict[str, str], failed_steps: list[dict[str, str | None]] | None = None
+        self,
+        files: dict[str, str],
+        failed_steps: list[dict[str, str | None]] | None = None,
+        directory_name: str = "repository",
     ) -> list[str]:
-        """Return the lines that config_exports prints for the CI job "test".
+        """Return the lines that config_exports prints for the CI job of the first failed step.
 
         Args:
             files: the contents of each CI configuration file, indexed by the file's path relative
                 to the top-level directory, such as ".circleci/config.yml"
             failed_steps: the failed steps, each as a dict with the keys "job", "url", "step",
                 and "script", or None for only FAILED_STEP
+            directory_name: the name of the top-level directory
 
         Returns:
             the assignments that config_exports prints, such as ["ORG_GRADLE_PROJECT_a=1"]
         """
+        failed_steps = failed_steps or [FAILED_STEP]
         with tempfile.TemporaryDirectory() as directory:
-            toplevel = Path(directory) / "repository"
+            toplevel = Path(directory) / directory_name
             write_files(toplevel, files)
             steps_file = Path(directory) / "failed-steps.json"
-            steps_file.write_text(json.dumps(failed_steps or [FAILED_STEP]), encoding="utf-8")
+            steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
             return run_bash(
-                self.program + 'failed_steps_file=$1; config_exports test "$2"',
+                self.program + 'failed_steps_file=$1; config_exports "$2" "$3"',
                 steps_file,
+                failed_steps[0]["job"] or "",
                 toplevel,
             )
 
@@ -622,6 +628,93 @@ class ConfigExportsTest(unittest.TestCase):
             ["ORG_GRADLE_PROJECT_right=1"],
         )
 
+    def test_unrecognized_step(self):
+        """If config_exports recognizes no failed step, it prints what every step of the job has."""
+        config = """\
+            jobs:
+              test:
+                environment: {ORG_GRADLE_PROJECT_same: 1, ORG_GRADLE_PROJECT_v: 17}
+                steps:
+                  - run: ./gradlew build
+                  - run:
+                      command: ./gradlew test
+                      environment: {ORG_GRADLE_PROJECT_v: 25, ORG_GRADLE_PROJECT_step: 1}
+            """
+        # `rerun-failed-ci` reports no script for a step that timed out.
+        for step in ("./gradlew test", None):
+            with self.subTest(step=step):
+                failed_step = {**CIRCLECI_FAILED_STEP, "step": step, "script": None}
+                self.assertEqual(
+                    self.config_exports({CIRCLECI_CONFIG: config}, [failed_step]),
+                    ["ORG_GRADLE_PROJECT_same=1"],
+                )
+
+    def test_matrix_job(self):
+        """config_exports recognizes a matrix job, whose name in CI contains the matrix's values."""
+        matrix = "strategy: {matrix: {jdk: [17, 25]}}"
+        for job, name in (
+            (f"test: {{{matrix}, ", "test (17)"),
+            (f"id: {{name: Run it, {matrix}, ", "Run it (17)"),
+            (f'id: {{name: "JDK ${{{{ matrix.jdk }}}} (Linux)", {matrix}, ', "JDK 17 (Linux)"),
+        ):
+            with self.subTest(job=job):
+                workflow = f"""\
+                    jobs:
+                      {job}
+                        env: {{
+                          ORG_GRADLE_PROJECT_a: 1, ORG_GRADLE_PROJECT_v: "${{{{ matrix.jdk }}}}"
+                        }},
+                        steps: [{{run: ./gradlew test}}]
+                      }}
+                    """
+                self.assertEqual(
+                    self.config_exports(
+                        {GITHUB_WORKFLOW: workflow}, [{**FAILED_STEP, "job": name}]
+                    ),
+                    ["ORG_GRADLE_PROJECT_a=1"],
+                )
+
+    def test_not_a_matrix_job(self):
+        """config_exports does not confuse a job with a matrix job that has a similar name."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_wrong: 1}
+                steps: [{run: ./gradlew test}]
+              matrix:
+                name: test ${{ matrix.jdk }}
+                strategy: {matrix: {jdk: [17, 25]}}
+                env: {ORG_GRADLE_PROJECT_matrix: 1}
+                steps: [{run: ./gradlew test}]
+              exact:
+                name: test (17)
+                env: {ORG_GRADLE_PROJECT_exact: 1}
+                steps: [{run: ./gradlew test}]
+            """
+        for job, expected in (
+            ("test (17)", ["ORG_GRADLE_PROJECT_exact=1"]),
+            ("test 17", ["ORG_GRADLE_PROJECT_matrix=1"]),
+            ("retest 17", []),
+        ):
+            with self.subTest(job=job):
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}, [{**FAILED_STEP, "job": job}]),
+                    expected,
+                )
+
+    def test_glob_characters_in_directory(self):
+        """config_exports finds a workflow in a directory whose name contains glob characters."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_a: 1}
+                steps: [{run: ./gradlew test}]
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}, directory_name="x[1]"),
+            ["ORG_GRADLE_PROJECT_a=1"],
+        )
+
     def test_redefined_anchor(self):
         """config_exports reads a file that defines an anchor twice, which YAML permits."""
         config = """\
@@ -658,11 +751,36 @@ class ConfigExportsTest(unittest.TestCase):
 class MergeAssignmentsTest(unittest.TestCase):
     """Tests of merge_assignments."""
 
+    def merge_assignments(self, *args: str) -> list[str]:
+        """Return the lines that merge_assignments prints.
+
+        Args:
+            args: the arguments of merge_assignments
+
+        Returns:
+            the assignments that merge_assignments prints, such as ["A=1"]
+        """
+        program = function_definition("merge_assignments") + 'merge_assignments "$@"'
+        return run_bash(program, *args)
+
+    def test_step_script_overrides_configuration(self):
+        """An assignment in the step's own script overrides one in the CI configuration."""
+        for step_script, expected in (
+            ("A=1", ["A=1", "B=3"]),
+            ("A=0\nA=1", ["A=1", "B=3"]),
+            ("B=3", ["B=3"]),
+            ("", ["B=3"]),
+        ):
+            with self.subTest(step_script=step_script):
+                self.assertEqual(
+                    self.merge_assignments("A=1\nB=3", "A=2\nB=3", step_script), expected
+                )
+
     def test_merge_assignments(self):
-        """An assignment in the first argument overrides one in the second argument."""
-        program = function_definition("merge_assignments") + 'merge_assignments "$1" "$2"'
+        """merge_assignments omits a variable if a repository script and the CI disagree."""
         for first, second, expected in (
-            ("A=1\nB=2", "B=3\nC=4", ["A=1", "B=2", "C=4"]),
+            ("A=1\nB=2", "B=3\nC=4", ["A=1", "C=4"]),
+            ("A=1\nB=2", "B=2\nC=4", ["A=1", "B=2", "C=4"]),
             ("A=1", "", ["A=1"]),
             ("", "A=1", ["A=1"]),
             ("", "", []),
@@ -676,7 +794,7 @@ class MergeAssignmentsTest(unittest.TestCase):
             ("A=B=1", "B=2", ["A=B=1", "B=2"]),
         ):
             with self.subTest(first=first, second=second):
-                self.assertEqual(run_bash(program, first, second), expected)
+                self.assertEqual(self.merge_assignments(first, second, ""), expected)
 
 
 class JobExportsTest(unittest.TestCase):
@@ -712,27 +830,39 @@ class JobExportsTest(unittest.TestCase):
                 cwd=toplevel,
             )
 
-    def test_script_overrides_configuration(self):
-        """job_exports combines the exports of a script with those of the CI configuration."""
+    def test_script_and_configuration(self):
+        """job_exports combines the exports of the scripts with those of the CI configuration."""
         files = {
-            "ci/a.sh": "export ORG_GRADLE_PROJECT_a=script",
+            "ci/a.sh": """\
+                if [ -z "$ORG_GRADLE_PROJECT_c" ]; then
+                  export ORG_GRADLE_PROJECT_c=script
+                fi
+                export ORG_GRADLE_PROJECT_d=script
+                """,
             CIRCLECI_CONFIG: """\
                 jobs:
                   test:
                     environment:
                       ORG_GRADLE_PROJECT_a: configuration
                       ORG_GRADLE_PROJECT_b: configuration
+                      ORG_GRADLE_PROJECT_c: configuration
                     steps:
-                      - run: ./ci/a.sh
+                      - run: export ORG_GRADLE_PROJECT_a=step && ./ci/a.sh
                 """,
         }
+        script = "export ORG_GRADLE_PROJECT_a=step && ./ci/a.sh"
         failed_steps = [
-            {**CIRCLECI_FAILED_STEP, "step": "./ci/a.sh", "script": "./ci/a.sh"},
+            {**CIRCLECI_FAILED_STEP, "step": script, "script": script},
             {**CIRCLECI_FAILED_STEP, "job": "other", "script": "export OTHER=1"},
         ]
         self.assertEqual(
             self.job_exports(files, failed_steps),
-            ["ORG_GRADLE_PROJECT_a=script ORG_GRADLE_PROJECT_b=configuration"],
+            [
+                (
+                    "ORG_GRADLE_PROJECT_d=script ORG_GRADLE_PROJECT_a=step"
+                    " ORG_GRADLE_PROJECT_b=configuration"
+                )
+            ],
         )
 
     def test_unknown_script_value_overrides_configuration(self):
@@ -760,6 +890,21 @@ class JobExportsTest(unittest.TestCase):
     def test_no_failed_steps_file(self):
         """job_exports prints nothing if `rerun-failed-ci` did not write the failed steps."""
         self.assertEqual(self.job_exports({}, []), [])
+
+
+class CommaSeparatedTest(unittest.TestCase):
+    """Tests of comma_separated."""
+
+    def test_comma_separated(self):
+        """comma_separated puts ", " between lines, and does not change a comma in a line."""
+        program = function_definition("comma_separated") + "printf '%s' \"$1\" | comma_separated"
+        for lines, expected in (
+            ("", []),
+            ("a", ["a"]),
+            ("A=1,2 x\nb\n", ["A=1,2 x, b"]),
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(run_bash(program, lines), expected)
 
 
 if __name__ == "__main__":
