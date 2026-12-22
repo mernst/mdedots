@@ -28,6 +28,17 @@
 # version of `rerun-failed-ci` that lacks `--exit-6-if-no-pr`, this runs Claude Code even
 # then.)
 #
+# A failure on the default branch:  When the default branch is broken, a job fails for
+# every pull request, and `rerun-failed-ci` says that the job "failed the same way" there.
+# If every job that did not fail transiently is such a job, and a pull request that is
+# likely to fix the default branch is a prerequisite of this one, then this names the
+# prerequisite and exits without running Claude Code, because landing the prerequisite is
+# the fix (default_branch_fix says which prerequisite is likely to be the fix).
+# Otherwise, if some job failed the same way on the default branch, this tells Claude
+# Code not to fix that failure in this pull request, but to say which open pull request
+# fixes it.  A version of `rerun-failed-ci` that does not compare a failure to the default
+# branch does not print such a line, and then this does neither.
+#
 # If no AI agent is working in the working copy, then before it runs `git-pull-upstream`,
 # this fast-forwards the current branch to the pull request's branch in the remote that
 # `git push` pushes to, if the current branch is behind it, as when another clone or a
@@ -4069,6 +4080,84 @@ hook_runners() {
 # history, such as "    run 1: not transient; ...", which names a run rather than a job.
 not_transient_line_re='^  [^ ].*: (timed out, )?not transient'
 
+# Matches a line of the output of `rerun-failed-ci` that reports that the latest job of the
+# same name on the default branch failed the same way, as in "    on master, the latest
+# systemTest_jdk25 failed the same way (commit 6acf662bd, 2026-12-19), so the change under
+# test probably did not cause the failure".  The capturing group is the commit.
+default_branch_failure_line_re='^    on [^ ]+, the latest .* failed the same way \(commit ([0-9a-f]+), [0-9-]+\), so the change under test probably did not cause the failure$'
+
+# Prints, one per line and each once, the abbreviated commits of the default branch at
+# which the jobs that $1, the output of `rerun-failed-ci`, reports as not transient failed
+# the same way.  Prints nothing and returns 1 if $1 reports no such job, or if it does not
+# say that every such job failed the same way on the default branch.
+default_branch_failure_commits() {
+  local line commits="" awaiting_line=false
+  while IFS= read -r line; do
+    if [[ $line =~ $not_transient_line_re ]]; then
+      if [ "$awaiting_line" = true ]; then
+        return 1
+      fi
+      awaiting_line=true
+    elif [ "$awaiting_line" = true ] && [[ $line =~ $default_branch_failure_line_re ]]; then
+      commits+="${BASH_REMATCH[1]}"$'\n'
+      awaiting_line=false
+    fi
+  done <<< "$1"
+  if [ "$awaiting_line" = true ] || [ -z "$commits" ]; then
+    return 1
+  fi
+  sed '/^$/d' <<< "$commits" | sort -u
+}
+
+# Prints the number, such as "1964", of the first prerequisite of the pull request that is
+# likely to fix the failures that $1, the output of `rerun-failed-ci`, reports as not
+# transient.  Prints nothing and returns 1 if there is none.  A prerequisite is a pull
+# request of the same repository that a line "Land after #N." of the pull request's
+# description names.  It is likely to fix the failures if all of the following hold:
+#  * default_branch_failure_commits succeeds:  each of the failures also occurs on the
+#    default branch, so the pull request's change probably does not cause it.
+#  * The prerequisite is open, and HEAD does not contain its head commit.  Otherwise, the
+#    pull request would already have the fix.
+#  * Every CI check of the prerequisite succeeded or was skipped, and each one started
+#    after the commits of the default branch at which the failures occur were committed.
+#    A check that passed before the default branch was broken does not show that the
+#    prerequisite fixes it.
+default_branch_fix() {
+  local commits commit committed broken="" pr url slug numbers number head
+  commits=$(default_branch_failure_commits "$1") || return 1
+  pr=$(gh pr view --json url,body 2> /dev/null) || return 1
+  url=$(jq -r .url <<< "$pr")
+  slug=${url#https://github.com/}
+  slug=${slug%/pull/*}
+  numbers=$(jq -r .body <<< "$pr" | tr -d '\r' | sed -n -E 's/^Land after #([0-9]+)\.?[[:space:]]*$/\1/p')
+  if [ -z "$numbers" ]; then
+    return 1
+  fi
+  # The latest time at which one of the commits was committed.  Each time is like
+  # "2026-12-19T12:36:11Z", so the order of the strings is the order of the times.
+  while IFS= read -r commit; do
+    committed=$(gh api "repos/$slug/commits/$commit" --jq .commit.committer.date 2> /dev/null) \
+      || return 1
+    if [[ $committed > $broken ]]; then
+      broken=$committed
+    fi
+  done <<< "$commits"
+  while IFS= read -r number; do
+    head=$(gh pr view "$number" --repo "$slug" --json state,headRefOid,statusCheckRollup 2> /dev/null \
+      | jq -r --arg broken "$broken" '
+        select(.state == "OPEN" and (.statusCheckRollup | length > 0)
+          and all(.statusCheckRollup[];
+            ((.conclusion // .state) | IN("SUCCESS", "NEUTRAL", "SKIPPED"))
+            and (.startedAt // "") > $broken))
+        | .headRefOid' 2> /dev/null)
+    if [ -n "$head" ] && ! git merge-base --is-ancestor "$head" HEAD 2> /dev/null; then
+      echo "$number"
+      return 0
+    fi
+  done <<< "$numbers"
+  return 1
+}
+
 # Matches a line of the output of `rerun-failed-ci` that reports that a job's formatting
 # check failed, as in "  build: not transient; formatting check failed: The following
 # files had format violations:".
@@ -6970,6 +7059,30 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
+  if fix_number=$(default_branch_fix "$rerun_output"); then
+    echo "$PROGRAM: every failure that is not transient also occurs on the default branch, and pull request #$fix_number, which this one is to land after, passes its CI, so it probably fixes the failures, and this does not run Claude." >&2
+    echo "Land #$fix_number, then run $PROGRAM again." >&2
+    exit 0
+  fi
+  # Text that tells Claude Code not to fix a failure of the default branch in this pull
+  # request, or the empty string if `rerun-failed-ci` reports no such failure.
+  default_branch_context=""
+  if grep -q -E -e "$default_branch_failure_line_re" <<< "$rerun_output"; then
+    default_branch_context="
+
+\`rerun-failed-ci\` says that some job \"failed the same way\" on the repository's \
+default branch.  This paragraph applies to each such failure, and it takes precedence \
+over the instructions above to fix each failure.  Verify in the two logs that the \
+failures are the same.  If they are, then the pull request's change does not cause the \
+failure, so do not fix it in this pull request, where the fix would duplicate or \
+conflict with a fix of the default branch.  Tell me that the default branch has the \
+failure, and tell me which open pull request, if any, fixes it:  one whose CI ran the \
+job after the default branch broke, and in which the job passed.  Check first each pull \
+request that a \"Land after\" line of this pull request's description names.  If no open \
+pull request fixes the failure, then tell me its cause and the fix that you propose.  Do \
+not land any pull request.  If every failure that is not transient is a failure of the \
+default branch, then push nothing and rerun no job."
+  fi
   # A command that runs each Gradle task that failed, from lines of the output of
   # `rerun-failed-ci` such as "  build: not transient; Gradle task :compileJava failed:
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or
@@ -7088,7 +7201,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
+to recognize it.${blocked_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}${default_branch_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
