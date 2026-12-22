@@ -140,6 +140,61 @@ class OtherOpenPrsTest(unittest.TestCase):
         )
 
 
+class ReadablePrsContextTest(unittest.TestCase):
+    """Tests of set_readable_prs_context."""
+
+    def readable_prs_context(self, prs: str | None) -> str:
+        """Return the value to which set_readable_prs_context sets readable_prs_context.
+
+        Args:
+            prs: what other_open_prs prints, or None if it fails
+
+        Returns:
+            the text for Claude Code
+        """
+        stub = "return 1" if prs is None else 'printf "%s" "$PRS"'
+        script = (
+            "set_pr_base() { pr_base_url=https://github.com/org/repository; }\n"
+            f"other_open_prs() {{ {stub}; }}\n"
+            f"{function_definition('set_readable_prs_context')}"
+            'set_readable_prs_context\nprintf "%s" "$readable_prs_context"'
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            check=True,
+            env={**os.environ, "PRS": prs or ""},
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def test_trusted(self):
+        """The text names each pull request whose branch is trusted, and no other."""
+        context = self.readable_prs_context("2 aaa true\n3 bbb false\n4 ccc true\n")
+        self.assertIn("read only these:  #2, #4.", context)
+        self.assertNotIn("#3", context)
+
+    def test_none_trusted(self):
+        """If no branch is trusted, or there is no pull request, the text permits none."""
+        for prs in ("3 bbb false\n", ""):
+            with self.subTest(prs=prs):
+                context = self.readable_prs_context(prs)
+                self.assertIn("read no other pull request", context)
+                self.assertNotIn("#", context)
+
+    def test_unreadable(self):
+        """If the pull requests cannot be read, the text permits none."""
+        self.assertIn("read no other pull request", self.readable_prs_context(None))
+
+    def test_prompt(self):
+        """The prompt contains the text, after the text about other pull requests."""
+        self.assertIn(
+            "${other_prs_context}${readable_prs_context}\n", FIX_CI.read_text(encoding="utf-8")
+        )
+
+
 class StepExportsTest(unittest.TestCase):
     """Tests of step_exports."""
 
