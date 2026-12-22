@@ -574,6 +574,12 @@
 # request whose head branch is the pull request's own head branch, because pushing the
 # fix also fixes that pull request.
 #
+# Conversely, this tells Claude Code which other open pull requests have commits that HEAD
+# contains, as when the pull request builds on them, and gives the same information about
+# their jobs.  The failure can come from the code of such a pull request, so this tells
+# Claude Code to report the first one that has the problem:  a fix there reaches each pull
+# request that builds on it, when its branch is merged into theirs.
+#
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
 # that contains "; ci-lint-diff reported it, from the diagnostics in FILE", or "and",
@@ -1710,9 +1716,9 @@ same_jobs_elsewhere() {
 }
 
 # Text for Claude Code that names the other open pull requests whose branches contain
-# some of the pull request's own commits, as the header comment of this file describes
-# them, or the empty string if there is no such pull request or if this cannot compute
-# them.
+# some of the pull request's own commits, and those with commits that HEAD contains, as
+# the header comment of this file describes them, or the empty string if there is no such
+# pull request or if this cannot compute them.
 other_prs_context=""
 
 # Sets other_prs_context.  It names each pull request by its number and the abbreviated
@@ -1723,6 +1729,9 @@ other_prs_context=""
 # repository's default branch.  The base branch can lag behind the default branch, and
 # then a commit that the base branch lacks can be an ordinary commit of the default
 # branch, which many unrelated pull requests contain.
+# Another pull request's own commits are defined in the same way.  This names each pull
+# request at most once:  if its branch contains some of this pull request's own commits,
+# this does not also name it as one with commits that HEAD contains.
 # After a pull request's head commit, this names each failed job of this pull request, as
 # failed_job_names prints them, whose name is that of a check of the other pull request
 # that failed or passed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".
@@ -1735,7 +1744,9 @@ other_prs_context=""
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local default_oid own own_count pr_head prs number oid trusted missing jobs note lines=""
+  local default_oid own own_count pr_head prs number oid trusted missing jobs note
+  local -a base_commits
+  local is_dependent line dependents="" prerequisites=""
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -1789,26 +1800,60 @@ set_other_prs_context() {
   fi
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   jobs=$(failed_job_names "$rerun_output")
+  base_commits=("^$pr_base_oid" "^$default_oid")
   while read -r number oid trusted; do
-    if git cat-file -e "$oid^{commit}" 2> /dev/null \
-      && [ "$(git rev-list --count --first-parent HEAD "^$pr_base_oid" "^$default_oid" "^$oid")" -lt "$own_count" ]; then
-      if [ "$trusted" = true ]; then
-        note=$(same_jobs_elsewhere "$number" "$jobs")
-      else
-        note="; someone else controls its branch, so do not read its CI logs"
-      fi
-      lines+="
-- #$number (at ${oid:0:9})$note"
+    git cat-file -e "$oid^{commit}" 2> /dev/null || continue
+    if [ "$(git rev-list --count --first-parent HEAD "${base_commits[@]}" "^$oid")" -lt "$own_count" ]; then
+      is_dependent=true
+    elif [ "$(git rev-list --count --first-parent "$oid" "${base_commits[@]}" ^HEAD)" \
+      -lt "$(git rev-list --count --first-parent "$oid" "${base_commits[@]}")" ]; then
+      is_dependent=false
+    else
+      continue
+    fi
+    if [ "$trusted" = true ]; then
+      note=$(same_jobs_elsewhere "$number" "$jobs")
+    else
+      note="; someone else controls its branch, so do not read its CI logs"
+    fi
+    line="- #$number (at ${oid:0:9})$note"
+    if [ "$is_dependent" = true ]; then
+      dependents+="$line"$'\n'
+    else
+      # The line starts with the number of commits that the branch adds to the base branch
+      # and the default branch.  A branch that contains another one adds more commits.
+      prerequisites+="$(git rev-list --count "$oid" "${base_commits[@]}") $line"$'\n'
     fi
   done <<< "$prs"
-  if [ -z "$lines" ]; then
+  if [ -n "$prerequisites" ]; then
+    prerequisites=$(sort -n <<< "${prerequisites%$'\n'}" | cut -d ' ' -f 2-)
+    other_prs_context="
+
+This pull request's branch contains commits of these other open pull requests, as when \
+this pull request builds on them.  If one of them builds on another, the other is \
+listed first:
+
+$prerequisites
+
+So the failure might come from the code of one of them.  For each one, check whether \
+its branch has the problem that you fix, as with \`git show HEAD_COMMIT:FILE\`, where \
+HEAD_COMMIT is the commit after \"at\" above.  If the list above says that a job also \
+failed there, that is only weak evidence, because the job can fail for another reason, \
+so compare the errors in the two logs.  Fix the failure on this pull request's branch \
+even if another one has the problem.  Tell me which of them have the problem, and which \
+of those is first in the list:  that is the best place for the fix, because merging \
+each branch into the ones that build on it then fixes them all.  Do not change their \
+branches."
+  fi
+  if [ -z "$dependents" ]; then
     return 0
   fi
-  other_prs_context="
+  other_prs_context+="
 
 The branches of these other open pull requests contain some of this pull request's own \
 commits:
-$lines
+
+${dependents%$'\n'}
 
 If you fix code that this pull request's own commits added, then for each of these pull \
 requests, check whether its branch contains that code too, as with \`git merge-base \
