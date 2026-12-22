@@ -64,16 +64,20 @@ def function_definition(name: str) -> str:
     return match.group()
 
 
-def config_exports_program() -> str:
-    """Return the assignment in fix-ci that sets config_exports_py, which config_exports runs.
+def shell_assignment(name: str) -> str:
+    """Return the assignment in fix-ci that sets a shell variable to a program.
+
+    Args:
+        name: the name of a variable, such as "config_exports_py", whose assignment starts with a
+            line "NAME='" and ends with the next "'"
 
     Returns:
-        the text of the assignment, whose value is a Python program
+        the text of the assignment
     """
-    pattern = r"^config_exports_py='\n[^']*'\n"
+    pattern = rf"^{re.escape(name)}='\n[^']*'\n"
     match = re.search(pattern, FIX_CI.read_text(encoding="utf-8"), re.MULTILINE)
     if match is None:
-        message = "fix-ci does not set config_exports_py"
+        message = f"fix-ci does not set {name}"
         raise AssertionError(message)
     return match.group()
 
@@ -299,7 +303,7 @@ class ConfigExportsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Extract the code under test."""
-        cls.program = config_exports_program() + function_definition("config_exports")
+        cls.program = shell_assignment("config_exports_py") + function_definition("config_exports")
 
     def config_exports(
         self,
@@ -814,7 +818,7 @@ class JobExportsTest(unittest.TestCase):
         Returns:
             the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1 B=2"]
         """
-        program = config_exports_program()
+        program = shell_assignment("config_exports_py")
         program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
@@ -890,6 +894,71 @@ class JobExportsTest(unittest.TestCase):
     def test_no_failed_steps_file(self):
         """job_exports prints nothing if `rerun-failed-ci` did not write the failed steps."""
         self.assertEqual(self.job_exports({}, []), [])
+
+
+class RunFailedTaskInsteadTest(unittest.TestCase):
+    """Tests of run_failed_task_instead."""
+
+    def run_failed_task_instead(self, script: str, properties: dict[str, str]) -> list[str]:
+        """Return the command that run_failed_task_instead runs for a step that several jobs ran.
+
+        Args:
+            script: the script of the failed step
+            properties: the value of the Gradle property "v" in the CI configuration of each job,
+                indexed by the job's name
+
+        Returns:
+            a list that contains the command, such as ["ORG_GRADLE_PROJECT_v=1 ./gradlew :test"],
+            or an empty list if run_failed_task_instead runs no command
+        """
+        workflow = {
+            "jobs": {
+                job: {"env": {"ORG_GRADLE_PROJECT_v": value}, "steps": [{"run": script}]}
+                for job, value in properties.items()
+            }
+        }
+        failed_steps = [{**FAILED_STEP, "job": job, "script": script} for job in properties]
+        rerun_output = "\n".join(
+            f"  {job}: not transient; Gradle task :test failed" for job in properties
+        )
+        names = (*JOB_EXPORTS_FUNCTIONS, "gradle_task_arguments", "run_failed_task_instead")
+        program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
+        program += "".join(function_definition(name) for name in names)
+        # This run_step prints the command, without the output file and the directory.
+        program += """
+            run_step() { shift 2; echo "$*"; }
+            step_runner=() step_env=()
+            tmp_dir=$1 failed_steps_file=$2 rerun_output=$3
+            run_failed_task_instead "$4" "xvfb-run: not found" "$PWD" "$tmp_dir/task.out" \\
+              2> /dev/null
+            """
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            # JSON is a subset of YAML.
+            write_files(toplevel, {GITHUB_WORKFLOW: json.dumps(workflow), "gradlew": ""})
+            (toplevel / "gradlew").chmod(0o755)
+            subprocess.run(["git", "init", "--quiet", toplevel], check=True)
+            steps_file = Path(directory) / "failed-steps.json"
+            steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
+            step_json = json.dumps({"jobs": list(properties)})
+            return run_bash(program, directory, steps_file, rerun_output, step_json, cwd=toplevel)
+
+    def test_jobs_with_same_assignments(self):
+        """run_failed_task_instead runs the task if every job has the same assignments."""
+        for script, properties, expected in (
+            ("./gradlew test", {"a": "17", "b": "17"}, "17"),
+            # The script overrides the values, which differ, in the CI configuration.
+            ("export ORG_GRADLE_PROJECT_v=25 && ./gradlew test", {"a": "17", "b": "21"}, "25"),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(
+                    self.run_failed_task_instead(script, properties),
+                    [f"ORG_GRADLE_PROJECT_v={expected} ./gradlew :test"],
+                )
+
+    def test_jobs_with_different_assignments(self):
+        """run_failed_task_instead does not run the task if the assignments of two jobs differ."""
+        self.assertEqual(self.run_failed_task_instead("./gradlew test", {"a": "17", "b": "21"}), [])
 
 
 class CommaSeparatedTest(unittest.TestCase):

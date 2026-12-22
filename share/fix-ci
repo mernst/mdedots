@@ -4383,36 +4383,33 @@ missing_program_note=""
 missing_program_task_output=""
 
 # Handles a failed step whose script failed on this machine because this machine lacks a
-# program that the CI machine has, as missing_program_line printed it in $3, such as
+# program that the CI machine has, as missing_program_line printed it in $2, such as
 # "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)".
 # The script's failure then tells nothing about the CI failure.  $1 is the step, a JSON
 # object with the key "jobs", whose value lists the names of the CI jobs that ran the
-# script, such as ["systemTest_jdk25"]; $2 is the file that holds the script, such as
-# "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh"; $4 is
-# the top-level directory of the working copy; and $5 is a file to which this writes the
-# output of the Gradle task that it runs.
+# script, such as ["systemTest_jdk25"]; $3 is the top-level directory of the working copy;
+# and $4 is a file to which this writes the output of the Gradle task that it runs.
 # If, for the jobs of step $1, `rerun-failed-ci` names failed Gradle tasks that give
 # exactly one distinct list of arguments of `./gradlew` (as gradle_task_arguments gives
 # them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
 # has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
 # of a job, not of a step), the command does not match `risky` (which risky_jq defines,
-# as for a script that publishes), and directory $4 holds an executable `gradlew`, then
-# this runs `./gradlew` with those arguments in directory $4, as rerun_failed_steps runs
+# as for a script that publishes), and directory $3 holds an executable `gradlew`, then
+# this runs `./gradlew` with those arguments in directory $3, as rerun_failed_steps runs
 # a script:  under step_runner and in the environment step_env, to which it adds the
-# variables that the script exports (as step_exports prints them) and those that the CI
-# configuration sets (as config_exports prints them), which must be the same for every
-# one of those jobs, combined as merge_assignments does.  It sets
-# missing_program_task_output to file $5, and missing_program_note to text that gives the
-# line $3, the command, and its result.  Otherwise, it sets missing_program_task_output
-# to the empty string, and missing_program_note to text that gives the line $3 and tells
-# Claude Code to determine some other way whether the CI failure recurs.  If this shell
-# receives a signal while the Gradle task runs, this exits, as run_step does.
+# assignments that job_exports prints, which must be the same for every one of those jobs.
+# It sets missing_program_task_output to file $4, and missing_program_note to text that
+# gives the line $2, the command, and its result.  Otherwise, it sets
+# missing_program_task_output to the empty string, and missing_program_note to text that
+# gives the line $2 and tells Claude Code to determine some other way whether the CI
+# failure recurs.  If this shell receives a signal while the Gradle task runs, this exits,
+# as run_step does.
 run_failed_task_instead() {
-  local step_json=$1 script_file=$2 missing_line=$3 toplevel=$4 task_output_file=$5
+  local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
   missing_program_task_output=""
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   local job line arguments all_arguments="" job_step_count other_steps=false
-  local job_config first_job=true config_assignments=""
+  local job_assignments first_job=true assignments="" exports=()
   while IFS= read -r job; do
     # failed_steps_file is set by the code that runs `rerun-failed-ci`.
     job_step_count=$(jq --arg job "$job" '[.[]? | select(.job == $job)] | length' \
@@ -4420,11 +4417,11 @@ run_failed_task_instead() {
     if [ "$job_step_count" != 1 ]; then
       other_steps=true
     fi
-    job_config=$(config_exports "$job" "$toplevel")
+    job_assignments=$(job_exports "$job")
     if [ "$first_job" = true ]; then
-      config_assignments=$job_config
+      assignments=$job_assignments
       first_job=false
-    elif [ "$job_config" != "$config_assignments" ]; then
+    elif [ "$job_assignments" != "$assignments" ]; then
       # The task would run differently for one job than for another, as on another JDK.
       other_steps=true
     fi
@@ -4442,10 +4439,8 @@ machine lacks a program that the CI machine has:
 
 So the script stopped before the commands that follow that program, such as the build or \
 the tests that failed in CI, and its failure tells nothing about the CI failure."
-  local exports=()
-  mapfile -t exports < <(merge_assignments \
-    "$(step_exports "$script_file" "$toplevel")" "$config_assignments" \
-    "$(script_exports "$script_file")")
+  # No value contains a space.
+  read -r -a exports <<< "$assignments"
   local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
     && [ "$(jq -n --arg script "$command_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
@@ -5088,7 +5083,7 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
     missing_program_task_output=""
     if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
       && missing_line=$(missing_program_line "$step_output_file"); then
-      run_failed_task_instead "$step_json" "$script_file" "$missing_line" "$toplevel" \
+      run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
         "$tmp_dir/step-$n-task.out"
     fi
     if [ "$hook" = true ]; then
