@@ -588,6 +588,11 @@
 # run a build during the task.  Each command runs `./gradlew` under `build-slot` if
 # `build-slot` is on the PATH.
 #
+# If the repository has a jtreg test suite, and the `jtreg` on the PATH is so old that it
+# cannot run tests in `-agentvm` mode with JDK 18 or later, this prints a warning, and it
+# tells Claude Code which `jtreg` options avoid the problem.  Without those options, the
+# tests fail on this machine, whatever the code under test does.
+#
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
 # builds on another.  The code that Claude Code fixes can be in such a branch too, so this
@@ -2025,6 +2030,56 @@ contains the code, because the job can fail for another reason, so compare the e
 the two logs.  If the list does not say that a job failed there, do not conclude that \
 the job passed there.  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
+}
+
+# Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
+# `-agentvm` mode with JDK 18 or later, and which options avoid the problem.  The empty
+# string if that `jtreg` can, if there is no `jtreg` on the PATH, or if the repository has
+# no jtreg test suite.
+jtreg_context=""
+
+# Sets jtreg_context, and prints a warning if it is nonempty.  The root directory of a
+# jtreg test suite contains a file named TEST.ROOT.
+set_jtreg_context() {
+  # The oldest version of jtreg that does not set a security manager with JDK 18 or later.
+  # An older version sets one only in `-agentvm` mode.
+  # See https://github.com/openjdk/jtreg/blob/master/CHANGELOG.md .
+  local oldest_usable=6.1
+  local toplevel version
+  toplevel=$(git rev-parse --show-toplevel 2> /dev/null) || return 0
+  if [ -z "$(git -C "$toplevel" ls-files -- ':(glob)**/TEST.ROOT')" ]; then
+    return 0
+  fi
+  # The first line of the output is like "jtreg, version 5.1 src b01" or "jtreg 8.1+1".
+  version=$(jtreg -version 2> /dev/null \
+    | sed -n -E '1s/^jtreg,? (version )?([0-9]+(\.[0-9]+)*).*$/\2/p')
+  if [ -z "$version" ] \
+    || [ "$(printf '%s\n' "$version" "$oldest_usable" | sort -V | head -n 1)" = "$oldest_usable" ]; then
+    return 0
+  fi
+  echo "$PROGRAM: jtreg $version, which is on the PATH, cannot run tests in \`-agentvm\` mode with JDK 18 or later; install jtreg $oldest_usable or later." >&2
+  jtreg_context="
+
+The \`jtreg\` on this machine's PATH is version $version.  A version of jtreg before \
+$oldest_usable cannot run tests in \`-agentvm\` mode with JDK 18 or later, because it sets a \
+security manager in that mode.  Each test that runs in that mode then fails with \"Agent \
+communication error\", often along with a java.lang.UnsupportedOperationException about the \
+security manager.  Such a failure says nothing about the code under test, and a CI machine \
+probably has a later version of jtreg.  Any other test failure might be a real one.
+
+To run the tests with JDK 18 through 23, pass \`-vmoption:-Djava.security.manager=allow\` to \
+\`jtreg\`.  JDK 24 and later reject that option.  With them, pass \`-othervm\` in place of \
+\`-agentvm\` or its synonyms \`-avm\`, \`-samevm\`, \`-svm\`, and \`-s\`; \`jtreg\` rejects a \
+command that contains both.  In \`-othervm\` mode, an option \`-vmoptions:-classpath PATH\` \
+makes each test that runs a \`main\` method fail with \"Could not find or load main class \
+com.sun.javatest.regtest.agent.MainWrapper\", so pass \`-cpa:PATH\` in place of that option.  \
+That mode is also slower, so a test might time out.
+
+If a build tool such as Gradle runs \`jtreg\`, do not edit the buildfile.  Instead, put first \
+on the PATH, in a scratch directory, an executable script named \`jtreg\` that runs \
+\`$(command -v jtreg)\` with the script's arguments, changed as above.  Run Gradle with \
+\`--no-daemon\`, because a Gradle daemon that is already running does not use the new PATH to \
+find \`jtreg\`."
 }
 
 # Prints an extended regular expression that matches $1 literally:  $1, with a backslash
@@ -8150,6 +8205,7 @@ set_merged_context
 set_other_prs_context
 set_readable_prs_context
 set_lint_diff_context
+set_jtreg_context
 echo "$PROGRAM: running Claude." >&2
 
 # Mark the current directory as trusted, so that Claude Code does not ask whether to
@@ -8308,7 +8364,7 @@ the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${reformat_context}\
-${merged_context}${other_prs_context}${readable_prs_context}
+${merged_context}${jtreg_context}${other_prs_context}${readable_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \
