@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import NamedTuple
 
 FIX_CI = Path(__file__).parent / "fix-ci"
 
@@ -55,6 +56,23 @@ def function_definition(name: str) -> str:
     return match.group()
 
 
+def variable_definition(name: str) -> str:
+    """Return the assignment that sets a shell variable in fix-ci.
+
+    Args:
+        name: the name of a variable that a line "NAME='VALUE'" sets
+
+    Returns:
+        the text of the line
+    """
+    pattern = rf"^{re.escape(name)}='.*'$"
+    match = re.search(pattern, FIX_CI.read_text(encoding="utf-8"), re.MULTILINE)
+    if match is None:
+        message = f"fix-ci does not set {name}"
+        raise AssertionError(message)
+    return match.group()
+
+
 def pull_request(number: int, owner: str | None, branch: str = "b") -> dict:
     """Return a pull request, as a dict in the format of `gh pr view --json`.
 
@@ -72,6 +90,7 @@ def pull_request(number: int, owner: str | None, branch: str = "b") -> dict:
         "number": number,
         "headRefOid": f"oid{number}",
         "headRefName": branch,
+        "baseRefName": "main",
         "headRepository": None if owner is None else {"id": f"{owner}/repository"},
         "headRepositoryOwner": None if owner is None else {"id": owner},
         "isCrossRepository": owner != "org",
@@ -108,9 +127,10 @@ class OtherOpenPrsTest(unittest.TestCase):
         )
         self.assertEqual(result.stderr, "")
         lines = [line.split(" ") for line in result.stdout.splitlines()]
-        for number, oid, _ in lines:
+        for number, oid, _, base in lines:
             self.assertEqual(oid, f"oid{number}")
-        return {int(number): trusted == "true" for number, _, trusted in lines}
+            self.assertEqual(base, "main")
+        return {int(number): trusted == "true" for number, _, trusted, _ in lines}
 
     def test_branch_in_base_repository(self):
         """For a branch in the base repository, the logged-in user's own fork is trusted."""
@@ -305,6 +325,41 @@ class StepExportsTest(unittest.TestCase):
         self.assertEqual(self.step_exports("./ci/a.sh part1", files), ["ORG_GRADLE_PROJECT_a=1"])
 
 
+def environment_for_other_repository() -> dict[str, str]:
+    """Return the environment variables, without those that tell git which repository to use.
+
+    Git sets variables such as GIT_DIR when it runs a hook.  They take precedence over the
+    current directory, so a git command that a test runs would change the wrong repository.
+
+    Returns:
+        the value of each variable, indexed by the variable's name
+    """
+    names = subprocess.run(
+        ["git", "rev-parse", "--local-env-vars"],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=30,
+    ).stdout.split()
+    return {name: value for name, value in os.environ.items() if name not in names}
+
+
+class PullRequest(NamedTuple):
+    """An open pull request other than the one that fix-ci fixes.
+
+    Attributes:
+        number: the pull request's number, such as 12
+        branch: the name of its head branch
+        base: the name of its base branch
+        trusted: true if fix-ci permits Claude Code to read the CI logs of the pull request
+    """
+
+    number: int
+    branch: str
+    base: str = "main"
+    trusted: bool = True
+
+
 class OtherPrsContextTest(unittest.TestCase):
     """Tests of set_other_prs_context."""
 
@@ -313,6 +368,7 @@ class OtherPrsContextTest(unittest.TestCase):
 
         The clone plays the role of the base repository on GitHub.
         """
+        self.environment = environment_for_other_repository()
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
         self.repository = Path(temporary_directory.name) / "repository"
@@ -337,6 +393,7 @@ class OtherPrsContextTest(unittest.TestCase):
             capture_output=True,
             check=True,
             cwd=self.repository,
+            env=self.environment,
             text=True,
             timeout=30,
         ).stdout.rstrip("\n")
@@ -362,30 +419,41 @@ class OtherPrsContextTest(unittest.TestCase):
             self.git("merge", "-q", "--no-ff", "-m", f"Merge {merged}", merged)
         self.commit(name)
 
-    def other_prs_context(self, prs: dict[int, str]) -> str:
+    def other_prs_context(
+        self, *prs: PullRequest, base: str = "main", rerun_output: str = ""
+    ) -> str:
         """Return the text that set_other_prs_context computes when branch "feature" is checked out.
 
         Args:
-            prs: the head branch of each other open pull request, indexed by the pull request's
-                number
+            prs: the other open pull requests
+            base: the name of the base branch of the pull request whose head branch is "feature"
+            rerun_output: the output of `rerun-failed-ci`
 
         Returns:
             the value of variable other_prs_context
         """
-        main = self.git("rev-parse", "main")
+        self.git("push", "-q", str(self.base_repository), "--all")
+        base_oid = self.git("rev-parse", base)
         self.git("checkout", "-q", "feature")
-        lines = [f"{number} {self.git('rev-parse', branch)} true" for number, branch in prs.items()]
+        lines = [
+            f"{pr.number} {self.git('rev-parse', pr.branch)} {str(pr.trusted).lower()} {pr.base}"
+            for pr in prs
+        ]
         # Each stub replaces a program or function that reads GitHub.
         script = f"""
             PROGRAM=fix-ci
-            rerun_output=""
+            rerun_output=$RERUN_OUTPUT
+            {variable_definition("not_transient_line_re")}
             other_prs_context=""
             pr_base_url=file://{self.base_repository}
-            pr_base_oid={main}
+            pr_base_oid={base_oid}
             set_pr_base() {{ return 0; }}
             failed_job_names() {{ echo lint; }}
             same_jobs_elsewhere() {{ echo "; there, $2 failed"; }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {function_definition("only_own_commits_since_success")}
+            {function_definition("own_commits")}
+            {function_definition("newest_contained")}
             {function_definition("set_other_prs_context")}
             set_other_prs_context
             printf '%s' "$other_prs_context"
@@ -395,7 +463,7 @@ class OtherPrsContextTest(unittest.TestCase):
             capture_output=True,
             check=False,
             cwd=self.repository,
-            env={**os.environ, "PRS": "\n".join(lines)},
+            env={**self.environment, "RERUN_OUTPUT": rerun_output, "PRS": "\n".join(lines)},
             text=True,
             timeout=30,
         )
@@ -423,7 +491,7 @@ class OtherPrsContextTest(unittest.TestCase):
         self.create_branch("first")
         self.create_branch("second", merged="first")
         self.create_branch("feature", merged="second")
-        text = self.other_prs_context({3: "second", 7: "first"})
+        text = self.other_prs_context(PullRequest(3, "second"), PullRequest(7, "first"))
         self.assertEqual(self.listed(text), [7, 3])
         self.assertIn("contains commits of these other open pull requests", text)
         self.assertNotIn("some of this pull request's own commits", text)
@@ -433,7 +501,9 @@ class OtherPrsContextTest(unittest.TestCase):
         self.create_branch("feature")
         self.create_branch("merges-feature", merged="feature")
         self.create_branch("starts-at-feature", start="feature")
-        text = self.other_prs_context({3: "merges-feature", 7: "starts-at-feature"})
+        text = self.other_prs_context(
+            PullRequest(3, "merges-feature"), PullRequest(7, "starts-at-feature")
+        )
         self.assertEqual(self.listed(text), [3, 7])
         self.assertIn("contain some of this pull request's own commits", text)
         self.assertNotIn("contains commits of these other open pull requests", text)
@@ -443,14 +513,105 @@ class OtherPrsContextTest(unittest.TestCase):
         self.create_branch("first")
         self.create_branch("feature", merged="first")
         self.create_branch("last", merged="feature")
-        text = self.other_prs_context({3: "last", 7: "first"})
+        text = self.other_prs_context(PullRequest(3, "last"), PullRequest(7, "first"))
         self.assertEqual(self.listed(text), [7, 3])
 
     def test_unrelated(self):
         """A pull request that shares only commits of the default branch is not listed."""
         self.create_branch("feature")
         self.create_branch("unrelated")
-        self.assertEqual(self.other_prs_context({3: "unrelated"}), "")
+        self.assertEqual(self.other_prs_context(PullRequest(3, "unrelated")), "")
+
+    def assert_only_prerequisites(self, text: str, numbers: list[int]) -> None:
+        """Assert that a text lists certain pull requests, all as ones that this one builds on.
+
+        Args:
+            text: the value of variable other_prs_context
+            numbers: the expected pull requests' numbers, in order
+        """
+        self.assertEqual(self.listed(text), numbers)
+        self.assertIn("contains commits of these other open pull requests", text)
+        self.assertNotIn("some of this pull request's own commits", text)
+
+    def test_starts_at_prerequisite(self):
+        """A pull request at whose head this one's branch starts is a prerequisite."""
+        self.create_branch("first")
+        self.create_branch("second", start="first")
+        self.create_branch("feature", start="second")
+        text = self.other_prs_context(PullRequest(3, "second"), PullRequest(7, "first"))
+        self.assert_only_prerequisites(text, [7, 3])
+
+    def test_base_is_prerequisite(self):
+        """A pull request whose head branch is this one's base branch is a prerequisite."""
+        self.create_branch("first")
+        self.create_branch("feature", start="first")
+        text = self.other_prs_context(PullRequest(7, "first"), base="first")
+        self.assert_only_prerequisites(text, [7])
+
+    def test_prerequisite_advanced(self):
+        """The order does not depend on commits that the later pull request has not merged."""
+        self.create_branch("first")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        self.git("checkout", "-q", "first")
+        for i in range(5):
+            self.commit(f"first {i}")
+        text = self.other_prs_context(PullRequest(3, "second"), PullRequest(7, "first"))
+        self.assert_only_prerequisites(text, [7, 3])
+
+    def test_sibling_of_merged_prerequisite(self):
+        """A pull request that starts at a prerequisite that this one merged is not listed."""
+        self.create_branch("first")
+        self.create_branch("sibling", start="first")
+        self.create_branch("feature", merged="first")
+        text = self.other_prs_context(PullRequest(7, "first"), PullRequest(9, "sibling"))
+        self.assert_only_prerequisites(text, [7])
+
+    def test_sibling_of_starting_prerequisite(self):
+        """A pull request that starts at the same prerequisite as this one is not listed."""
+        self.create_branch("first")
+        self.create_branch("sibling", start="first")
+        self.create_branch("feature", start="first")
+        text = self.other_prs_context(PullRequest(7, "first"), PullRequest(9, "sibling"))
+        self.assert_only_prerequisites(text, [7])
+
+    def test_other_base_branch(self):
+        """A pull request that shares only commits of its own base branch is not listed."""
+        self.create_branch("develop")
+        self.create_branch("other", start="develop")
+        self.create_branch("feature", merged="develop")
+        self.assertEqual(self.other_prs_context(PullRequest(9, "other", base="develop")), "")
+
+    def test_untrusted_prerequisite(self):
+        """The text names only a commit that HEAD contains if someone else controls the branch."""
+        self.create_branch("first")
+        contained = self.git("rev-parse", "first")
+        self.create_branch("feature", merged="first")
+        self.git("checkout", "-q", "first")
+        self.commit("later")
+        later = self.git("rev-parse", "first")
+        text = self.other_prs_context(PullRequest(7, "first", trusted=False))
+        self.assertIn(f"- #7 (at {contained[:9]}); someone else controls its branch", text)
+        self.assertNotIn(later[:9], text)
+
+    def test_only_own_commits_since_success(self):
+        """A prerequisite is listed only if the failure might come from a commit that it added."""
+        self.create_branch("first")
+        self.create_branch("feature", merged="first")
+        self.create_branch("last", start="feature")
+        self.git("checkout", "-q", "feature")
+        self.commit("feature 2")
+        prs = [PullRequest(3, "last"), PullRequest(7, "first")]
+        # "feature~2" is the merge of "first", and "feature~3" precedes it.
+        for commit, numbers in [("feature~2", [3]), ("feature~3", [7, 3])]:
+            with self.subTest(commit=commit):
+                rerun_output = (
+                    "  lint: not transient; error: A.java:1: error: cannot find symbol\n"
+                    f"    last succeeded at commit {self.git('rev-parse', '--short=9', commit)}"
+                    " (1 tested commit earlier)"
+                )
+                text = self.other_prs_context(*prs, rerun_output=rerun_output)
+                self.assertEqual(self.listed(text), numbers)
 
 
 if __name__ == "__main__":
