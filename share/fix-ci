@@ -472,9 +472,7 @@
 # `export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh`,
 # because such a variable can select how the task runs, such as the JDK on which it runs
 # the tests.  It omits a variable whose value contains a character that is special to
-# the shell, such as "$".  This also tells Claude Code not to run another Gradle command,
-# edit files, or commit in the directory where such a task runs, because that can rewrite
-# files that the tests are using, and to run a long task in a separate clone instead.
+# the shell, such as "$".
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
@@ -550,6 +548,11 @@
 # preceding list can omit the commit:  for example, a test that a merged commit adds
 # can rely on behavior that the pull request changes.  failed_test_files says how this
 # finds the source file of a test.
+#
+# When this tells Claude Code to run a Gradle task, it also tells Claude Code not to run
+# another Gradle command, edit files, or commit in the directory where the task runs,
+# because that can rewrite files that the tests are using, and to run a long task in a
+# separate clone instead.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
