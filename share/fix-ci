@@ -472,7 +472,9 @@
 # `export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh`,
 # because such a variable can select how the task runs, such as the JDK on which it runs
 # the tests.  It omits a variable whose value contains a character that is special to
-# the shell, such as "$".
+# the shell, such as "$".  This also tells Claude Code not to run another Gradle command,
+# edit files, or commit in the directory where such a task runs, because that can rewrite
+# files that the tests are using, and to run a long task in a separate clone instead.
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
@@ -6847,7 +6849,18 @@ for \`:framework:test\`), that the command ran each test that it names.  For eac
 run, run the test's class in the task that contains the test, or run that whole task.  \
 After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
-task."
+task.
+
+While a Gradle task that runs tests is running, do not run another Gradle command in the \
+same directory, and do not edit files or commit there, because a commit hook can run \
+Gradle.  Such a command can rewrite a file that the tests are using, such as a jar file, \
+and then tests fail for a reason that has nothing to do with the code, as with a \
+\`NoClassDefFoundError\`.  Disregard the result of a run that was disturbed that way, \
+and run the task again.  To commit, or to run another task, while a long task runs, run \
+the long task in a separate clone:  commit first, make a clone in a scratch directory \
+with \`git clone --shared\`, and run the task there with \`./gradlew -p CLONE\`.  If the \
+build uses a sibling directory of the working copy, such as \`../jdk\`, first make a \
+symbolic link to it beside the clone."
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
