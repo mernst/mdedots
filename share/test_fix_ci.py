@@ -207,6 +207,7 @@ class JtregContextTest(unittest.TestCase):
             jtreg.parent.mkdir()
             jtreg.write_text(f"#!/bin/sh\necho '{version_line}'\necho 'Installed in /x'\n")
             jtreg.chmod(0o755)
+            environment = environment_for_other_repository()
             script = f"""
                 git init -q && git add .
                 PROGRAM=fix-ci
@@ -220,7 +221,7 @@ class JtregContextTest(unittest.TestCase):
                 capture_output=True,
                 check=False,
                 cwd=repository,
-                env={**os.environ, "PATH": f"{jtreg.parent}:{os.environ['PATH']}"},
+                env={**environment, "PATH": f"{jtreg.parent}:{environment['PATH']}"},
                 text=True,
                 timeout=30,
             )
