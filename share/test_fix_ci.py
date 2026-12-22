@@ -305,5 +305,153 @@ class StepExportsTest(unittest.TestCase):
         self.assertEqual(self.step_exports("./ci/a.sh part1", files), ["ORG_GRADLE_PROJECT_a=1"])
 
 
+class OtherPrsContextTest(unittest.TestCase):
+    """Tests of set_other_prs_context."""
+
+    def setUp(self):
+        """Create a repository whose branch "main" has one commit, and a clone of it.
+
+        The clone plays the role of the base repository on GitHub.
+        """
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.repository = Path(temporary_directory.name) / "repository"
+        self.repository.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.commit("main")
+        self.base_repository = Path(temporary_directory.name) / "base.git"
+        self.git("clone", "-q", "--bare", ".", str(self.base_repository))
+
+    def git(self, *args: str) -> str:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "rev-parse" and "HEAD"
+
+        Returns:
+            the standard output of git, without its trailing newline
+        """
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str) -> None:
+        """Make an empty commit on the current branch.
+
+        Args:
+            message: the commit message
+        """
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def create_branch(self, name: str, start: str = "main", merged: str | None = None) -> None:
+        """Create and check out a branch, and make a commit on it.
+
+        Args:
+            name: the name of the new branch
+            start: the branch at whose head the new branch starts
+            merged: a branch to merge into the new branch before the commit, or None
+        """
+        self.git("checkout", "-q", "-b", name, start)
+        if merged is not None:
+            self.git("merge", "-q", "--no-ff", "-m", f"Merge {merged}", merged)
+        self.commit(name)
+
+    def other_prs_context(self, prs: dict[int, str]) -> str:
+        """Return the text that set_other_prs_context computes when branch "feature" is checked out.
+
+        Args:
+            prs: the head branch of each other open pull request, indexed by the pull request's
+                number
+
+        Returns:
+            the value of variable other_prs_context
+        """
+        main = self.git("rev-parse", "main")
+        self.git("checkout", "-q", "feature")
+        lines = [f"{number} {self.git('rev-parse', branch)} true" for number, branch in prs.items()]
+        # Each stub replaces a program or function that reads GitHub.
+        script = f"""
+            PROGRAM=fix-ci
+            rerun_output=""
+            other_prs_context=""
+            pr_base_url=file://{self.base_repository}
+            pr_base_oid={main}
+            set_pr_base() {{ return 0; }}
+            failed_job_names() {{ echo lint; }}
+            same_jobs_elsewhere() {{ echo "; there, $2 failed"; }}
+            other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {function_definition("set_other_prs_context")}
+            set_other_prs_context
+            printf '%s' "$other_prs_context"
+        """
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            check=False,
+            cwd=self.repository,
+            env={**os.environ, "PRS": "\n".join(lines)},
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def listed(self, text: str) -> list[int]:
+        """Return the number of each pull request in the lists in a text, in order.
+
+        Args:
+            text: a text with lines such as "- #12 (at 9f51fe10f); there, lint failed"
+
+        Returns:
+            the pull requests' numbers, such as [12]
+        """
+        return [
+            int(number)
+            for number in re.findall(
+                r"^- #(\d+) \(at [0-9a-f]{9}\); there, lint failed$", text, re.MULTILINE
+            )
+        ]
+
+    def test_prerequisites(self):
+        """A pull request on which this one builds is listed before one that builds on it."""
+        self.create_branch("first")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        text = self.other_prs_context({3: "second", 7: "first"})
+        self.assertEqual(self.listed(text), [7, 3])
+        self.assertIn("contains commits of these other open pull requests", text)
+        self.assertNotIn("some of this pull request's own commits", text)
+
+    def test_dependent(self):
+        """A pull request that builds on this one is listed only as containing its commits."""
+        self.create_branch("feature")
+        self.create_branch("merges-feature", merged="feature")
+        self.create_branch("starts-at-feature", start="feature")
+        text = self.other_prs_context({3: "merges-feature", 7: "starts-at-feature"})
+        self.assertEqual(self.listed(text), [3, 7])
+        self.assertIn("contain some of this pull request's own commits", text)
+        self.assertNotIn("contains commits of these other open pull requests", text)
+
+    def test_prerequisite_and_dependent(self):
+        """The prerequisites are listed before the pull requests that build on this one."""
+        self.create_branch("first")
+        self.create_branch("feature", merged="first")
+        self.create_branch("last", merged="feature")
+        text = self.other_prs_context({3: "last", 7: "first"})
+        self.assertEqual(self.listed(text), [7, 3])
+
+    def test_unrelated(self):
+        """A pull request that shares only commits of the default branch is not listed."""
+        self.create_branch("feature")
+        self.create_branch("unrelated")
+        self.assertEqual(self.other_prs_context({3: "unrelated"}), "")
+
+
 if __name__ == "__main__":
     unittest.main()
