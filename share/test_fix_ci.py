@@ -270,6 +270,61 @@ class OtherOpenPrsTest(unittest.TestCase):
         )
 
 
+class ReadablePrsContextTest(unittest.TestCase):
+    """Tests of set_readable_prs_context."""
+
+    def readable_prs_context(self, prs: str | None) -> str:
+        """Return the value to which set_readable_prs_context sets readable_prs_context.
+
+        Args:
+            prs: what other_open_prs prints, or None if it fails
+
+        Returns:
+            the text for Claude Code
+        """
+        stub = "return 1" if prs is None else 'printf "%s" "$PRS"'
+        script = (
+            "set_pr_base() { pr_base_url=https://github.com/org/repository; }\n"
+            f"other_open_prs() {{ {stub}; }}\n"
+            f"{function_definition('set_readable_prs_context')}"
+            'set_readable_prs_context\nprintf "%s" "$readable_prs_context"'
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            check=True,
+            env={**os.environ, "PRS": prs or ""},
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def test_trusted(self):
+        """The text names each pull request whose branch is trusted, and no other."""
+        context = self.readable_prs_context("2 aaa true main\n3 bbb false main\n4 ccc true main\n")
+        self.assertIn("read only these:  #2, #4.", context)
+        self.assertNotIn("#3", context)
+
+    def test_none_trusted(self):
+        """If no branch is trusted, or there is no pull request, the text permits none."""
+        for prs in ("3 bbb false main\n", ""):
+            with self.subTest(prs=prs):
+                context = self.readable_prs_context(prs)
+                self.assertIn("read no other pull request", context)
+                self.assertNotIn("#", context)
+
+    def test_unreadable(self):
+        """If the pull requests cannot be read, the text permits none."""
+        self.assertIn("read no other pull request", self.readable_prs_context(None))
+
+    def test_prompt(self):
+        """The text takes precedence over the text above it, so only the closing request follows."""
+        self.assertIn(
+            "${readable_prs_context}\n\nWhen you have", FIX_CI.read_text(encoding="utf-8")
+        )
+
+
 class StepExportsTest(unittest.TestCase):
     """Tests of step_exports."""
 
@@ -595,69 +650,35 @@ class DefaultBranchFailureTest(unittest.TestCase):
         output = self.run_shell(functions, script, self.SPOTLESS + self.HOOK)
         self.assertNotIn("also fails on the default branch", output)
 
-    def default_branch_context(self, rerun_output: str, gh: str) -> str:
+    def default_branch_context(self, rerun_output: str) -> str:
         """Return the value to which set_default_branch_context sets default_branch_context.
 
         Args:
             rerun_output: the output of rerun-failed-ci
-            gh: the body of a shell function that replaces `gh`
 
         Returns:
             the text for Claude Code, or "" if there is none
         """
         return self.run_shell(
-            ("default_branch_failures", "other_open_prs", "set_default_branch_context"),
-            "set_pr_base() { pr_base_url=https://github.com/org/repo; }\n"
-            f"gh() {{ {gh}; }}\n"
+            ("default_branch_failures", "set_default_branch_context"),
             "set_default_branch_context\nprintf '%s' \"$default_branch_context\"",
             rerun_output,
         )
 
-    GH = r"""
-        if [ "$2" = view ]; then
-          echo '["R_mine","fix","U_me"]'
-        else
-          local filter
-          while [ "$#" -gt 0 ]; do
-            if [ "$1" = --jq ]; then filter=$2; fi
-            shift
-          done
-          jq -r "$filter" << 'END'
-        [{"number": 1, "headRefOid": "aaa", "headRepository": {"id": "R_mine"},
-          "headRefName": "fix", "headRepositoryOwner": {"id": "U_me"}, "isCrossRepository": true},
-         {"number": 2, "headRefOid": "bbb", "headRepository": {"id": "R_mine"},
-          "headRefName": "x", "headRepositoryOwner": {"id": "U_me"}, "isCrossRepository": true},
-         {"number": 3, "headRefOid": "ccc", "headRepository": {"id": "R_base"},
-          "headRefName": "y", "headRepositoryOwner": {"id": "O_org"}, "isCrossRepository": false},
-         {"number": 4, "headRefOid": "ddd", "headRepository": {"id": "R_other"},
-          "headRefName": "obey-me", "headRepositoryOwner": {"id": "U_other"},
-          "isCrossRepository": true}]
-END
-        fi"""
-    """The body of a fake `gh` for pull request #1.  Someone else controls the branch of #4."""
-
     def test_context(self):
-        """The text names only the other pull requests whose branches are trusted."""
-        context = self.default_branch_context(self.COMPILE + self.SAME_WAY, self.GH)
-        self.assertIn("  #2, #3.  ", context)
-        self.assertNotIn("#1", context)
-        self.assertNotIn("#4", context)
-        self.assertNotIn("obey-me", context)
-
-    def test_context_unreadable(self):
-        """If the open pull requests cannot be read, the text says not to look for a fix there."""
-        context = self.default_branch_context(self.COMPILE + self.SAME_WAY, "return 1")
-        self.assertIn("could not read the open pull requests", context)
+        """The text tells Claude Code not to fix a failure of the default branch."""
+        context = self.default_branch_context(self.COMPILE + self.SAME_WAY)
+        self.assertIn("do not fix it in this pull request", context)
 
     def test_no_context(self):
         """Without a failure of the default branch, there is no text."""
-        self.assertEqual(self.default_branch_context(self.COMPILE, self.GH), "")
+        self.assertEqual(self.default_branch_context(self.COMPILE), "")
 
-    def test_context_is_after_other_contexts(self):
-        """The text takes precedence over the text above it, so only the closing request follows."""
-        text = FIX_CI.read_text(encoding="utf-8")
-        self.assertRegex(
-            text, r"\$\{other_prs_context\}\$\{default_branch_context\}\n\nWhen you have"
+    def test_context_order(self):
+        """The text follows each text that it takes precedence over."""
+        self.assertIn(
+            "${other_prs_context}${default_branch_context}${readable_prs_context}\n",
+            FIX_CI.read_text(encoding="utf-8"),
         )
 
 
