@@ -4,6 +4,7 @@ fix-ci cannot be sourced, because it acts on a pull request when it runs.  There
 runs only the definitions of the functions under test, which it extracts from the text of fix-ci.
 """
 
+import functools
 import json
 import os
 import re
@@ -118,6 +119,26 @@ def write_files(toplevel: Path, files: dict[str, str]) -> None:
         file.write_text(textwrap.dedent(contents) + "\n", encoding="utf-8")
 
 
+@functools.cache
+def environment_for_other_repository() -> dict[str, str]:
+    """Return the environment variables, without those that tell git which repository to use.
+
+    Git sets variables such as GIT_DIR when it runs a hook.  They take precedence over the
+    current directory, so a git command that a test runs would change the wrong repository.
+
+    Returns:
+        the value of each variable, indexed by the variable's name
+    """
+    names = subprocess.run(
+        ["git", "rev-parse", "--local-env-vars"],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=30,
+    ).stdout.split()
+    return {name: value for name, value in os.environ.items() if name not in names}
+
+
 def run_bash(program: str, *args: str | Path, cwd: Path | None = None) -> list[str]:
     """Return the lines that a Bash program prints to standard output.
 
@@ -137,6 +158,7 @@ def run_bash(program: str, *args: str | Path, cwd: Path | None = None) -> list[s
         capture_output=True,
         check=False,
         cwd=cwd,
+        env=environment_for_other_repository(),
         text=True,
         timeout=30,
     )
@@ -587,6 +609,7 @@ class ConfigExportsTest(unittest.TestCase):
         self.assertEqual(
             self.config_exports({GITHUB_WORKFLOW: workflow}),
             [
+                "ORG_GRADLE_PROJECT_bad-name",
                 "ORG_GRADLE_PROJECT_command",
                 "ORG_GRADLE_PROJECT_newline",
                 "ORG_GRADLE_PROJECT_right=1",
@@ -608,6 +631,97 @@ class ConfigExportsTest(unittest.TestCase):
             self.config_exports({GITHUB_WORKFLOW: workflow}),
             ["ORG_GRADLE_PROJECT_a=true", "ORG_GRADLE_PROJECT_b=false"],
         )
+
+    def test_ambiguous_value(self):
+        """config_exports omits a value that a YAML parser might convert to other text."""
+        for value, expected in (
+            ("on", ""),
+            ("True", ""),
+            ("010", ""),
+            ("3.10", ""),
+            ("1_000", ""),
+            ("12:30", ""),
+            ("~", ""),
+            ('"on"', "=on"),
+            ("'3.10'", "=3.10"),
+            ("3.1", "=3.1"),
+        ):
+            with self.subTest(value=value):
+                workflow = f"""\
+                    jobs:
+                      test:
+                        env: {{ORG_GRADLE_PROJECT_v: {value}}}
+                        steps: [{{run: ./gradlew test}}]
+                    """
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}),
+                    [f"ORG_GRADLE_PROJECT_v{expected}"],
+                )
+
+    def test_merge_key(self):
+        """config_exports reads a mapping that a YAML merge key includes."""
+        config = """\
+            defaults: &defaults
+              environment: {ORG_GRADLE_PROJECT_v: 17}
+            jobs:
+              test:
+                <<: *defaults
+                steps: [{run: ./gradlew test}]
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
+            ["ORG_GRADLE_PROJECT_v=17"],
+        )
+
+    def test_environment_that_is_expression(self):
+        """config_exports fails if an expression gives the variables of the failed step."""
+        expression = "${{ fromJSON(needs.setup.outputs.env) }}"
+        for workflow_env, job_env, step_env, expected in (
+            (expression, "{}", "{}", ["failed"]),
+            ("{}", expression, "{}", ["failed"]),
+            ("{}", "{}", expression, ["failed"]),
+            ("{}", "", "{ORG_GRADLE_PROJECT_v: 17}", ["ORG_GRADLE_PROJECT_v=17"]),
+        ):
+            with self.subTest(workflow_env=workflow_env, job_env=job_env, step_env=step_env):
+                workflow = f"""\
+                    env: {workflow_env}
+                    jobs:
+                      test:
+                        env: {job_env}
+                        steps:
+                          - run: ./gradlew test
+                            env: {step_env}
+                    """
+                self.assertEqual(self.config_exports({GITHUB_WORKFLOW: workflow}), expected)
+
+    def test_property_set_elsewhere_github(self):
+        """config_exports fails if a GitHub Actions job sets a property in an unsupported way."""
+        for variable, expected in (("ORG_GRADLE_PROJECT_v", ["failed"]), ("OTHER", [])):
+            for job in (
+                "{container: {image: x, env: {VARIABLE: 25}}, steps: [{run: ./gradlew test}]}",
+                "{steps: [{run: 'echo VARIABLE=25 >> $GITHUB_ENV'}, {run: ./gradlew test}]}",
+            ):
+                with self.subTest(job=job, variable=variable):
+                    workflow = "jobs: {test: " + job.replace("VARIABLE", variable) + "}"
+                    self.assertEqual(self.config_exports({GITHUB_WORKFLOW: workflow}), expected)
+
+    def test_property_set_elsewhere_circleci(self):
+        """config_exports fails if a CircleCI job sets a property in an unsupported way."""
+        image = "docker: [{image: x, environment: {VARIABLE: 25}}]"
+        steps = "steps: [{run: ./gradlew test}]"
+        write = "{run: 'echo export VARIABLE=25 >> $BASH_ENV'}"
+        for variable, expected in (("ORG_GRADLE_PROJECT_v", ["failed"]), ("OTHER", [])):
+            for config in (
+                f"jobs: {{test: {{{image}, {steps}}}}}",
+                f"{{executors: {{e: {{{image}}}}}, jobs: {{test: {{executor: e, {steps}}}}}}}",
+                f"jobs: {{test: {{steps: [{write}, {{run: ./gradlew test}}]}}}}",
+            ):
+                with self.subTest(config=config, variable=variable):
+                    text = config.replace("VARIABLE", variable)
+                    self.assertEqual(
+                        self.config_exports({CIRCLECI_CONFIG: text}, [CIRCLECI_FAILED_STEP]),
+                        expected,
+                    )
 
     def test_empty_value(self):
         """config_exports prints an empty value for a variable that has no value."""
@@ -917,6 +1031,11 @@ class ConfigExportsTest(unittest.TestCase):
                 strategy: {matrix: {jdk: [17, 25]}}
                 env: {ORG_GRADLE_PROJECT_matrix: 1}
                 steps: [{run: ./gradlew test}]
+              any:
+                name: ${{ matrix.os }} / ${{ matrix.jdk }}
+                strategy: {matrix: {os: [linux], jdk: [17, 25]}}
+                env: {ORG_GRADLE_PROJECT_wrong: 1}
+                steps: [{run: ./gradlew test}]
               exact:
                 name: test (17)
                 env: {ORG_GRADLE_PROJECT_exact: 1}
@@ -926,6 +1045,8 @@ class ConfigExportsTest(unittest.TestCase):
             ("test (17)", ["ORG_GRADLE_PROJECT_exact=1"]),
             ("test 17", ["ORG_GRADLE_PROJECT_matrix=1"]),
             ("retest 17", ["failed"]),
+            # A job of a reusable workflow, whose name an expression alone could give.
+            ("caller / test", ["failed"]),
         ):
             with self.subTest(job=job):
                 self.assertEqual(
@@ -1058,7 +1179,11 @@ class JobExportsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
             write_files(toplevel, files)
-            subprocess.run(["git", "init", "--quiet", toplevel], check=True)
+            subprocess.run(
+                ["git", "init", "--quiet", toplevel],
+                check=True,
+                env=environment_for_other_repository(),
+            )
             steps_file = Path(directory) / "failed-steps.json"
             if failed_steps:
                 steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
@@ -1214,7 +1339,11 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             # JSON is a subset of YAML.
             write_files(toplevel, {GITHUB_WORKFLOW: json.dumps(workflow), "gradlew": ""})
             (toplevel / "gradlew").chmod(0o755)
-            subprocess.run(["git", "init", "--quiet", toplevel], check=True)
+            subprocess.run(
+                ["git", "init", "--quiet", toplevel],
+                check=True,
+                env=environment_for_other_repository(),
+            )
             steps_file = Path(directory) / "failed-steps.json"
             steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
             step_json = json.dumps({"jobs": list(properties)})
@@ -1316,25 +1445,6 @@ class CommaSeparatedTest(unittest.TestCase):
         ):
             with self.subTest(lines=lines):
                 self.assertEqual(run_bash(program, lines), expected)
-
-
-def environment_for_other_repository() -> dict[str, str]:
-    """Return the environment variables, without those that tell git which repository to use.
-
-    Git sets variables such as GIT_DIR when it runs a hook.  They take precedence over the
-    current directory, so a git command that a test runs would change the wrong repository.
-
-    Returns:
-        the value of each variable, indexed by the variable's name
-    """
-    names = subprocess.run(
-        ["git", "rev-parse", "--local-env-vars"],
-        capture_output=True,
-        check=True,
-        text=True,
-        timeout=30,
-    ).stdout.split()
-    return {name: value for name, value in os.environ.items() if name not in names}
 
 
 class PullRequest(NamedTuple):

@@ -4409,8 +4409,29 @@ import yaml
 job_name, failed_steps_file, toplevel = sys.argv[1:]
 
 
+class AmbiguousText(str):
+    """The text of a YAML scalar, such as "on" or "3.10", that a parser can convert to other text.
+
+    PyYAML converts "on" to True and "3.10" to 3.1.  A CI service might do so or might not.
+    """
+
+
 class Loader(yaml.SafeLoader):
-    """A loader that permits a file to define an anchor twice, as YAML does but PyYAML does not."""
+    """A loader that reads each scalar as a string, either a str or an AmbiguousText.
+
+    It permits a file to define an anchor twice, as YAML does but PyYAML does not.
+    """
+
+    def construct_object(self, node, deep=False):
+        """Return the value of the node, which is the text in the file if the node is a scalar."""
+        value = super().construct_object(node, deep)
+        if not isinstance(node, yaml.ScalarNode):
+            return value
+        if value is None:
+            text = ""
+        else:
+            text = str(value).lower() if isinstance(value, bool) else str(value)
+        return node.value if text == node.value else AmbiguousText(node.value)
 
     def compose_node(self, parent, index):
         """Return the next node, after forgetting any earlier definition of its anchor."""
@@ -4427,11 +4448,28 @@ def as_dict(value):
     return value if isinstance(value, dict) else {}
 
 
-def as_text(value):
-    """Return `value`, a parsed YAML scalar, as the text to which a CI service sets a variable."""
-    if value is None:
-        return ""
-    return str(value).lower() if isinstance(value, bool) else str(value)
+def environment(source, env_key):
+    """Return the variables that a step, a job, or a workflow sets, or None if they are unknown.
+
+    `source` is the step, the job, or the workflow.  The variables are the value of `env_key` in
+    `source`, as a dict.  They are unknown if the value is an expression, such as
+    "${{ fromJSON(needs.setup.outputs.env) }}".
+    """
+    value = source.get(env_key) or {}
+    return as_dict(value) if isinstance(value, (dict, list)) else None
+
+
+def sets_property_elsewhere(config, job, env_key):
+    """Return True if a job can set a Gradle property in a way that script_steps does not read.
+
+    Examples are the environment of a Docker image or of a CircleCI executor, and a step that
+    writes to the file that $GITHUB_ENV or $BASH_ENV names, which sets variables for later steps.
+    """
+    parts = [value for key, value in job.items() if key not in (env_key, "steps")]
+    if "executor" in job:
+        parts.append(config.get("executors"))
+    parts += [step for step in job["steps"] if re.search("(GITHUB|BASH)_ENV", str(step))]
+    return "ORG_GRADLE_PROJECT_" in str(parts)
 
 
 def job_match(job_id, job):
@@ -4440,12 +4478,16 @@ def job_match(job_id, job):
     The result is 2 if `job_name` is the name of the job, which is its id by default, 1 if
     `job_name` can be the name of the job for some values of a GitHub Actions matrix, and 0
     otherwise.  For example, "test (17)" can be the name of a matrix job "test", and "JDK 17" can be
-    that of a job whose name is "JDK ${{ matrix.jdk }}".
+    that of a job whose name is "JDK ${{ matrix.jdk }}".  The result is not 1 if expressions give
+    the whole name of the job, because then `job_name` could be the name of any job.
     """
     name = str(job.get("name") or job_id)
     if job_name == name:
         return 2
-    pattern = ".+".join(re.escape(text) for text in re.split(r"\$\{\{.*?\}\}", name))
+    texts = re.split(r"\$\{\{.*?\}\}", name)
+    if not re.search(r"\w", "".join(texts)):
+        return 0
+    pattern = ".+".join(re.escape(text) for text in texts)
     if as_dict(job.get("strategy")).get("matrix"):
         pattern += r"( \(.+\))?"
     return 1 if re.fullmatch(pattern, job_name) else 0
@@ -4459,6 +4501,8 @@ def script_steps(files, env_key):
     configuration does not name is its script, as in CircleCI.  If several jobs match `job_name`,
     this uses those that match best, as job_match defines.  This ignores a step that is within
     another step, such as a step of a CircleCI reusable command.
+    The environment is None if this cannot determine which Gradle properties the step has.
+    Otherwise, it is a dict, in which a value is None if it is unknown.
     """
     # Each element is how well a job matches, its configuration file, and the job.
     jobs = []
@@ -4476,6 +4520,7 @@ def script_steps(files, env_key):
         steps = job.get("steps")
         if match == 0 or match < best or not isinstance(steps, list):
             continue
+        is_known = not sets_property_elsewhere(config, job, env_key)
         for step in steps:
             step = as_dict(step)
             # In CircleCI, the value of "run" is a command or a dict that describes the step.
@@ -4486,11 +4531,14 @@ def script_steps(files, env_key):
             if not isinstance(run, str) or not run.strip():
                 continue
             # A step overrides its job, which overrides its workflow.
-            env = {}
-            for source in (config, job, step):
-                env.update(as_dict(source.get(env_key)))
-            name = str(step.get("name") or run)
-            yield name.strip(), run.strip(), {str(k): as_text(v) for k, v in env.items()}
+            variables = [environment(source, env_key) for source in (config, job, step)]
+            env = None
+            if is_known and None not in variables:
+                items = [item for source in variables for item in source.items()]
+                # The type of a value that is known is str, not a subclass such as AmbiguousText.
+                env = {name: value if type(value) is str else None for name, value in items}
+            name = step.get("name") or run
+            yield str(name).strip(), run.strip(), env
 
 
 with open(failed_steps_file, encoding="utf-8") as f:
@@ -4523,15 +4571,17 @@ for failed_step in failed_steps:
     if not any(best):
         sys.exit(1)
     envs += [env for match, env in matches if match == best]
-if not envs:
+if not envs or None in envs:
     sys.exit(1)
 
 for name in sorted({name for env in envs for name in env}):
-    if re.fullmatch(r"ORG_GRADLE_PROJECT_\w+", name, re.ASCII):
-        # A value is None if a step does not have the property.
+    if name.startswith("ORG_GRADLE_PROJECT_"):
+        # A value is None if a step does not have the property or if the value is unknown.
         values = {env.get(name) for env in envs}
         value = values.pop() if len(values) == 1 else None
-        if value is not None and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value):
+        # A shell command cannot set a variable whose name contains, for example, "." or "-".
+        can_set = value is not None and re.fullmatch(r"\w+", name, re.ASCII)
+        if can_set and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value):
             print(f"{name}={value}")
         else:
             print(name)
@@ -4549,13 +4599,21 @@ for name in sorted({name for env in envs for name in env}):
 # (if several steps have that name, by its script too) or, if no step has that name, by its
 # script alone.  Several steps can match, as when several steps failed or when two workflows
 # have a job of the same name.
-# This prints only the name of a property, without "=", if it cannot determine the value,
-# because not every matching step has the property with the same value, or because the value
-# contains a character that is special to the shell, as in "${{ matrix.jdk }}".
+# This prints only the name of a property, without "=", if it cannot determine the value or
+# a shell command cannot set it:
+#  * if not every matching step has the property, with the same value.
+#  * if the value contains a character that is special to the shell, as in
+#    "${{ matrix.jdk }}".
+#  * if the value is an unquoted YAML scalar that a parser can convert to other text, such as
+#    "on" (true) or "3.10" (3.1).
+#  * if the name is not a shell variable name, as in "ORG_GRADLE_PROJECT_jdk.version".
 # Prints nothing and returns a nonzero status, because the properties are unknown, if this
 # does not recognize every failed step.  Examples are a step of Azure Pipelines, a step that
 # runs an action or is within a CircleCI reusable command, and a step of a job that a
-# CircleCI workflow renames.  This does the same if `python3` has no module `yaml`.
+# CircleCI workflow renames.  This does the same if an expression gives the whole
+# environment, if the job sets a Gradle property in another way (in the environment of a
+# Docker image or a CircleCI executor, or in the file that $GITHUB_ENV or $BASH_ENV names),
+# or if `python3` has no module `yaml`.
 config_exports() {
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
   python3 -I -c "$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
