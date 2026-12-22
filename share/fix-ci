@@ -178,7 +178,7 @@
 #    RandoopSystemTest.runJDKTest`, in the same way and in the same environment as it
 #    reruns a script, plus each variable that the script exports with a command `export
 #    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`, and each Gradle
-#    property that a repository script that it runs exports likewise.  It gives Claude
+#    property that a repository script that it names exports likewise.  It gives Claude
 #    Code the line that shows the missing program, the command, its exit status, the end
 #    of its output in place of the end of the script's output, and the file that holds
 #    its output.  If this does not run such a task, it gives Claude Code the line and
@@ -473,10 +473,12 @@
 # `export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh`,
 # because such a variable can select how the task runs, such as the JDK on which it runs
 # the tests.  The command also sets each Gradle property that is exported by a shell
-# script of the repository that the step's script runs, or that such a script sources, as
-# in `ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew :checker:test` for the script
-# `./checker/bin-devel/test-cftests-junit.sh part2`, which sources `clone-related.sh`,
-# which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.  It omits a variable
+# script of the repository that the step's script names, or that such a script sources or
+# runs, as in `ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew :checker:test` for the
+# script `./checker/bin-devel/test-cftests-junit.sh part2`, which sources
+# `clone-related.sh`, which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.
+# The step's script must name the shell script by a path that ends in ".sh" or ".bash" and
+# is relative to the top-level directory of the working copy.  The command omits a variable
 # whose value contains a character that is special to the shell, such as "$".  If several
 # commands export the same variable, the command sets it once, preferring the value in the
 # step's script.  This does not determine whether CI executed each `export` command, so it
@@ -4081,26 +4083,37 @@ script_exports() {
 # Prints, one per line, each assignment of a Gradle property, such as
 # "ORG_GRADLE_PROJECT_useJdk21Compiler=true", that the shell script $1 exports, as
 # script_exports prints it, after those of each script that $1 sources with `source` or
-# `.`, directly or indirectly.  $1 is a path relative to $2, the top-level directory of the
-# working copy, such as "checker/bin-devel/test-cftests-junit.sh".  This assumes that a
-# variable or a command substitution at the start of the path of a sourced script gives
-# the directory of the script that sources it, as in `source "$SCRIPT_DIR"/clone-related.sh`
-# or `. "$(dirname "$0")/../ci/env.sh"`, and that a relative path is relative to that
-# directory.  Prints nothing if $1 is not a file or is in `visited`, an array of the
-# caller, to which this adds $1 and each script that $1 sources.
+# `.`, or runs, directly or indirectly.  $1 is a path relative to $2, the top-level
+# directory of the working copy, such as "checker/bin-devel/test-cftests-junit.sh".  This
+# assumes that a variable or a command substitution at the start of the path of a script
+# gives the directory of the script that contains the path, as in
+# `source "$SCRIPT_DIR"/clone-related.sh`, `. "$(dirname "$0")/../ci/env.sh"`, or
+# `exec "$SCRIPT_DIR"/test-beam.sh part1`, and that the relative path of a sourced script
+# is relative to that directory.  This ignores a script that $1 runs, rather than sources,
+# if its path does not start with a variable or a command substitution or does not end in
+# ".sh" or ".bash".  Prints nothing if $1 is not a file or is in `visited`, an array of
+# the caller, to which this adds $1 and each script that $1 sources or runs.
 # This prints only Gradle properties, because a script of the repository can export
 # another variable, such as JAVA21_HOME, that suits only the CI machine.
 script_gradle_properties() {
-  local path=$1 toplevel=$2 sourced
+  local path=$1 toplevel=$2 other
   if ! [ -f "$toplevel/$path" ] || [[ " ${visited[*]} " == *" $path "* ]]; then
     return 0
   fi
   visited+=("$path")
-  while IFS= read -r sourced; do
-    sourced=$(realpath -m -s --relative-to="$toplevel" -- "$toplevel/$(dirname -- "$path")/$sourced")
-    script_gradle_properties "$sourced" "$toplevel"
+  # These match the parts of a line that sources or runs a script:  the text before the
+  # command, the directory at the start of the script's path, the rest of the path, and
+  # the text after the path.
+  local before='^(.*[;&|]|(.*[[:space:];])?then[[:space:]])?[[:space:]]*'
+  local dir='(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(.*\))\/'
+  local name='[A-Za-z0-9_.-][A-Za-z0-9_./-]*'
+  local after='([[:space:];&|)].*)?$'
+  while IFS= read -r other; do
+    other=$(realpath -m -s --relative-to="$toplevel" -- "$toplevel/$(dirname -- "$path")/$other")
+    script_gradle_properties "$other" "$toplevel"
   done < <(sed -E -e 's/(^|[[:space:]])#.*$//' -e 's/"//g' -- "$toplevel/$path" \
-    | sed -n -E -e 's/^(.*[;&|]|(.*[[:space:];])?then[[:space:]])?[[:space:]]*(source|\.)[[:space:]]+((\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(.*\))\/)?([A-Za-z0-9_.-][A-Za-z0-9_./-]*)([[:space:];&|)].*)?$/\6/p')
+    | sed -n -E -e "s/${before}(source|\.)[[:space:]]+(${dir})?(${name})${after}/\6/p" \
+      -e "s/${before}((exec|bash|sh)[[:space:]]+)*${dir}(${name}\.(sh|bash))${after}/\6/p")
   script_exports "$toplevel/$path" | grep -E '^ORG_GRADLE_PROJECT_'
 }
 
@@ -4108,8 +4121,9 @@ script_gradle_properties() {
 # runs the script in file $1, such as "./checker/bin-devel/test-cftests-junit.sh part2":
 # those that the script itself exports, as script_exports prints them, and those that
 # script_gradle_properties prints for each shell script of the repository that the script
-# in file $1 names by a path that contains "/" and is relative to $2, the top-level
-# directory of the working copy.
+# in file $1 names by a path that contains "/", ends in ".sh" or ".bash", and is relative
+# to $2, the top-level directory of the working copy.  This ignores a script that is named
+# in another way, as in `bash "$PWD/ci/test.sh"`, `cd ci && ./test.sh`, or `./ci/test`.
 # Prints one assignment for each variable:  the last one in the script in file $1 or, if
 # that script does not export the variable, the last one in the repository scripts.  The
 # script in file $1 takes precedence because a repository script often exports a variable
@@ -6880,7 +6894,7 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or
   # the empty string if no Gradle task failed.  gradle_task_arguments gives the
   # arguments of each command.  The command starts with the variables that the job's
-  # failed steps export, or that repository scripts that they run export, as job_exports
+  # failed steps export, or that repository scripts that they name export, as job_exports
   # prints them, as in
   # "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`", because without them
   # the task can run differently than in CI, as on another JDK.
