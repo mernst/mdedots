@@ -4075,31 +4075,39 @@ missing_program_line() {
 # Prints, one per line, each assignment NAME=VALUE that the script in file $1 exports
 # with a command `export NAME=VALUE`, as "ORG_GRADLE_PROJECT_jdkTestVersion=25" for the
 # script "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh".
-# It omits an assignment whose value contains a character that is special to the shell,
-# such as "$" or a quote, because the shell would change such a value.  It ignores a
+# It omits quotes that surround the whole value.  If the value otherwise contains a
+# character that is special to the shell, such as "$" or a space, then this cannot tell
+# the value, and it prints only NAME, without "=".  It ignores a command that keeps the
+# value that the variable already has, as in `export NAME="${NAME:-8}"`.  It ignores a
 # comment, which starts with a "#" at the beginning of a line or after whitespace, as in
 # "# export ORG_GRADLE_PROJECT_jdkTestVersion=8".
 script_exports() {
+  local value_chars='A-Za-z0-9_./:=,+@%-'
+  # The value that `grep` prints ends at the first space, even if a quoted value does not.
+  # Then the value contains an unmatched quote, so the last `sed` command removes it.
   sed -E -e 's/(^|[[:space:]])#.*$//' -- "$1" \
-    | grep -o -E '(^|[[:space:];&|(])export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:=,+@%-]*([[:space:];&|)]|$)' \
-    | sed -E -e 's/^.*export[[:space:]]+//' -e 's/[[:space:];&|)]$//'
+    | grep -o -E '(^|[[:space:];&|(])export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=[^[:space:];&|)]*' \
+    | sed -E -e 's/^.*export[[:space:]]+//' \
+      -e '/^([^=]*)="?\$\{\1:?[-=]/d' \
+      -e "s|^([^=]*)=([\"'])([$value_chars]*)\\2\$|\\1=\\3|" \
+      -e "s|=.*[^$value_chars].*||"
 }
 
 # Prints, one per line, each assignment of a Gradle property, such as
 # "ORG_GRADLE_PROJECT_useJdk21Compiler=true", that the shell script $1 exports, as
-# script_exports prints it, after those of each script that $1 sources with `source` or
-# `.`, or runs, directly or indirectly.  $1 is a path relative to $2, the top-level
-# directory of the working copy, such as "checker/bin-devel/test-cftests-junit.sh".  This
-# assumes that a variable or a command substitution at the start of the path of a script
-# gives the directory of the script that contains the path, as in
-# `source "$SCRIPT_DIR"/clone-related.sh`, `. "$(dirname "$0")/../ci/env.sh"`, or
-# `exec "$SCRIPT_DIR"/test-beam.sh part1`, and that the relative path of a sourced script
-# is relative to that directory.  This ignores a script that $1 runs, rather than sources,
-# if its path does not start with a variable or a command substitution or does not end in
-# ".sh" or ".bash".  Prints nothing if $1 is not a file or is in `visited`, an array of
-# the caller, to which this adds $1 and each script that $1 sources or runs.
-# This prints only Gradle properties, because a script of the repository can export
-# another variable, such as JAVA21_HOME, that suits only the CI machine.
+# script_exports prints it (only the name if the value is unknown), after those of each
+# script that $1 sources with `source` or `.`, or runs, directly or indirectly.  $1 is a
+# path relative to $2, the top-level directory of the working copy, such as
+# "checker/bin-devel/test-cftests-junit.sh".  This assumes that a variable or a command
+# substitution at the start of the path of a script gives the directory of the script that
+# contains the path, as in `source "$SCRIPT_DIR"/clone-related.sh`,
+# `. "$(dirname "$0")/../ci/env.sh"`, or `exec "$SCRIPT_DIR"/test-beam.sh part1`, and that
+# the relative path of a sourced script is relative to that directory.  This ignores a script that $1
+# runs, rather than sources, if its path does not start with a variable or a command
+# substitution or does not end in ".sh" or ".bash".  Prints nothing if $1 is not a file or
+# is in `visited`, an array of the caller, to which this adds $1 and each script that $1
+# sources or runs.  This prints only Gradle properties, because a script of the repository
+# can export another variable, such as JAVA21_HOME, that suits only the CI machine.
 script_gradle_properties() {
   local path=$1 toplevel=$2 other
   if ! [ -f "$toplevel/$path" ] || [[ " ${visited[*]} " == *" $path "* ]]; then
@@ -4130,7 +4138,8 @@ script_gradle_properties() {
 # to $2, the top-level directory of the working copy.  This ignores a script that is named
 # in another way, as in `bash "$PWD/ci/test.sh"`, `cd ci && ./test.sh`, or `./ci/test`.
 # Prints one assignment for each variable:  the last one in the script in file $1 or, if
-# that script does not export the variable, the last one in the repository scripts.  The
+# that script does not export the variable, the last one in the repository scripts.  If
+# that assignment's value is unknown, prints only NAME, as script_exports does.  The
 # script in file $1 takes precedence because a repository script often exports a variable
 # only if the variable is not already set.
 # This does not determine whether CI executed an `export` command, as when the command is
@@ -4164,6 +4173,17 @@ import yaml
 job_name, failed_steps_file, toplevel = sys.argv[1:]
 
 
+class Loader(yaml.SafeLoader):
+    """A loader that permits a file to define an anchor twice, as YAML does but PyYAML does not."""
+
+    def compose_node(self, parent, index):
+        """Return the next node, after forgetting any earlier definition of its anchor."""
+        event = self.peek_event()
+        if not isinstance(event, yaml.AliasEvent):
+            self.anchors.pop(event.anchor, None)
+        return super().compose_node(parent, index)
+
+
 def as_dict(value):
     """Return `value`, a parsed YAML value, as a dict; a CircleCI environment can be a list."""
     if isinstance(value, list):
@@ -4171,55 +4191,81 @@ def as_dict(value):
     return value if isinstance(value, dict) else {}
 
 
-with open(failed_steps_file, encoding="utf-8") as f:
-    failed = [step for step in json.load(f) if step.get("job") == job_name]
-step_names = {step["step"] for step in failed if step.get("step")}
-scripts = {step["script"].strip() for step in failed if step.get("script")}
+def as_text(value):
+    """Return `value`, a parsed YAML scalar, as the text to which a CI service sets a variable."""
+    if value is None:
+        return ""
+    return str(value).lower() if isinstance(value, bool) else str(value)
 
-# Each key is a variable name, and each value is the set of the values that the
-# configurations give it for the failed steps.
-values = {}
-files = [os.path.join(toplevel, ".circleci", "config.yml")]
-for extension in ("yml", "yaml"):
-    files += sorted(glob.glob(os.path.join(toplevel, ".github", "workflows", "*." + extension)))
-for file in files:
-    try:
-        with open(file, encoding="utf-8") as f:
-            config = as_dict(yaml.safe_load(f))
-    except (OSError, ValueError, yaml.YAMLError):
-        continue
-    env_key = "environment" if ".circleci" in file else "env"
-    for job_id, job in as_dict(config.get("jobs")).items():
-        job = as_dict(job)
-        if job_name not in (job_id, job.get("name")):
+
+def script_steps(files, env_key):
+    """Yield the name, script, and environment of each step of job `job_name` that runs a script.
+
+    `files` are configuration files of a CI service.  `env_key` is the key, such as "env", whose
+    value is the environment of a step, a job, or a workflow.  The name is None if the
+    configuration does not name the step.
+    """
+    for file in files:
+        try:
+            with open(file, encoding="utf-8") as f:
+                config = as_dict(yaml.load(f, Loader))
+        except (OSError, ValueError, yaml.YAMLError):
             continue
-        steps = job.get("steps")
-        for step in steps if isinstance(steps, list) else []:
-            step = as_dict(step)
-            # In CircleCI, the value of "run" is a command or a dict that describes the step.
-            run = step.get("run")
-            if isinstance(run, dict):
-                step = run
-                run = step.get("command")
-            if not isinstance(run, str):
+        for job_id, job in as_dict(config.get("jobs")).items():
+            job = as_dict(job)
+            if job_name not in (job_id, job.get("name")):
                 continue
-            if step.get("name") not in step_names and run.strip() not in scripts:
-                continue
-            # A step overrides its job, which overrides its workflow.
-            env = {}
-            for source in (config, job, step):
-                env.update(as_dict(source.get(env_key)))
-            for name, value in env.items():
-                if isinstance(value, bool):
-                    value = str(value).lower()
-                elif value is None:
-                    value = ""
-                values.setdefault(str(name), set()).add(str(value))
-for name, choices in sorted(values.items()):
+            steps = job.get("steps")
+            for step in steps if isinstance(steps, list) else []:
+                step = as_dict(step)
+                # In CircleCI, the value of "run" is a command or a dict that describes the step.
+                run = step.get("run")
+                if isinstance(run, dict):
+                    step = run
+                    run = step.get("command")
+                if not isinstance(run, str):
+                    continue
+                # A step overrides its job, which overrides its workflow.
+                env = {}
+                for source in (config, job, step):
+                    env.update(as_dict(source.get(env_key)))
+                yield step.get("name"), run, {str(k): as_text(v) for k, v in env.items()}
+
+
+with open(failed_steps_file, encoding="utf-8") as f:
+    failed_steps = [step for step in json.load(f) if step.get("job") == job_name]
+
+# The environment of each step of the configuration that matches a failed step.
+envs = []
+for failed_step in failed_steps:
+    url = failed_step.get("url") or ""
+    # A CircleCI URL can contain "github", as in "https://app.circleci.com/pipelines/github/...".
+    if "circleci.com/" in url:
+        files = [os.path.join(toplevel, ".circleci", "config.yml")]
+        env_key = "environment"
+    elif "github.com/" in url:
+        workflows = os.path.join(toplevel, ".github", "workflows")
+        files = [f for ext in ("yml", "yaml") for f in glob.glob(f"{workflows}/*.{ext}")]
+        env_key = "env"
+    else:
+        continue
+    failed_name = failed_step.get("step") or ""
+    failed_script = (failed_step.get("script") or "").strip()
+    # Each pair is how well a step matches, and its environment.  A step with the same name is a
+    # better match than one with only the same script, because several steps can run one script.
+    matches = [
+        ((name == failed_name, failed_script != "" and script.strip() == failed_script), env)
+        for name, script, env in script_steps(files, env_key)
+    ]
+    best = max((match for match, _ in matches), default=(False, False))
+    if any(best):
+        envs += [env for match, env in matches if match == best]
+
+for name, value in sorted(envs[0].items()) if envs else []:
     if (
-        len(choices) == 1
+        all(env.get(name) == value for env in envs)
         and re.fullmatch(r"ORG_GRADLE_PROJECT_\w+", name, re.ASCII)
-        and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value := next(iter(choices)))
+        and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value)
     ):
         print(f"{name}={value}")
 '
@@ -4230,34 +4276,33 @@ for name, choices in sorted(values.items()):
 # `environment` of the step or job in `.circleci/config.yml`, or with the key `env` of the
 # step, job, or workflow in a file in `.github/workflows`.  `rerun-failed-ci` does not
 # report these.  $2 is the top-level directory of the working copy, whose configuration
-# this reads.  This recognizes the job by its id or name, and a failed step by its name or
-# script.  It omits a property whose value contains a character that is special to the
-# shell, as script_exports does, and one to which the matching steps give different
-# values.  Prints nothing if `python3` has no module `yaml`.
+# this reads.  For each failed step, this reads only the configuration of the CI service
+# that ran the step.  This recognizes the job by its id or name, and a failed step by its
+# name (if several steps have that name, by its script too) or, if no step has that name,
+# by its script alone.  Several steps can match, as when several steps failed or when two
+# workflows have a job of the same name.  This omits a property unless every matching step
+# has it, with the same value.  It also omits a property whose value contains a character
+# that is special to the shell.  Prints nothing if `python3` has no module `yaml`.
 config_exports() {
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
   python3 -I -c "$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
 }
 
 # Prints, one per line, the assignments NAME=VALUE in $1 (one per line), then each
-# assignment in $2 (one per line) whose NAME is not assigned in $1.
+# assignment in $2 (one per line) whose NAME is not in $1.  Neither $1 nor $2 contains a
+# NAME twice.  A line of $1 can be only NAME, without "=", if the value is unknown, as
+# step_exports prints it; then this prints no assignment to NAME, not even one in $2.
 merge_assignments() {
-  local assignment
-  [ -z "$1" ] || printf '%s\n' "$1"
-  while IFS= read -r assignment; do
-    if [ -n "$assignment" ] && ! grep -q -e "^${assignment%%=*}=" <<< "$1"; then
-      printf '%s\n' "$assignment"
-    fi
-  done <<< "$2"
+  printf '%s\n' "$1" "$2" | awk -F= '!seen[$1]++ && /=/'
 }
 
 # Prints, separated by spaces, the assignments NAME=VALUE that can take effect in the
 # failed steps of CI job $1, such as "systemTest_jdk25", as step_exports and
 # config_exports print them (if both assign a variable, a script's assignment overrides
-# the CI configuration's), such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a
-# variable can select how a Gradle task runs, such as the JDK on which it runs the tests.
-# Prints nothing if `rerun-failed-ci` did not write the failed steps or if `jq` cannot
-# read them.
+# the CI configuration's, and this omits the variable if the script's value is unknown),
+# such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can select how a Gradle
+# task runs, such as the JDK on which it runs the tests.  Prints nothing if
+# `rerun-failed-ci` did not write the failed steps or if `jq` cannot read them.
 job_exports() {
   local toplevel step_script
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
