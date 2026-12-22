@@ -552,7 +552,7 @@
 # When this tells Claude Code to run a Gradle task, it also tells Claude Code not to run
 # another Gradle command, edit files, or commit in the directory where the task runs,
 # because that can rewrite files that the tests are using, and to run a long task in a
-# separate clone instead.
+# separate worktree instead.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -6860,10 +6860,14 @@ Gradle.  Such a command can rewrite a file that the tests are using, such as a j
 and then tests fail for a reason that has nothing to do with the code, as with a \
 \`NoClassDefFoundError\`.  Disregard the result of a run that was disturbed that way, \
 and run the task again.  To commit, or to run another task, while a long task runs, run \
-the long task in a separate clone:  commit first, make a clone in a scratch directory \
-with \`git clone --shared\`, and run the task there with \`./gradlew -p CLONE\`.  If the \
-build uses a sibling directory of the working copy, such as \`../jdk\`, first make a \
-symbolic link to it beside the clone."
+the long task in a separate worktree:  commit your own changes first (but not any \
+uncommitted change that was there before you started), make a worktree with \
+\`git worktree add --detach WORKTREE\`, and run the same command, including its \
+variable assignments and arguments, with \`-p WORKTREE\` added after \
+\`./gradlew\`.  Make WORKTREE a new directory beside the working copy, so \
+that a build that uses a sibling directory of the working copy, such as \`../jdk\`, \
+finds it.  When you no longer need the worktree, remove it with \
+\`git worktree remove --force WORKTREE\`."
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
