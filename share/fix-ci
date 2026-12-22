@@ -178,7 +178,8 @@
 #    RandoopSystemTest.runJDKTest`, in the same way and in the same environment as it
 #    reruns a script, plus each variable that the script exports with a command `export
 #    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`, and each Gradle
-#    property that a repository script that it runs exports likewise.  It gives Claude
+#    property that a repository script that it runs exports likewise, or that the CI
+#    configuration sets for the step (if it does so alike for each job).  It gives Claude
 #    Code the line that shows the missing program, the command, its exit status, the end
 #    of its output in place of the end of the script's output, and the file that holds
 #    its output.  If this does not run such a task, it gives Claude Code the line and
@@ -476,7 +477,10 @@
 # script of the repository that the step's script runs, or that such a script sources, as
 # in `ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew :checker:test` for the script
 # `./checker/bin-devel/test-cftests-junit.sh part2`, which sources `clone-related.sh`,
-# which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.  It omits a variable
+# which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.  The command also sets
+# each Gradle property that `.circleci/config.yml` (with the key `environment`) or a GitHub
+# Actions workflow (with the key `env`) sets for the step, such as
+# `ORG_GRADLE_PROJECT_jdkTestVersion: 25`, if `python3` has the module `yaml`.  It omits a variable
 # whose value contains a character that is special to the shell, such as "$".
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
@@ -4114,9 +4118,111 @@ step_exports() {
   } | sort -u
 }
 
+# A Python program that prints what config_exports prints.  Its arguments are the CI job's
+# name, the file that `rerun-failed-ci --failed-steps-file` wrote, and the top-level
+# directory of the working copy.
+# shellcheck disable=SC2016 # The backticks are in Python comments.
+config_exports_py='
+import glob
+import json
+import os
+import re
+import sys
+
+import yaml
+
+job_name, failed_steps_file, toplevel = sys.argv[1:]
+
+
+def as_dict(value):
+    """Return `value`, a parsed YAML value, as a dict; a CircleCI environment can be a list."""
+    if isinstance(value, list):
+        return {k: v for item in value for k, v in as_dict(item).items()}
+    return value if isinstance(value, dict) else {}
+
+
+with open(failed_steps_file, encoding="utf-8") as f:
+    failed = [step for step in json.load(f) if step.get("job") == job_name]
+step_names = {step["step"] for step in failed if step.get("step")}
+scripts = {step["script"].strip() for step in failed if step.get("script")}
+
+# Each key is a variable name, and each value is the set of the values that the
+# configurations give it for the failed steps.
+values = {}
+files = [os.path.join(toplevel, ".circleci", "config.yml")]
+for extension in ("yml", "yaml"):
+    files += sorted(glob.glob(os.path.join(toplevel, ".github", "workflows", "*." + extension)))
+for file in files:
+    try:
+        with open(file, encoding="utf-8") as f:
+            config = as_dict(yaml.safe_load(f))
+    except (OSError, ValueError, yaml.YAMLError):
+        continue
+    env_key = "environment" if ".circleci" in file else "env"
+    for job_id, job in as_dict(config.get("jobs")).items():
+        job = as_dict(job)
+        if job_name not in (job_id, job.get("name")):
+            continue
+        steps = job.get("steps")
+        for step in steps if isinstance(steps, list) else []:
+            step = as_dict(step)
+            # In CircleCI, the value of "run" is a command or a dict that describes the step.
+            run = step.get("run")
+            if isinstance(run, dict):
+                step = run
+                run = step.get("command")
+            if not isinstance(run, str):
+                continue
+            if step.get("name") not in step_names and run.strip() not in scripts:
+                continue
+            # A step overrides its job, which overrides its workflow.
+            env = {}
+            for source in (config, job, step):
+                env.update(as_dict(source.get(env_key)))
+            for name, value in env.items():
+                if isinstance(value, bool):
+                    value = str(value).lower()
+                values.setdefault(str(name), set()).add(str(value))
+for name, choices in sorted(values.items()):
+    if (
+        len(choices) == 1
+        and re.fullmatch(r"ORG_GRADLE_PROJECT_\w+", name, re.ASCII)
+        and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value := next(iter(choices)))
+    ):
+        print(f"{name}={value}")
+'
+
+# Prints, one per line and each once, each assignment of a Gradle property, such as
+# "ORG_GRADLE_PROJECT_jdkTestVersion=25", that the CI configuration makes, rather than a
+# script, for the failed steps of CI job $1, such as "junit_part2_jdk25":  with the key
+# `environment` of the step or job in `.circleci/config.yml`, or with the key `env` of the
+# step, job, or workflow in a file in `.github/workflows`.  `rerun-failed-ci` does not
+# report these.  $2 is the top-level directory of the working copy, whose configuration
+# this reads.  This recognizes the job by its id or name, and a failed step by its name or
+# script.  It omits a property whose value contains a character that is special to the
+# shell, as script_exports does, and one to which the matching steps give different
+# values.  Prints nothing if `python3` has no module `yaml`.
+config_exports() {
+  # failed_steps_file is set by the code that runs `rerun-failed-ci`.
+  python3 -I -c "$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
+}
+
+# Prints, one per line, the assignments NAME=VALUE in $1 (one per line), then each
+# assignment in $2 (one per line) whose NAME is not assigned in $1.
+merge_assignments() {
+  local assignment
+  [ -z "$1" ] || printf '%s\n' "$1"
+  while IFS= read -r assignment; do
+    if [ -n "$assignment" ] && ! grep -q -e "^${assignment%%=*}=" <<< "$1"; then
+      printf '%s\n' "$assignment"
+    fi
+  done <<< "$2"
+}
+
 # Prints, separated by spaces and each once, the assignments NAME=VALUE that take effect
-# in the failed steps of CI job $1, such as "systemTest_jdk25", as step_exports prints
-# them, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can
+# in the failed steps of CI job $1, such as "systemTest_jdk25", as step_exports and
+# config_exports print them (if both assign a variable, a script's assignment overrides
+# the CI configuration's), such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can
 # select how a Gradle task runs, such as the JDK on which it runs the tests.  Prints
 # nothing if `rerun-failed-ci` did not write the failed steps or if `jq` cannot read them.
 job_exports() {
@@ -4130,7 +4236,8 @@ job_exports() {
   step_script=$tmp_dir/job-exports-script
   jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
     "$failed_steps_file" > "$step_script" 2> /dev/null
-  step_exports "$step_script" "$toplevel" | paste -s -d ' ' -
+  merge_assignments "$(step_exports "$step_script" "$toplevel")" \
+    "$(config_exports "$1" "$toplevel")" | paste -s -d ' ' -
 }
 
 # Text for Claude Code that run_failed_task_instead set, which follows the text about a
@@ -4157,7 +4264,9 @@ missing_program_task_output=""
 # as for a script that publishes), and directory $4 holds an executable `gradlew`, then
 # this runs `./gradlew` with those arguments in directory $4, as rerun_failed_steps runs
 # a script:  under step_runner and in the environment step_env, to which it adds the
-# variables that the script exports (as step_exports prints them).  It sets
+# variables that the script exports (as step_exports prints them) and those that the CI
+# configuration sets (as config_exports prints them), which must be the same for every
+# one of those jobs.  It sets
 # missing_program_task_output to file $5, and missing_program_note to text that gives the
 # line $3, the command, and its result.  Otherwise, it sets missing_program_task_output
 # to the empty string, and missing_program_note to text that gives the line $3 and tells
@@ -4168,11 +4277,20 @@ run_failed_task_instead() {
   missing_program_task_output=""
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   local job line arguments all_arguments="" job_step_count other_steps=false
+  local job_config first_job=true config_assignments=""
   while IFS= read -r job; do
     # failed_steps_file is set by the code that runs `rerun-failed-ci`.
     job_step_count=$(jq --arg job "$job" '[.[]? | select(.job == $job)] | length' \
       "$failed_steps_file" 2> /dev/null)
     if [ "$job_step_count" != 1 ]; then
+      other_steps=true
+    fi
+    job_config=$(config_exports "$job" "$toplevel")
+    if [ "$first_job" = true ]; then
+      config_assignments=$job_config
+      first_job=false
+    elif [ "$job_config" != "$config_assignments" ]; then
+      # The task would run differently for one job than for another, as on another JDK.
       other_steps=true
     fi
     while IFS= read -r line; do
@@ -4190,7 +4308,8 @@ machine lacks a program that the CI machine has:
 So the script stopped before the commands that follow that program, such as the build or \
 the tests that failed in CI, and its failure tells nothing about the CI failure."
   local exports=()
-  mapfile -t exports < <(step_exports "$script_file" "$toplevel")
+  mapfile -t exports < <(merge_assignments \
+    "$(step_exports "$script_file" "$toplevel")" "$config_assignments")
   local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
     && [ "$(jq -n --arg script "$command_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
@@ -4229,7 +4348,8 @@ stopped it"
   missing_program_note+="  Therefore, in place of the script, \`fix-ci\` ran the Gradle task \
 that \`rerun-failed-ci\` reports as failed in CI, in the top-level directory of the \
 working copy, in the same environment as the script, to which it added the variables \
-that the script, or a repository script that it runs, exports:
+that the script, or a repository script that it runs, exports, and the Gradle \
+properties that the CI configuration sets for it:
 
   $command_text
 
@@ -6863,7 +6983,8 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or
   # the empty string if no Gradle task failed.  gradle_task_arguments gives the
   # arguments of each command.  The command starts with the variables that the job's
-  # failed steps export, or that repository scripts that they run export, as job_exports
+  # failed steps export, that repository scripts that they run export, or that the CI
+  # configuration sets, as job_exports
   # prints them, as in
   # "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`", because without them
   # the task can run differently than in CI, as on another JDK.
@@ -6882,7 +7003,7 @@ To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run th
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
 Run each of these commands as written:  a variable assignment at its start sets a \
 variable that the job's failed step, or a repository script that the step runs, \
-exports, which can select how the task runs, such as the JDK on which it runs the \
+exports, or a Gradle property that the CI configuration sets for the step, which can select how the task runs, such as the JDK on which it runs the \
 tests, and a \`--tests\` option in it selects a test \
 that failed, or every test of a class when \`rerun-failed-ci\` names the class alone, \
 and a command without one runs the whole task.  If \
