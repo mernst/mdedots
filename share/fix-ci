@@ -566,12 +566,13 @@
 # can rely on behavior that the pull request changes.  failed_test_files says how this
 # finds the source file of a test.
 #
-# When this tells Claude Code to run a Gradle task, it also tells Claude Code not to run
-# another Gradle command, edit files, or commit in the directory where the task runs,
-# because that can rewrite files that the tests are using.  To edit files or commit during
-# a long task, Claude Code is to run the task in a separate worktree, to read the task's
-# test reports there, and to start no other build until the task finishes.  Each command
-# runs `./gradlew` under `build-slot` if `build-slot` is on the PATH.
+# When this tells Claude Code to run a Gradle task, it also tells Claude Code not to start
+# another build in any directory while the task runs, and not to edit files or commit in
+# the directory where the task runs, because each of these can make the task's tests fail.
+# To edit files or commit during a long task, Claude Code is to run the task in a separate
+# worktree and to read the task's test reports there.  A commit hook is then permitted to
+# run a build during the task.  Each command runs `./gradlew` under `build-slot` if
+# `build-slot` is on the PATH.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -614,9 +615,10 @@
 # that fetches BASE from the pull request's base repository.  If this cannot read BASE,
 # it tells Claude Code to fetch the pull request's base branch from that repository with
 # `git fetch URL BRANCH` and to diff with `git diff --merge-base FETCH_HEAD`.  It tells
-# Claude Code not to run the command while another build runs in the same working copy
-# directory, because the two builds can write the same outputs, as `./gradlew
-# compileJava -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.
+# Claude Code not to run the command while another build runs in any directory.  In the
+# same directory, the two builds can write the same outputs, as `./gradlew compileJava
+# -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.  In another
+# directory, the load of one build can make a test of the other build time out.
 #
 # So that Claude Code learns the diagnostics on changed lines without running the
 # command that writes FILE, this runs that command on HEAD before it runs Claude Code.
@@ -2047,10 +2049,11 @@ https://github.com/plume-lib/plume-scripts , which prints only the diagnostics o
 changed lines.  If the command runs a Gradle task for every subproject, as \
 \`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
 file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
-less time.  Do not run the command while another build runs in the same working copy \
-directory, such as a Gradle task that reproduces another failure:  the command can \
+less time.  Do not run the command while another build runs in any directory, such as a \
+Gradle task that reproduces another failure.  In the same directory, the command can \
 write the same build outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the \
-compiled classes that \`./gradlew test\` uses, and then either build can fail."
+compiled classes that \`./gradlew test\` uses, and then either build can fail.  In \
+another directory, the load of the command can make a test of the other build time out."
   if [ "$base_status" -eq 0 ]; then
     run_lint_diff_writers "$pr_base_oid"
   else
@@ -7029,12 +7032,15 @@ After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task.
 
-While a Gradle task that runs tests is running, do not run another Gradle command in the \
-same directory, and do not edit files or commit there, because a commit hook can run \
-Gradle.  Such a command can rewrite a file that the tests are using, such as a jar file, \
-and then tests fail for a reason that has nothing to do with the code, as with a \
-\`NoClassDefFoundError\`.  Disregard the result of a run that was disturbed that way, \
-and run the task again.
+While a Gradle task that runs tests is running, do not start another build in any \
+directory, and do not edit files or commit in the directory where the task runs, because \
+a commit hook can run Gradle.  In the same directory, another build can rewrite a file \
+that the tests are using, such as a jar file, and then tests fail for a reason that has \
+nothing to do with the code, as with a \`NoClassDefFoundError\`.  In another directory, \
+another build can change a sibling directory that both builds use, as when each build of \
+the Checker Framework updates \`../jdk\`, and its load can make a test time out or report \
+a warning that type-checking was slow.  Disregard the result of a run that was disturbed \
+in any of these ways, and run the task again.
 
 To edit files or commit while a long task runs, run \
 the long task in a separate worktree:  commit your own changes first (but not any \
@@ -7050,12 +7056,9 @@ initialize the submodule, or run the task in the working copy instead.  \
 Gradle writes the test reports of that run under WORKTREE, as in \
 \`WORKTREE/framework/build/test-results/test\`, so read the reports there; those in the \
 working copy are from an earlier run.  When you no longer need the worktree or its test \
-reports, remove it with \`git worktree remove --force WORKTREE\`.  Even though the long \
-task runs in a separate worktree, do not start another build until the task finishes, \
-except for a build that a commit hook runs.  Another build can change a sibling \
-directory that both builds use, as when each build of the Checker Framework updates \
-\`../jdk\`, and its load can make a test time out or report a warning that \
-type-checking was slow."
+reports, remove it with \`git worktree remove --force WORKTREE\`.  While the long task \
+runs in the worktree, you are permitted to commit in the working copy even if a commit \
+hook runs a build, but do not start any other build."
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
