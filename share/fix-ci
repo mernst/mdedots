@@ -349,7 +349,10 @@
 # change in place and exits with a failure status, without running Claude Code.  This
 # gives Claude Code the command, its exit status, the end of its output (at most 100 lines
 # and 16384 bytes, omitting nested shell tracing as for a rerun script), and the file
-# that holds its whole output.  If the hooks succeed on HEAD, and HEAD is the head commit
+# that holds its whole output.  If the hook `shellcheck` reported problems, this also gives
+# Claude Code a command that runs that hook on only the files that have the problems,
+# because running it on every file can take minutes.
+# If the hooks succeed on HEAD, and HEAD is the head commit
 # of the pull request, which CI tested, this tells Claude Code that they fail in CI but
 # not on this machine.  If they succeed on HEAD and HEAD is another commit, as when HEAD
 # has a commit that is not pushed, this tells Claude Code that the difference between
@@ -6179,6 +6182,10 @@ failed_hooks_line_re='^  ([^ ].*): (timed out, )?not transient(;.*)?; failed hoo
 # "markdownlint-cli2" or "gradle-spotless".
 hook_id_re='^[A-Za-z0-9_.+@:-]+$'
 
+# Matches a file's path that the shell does not treat specially and that a program does not
+# treat as an option, such as "ci/test.sh".
+plain_path_re='^[A-Za-z0-9_./][A-Za-z0-9_./+@:,-]*$'
+
 # Matches a hook's id that names a hook that runs a build tool, such as
 # "gradle-spotless", whose run waits for build-slot.
 build_hook_re='gradle|spotless|maven|mvn'
@@ -6262,6 +6269,64 @@ hook_script() {
     echo 'exit "$status"'
   else
     printf '%s %s\n' "$base" "$*"
+  fi
+}
+
+# Prints a command that runs the hook `shellcheck` on only the files in which it reported a
+# problem, such as "prek run shellcheck --files ci/test.sh".  $1 is the script that runs
+# every hook, such as "prek run --all-files --show-diff-on-failure"; file $2 holds the
+# output of a run of the hooks; and $3 is the directory in which the hooks ran.  The
+# command has each option of $1, such as "--hook-stage manual", except the option that
+# selects every file, which conflicts with `--files`, and `--show-diff-on-failure`, which
+# would show the uncommitted fix that the command checks.
+# Prints nothing if any of these is true:
+#  * The output reports no problem of `shellcheck`.
+#  * $1 does not select every file with `--all-files` or `-a`.
+#  * `shellcheck` reported a problem in a nested project of `prek`, because `prek` prints
+#    the path of such a file relative to the nested project, not relative to $3.
+#  * Some file with a problem does not exist in $3 or has a name that contains a character
+#    that the shell might treat specially.
+#  * The command is longer than 4096 characters.  The prompt of Claude Code, which contains
+#    the command, is one argument, whose length Linux limits to 128 KiB.
+shellcheck_files_command() {
+  local base=$1 output_file=$2 toplevel=$3 names file word command
+  local words=() command_words=() problem_files=() all_files=false
+  read -r -a words <<< "$base"
+  for word in "${words[@]}"; do
+    case $word in
+      --all-files | -a) all_files=true ;;
+      --show-diff-on-failure) ;;
+      *) command_words+=("$word") ;;
+    esac
+  done
+  [ "$all_files" = true ] || return 0
+  # A line such as "  In ci/test.sh line 12:" starts each problem in the hook's output.
+  # In a repository that has nested configuration files, `prek` indents the output of each
+  # hook further, under an unindented line that names the project, such as "× sub" or, for
+  # the top-level project, "× <workspace>".
+  names=$(strip_ansi "$output_file" | awk '
+    /^[^ ]/ { workspace = ($0 ~ / <workspace>$/) }
+    /^ *- hook id: / {
+      shellcheck = ($0 ~ /: shellcheck *$/)
+      nested = ($0 ~ /^ / && !workspace)
+    }
+    shellcheck && /^ *In .+ line [0-9]+:$/ {
+      if (nested) nested_problem = 1
+      sub(/^ *In /, "")
+      sub(/ line [0-9]+:$/, "")
+      print
+    }
+    END { exit nested_problem }') || return 0
+  [ -n "$names" ] || return 0
+  while IFS= read -r file; do
+    if ! [[ $file =~ $plain_path_re ]] || ! [ -f "$toplevel/$file" ]; then
+      return 0
+    fi
+    problem_files+=("$file")
+  done < <(sort -u <<< "$names")
+  command="${command_words[*]} shellcheck --files ${problem_files[*]}"
+  if [ "${#command}" -le 4096 ]; then
+    printf '%s\n' "$command"
   fi
 }
 
@@ -6370,7 +6435,7 @@ which CI tested.  A difference between them, which \`git diff $pr_head HEAD\` sh
 might be what makes the hooks succeed on HEAD"
   fi
   local script_file output_file runner=() status state_before start_seconds
-  local timeout_note restored_note result
+  local timeout_note restored_note result quick_command
   # For each linter in rewrap_hook_line_res, the index of the first script whose run
   # failed and whose output shows that the linter's hook failed and reported that a line
   # is too long, or the empty string if there is none.
@@ -6462,6 +6527,21 @@ $output_file holds its whole output.  The end of its output (at most 100 lines a
 16384 bytes) was:
 
 $(output_end_without_nested_trace "$output_file" 100 | tail -c 16384)"
+      quick_command=$(shellcheck_files_command "${bases[i]}" "$output_file" "$toplevel")
+      if [ -n "$quick_command" ]; then
+        result+="
+
+Running the hook \`shellcheck\` on every file can take minutes.  To check a fix of the \
+problems that it reported, run this command in the same directory, which checks only the \
+files that have those problems.  If you change another shell script, add its name to the \
+command.  The command can report a problem that the run on every file does not, such as \
+SC1091 (\"was not specified as input\") or SC2154 (\"referenced but not assigned\"), \
+because \`shellcheck\` might not read a file that a script sources unless the command names \
+that file.  Do not change code or suppress a warning because of such a problem; instead, \
+add the name of the sourced file to the command.
+
+$quick_command"
+      fi
     fi
     failed_hooks_context+="
 
