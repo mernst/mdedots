@@ -169,7 +169,9 @@
 #    again after the new CI run finishes.  But if `git-pull-upstream` failed, this runs
 #    Claude Code.
 #  * If some script fails, or some job's formatting check failed and this did not run
-#    the Gradle tasks of the formatting checks, this runs Claude Code.
+#    the Gradle tasks of the formatting checks, this runs Claude Code, unless it pushes
+#    the changes of hooks and they fix every failure (see "Committing the changes of
+#    hooks" below).
 #    It gives Claude Code each script that failed, the end of each one's output, and the
 #    file that holds each one's whole output.  If this ran the Gradle tasks of the
 #    formatting checks and they succeeded, it tells Claude Code that the formatting
@@ -492,6 +494,10 @@
 # hooks on HEAD (described above) changes only tracked files, does not time out, and runs
 # only the hooks of jobs whose lines have that form and name as failed only the hook that
 # modified files, this saves the hooks' changes before it restores the files to HEAD.
+# It also does so when it reruns on HEAD a failed step that runs every hook, because
+# `git-pull-upstream` changed the pull request's branch (described under "Rerunning the
+# failed steps" above), if the jobs' lines have that form and the hooks that fail in the
+# rerun are exactly those that the lines name.
 # After it runs the failed hooks of every job, this applies the saved changes of every
 # such run, and checks, for each such job, that the changed files include each file that
 # the job's CI log shows a diff of (as for pushing a held commit of the formatter's
@@ -502,7 +508,8 @@
 # the changes of hook ruff-format", and pushes the commit to the pull request's branch,
 # which starts a new CI run, and tells Claude Code so.  If the push succeeds,
 # `git-pull-upstream` did not fail, the rerunning of the failed steps left nothing for
-# Claude Code to do, and each job that a rerun does not fix is one whose hooks' changes
+# Claude Code to do other than those hooks' changes, and each job that a rerun does not
+# fix is one whose hooks' changes
 # the commit holds, then this exits without running Claude Code, and you can run this
 # command again after the new CI run finishes.  This does not commit the changes if a
 # formatting check also fails on the default branch, if it
@@ -967,6 +974,9 @@
 #    a version of it that does not recognize formatting checks does.
 #  * `rerun-failed-ci` says that some job whose formatting check failed also failed the
 #    same way, or possibly the same way, on the default branch.
+#  * This saved the changes of the hooks that failed when it reran the failed steps, and
+#    each job that a rerun does not fix is one of those hooks' jobs.  Then this commits
+#    those changes instead (see "Committing the changes of hooks" above).
 #  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
 #    would cancel the CI run that the push starts.
 #  * `compile-project` is not on the PATH.
@@ -1286,6 +1296,11 @@ reformat_and_push() {
   fi
   if default_branch_failure_contains "; formatting check failed: "; then
     echo "$PROGRAM: a formatting check also fails on the default branch, so this did not reformat." >&2
+    return 0
+  fi
+  if [ "$rerun_failed_only_recorded_hooks" = true ] \
+    && only_hook_change_failures "$(printf '%s\n' "${hook_change_jobs[@]}")"; then
+    echo "$PROGRAM: this can commit the changes of the hooks that failed, so this did not reformat." >&2
     return 0
   fi
   if [ -n "$blocked_context" ]; then
@@ -5182,6 +5197,11 @@ coverage_goals_test_methods() {
 # string if rerun_failed_steps did not run.
 rerun_steps_context=""
 
+# True if rerun_steps_context describes only failures of hooks whose changes
+# record_rerun_hook_changes recorded, so that Claude Code has nothing to do for
+# rerun_steps_context if commit_hook_changes pushes those changes.
+rerun_failed_only_recorded_hooks=false
+
 # The commit on which rerun_failed_steps reran the script of some failed step, such as
 # "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d", or the empty string if it reran none.  A
 # run of the Gradle formatting tasks does not count as a rerun of a failed step.
@@ -5654,6 +5674,8 @@ If no failure recurs, change no code."
     printf '%s\n' "$formatting_steps" >&2
   fi
   local n=0 step_json state_before
+  # The number of scripts that failed whose changes record_rerun_hook_changes recorded.
+  local recorded_count=0
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # True if this ran the script of step "formatting check", which runs formatting_tasks.
@@ -5738,6 +5760,11 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
         reran_hook_jobs+="$job"$'\n'
       done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
     fi
+    if [ "$hook" = true ]; then
+      # The hooks' changes, which commit_hook_changes can reapply after
+      # restore_hook_changes restores the files.
+      diff_for_apply HEAD > "$tmp_dir/step-$n.patch"
+    fi
     if [ "$hook" = true ] \
       && restore_hook_changes "$state_before" \
         "the script of failed step \"$step\" of $jobs (exit status $status)"; then
@@ -5769,6 +5796,11 @@ $restored_files
     fi
     if step_timed_out "$status" "$start_seconds"; then
       timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` stopped it"
+    fi
+    if [ -n "$hook_note" ] && [ -z "$timeout_note" ] \
+      && record_rerun_hook_changes "$(jq -r '.jobs // [] | .[]' <<< "$step_json")" \
+        "$(< "$script_file")" "$shell" "$step_output_file" "$tmp_dir/step-$n.patch"; then
+      recorded_count=$((recorded_count + 1))
     fi
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
@@ -5951,6 +5983,9 @@ $formatting_steps"
 $pushed${quick_jobs_note}${failure}${formatting_note}
 
 Fix each failure that recurs, commit, and push.  If no failure recurs, change no code."
+    if [ "$recorded_count" -eq "$failure_count" ] && [ -z "$formatting_note" ]; then
+      rerun_failed_only_recorded_hooks=true
+    fi
     return 0
   fi
   # Text for Claude Code about the scripts that this reran, all of which succeeded.
@@ -6342,14 +6377,17 @@ failed_hooks_context=""
 # string if there is no such job.
 hooks_succeeded_jobs=""
 
-# For each run of run_failed_hooks whose changes commit_hook_changes can commit:  a file
+# For each run of run_failed_hooks, and for each rerun by rerun_failed_steps of a step that
+# runs every hook, whose changes commit_hook_changes can commit:  a file
 # that holds the changes, as `diff_for_apply HEAD` printed them before
 # restore_hook_changes restored the files, the script and the shell of the run, the ids
 # of its hooks, separated by spaces, such as "ruff-format", and the names of the jobs
 # whose hooks it ran, one per line.  A run qualifies if it changed only tracked files,
 # did not time out, and ran only the hooks of jobs whose lines in the output of
 # `rerun-failed-ci` match hook_only_formatting_line_re and name as failed only the hook
-# that modified files.
+# that modified files.  A rerun of a step that runs every hook qualifies if instead the
+# only hooks that failed in it are those that failed in the jobs (see
+# record_rerun_hook_changes); then the script here runs only those hooks.
 hook_change_patches=()
 hook_change_scripts=()
 hook_change_shells=()
@@ -6375,6 +6413,57 @@ only_hook_modified_files() {
     done <<< "$rerun_output"
     [ "$found" = true ] || return 1
   done <<< "$1"
+}
+
+# Prints, one per line and sorted, the hooks that `rerun-failed-ci` reports as failed in
+# the jobs named in $1, one per line, such as "ruff-format".  Each job must satisfy
+# only_hook_modified_files, so exactly one hook failed in each.
+hooks_that_modified_files() {
+  local line
+  while IFS= read -r line; do
+    if [[ $line =~ $hook_only_formatting_line_re ]] \
+      && grep -q -x -F -e "${BASH_REMATCH[1]}" <<< "$1"; then
+      printf '%s\n' "${BASH_REMATCH[2]}"
+    fi
+  done <<< "$rerun_output" | sort -u
+}
+
+# Prints, one per line and sorted, the ids of the hooks that failed in the run of prek or
+# pre-commit whose output file $1 holds.  Each has a line such as "- hook id:
+# ruff-format".  The diff that `--show-diff-on-failure` prints, which can contain such
+# lines, does not count.
+failed_hook_ids() {
+  strip_ansi "$1" | sed -n \
+    -e '/^All changes made by hooks:/q' \
+    -e 's/^ *- hook id: \([^ ]*\) *$/\1/p' | sort -u
+}
+
+# Makes commit_hook_changes commit the changes that hooks made when rerun_failed_steps
+# reran a step that runs every hook, and returns 0.  $1 is the names of the CI jobs that
+# ran the step, one per line; $2 is the script of the step, such as "prek run --all-files
+# --show-diff-on-failure"; $3 is the shell that runs it; file $4 holds the output of the
+# rerun; and file $5 holds the changes, as `diff_for_apply HEAD` printed them.  Appends to
+# hook_change_patches and the arrays that parallel it.  The recorded script runs only the
+# hooks that failed.
+# Records nothing and returns 1 if `rerun-failed-ci` reports, for some of the jobs, a
+# failure other than that a hook modified files, or if the hooks that failed in the rerun
+# are not those that failed in the jobs.  The changes might then include those of a hook
+# that did not fail in CI.
+record_rerun_hook_changes() {
+  local ids
+  only_hook_modified_files "$1" || return 1
+  ids=$(hooks_that_modified_files "$1")
+  if [ -z "$ids" ] || [ "$(failed_hook_ids "$4")" != "$ids" ] \
+    || grep -q -v -E -e "$hook_id_re" <<< "$ids"; then
+    return 1
+  fi
+  local id_words
+  mapfile -t id_words <<< "$ids"
+  hook_change_patches+=("$5")
+  hook_change_scripts+=("$(hook_script "$2" "${id_words[@]}")")
+  hook_change_shells+=("$3")
+  hook_change_hooks+=("${id_words[*]}")
+  hook_change_jobs+=("$1")
 }
 
 # Prints the script that runs the hooks whose ids are $2, $3, and so on, given the script
@@ -8419,8 +8508,7 @@ reports_only_formatting_failure() {
 # The following files had format violations:".  Returns 1 otherwise.  A line that reports
 # another formatter, such as Black's "would reformat src/a.py", or a pre-commit or prek
 # hook, as in "; formatting check failed: hook ruff-format modified files", does not
-# qualify, because `compile-project --format` runs only the formatter that the buildfile
-# configures, which need not be that formatter.
+# qualify, because `compile-project --format` need not run that formatter.
 reports_only_spotless_failure() {
   local line=$1
   reports_only_formatting_failure "$line" \
@@ -8624,7 +8712,8 @@ hook_change_pushed=false
 hook_change_fixed_jobs=""
 
 # Commits and pushes the changes that hooks of prek or pre-commit made when
-# run_failed_hooks ran them, for each run that hook_change_patches records.  Applies those
+# run_failed_hooks or rerun_failed_steps ran them, for each run that hook_change_patches
+# records.  Applies those
 # changes, runs the same hooks again, and if they then succeed and change no file, and
 # the commit changes each file that the hooks modified in CI, commits the changes with
 # a message such as "Apply the changes of hook ruff-format" and pushes the commit to the
@@ -8777,20 +8866,20 @@ files:
   ${commit_files//$'\n'/$'\n'  }
 
 The hooks then succeeded, so \`fix-ci\` committed the changes as commit $commit and \
-pushed that commit, which started a new CI run.  So rerun no job, and do not make those \
-changes again.  Fix each other failure that is not transient, commit, and push."
+pushed that commit, which is HEAD now and which started a new CI run.  So rerun no job, \
+and do not make those changes again.  Fix each other failure that is not transient, commit, and push."
 }
 
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
-# that a rerun does not fix, and each such job is in $hook_change_fixed_jobs.  That is,
+# that a rerun does not fix, and each such job is in $1, one per line.  That is,
 # each line that not_transient_line_re matches, and there is at least one, names such a
-# job.  run_failed_hooks recorded a job only if its line matches
+# job.  run_failed_hooks or rerun_failed_steps recorded a job only if its line matches
 # hook_only_formatting_line_re and names no other failed hook.  Returns 1 otherwise.
 only_hook_change_failures() {
   local line found=false
   while IFS= read -r line; do
     if ! [[ $line =~ $hook_only_formatting_line_re ]] \
-      || ! grep -q -x -F -e "${BASH_REMATCH[1]}" <<< "$hook_change_fixed_jobs"; then
+      || ! grep -q -x -F -e "${BASH_REMATCH[1]}" <<< "$1"; then
       return 1
     fi
     found=true
@@ -9182,8 +9271,8 @@ fi
 commit_hook_changes
 if [ "$hook_change_pushed" = true ] \
   && [ -z "$pull_upstream_context" ] \
-  && [ -z "$rerun_steps_context" ] \
-  && only_hook_change_failures; then
+  && { [ -z "$rerun_steps_context" ] || [ "$rerun_failed_only_recorded_hooks" = true ]; } \
+  && only_hook_change_failures "$hook_change_fixed_jobs"; then
   echo "$PROGRAM: the only failures that are not transient are of hooks that modified files, and the push of their changes fixes them, so this does not run Claude." >&2
   echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that those failures hid." >&2
   exit 0

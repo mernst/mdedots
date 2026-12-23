@@ -2065,6 +2065,101 @@ class ShellcheckFilesCommandTest(unittest.TestCase):
                 self.assertEqual(self.command(output), [])
 
 
+class RecordRerunHookChangesTest(unittest.TestCase):
+    """Tests of record_rerun_hook_changes."""
+
+    SCRIPT = "prek run --all-files --show-diff-on-failure"
+    """The script of the step that runs every hook."""
+
+    JOB_LINE = (
+        "  prek: not transient; formatting check failed: hook ruff-format modified files;"
+        " failed hooks: ruff-format"
+    )
+    """The line of `rerun-failed-ci` that reports that `ruff-format` failed in job "prek"."""
+
+    OUTPUT = """\
+        ruff check.....................Passed
+        ruff format....................Failed
+        - hook id: ruff-format
+        - files were modified by this hook
+
+          1 file reformatted
+        shellcheck.....................Passed
+        """
+    """The output of a rerun in which only `ruff-format` fails."""
+
+    def record(
+        self, output: str = OUTPUT, rerun_output: str = JOB_LINE, script: str = SCRIPT
+    ) -> list[str]:
+        """Return what record_rerun_hook_changes records for the job "prek".
+
+        Args:
+            output: the output of the rerun of the step, which can be indented
+            rerun_output: the output of `rerun-failed-ci`
+            script: the script of the step
+
+        Returns:
+            the patch, the shell, the hooks, the jobs, and then each line of the script, or an empty
+            list if the function records nothing
+        """
+        program = "".join(
+            variable_assignment(name) for name in ("hook_id_re", "hook_only_formatting_line_re")
+        )
+        program += "".join(
+            function_definition(name)
+            for name in (
+                "strip_ansi",
+                "only_hook_modified_files",
+                "hooks_that_modified_files",
+                "failed_hook_ids",
+                "hook_script",
+                "record_rerun_hook_changes",
+            )
+        )
+        program += """
+            rerun_output=$1
+            record_rerun_hook_changes prek "$2" "bash -e {0}" "$3" step-1.patch || exit 0
+            printf '%s\n' "${hook_change_patches[@]}" "${hook_change_shells[@]}" \
+              "${hook_change_hooks[@]}" "${hook_change_jobs[@]}" "${hook_change_scripts[@]}"
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            output_file = Path(directory) / "step-1.out"
+            output_file.write_text(textwrap.dedent(output), encoding="utf-8")
+            return run_bash(program, rerun_output, script, output_file)
+
+    def test_recorded(self):
+        """The recorded script runs only the hook that failed."""
+        self.assertEqual(
+            self.record(),
+            ["step-1.patch", "bash -e {0}", "ruff-format", "prek", f"{self.SCRIPT} ruff-format"],
+        )
+
+    def test_color(self):
+        """An ANSI escape sequence does not hide a hook."""
+        output = "\x1b[2m- hook id: ruff-format\x1b[0m\n"
+        self.assertEqual(self.record(output)[2:3], ["ruff-format"])
+
+    def test_diff(self):
+        """A line of the diff that prek prints after the hooks' output does not name a hook."""
+        output = textwrap.dedent(self.OUTPUT) + "All changes made by hooks:\n- hook id: shfmt\n"
+        self.assertEqual(self.record(output)[2:3], ["ruff-format"])
+
+    def test_other_hook_fails_on_head(self):
+        """Nothing is recorded if a hook that did not fail in CI fails in the rerun."""
+        output = textwrap.dedent(self.OUTPUT) + "shfmt....Failed\n- hook id: shfmt\n"
+        self.assertEqual(self.record(output), [])
+
+    def test_hook_does_not_fail_on_head(self):
+        """Nothing is recorded if the hook that failed in CI is not the one that fails."""
+        self.assertEqual(self.record("shfmt....Failed\n- hook id: shfmt\n"), [])
+
+    def test_other_failure_in_ci(self):
+        """Nothing is recorded if the job has another failure, which the changes do not fix."""
+        for suffix in (", shellcheck", "; error: a.py:3: bad"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.record(rerun_output=self.JOB_LINE + suffix), [])
+
+
 class CommaSeparatedTest(unittest.TestCase):
     """Tests of comma_separated."""
 
