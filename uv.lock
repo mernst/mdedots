@@ -70,6 +70,7 @@ source = { virtual = "." }
 dev = [
     { name = "pymarkdownlnt" },
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "ty" },
 ]
 
@@ -79,6 +80,7 @@ dev = [
 dev = [
     { name = "pymarkdownlnt", specifier = ">=0.9.33" },
     { name = "pytest", specifier = ">=9.2.0" },
+    { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "ty", specifier = ">=1.0.0" },
 ]
 

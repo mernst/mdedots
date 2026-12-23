@@ -20,6 +20,14 @@ XTerm*faceName: Inconsolata
 #ifdef sl7
 XTerm*faceSize: 20
 XTerm*VT100.geometry: 80x36
+/*
+! Make the mouse pointer (the I-beam) more prominent.  By default, xterm uses
+! a tiny built-in pointer that does not scale.  The pointer sizes that the
+! Adwaita theme provides are 24, 30, 36, 48, 72, and 96.
+! Xcursor.size affects every X program that uses the Xcursor library.
+*/
+XTerm*cursorTheme: Adwaita
+Xcursor.size: 36
 #else
 XTerm*faceSize: 10
 #endif

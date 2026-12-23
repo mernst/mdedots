@@ -1,27 +1,79 @@
-"""Tests for the shell functions of fix-ci that find the variables that a CI step exports.
+"""Tests for some of the shell functions of fix-ci.
 
 fix-ci cannot be sourced, because it acts on a pull request when it runs.  Therefore, each test
 runs only the definitions of the functions under test, which it extracts from the text of fix-ci.
 """
 
+import functools
+import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
+from typing import ClassVar, NamedTuple
 
 FIX_CI = Path(__file__).parent / "fix-ci"
 
-FUNCTION_NAMES = (
+STEP_ASSIGNMENTS_FUNCTIONS = (
     "without_comments",
     "script_assignments",
     "called_scripts",
     "process_assignments",
+    "overridden_variables",
     "step_assignments",
-    "step_exports",
-    "step_undetermined_exports",
 )
-"""The names of the functions under test and of each function of fix-ci that they call."""
+"""The names of step_assignments and of each function of fix-ci that it calls."""
+
+JOB_EXPORTS_FUNCTIONS = (
+    *STEP_ASSIGNMENTS_FUNCTIONS,
+    "config_exports",
+    "job_exports",
+)
+"""The names of job_exports and of each function of fix-ci that it calls."""
+
+CIRCLECI_CONFIG = ".circleci/config.yml"
+"""The path of the CircleCI configuration, relative to the top-level directory."""
+
+GITHUB_WORKFLOW = ".github/workflows/test.yml"
+"""The path of a GitHub Actions workflow, relative to the top-level directory."""
+
+FAILED_STEP: dict[str, str | None] = {
+    "job": "test",
+    "url": "https://github.com/ORG/REPO/actions/runs/123/job/456",
+    "step": "Run tests",
+    "script": "./gradlew test",
+}
+"""A failed step of GitHub Actions, in the format of `rerun-failed-ci --failed-steps-file`."""
+
+CIRCLECI_FAILED_STEP: dict[str, str | None] = {
+    **FAILED_STEP,
+    "url": "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/WORKFLOW/jobs/123",
+}
+"""A failed step of CircleCI, in the format of `rerun-failed-ci --failed-steps-file`."""
+
+GH_STUB = """
+gh() {
+  local json
+  case "$1 $2" in
+    "pr view") json=$PR ;;
+    "pr list") json=$PRS ;;
+    "repo view") json=$REPO ;;
+    "api graphql")
+      if [ -z "$VIEWER_RESPONSE" ]; then echo '{"message": "Bad credentials"}'; return 1; fi
+      json=$VIEWER_RESPONSE ;;
+  esac
+  while [ "$1" != --jq ]; do shift; done
+  jq -r "$2" <<< "$json"
+}
+"""
+"""A shell function that replaces the program `gh`.
+
+It applies the `--jq` filter to the JSON that an environment variable holds.
+"""
 
 
 def function_definition(name: str) -> str:
@@ -42,84 +94,367 @@ def function_definition(name: str) -> str:
     return match.group()
 
 
-class StepExportsTest(unittest.TestCase):
-    """Tests of step_exports and step_undetermined_exports."""
+def shell_assignment(name: str) -> str:
+    """Return the assignment in fix-ci that sets a shell variable to a program.
+
+    Args:
+        name: the name of a variable, such as "config_exports_py", whose assignment starts with a
+            line "NAME='" and ends with the next "'"
+
+    Returns:
+        the text of the assignment
+    """
+    pattern = rf"^{re.escape(name)}='\n[^']*'\n"
+    match = re.search(pattern, FIX_CI.read_text(encoding="utf-8"), re.MULTILINE)
+    if match is None:
+        message = f"fix-ci does not set {name}"
+        raise AssertionError(message)
+    return match.group()
+
+
+def write_files(toplevel: Path, files: dict[str, str]) -> None:
+    """Write files, creating each directory that does not exist.
+
+    Args:
+        toplevel: the directory that contains the files
+        files: the contents of each file, indexed by the file's path relative to `toplevel`, such
+            as "ci/test.sh"
+    """
+    toplevel.mkdir(exist_ok=True)
+    for path, contents in files.items():
+        file = toplevel / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(textwrap.dedent(contents) + "\n", encoding="utf-8")
+
+
+@functools.cache
+def environment_for_other_repository() -> dict[str, str]:
+    """Return the environment variables, without those that tell git which repository to use.
+
+    Git sets variables such as GIT_DIR when it runs a hook.  They take precedence over the
+    current directory, so a git command that a test runs would change the wrong repository.
+
+    Returns:
+        the value of each variable, indexed by the variable's name
+    """
+    names = subprocess.run(
+        ["git", "rev-parse", "--local-env-vars"],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=30,
+    ).stdout.split()
+    return {name: value for name, value in os.environ.items() if name not in names}
+
+
+def run_bash(program: str, *args: str | Path, cwd: Path | None = None) -> list[str]:
+    """Return the lines that a Bash program prints to standard output.
+
+    Args:
+        program: the text of a Bash program
+        args: the arguments of the program, which are "$1", "$2", and so forth
+        cwd: the directory in which to run the program, or None for the current directory
+
+    Returns:
+        the lines of standard output
+
+    Raises:
+        AssertionError: if the program prints anything to standard error
+    """
+    result = subprocess.run(
+        ["bash", "-c", program, "bash", *args],
+        capture_output=True,
+        check=False,
+        cwd=cwd,
+        env=environment_for_other_repository(),
+        text=True,
+        timeout=30,
+    )
+    if result.stderr:
+        raise AssertionError(result.stderr)
+    return result.stdout.splitlines()
+
+
+def variable_assignment(name: str) -> str:
+    """Return the assignment of a shell variable in fix-ci.
+
+    Args:
+        name: the name of a variable that a line "NAME=VALUE" of fix-ci assigns
+
+    Returns:
+        the text of the first such line
+    """
+    match = re.search(rf"^{re.escape(name)}=.*\n", FIX_CI.read_text(encoding="utf-8"), re.MULTILINE)
+    if match is None:
+        message = f"fix-ci does not assign {name}"
+        raise AssertionError(message)
+    return match.group()
+
+
+class JtregContextTest(unittest.TestCase):
+    """Tests of set_jtreg_context."""
+
+    def jtreg_context(self, version_line: str, test_root: str = "a/TEST.ROOT") -> tuple[str, str]:
+        """Run set_jtreg_context in a repository.
+
+        Args:
+            version_line: the first line that `jtreg -version` prints, such as "jtreg 8.1+1"
+            test_root: the only file in the repository, as a path relative to its top-level
+                directory
+
+        Returns:
+            the value of variable jtreg_context, and the standard error
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory) / "repository"
+            file = repository / test_root
+            file.parent.mkdir(parents=True)
+            file.touch()
+            jtreg = Path(directory) / "bin" / "jtreg"
+            jtreg.parent.mkdir()
+            jtreg.write_text(f"#!/bin/sh\necho '{version_line}'\necho 'Installed in /x'\n")
+            jtreg.chmod(0o755)
+            environment = environment_for_other_repository()
+            script = f"""
+                git init -q && git add .
+                PROGRAM=fix-ci
+                jtreg_context=""
+                {function_definition("set_jtreg_context")}
+                set_jtreg_context
+                printf '%s' "$jtreg_context"
+            """
+            result = subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True,
+                check=False,
+                cwd=repository,
+                env={**environment, "PATH": f"{jtreg.parent}:{environment['PATH']}"},
+                text=True,
+                timeout=30,
+            )
+        return result.stdout, result.stderr
+
+    def test_old_version(self):
+        """A jtreg before version 6.1 yields a text for Claude Code and a warning."""
+        for line, version in (
+            ("jtreg, version 5.1 src b01", "5.1"),
+            ("jtreg, version 4.2 fcs b16", "4.2"),
+            ("jtreg 6+1", "6"),
+        ):
+            with self.subTest(line=line):
+                context, warning = self.jtreg_context(line)
+                self.assertIn(f"PATH is version {version}.  ", context)
+                self.assertIn("23, pass `-vmoption:-Djava.security.manager=allow` to", context)
+                self.assertIn("pass `-othervm` in place of `-agentvm`", context)
+                self.assertIn("`-cpa:PATH`", context)
+                self.assertRegex(context, r"script named `jtreg` that runs `/\S*/bin/jtreg` with")
+                self.assertIn("`--no-daemon`", context)
+                self.assertIn(
+                    f"fix-ci: jtreg {version}, which is on the PATH, cannot run tests in"
+                    " `-agentvm` mode with JDK 18 or later;",
+                    warning,
+                )
+
+    def test_new_version(self):
+        """A jtreg of version 6.1 or later yields nothing."""
+        for line in ("jtreg 6.1+1", "jtreg 7.5.2+1", "jtreg 8+2", "jtreg 10.1+1"):
+            with self.subTest(line=line):
+                self.assertEqual(self.jtreg_context(line), ("", ""))
+
+    def test_unknown_version(self):
+        """A jtreg whose version cannot be read yields nothing."""
+        self.assertEqual(self.jtreg_context("jtreg (unknown) (unknown)"), ("", ""))
+
+    def test_no_test_suite(self):
+        """A repository without a jtreg test suite yields nothing."""
+        self.assertEqual(self.jtreg_context("jtreg, version 5.1 src b01", "a/B.java"), ("", ""))
+
+    def test_test_suite_at_top_level(self):
+        """The root directory of the test suite can be the top level of the repository."""
+        context, _ = self.jtreg_context("jtreg, version 5.1 src b01", "TEST.ROOT")
+        self.assertNotEqual(context, "")
+
+
+def pull_request(number: int, owner: str | None, branch: str = "b") -> dict:
+    """Return a pull request, as a dict in the format of `gh pr view --json`.
+
+    The id of the owner of its base repository is "org".
+
+    Args:
+        number: the pull request's number
+        owner: the id of the owner of the head repository, or None if that repository was deleted
+        branch: the name of the head branch
+
+    Returns:
+        the pull request, with keys such as "number" and "headRefOid"
+    """
+    return {
+        "number": number,
+        "headRefOid": f"oid{number}",
+        "headRefName": branch,
+        "baseRefName": "main",
+        "headRepository": None if owner is None else {"id": f"{owner}/repository"},
+        "headRepositoryOwner": None if owner is None else {"id": owner},
+        "isCrossRepository": owner != "org",
+    }
+
+
+class OtherOpenPrsTest(unittest.TestCase):
+    """Tests of other_open_prs."""
+
+    def trusted(self, pr: dict, others: list[dict], viewer: str | None) -> dict[int, bool]:
+        """Return whether other_open_prs trusts each pull request that it prints.
+
+        Args:
+            pr: the pull request of the current branch
+            others: the other open pull requests
+            viewer: the id of the logged-in user, or None if it cannot be read
+
+        Returns:
+            a dict from the number of each pull request to True if its head branch is trusted
+        """
+        response = "" if viewer is None else json.dumps({"data": {"viewer": {"id": viewer}}})
+        environment = {
+            "PR": json.dumps(pr),
+            "PRS": json.dumps([pr, *others]),
+            "VIEWER_RESPONSE": response,
+        }
+        result = subprocess.run(
+            ["bash", "-c", GH_STUB + function_definition("other_open_prs") + "other_open_prs"],
+            capture_output=True,
+            check=True,
+            env={**os.environ, "pr_base_url": "https://github.com/org/repository", **environment},
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        lines = [line.split(" ") for line in result.stdout.splitlines()]
+        for number, oid, _, base in lines:
+            self.assertEqual(oid, f"oid{number}")
+            self.assertEqual(base, "main")
+        return {int(number): trusted == "true" for number, _, trusted, _ in lines}
+
+    def test_branch_in_base_repository(self):
+        """For a branch in the base repository, the logged-in user's own fork is trusted."""
+        others = [
+            pull_request(2, "org", "c"),
+            pull_request(3, "me"),
+            pull_request(4, "stranger"),
+            pull_request(5, None),
+        ]
+        self.assertEqual(
+            self.trusted(pull_request(1, "org"), others, "me"),
+            {2: True, 3: True, 4: False, 5: False},
+        )
+
+    def test_branch_in_fork(self):
+        """For a branch in a fork, every repository of the fork's owner is trusted."""
+        others = [pull_request(2, "org"), pull_request(3, "friend", "c"), pull_request(4, "me")]
+        self.assertEqual(
+            self.trusted(pull_request(1, "friend"), others, "me"), {2: True, 3: True, 4: True}
+        )
+
+    def test_unknown_viewer(self):
+        """If the logged-in user cannot be read, only the other two kinds are trusted."""
+        others = [pull_request(2, "org", "c"), pull_request(3, "me"), pull_request(4, None)]
+        self.assertEqual(
+            self.trusted(pull_request(1, "org"), others, None), {2: True, 3: False, 4: False}
+        )
+
+
+class ReadablePrsContextTest(unittest.TestCase):
+    """Tests of set_readable_prs_context."""
+
+    def readable_prs_context(self, prs: str | None) -> str:
+        """Return the value to which set_readable_prs_context sets readable_prs_context.
+
+        Args:
+            prs: what other_open_prs prints, or None if it fails
+
+        Returns:
+            the text for Claude Code
+        """
+        stub = "return 1" if prs is None else 'printf "%s" "$PRS"'
+        script = (
+            "set_pr_base() { pr_base_url=https://github.com/org/repository; }\n"
+            f"other_open_prs() {{ {stub}; }}\n"
+            f"{function_definition('set_readable_prs_context')}"
+            'set_readable_prs_context\nprintf "%s" "$readable_prs_context"'
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            check=True,
+            env={**os.environ, "PRS": prs or ""},
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def test_trusted(self):
+        """The text names each pull request whose branch is trusted, and no other."""
+        context = self.readable_prs_context("2 aaa true main\n3 bbb false main\n4 ccc true main\n")
+        self.assertIn("read only these:  #2, #4.", context)
+        self.assertNotIn("#3", context)
+
+    def test_none_trusted(self):
+        """If no branch is trusted, or there is no pull request, the text permits none."""
+        for prs in ("3 bbb false main\n", ""):
+            with self.subTest(prs=prs):
+                context = self.readable_prs_context(prs)
+                self.assertIn("read no other pull request", context)
+                self.assertNotIn("#", context)
+
+    def test_unreadable(self):
+        """If the pull requests cannot be read, the text permits none."""
+        self.assertIn("read no other pull request", self.readable_prs_context(None))
+
+    def test_prompt(self):
+        """The text takes precedence over the text above it, so only the closing request follows."""
+        self.assertIn(
+            "${readable_prs_context}\n\nWhen you have", FIX_CI.read_text(encoding="utf-8")
+        )
+
+
+class StepAssignmentsTest(unittest.TestCase):
+    """Tests of step_assignments."""
 
     @classmethod
     def setUpClass(cls):
         """Extract the functions under test."""
-        cls.functions = "".join(function_definition(name) for name in FUNCTION_NAMES)
+        cls.program = variable_assignment("shell_value_re")
+        cls.program += "".join(function_definition(name) for name in STEP_ASSIGNMENTS_FUNCTIONS)
 
-    def run_function(
-        self, function: str, step: str, files: dict[str, str] | None = None
+    def step_assignments(
+        self, step: str, files: dict[str, str] | None = None, configuration: str = ""
     ) -> list[str]:
-        """Return the lines that a function of fix-ci prints for a CI step.
+        """Return the lines that step_assignments prints for a CI step.
 
         Args:
-            function: the name of the function, "step_exports" or "step_undetermined_exports"
             step: the script of a CI step, such as "./ci/test.sh part1"
             files: the contents of each script of the repository, indexed by the script's path
                 relative to the top-level directory, such as "ci/test.sh"
+            configuration: the assignments that the CI configuration makes, one per line, as
+                config_exports prints them
 
         Returns:
-            the lines that the function prints, such as ["ORG_GRADLE_PROJECT_a=1"]
+            the lines that step_assignments prints, such as ["ORG_GRADLE_PROJECT_a=1"] or
+            ["`ORG_GRADLE_PROJECT_a=1` or `ORG_GRADLE_PROJECT_a=2`"]
         """
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
-            toplevel.mkdir()
-            for path, contents in (files or {}).items():
-                file = toplevel / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(contents + "\n", encoding="utf-8")
+            write_files(toplevel, files or {})
             step_file = Path(directory) / "step"
             step_file.write_text(step + "\n", encoding="utf-8")
-            result = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    self.functions + '"$3" "$1" "$2"',
-                    "bash",
-                    step_file,
-                    toplevel,
-                    function,
-                ],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=30,
+            return run_bash(
+                self.program + 'step_assignments "$@"', step_file, toplevel, configuration
             )
-        self.assertEqual(result.stderr, "")
-        return result.stdout.splitlines()
-
-    def step_exports(self, step: str, files: dict[str, str] | None = None) -> list[str]:
-        """Return the lines that step_exports prints for a CI step.
-
-        Args:
-            step: the script of a CI step, as for run_function
-            files: the contents of each script of the repository, as for run_function
-
-        Returns:
-            the assignments that step_exports prints, such as ["ORG_GRADLE_PROJECT_a=1"]
-        """
-        return self.run_function("step_exports", step, files)
-
-    def assert_undetermined(
-        self, expected: list[str], step: str, files: dict[str, str] | None = None
-    ) -> None:
-        """Assert that step_exports prints nothing and step_undetermined_exports prints `expected`.
-
-        Args:
-            expected: the lines that step_undetermined_exports should print
-            step: the script of a CI step
-            files: the contents of each script of the repository, as for run_function
-        """
-        self.assertEqual(self.step_exports(step, files), [])
-        self.assertEqual(self.run_function("step_undetermined_exports", step, files), expected)
 
     def test_step_script(self):
-        """step_exports prints each variable that the step's script exports, whatever its name."""
+        """step_assignments prints each variable that the step's script exports."""
         self.assertEqual(
-            self.step_exports("export ORG_GRADLE_PROJECT_a=1 && export B=2; ./gradlew test"),
+            self.step_assignments("export ORG_GRADLE_PROJECT_a=1 && export B=2; ./gradlew test"),
             ["ORG_GRADLE_PROJECT_a=1", "B=2"],
         )
 
@@ -127,13 +462,13 @@ class StepExportsTest(unittest.TestCase):
         """An `export` in a comment has no effect."""
         for step in ("# export A=1", "./gradlew test # export A=1"):
             with self.subTest(step=step):
-                self.assert_undetermined([], step)
+                self.assertEqual(self.step_assignments(step), [])
 
     def test_quoted_value(self):
-        """step_exports removes the quotes around a value that the shell does not change."""
-        for step in ('export A="1"', "export A='1'"):
+        """step_assignments removes the quotes around a value that the shell does not change."""
+        for step in ('export A="1"', "export A='1'", 'export A="1"; ./gradlew test'):
             with self.subTest(step=step):
-                self.assertEqual(self.step_exports(step), ["A=1"])
+                self.assertEqual(self.step_assignments(step), ["A=1"])
 
     def test_value_that_the_shell_changes(self):
         """A variable is undetermined if the shell computes its value."""
@@ -146,13 +481,27 @@ class StepExportsTest(unittest.TestCase):
             'A="1 2"',
             'A="unterminated',
             "A=(1)",
+            'A=1"2"',
+            "A='b;c'",
+            "A=`b`",
+            "A=b\\ c",
         ):
             with self.subTest(assignment=assignment):
-                shown = {'A="unterminated': 'A="', "A=(1)": "A=("}.get(assignment, assignment)
-                self.assert_undetermined([f"`{shown}`"], f"export {assignment}")
+                shown = {
+                    'A="unterminated': 'A="',
+                    "A=(1)": "A=(",
+                    "A=b\\ c": "A=b\\",
+                }.get(assignment, assignment)
+                self.assertEqual(self.step_assignments(f"export {assignment}"), [f"`{shown}`"])
+
+    def test_default_value(self):
+        """A default is undetermined, because the variable might already have a value."""
+        for value in ('"${A:-1}"', "${A:-1}", '"${A-1}"', '"${A:=1}"', '"${AB:-1}"'):
+            with self.subTest(value=value):
+                self.assertEqual(self.step_assignments(f"export A={value}"), [f"`A={value}`"])
 
     def test_repository_script(self):
-        """step_exports prints only Gradle properties from a script that the step names."""
+        """step_assignments prints only Gradle properties from a script that the step names."""
         files = {"ci/a.sh": "export JAVA21_HOME=/jdk21\nexport ORG_GRADLE_PROJECT_a=1"}
         for step in (
             "./ci/a.sh part1",
@@ -162,10 +511,10 @@ class StepExportsTest(unittest.TestCase):
             'bash "$PWD/ci/a.sh"',
         ):
             with self.subTest(step=step):
-                self.assertEqual(self.step_exports(step, files), ["ORG_GRADLE_PROJECT_a=1"])
+                self.assertEqual(self.step_assignments(step, files), ["ORG_GRADLE_PROJECT_a=1"])
 
     def test_ignored_repository_script(self):
-        """step_exports ignores a script that the step names in an unsupported way."""
+        """step_assignments ignores a script that the step names in an unsupported way."""
         export = "export ORG_GRADLE_PROJECT_a=1"
         files = {"ci/a.sh": export, "ci/a": export}
         for step in (
@@ -175,10 +524,10 @@ class StepExportsTest(unittest.TestCase):
             "./ci/missing.sh",
         ):
             with self.subTest(step=step):
-                self.assertEqual(self.step_exports(step, files), [])
+                self.assertEqual(self.step_assignments(step, files), [])
 
     def test_sourced_script(self):
-        """step_exports reads a script that a repository script sources."""
+        """step_assignments reads a script that a repository script sources."""
         for command in (
             'source "$SCRIPT_DIR"/env.sh',
             'source "$SCRIPT_DIR/env.sh"',
@@ -190,19 +539,21 @@ class StepExportsTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 files = {"ci/a.sh": command, "ci/env.sh": "export ORG_GRADLE_PROJECT_a=1"}
-                self.assertEqual(self.step_exports("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"])
+                self.assertEqual(
+                    self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"]
+                )
 
     def test_sourced_script_in_other_directory(self):
-        """step_exports uses the directory in the path of a sourced script."""
+        """step_assignments uses the directory in the path of a sourced script."""
         files = {
             "ci/a.sh": 'source "$SCRIPT_DIR/../lib/env.sh"',
             "ci/env.sh": "export ORG_GRADLE_PROJECT_wrong=1",
             "lib/env.sh": "export ORG_GRADLE_PROJECT_right=1",
         }
-        self.assertEqual(self.step_exports("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_right=1"])
+        self.assertEqual(self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_right=1"])
 
     def test_script_that_is_run(self):
-        """step_exports reads a script that a repository script runs, and what that one sources."""
+        """step_assignments reads a script that a repository script runs, and what it sources."""
         for command in (
             'exec "$SCRIPT_DIR"/b.sh part1',
             '"${SCRIPT_DIR}"/b.sh',
@@ -215,30 +566,32 @@ class StepExportsTest(unittest.TestCase):
                     "ci/b.sh": 'source "$SCRIPT_DIR"/env.sh',
                     "ci/env.sh": "export ORG_GRADLE_PROJECT_a=1",
                 }
-                self.assertEqual(self.step_exports("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"])
+                self.assertEqual(
+                    self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"]
+                )
 
     def test_script_that_is_not_run(self):
-        """step_exports ignores a script that a repository script only mentions."""
+        """step_assignments ignores a script that a repository script only mentions."""
         for command in ('cat "$SCRIPT_DIR"/b.sh', '# source "$SCRIPT_DIR"/b.sh'):
             with self.subTest(command=command):
                 files = {"ci/a.sh": command, "ci/b.sh": "export ORG_GRADLE_PROJECT_a=1"}
-                self.assertEqual(self.step_exports("./ci/a.sh", files), [])
+                self.assertEqual(self.step_assignments("./ci/a.sh", files), [])
 
     def test_cycle(self):
-        """step_exports reads each script once, even if two scripts source each other."""
+        """step_assignments reads each script once, even if two scripts source each other."""
         files = {
             "ci/a.sh": 'source "$SCRIPT_DIR"/b.sh\nexport ORG_GRADLE_PROJECT_a=1',
             "ci/b.sh": 'source "$SCRIPT_DIR"/a.sh\nexport ORG_GRADLE_PROJECT_b=2',
         }
         self.assertEqual(
-            self.step_exports("./ci/a.sh", files),
+            self.step_assignments("./ci/a.sh", files),
             ["ORG_GRADLE_PROJECT_a=1", "ORG_GRADLE_PROJECT_b=2"],
         )
 
     def test_script_that_runs_itself(self):
-        """step_exports terminates if a repository script runs itself."""
+        """step_assignments terminates if a repository script runs itself."""
         files = {"ci/a.sh": 'export ORG_GRADLE_PROJECT_a=1\n"$SCRIPT_DIR"/a.sh again'}
-        self.assertEqual(self.step_exports("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"])
+        self.assertEqual(self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"])
 
     def test_path_relative_to_toplevel(self):
         """A path in a repository script can be relative to the top-level directory."""
@@ -250,13 +603,15 @@ class StepExportsTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 files = {"ci/a.sh": command, "ci/env.sh": "export ORG_GRADLE_PROJECT_a=1"}
-                self.assertEqual(self.step_exports("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"])
+                self.assertEqual(
+                    self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"]
+                )
 
     def test_agreeing_assignments(self):
-        """step_exports prints a variable once if every assignment gives it the same value."""
+        """step_assignments prints a variable once if every assignment gives it the same value."""
         files = {"ci/a.sh": 'export ORG_GRADLE_PROJECT_v="25"\n./gradlew test'}
         self.assertEqual(
-            self.step_exports("export ORG_GRADLE_PROJECT_v=25 && ./ci/a.sh", files),
+            self.step_assignments("export ORG_GRADLE_PROJECT_v=25 && ./ci/a.sh", files),
             ["ORG_GRADLE_PROJECT_v=25"],
         )
 
@@ -270,21 +625,21 @@ class StepExportsTest(unittest.TestCase):
             ("export ORG_GRADLE_PROJECT_v=$JDK && ./ci/a.sh", "$JDK"),
         ):
             with self.subTest(step=step):
-                self.assert_undetermined(
-                    [f"`ORG_GRADLE_PROJECT_v={value}` or `ORG_GRADLE_PROJECT_v=8`"], step, files
+                self.assertEqual(
+                    self.step_assignments(step, files),
+                    [f"`ORG_GRADLE_PROJECT_v={value}` or `ORG_GRADLE_PROJECT_v=8`"],
                 )
 
     def test_script_disagrees_with_itself(self):
         """A variable is undetermined if one script gives it several values."""
-        self.assert_undetermined(["`V=8` or `V=25`"], "export V=8\nexport V=25")
+        self.assertEqual(self.step_assignments("export V=8\nexport V=25"), ["`V=8` or `V=25`"])
         files = {
             "ci/a.sh": 'if [ "$1" = part1 ]; then export ORG_GRADLE_PROJECT_q=true; '
             "else export ORG_GRADLE_PROJECT_q=false; fi"
         }
-        self.assert_undetermined(
+        self.assertEqual(
+            self.step_assignments("./ci/a.sh part1", files),
             ["`ORG_GRADLE_PROJECT_q=true` or `ORG_GRADLE_PROJECT_q=false`"],
-            "./ci/a.sh part1",
-            files,
         )
 
     def test_script_disagrees_with_sourced_script(self):
@@ -293,27 +648,27 @@ class StepExportsTest(unittest.TestCase):
             "ci/a.sh": 'export ORG_GRADLE_PROJECT_v=25\nsource "$SCRIPT_DIR"/env.sh',
             "ci/env.sh": "export ORG_GRADLE_PROJECT_v=8",
         }
-        self.assert_undetermined(
-            ["`ORG_GRADLE_PROJECT_v=25` or `ORG_GRADLE_PROJECT_v=8`"], "./ci/a.sh", files
+        self.assertEqual(
+            self.step_assignments("./ci/a.sh", files),
+            ["`ORG_GRADLE_PROJECT_v=25` or `ORG_GRADLE_PROJECT_v=8`"],
         )
 
     def test_export_does_not_reach_caller(self):
         """An `export` in a script that the step runs does not affect the step's own Gradle task."""
         files = {"ci/setup.sh": "export ORG_GRADLE_PROJECT_a=1"}
-        self.assert_undetermined([], "./ci/setup.sh && ./gradlew test", files)
+        self.assertEqual(self.step_assignments("./ci/setup.sh && ./gradlew test", files), [])
 
     def test_export_does_not_reach_sibling(self):
         """An `export` in a script that the step runs does not affect the next script."""
         files = {"ci/setup.sh": "export ORG_GRADLE_PROJECT_a=1", "ci/test.sh": "./gradlew test"}
-        self.assert_undetermined([], "./ci/setup.sh && ./ci/test.sh", files)
+        self.assertEqual(self.step_assignments("./ci/setup.sh && ./ci/test.sh", files), [])
 
     def test_export_reaches_some_gradle_commands(self):
         """A variable is undetermined if it is set for only some of the Gradle commands."""
         files = {"ci/setup.sh": "export ORG_GRADLE_PROJECT_a=1\n./gradlew assemble"}
-        self.assert_undetermined(
+        self.assertEqual(
+            self.step_assignments("./ci/setup.sh && ./gradlew test", files),
             ["`ORG_GRADLE_PROJECT_a=1` or no assignment to `ORG_GRADLE_PROJECT_a`"],
-            "./ci/setup.sh && ./gradlew test",
-            files,
         )
 
     def test_export_in_script_that_step_sources(self):
@@ -322,7 +677,7 @@ class StepExportsTest(unittest.TestCase):
         for command in ("source", "."):
             with self.subTest(command=command):
                 self.assertEqual(
-                    self.step_exports(f"{command} ./ci/env.sh && ./gradlew test", files),
+                    self.step_assignments(f"{command} ./ci/env.sh && ./gradlew test", files),
                     ["ORG_GRADLE_PROJECT_a=1"],
                 )
 
@@ -333,15 +688,3109 @@ class StepExportsTest(unittest.TestCase):
             "ci/b.sh": "./gradlew test",
         }
         self.assertEqual(
-            self.step_exports("export B=2 && ./ci/a.sh", files), ["B=2", "ORG_GRADLE_PROJECT_a=1"]
+            self.step_assignments("export B=2 && ./ci/a.sh", files),
+            ["B=2", "ORG_GRADLE_PROJECT_a=1"],
         )
 
     def test_conditional_export(self):
-        """step_exports prints an `export` in an `if` statement, even if CI does not execute it."""
+        """step_assignments prints an `export` in an `if` statement, even if CI skips it."""
         files = {
             "ci/a.sh": 'if [ "$1" = part2 ]; then export ORG_GRADLE_PROJECT_a=1; fi',
         }
-        self.assertEqual(self.step_exports("./ci/a.sh part1", files), ["ORG_GRADLE_PROJECT_a=1"])
+        self.assertEqual(
+            self.step_assignments("./ci/a.sh part1", files), ["ORG_GRADLE_PROJECT_a=1"]
+        )
+
+    def test_configuration(self):
+        """A variable is undetermined if a repository script and the CI configuration disagree."""
+
+        def line(name: str, value: str | int) -> str:
+            return f"ORG_GRADLE_PROJECT_{name}={value}"
+
+        def undetermined(*assignments: str) -> str:
+            return " or ".join(f"`{assignment}`" for assignment in assignments)
+
+        unknown = "`ORG_GRADLE_PROJECT_a` as the CI configuration sets it"
+        for script, configuration, expected in (
+            ([line("a", 1)], [], [line("a", 1)]),
+            ([], [line("a", 1)], [line("a", 1)]),
+            ([], [], []),
+            (
+                [line("a", 1), line("b", 2)],
+                [line("b", 3), line("c", 4)],
+                [undetermined(line("b", 3), line("b", 2)), line("c", 4), line("a", 1)],
+            ),
+            ([line("b", 2)], [line("b", 2), line("c", 4)], [line("b", 2), line("c", 4)]),
+            # The script assigns an unknown value.
+            ([line("a", "$X")], [line("a", 1)], [undetermined(line("a", 1), line("a", "$X"))]),
+            # The configuration assigns an unknown value.
+            ([], ["ORG_GRADLE_PROJECT_a"], [unknown]),
+            ([line("a", 1)], ["ORG_GRADLE_PROJECT_a"], [f"{unknown} or `{line('a', 1)}`"]),
+            # A shell command cannot set the variable.
+            (
+                [],
+                ["ORG_GRADLE_PROJECT_a.b"],
+                ["`ORG_GRADLE_PROJECT_a.b` as the CI configuration sets it"],
+            ),
+            # One name is a prefix of the other name.
+            ([line("ab", 1)], [line("a", 2)], [line("a", 2), line("ab", 1)]),
+            # A value contains the text of an assignment.
+            ([line("a", "b=1")], [line("b", 2)], [line("b", 2), line("a", "b=1")]),
+        ):
+            with self.subTest(script=script, configuration=configuration):
+                files = {"ci/a.sh": "\n".join([*(f"export {a}" for a in script), "./gradlew test"])}
+                self.assertEqual(
+                    self.step_assignments("./ci/a.sh", files, "\n".join(configuration)), expected
+                )
+
+    def test_configuration_reaches_every_process(self):
+        """The configuration's value is in effect in a process that has no other assignment."""
+        files = {
+            "ci/setup.sh": "export ORG_GRADLE_PROJECT_a=1\n./gradlew assemble",
+            "ci/other.sh": "export ORG_GRADLE_PROJECT_a=3",
+        }
+        for value, expected in (
+            ("1", "ORG_GRADLE_PROJECT_a=1"),
+            ("2", "`ORG_GRADLE_PROJECT_a=2` or `ORG_GRADLE_PROJECT_a=1`"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self.step_assignments(
+                        "./ci/setup.sh && ./ci/other.sh && ./gradlew test",
+                        files,
+                        f"ORG_GRADLE_PROJECT_a={value}",
+                    ),
+                    [expected],
+                )
+
+
+class DefaultBranchFailureTest(unittest.TestCase):
+    """Tests of the functions that handle a failure that also occurs on the default branch."""
+
+    SAME_WAY = (
+        "    on master, the latest build failed the same way (commit 6acf662bd, 2026-12-19)\n"
+    )
+    """The line that rerun-failed-ci prints after the line of a job that also fails on master, if
+    the logs show a specific cause, such as a compiler error."""
+
+    POSSIBLY_SAME_WAY = (
+        "    on master, the latest build failed, possibly in the same way (commit 6acf662bd,"
+        " 2026-12-19)\n"
+    )
+    """The line that rerun-failed-ci prints after the line of a job that also fails on master, if
+    the logs show no specific cause, as when only a formatting check or a hook failed."""
+
+    COMPILE = "  build: not transient; error: src/A.java:12: error: cannot find symbol\n"
+    """The line of a job that a compiler error made fail."""
+
+    SPOTLESS = (
+        "  format: not transient; formatting check failed: The following files had format"
+        " violations:\n"
+    )
+    """The line of a job whose Spotless check failed."""
+
+    HOOK = (
+        "  prek: not transient; formatting check failed: hook ruff-format modified files; failed"
+        " hooks: ruff-format\n"
+    )
+    """The line of a job in which a hook modified files."""
+
+    MARKDOWNLINT = "  lint: not transient; failed hooks: markdownlint-cli2\n"
+    """The line of a job in which a hook that modifies no file failed."""
+
+    LINT_DIFF = (
+        "  misc: not transient; error: src/A.java:12: warning: [nullness:redundant.anno] Annotation"
+        " @Nullable is redundant; ci-lint-diff reported it, from the diagnostics in"
+        " /tmp/warnings.txt\n"
+    )
+    """The line of a job in which ci-lint-diff reported a diagnostic."""
+
+    def run_shell(self, functions: tuple[str, ...], script: str, rerun_output: str) -> str:
+        """Return what a shell script prints on standard output and standard error.
+
+        Args:
+            functions: the names of the functions of fix-ci that the script uses
+            script: the script, which runs after the definitions of those functions
+            rerun_output: the output of rerun-failed-ci, which is the value of $rerun_output
+
+        Returns:
+            the output of the script
+        """
+        variables = (
+            "not_transient_line_re",
+            "default_branch_failure_line_re",
+            "failed_hooks_line_re",
+            "default_branch_context",
+        )
+        definitions = "".join(variable_assignment(name) for name in variables)
+        definitions += "".join(function_definition(name) for name in functions)
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"PROGRAM=fix-ci\nrerun_output=$1\n{definitions}{script}",
+                "bash",
+                rerun_output,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        return result.stdout
+
+    def default_branch_failures(self, rerun_output: str) -> str:
+        """Return what default_branch_failures prints.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the lines of the jobs that also fail on the default branch
+        """
+        return self.run_shell(
+            ("default_branch_failures",), 'default_branch_failures "$rerun_output"', rerun_output
+        )
+
+    def test_default_branch_failures(self):
+        """Only a job whose own lines say that it fails the same way on master is printed."""
+        last_succeeded = "    last succeeded at commit 9e246778e (1 tested commit earlier)\n"
+        for line in (self.SAME_WAY, self.POSSIBLY_SAME_WAY):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.default_branch_failures(
+                        self.SPOTLESS + self.COMPILE + last_succeeded + line + self.HOOK
+                    ),
+                    self.COMPILE,
+                )
+
+    def test_no_default_branch_failure(self):
+        """A job that succeeds, or fails in a different way, on master is not printed."""
+        for line in (
+            (
+                "    on master, the latest build failed in a different way (commit 6acf662bd,"
+                " 2026-12-19)\n"
+            ),
+            (
+                "    on master, the latest build succeeded (commit 6b49d9dd6, 2026-12-22), but it"
+                " failed the same way at commit 6acf662bd (2026-12-19)\n"
+            ),
+            "    on master, the latest build failed (commit 6acf662bd, 2026-12-19)\n",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.default_branch_failures(self.COMPILE + line), "")
+
+    def test_line_after_other_job(self):
+        """The line is not attributed to a job that precedes the job that it describes."""
+        output = self.COMPILE + "  lint: transient; Connection reset by peer\n" + self.SAME_WAY
+        self.assertEqual(self.default_branch_failures(output), "")
+
+    def reformat(self, rerun_output: str) -> str:
+        """Return what reformat_and_push prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of reformat_and_push, and "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            ("default_branch_failures", "default_branch_failure_contains", "reformat_and_push"),
+            "blocked_context=\ncompile-project() { :; }\n"
+            "git_operation_in_progress() { echo REACHED; return 0; }\nreformat_and_push",
+            rerun_output,
+        )
+
+    def test_reformat(self):
+        """reformat_and_push stops only if a formatting check also fails on the default branch."""
+        self.assertIn("REACHED", self.reformat(self.SPOTLESS))
+        self.assertIn("REACHED", self.reformat(self.SPOTLESS + self.COMPILE + self.SAME_WAY))
+        for output in (
+            self.SPOTLESS + self.POSSIBLY_SAME_WAY,
+            # The hook of a GitHub Actions job, which rerun-failed-ci does not compare, can
+            # report the same violation.
+            self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK,
+        ):
+            with self.subTest(output=output):
+                self.assertNotIn("REACHED", self.reformat(output))
+                self.assertIn("also fails on the default branch", self.reformat(output))
+
+    def test_run_failed_hooks(self):
+        """run_failed_hooks ignores a job that also fails on the default branch."""
+        script = "reformat_pushed=true\nrun_failed_hooks"
+        functions = ("default_branch_failures", "run_failed_hooks")
+        # With reformat_pushed set, run_failed_hooks says so if it has some hook to run.
+        self.assertIn("does not run the hooks", self.run_shell(functions, script, self.HOOK))
+        self.assertEqual(self.run_shell(functions, script, self.HOOK + self.POSSIBLY_SAME_WAY), "")
+
+    def rewrap(self, rerun_output: str) -> str:
+        """Return what rewrap_long_lines prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of rewrap_long_lines, and "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            ("default_branch_failures", "default_branch_failure_contains", "rewrap_long_lines"),
+            "set_fix_push_target() { echo REACHED; return 1; }\n"
+            "rewrap_long_lines . hooks.out 'prek run' 'bash {0}' '' '' ''",
+            rerun_output,
+        )
+
+    def test_rewrap_long_lines(self):
+        """rewrap_long_lines stops only if a hook also fails on the default branch."""
+        # A GitHub Actions job, which rerun-failed-ci does not compare to the default branch.
+        prek = "  prek: not transient; failed hooks: markdownlint-cli2\n"
+        self.assertIn("REACHED", self.rewrap(prek))
+        self.assertIn("REACHED", self.rewrap(self.COMPILE + self.SAME_WAY + prek))
+        output = self.rewrap(self.MARKDOWNLINT + self.POSSIBLY_SAME_WAY + prek)
+        self.assertNotIn("REACHED", output)
+        self.assertIn("also fails on the default branch", output)
+
+    def fix_diagnostics(self, rerun_output: str) -> str:
+        """Return what fix_simple_diagnostics prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of fix_simple_diagnostics, which contain "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            (
+                "default_branch_failures",
+                "default_branch_failure_contains",
+                "fix_simple_diagnostics",
+            ),
+            "simple_diagnostic_fix() { echo REACHED; return 1; }\n"
+            "fix_simple_diagnostics base . 'src/A.java:12: warning: [redundant.anno] m' 1",
+            rerun_output,
+        )
+
+    def test_fix_simple_diagnostics(self):
+        """fix_simple_diagnostics stops only if ci-lint-diff also fails on the default branch."""
+        self.assertIn("REACHED", self.fix_diagnostics(self.LINT_DIFF))
+        self.assertIn(
+            "REACHED", self.fix_diagnostics(self.COMPILE + self.SAME_WAY + self.LINT_DIFF)
+        )
+        output = self.fix_diagnostics(self.LINT_DIFF + self.SAME_WAY)
+        self.assertNotIn("REACHED", output)
+        self.assertIn("also fails on the default branch", output)
+
+    def test_commit_hook_changes(self):
+        """commit_hook_changes stops if a formatting check also fails on the default branch."""
+        script = "hook_change_patches=(patch)\nrewrap_pushed=true\ncommit_hook_changes"
+        functions = (
+            "default_branch_failures",
+            "default_branch_failure_contains",
+            "commit_hook_changes",
+        )
+        output = self.run_shell(
+            functions, script, self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK
+        )
+        self.assertIn("also fails on the default branch", output)
+        output = self.run_shell(functions, script, self.SPOTLESS + self.HOOK)
+        self.assertNotIn("also fails on the default branch", output)
+
+    def default_branch_context(self, rerun_output: str) -> str:
+        """Return the value to which set_default_branch_context sets default_branch_context.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the text for Claude Code, or "" if there is none
+        """
+        return self.run_shell(
+            ("default_branch_failures", "set_default_branch_context"),
+            "set_default_branch_context\nprintf '%s' \"$default_branch_context\"",
+            rerun_output,
+        )
+
+    def test_context(self):
+        """The text tells Claude Code not to fix a failure of the default branch."""
+        for output in (self.COMPILE + self.SAME_WAY, self.SPOTLESS + self.POSSIBLY_SAME_WAY):
+            with self.subTest(output=output):
+                self.assertIn(
+                    "do not fix it in this pull request", self.default_branch_context(output)
+                )
+
+    def test_no_context(self):
+        """Without a failure of the default branch, there is no text."""
+        self.assertEqual(self.default_branch_context(self.COMPILE), "")
+
+    def test_context_order(self):
+        """The text follows each text that it takes precedence over."""
+        self.assertIn(
+            "${other_prs_context}${default_branch_context}${readable_prs_context}\n",
+            FIX_CI.read_text(encoding="utf-8"),
+        )
+
+
+class SameJobsElsewhereTest(unittest.TestCase):
+    """Tests of same_jobs_elsewhere."""
+
+    def same_jobs_elsewhere(self, jobs: list[str], checks: list[dict[str, str]]) -> str:
+        """Return the text that same_jobs_elsewhere prints for a pull request.
+
+        Args:
+            jobs: the names of the jobs to look for, such as ["junit_jdk25"]
+            checks: the checks of the pull request, each a dict in the form of an element of the
+                "statusCheckRollup" list that `gh pr view --json statusCheckRollup` prints
+
+        Returns:
+            the text that same_jobs_elsewhere prints, such as "; there, junit_jdk25 failed"
+        """
+        # This shell function replaces the `gh` program.
+        gh = "gh() { printf '%s' \"$rollup\"; }\n"
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                gh
+                + function_definition("same_jobs_elsewhere")
+                + 'pr_base_url=unused; rollup=$1; same_jobs_elsewhere 1 "$2"',
+                "bash",
+                json.dumps({"statusCheckRollup": checks}),
+                "\n".join(jobs),
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout.rstrip("\n")
+
+    def test_failures(self):
+        """Each failed job is reported, whichever CI service ran the job."""
+        checks = [
+            {"name": "build", "workflowName": "CI", "conclusion": "FAILURE"},
+            {"context": "ci/circleci: lint", "state": "ERROR"},
+            {
+                "name": "randoop.randoop (systemTest)",
+                "conclusion": "TIMED_OUT",
+                "detailsUrl": "https://dev.azure.com/randoop/randoop/_build/results?buildId=1",
+            },
+        ]
+        self.assertEqual(
+            self.same_jobs_elsewhere(["build", "lint", "systemTest"], checks),
+            "; there, build failed and lint failed and systemTest failed",
+        )
+
+    def test_superseded_failure(self):
+        """A failed run of a check is not reported if a later run of the check passed."""
+        checks = [
+            {
+                "name": "build",
+                "workflowName": "CI",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "conclusion": "FAILURE",
+            },
+            {
+                "name": "build",
+                "workflowName": "CI",
+                "startedAt": "2026-01-01T00:00:01Z",
+                "conclusion": "SUCCESS",
+            },
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
+    def test_success_of_same_named_check(self):
+        """A job is not reported as passed, because the check might be of another CI service."""
+        checks = [
+            {"name": "junit", "workflowName": "CI", "conclusion": "SUCCESS"},
+            {"name": "build", "conclusion": "FAILURE"},
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["junit"], checks), "")
+
+    def test_circleci_workflow(self):
+        """The check of a whole CircleCI workflow is not mistaken for a job with its name."""
+        checks = [
+            {
+                "name": "build",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://app.circleci.com/workflow/00000000-0000-0000-0000-000000000000",
+            },
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
+    def test_cancelled(self):
+        """A cancelled job is not reported, even if another check with its name passed."""
+        checks = [
+            {"name": "build", "workflowName": "CI", "conclusion": "CANCELLED"},
+            {"name": "build", "workflowName": "Other", "conclusion": "SUCCESS"},
+        ]
+        self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
+
+class ConfigExportsTest(unittest.TestCase):
+    """Tests of config_exports.
+
+    config_exports discards the error output of its Python program, so a program that crashes
+    prints nothing.  Therefore, each test that a property is omitted also expects another property.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Extract the code under test."""
+        cls.program = shell_assignment("config_exports_py") + function_definition("config_exports")
+
+    def config_exports(
+        self,
+        files: dict[str, str],
+        failed_steps: list[dict[str, str | None]] | None = None,
+        directory_name: str = "repository",
+    ) -> list[str]:
+        """Return the lines that config_exports prints for the CI job of the first failed step.
+
+        Args:
+            files: the contents of each CI configuration file, indexed by the file's path relative
+                to the top-level directory, such as ".circleci/config.yml"
+            failed_steps: the failed steps, each as a dict with the keys "job", "url", "step",
+                and "script", or None for only FAILED_STEP
+            directory_name: the name of the top-level directory
+
+        Returns:
+            the assignments that config_exports prints, such as ["ORG_GRADLE_PROJECT_a=1"], or
+            ["failed"] if it fails without printing any
+        """
+        failed_steps = failed_steps or [FAILED_STEP]
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / directory_name
+            write_files(toplevel, files)
+            steps_file = Path(directory) / "failed-steps.json"
+            steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
+            return run_bash(
+                self.program + 'failed_steps_file=$1; config_exports "$2" "$3" || echo failed',
+                steps_file,
+                failed_steps[0]["job"] or "",
+                toplevel,
+            )
+
+    def test_circleci(self):
+        """config_exports reads the environment of a CircleCI job and of its failed step."""
+        config = """\
+            jobs:
+              test:
+                environment:
+                  ORG_GRADLE_PROJECT_job: 1
+                  ORG_GRADLE_PROJECT_both: job
+                steps:
+                  - checkout
+                  - run:
+                      name: Run tests
+                      command: ./gradlew test
+                      environment:
+                        ORG_GRADLE_PROJECT_both: step
+                        ORG_GRADLE_PROJECT_step: 2
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
+            [
+                "ORG_GRADLE_PROJECT_both=step",
+                "ORG_GRADLE_PROJECT_job=1",
+                "ORG_GRADLE_PROJECT_step=2",
+            ],
+        )
+
+    def test_circleci_environment_list(self):
+        """config_exports reads a CircleCI environment that is a list."""
+        config = """\
+            jobs:
+              test:
+                environment:
+                  - ORG_GRADLE_PROJECT_a: 1
+                  - ORG_GRADLE_PROJECT_b: 2
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
+            ["ORG_GRADLE_PROJECT_a=1", "ORG_GRADLE_PROJECT_b=2"],
+        )
+
+    def test_github_actions(self):
+        """In GitHub Actions, a step overrides its job, which overrides its workflow."""
+        workflow = """\
+            env:
+              ORG_GRADLE_PROJECT_a: workflow
+              ORG_GRADLE_PROJECT_b: workflow
+              ORG_GRADLE_PROJECT_c: workflow
+            jobs:
+              test:
+                env:
+                  ORG_GRADLE_PROJECT_b: job
+                  ORG_GRADLE_PROJECT_c: job
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Run tests
+                    run: ./gradlew test
+                    env:
+                      ORG_GRADLE_PROJECT_c: step
+            """
+        for path in (GITHUB_WORKFLOW, ".github/workflows/test.yaml"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    self.config_exports({path: workflow}),
+                    [
+                        "ORG_GRADLE_PROJECT_a=workflow",
+                        "ORG_GRADLE_PROJECT_b=job",
+                        "ORG_GRADLE_PROJECT_c=step",
+                    ],
+                )
+
+    def test_job_and_step_recognition(self):
+        """config_exports recognizes a job by id or name, and a step by name or script."""
+        for job, step in (
+            ("test: {", "name: Run tests, run: other"),
+            ("test: {", "run: ./gradlew test"),
+            ("id: {name: test, ", "name: Run tests, run: other"),
+            ("id: {name: test, ", "name: Other, run: ./gradlew test"),
+        ):
+            with self.subTest(job=job, step=step):
+                workflow = f"""\
+                    jobs:
+                      {job}steps: [{{{step}, env: {{ORG_GRADLE_PROJECT_a: 1}}}}]}}
+                    """
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_a=1"]
+                )
+
+    def test_other_jobs_and_steps(self):
+        """config_exports ignores another job, and a step that did not fail."""
+        workflow = """\
+            jobs:
+              other:
+                env: {ORG_GRADLE_PROJECT_other_job: 1}
+                steps:
+                  - {name: Run tests, run: ./gradlew test}
+              test:
+                steps:
+                  - {name: Build, run: ./gradlew build, env: {ORG_GRADLE_PROJECT_other_step: 1}}
+                  - {name: Run tests, run: ./gradlew test, env: {ORG_GRADLE_PROJECT_right: 1}}
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_right=1"]
+        )
+
+    def test_omitted_variables(self):
+        """config_exports omits a non-Gradle variable, and a value that is special to the shell."""
+        workflow = """\
+            jobs:
+              test:
+                env:
+                  JAVA_HOME: /jdk21
+                  ORG_GRADLE_PROJECT_bad-name: 1
+                  ORG_GRADLE_PROJECT_secret: ${{ secrets.X }}
+                  ORG_GRADLE_PROJECT_spaces: a b
+                  ORG_GRADLE_PROJECT_command: a;b
+                  ORG_GRADLE_PROJECT_newline: "a\\n"
+                  ORG_GRADLE_PROJECT_right: 1
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}),
+            [
+                "ORG_GRADLE_PROJECT_bad-name",
+                "ORG_GRADLE_PROJECT_command",
+                "ORG_GRADLE_PROJECT_newline",
+                "ORG_GRADLE_PROJECT_right=1",
+                "ORG_GRADLE_PROJECT_secret",
+                "ORG_GRADLE_PROJECT_spaces",
+            ],
+        )
+
+    def test_boolean(self):
+        """config_exports prints a boolean in lower case, as a CI service does."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_a: true, ORG_GRADLE_PROJECT_b: false}
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}),
+            ["ORG_GRADLE_PROJECT_a=true", "ORG_GRADLE_PROJECT_b=false"],
+        )
+
+    def test_ambiguous_value(self):
+        """config_exports omits a value that a YAML parser might convert to other text."""
+        for value, expected in (
+            ("on", ""),
+            ("True", ""),
+            ("010", ""),
+            ("3.10", ""),
+            ("1_000", ""),
+            ("12:30", ""),
+            ("~", ""),
+            ('"on"', "=on"),
+            ("'3.10'", "=3.10"),
+            ("3.1", "=3.1"),
+        ):
+            with self.subTest(value=value):
+                workflow = f"""\
+                    jobs:
+                      test:
+                        env: {{ORG_GRADLE_PROJECT_v: {value}}}
+                        steps: [{{run: ./gradlew test}}]
+                    """
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}),
+                    [f"ORG_GRADLE_PROJECT_v{expected}"],
+                )
+
+    def test_merge_key(self):
+        """config_exports reads a mapping that a YAML merge key includes."""
+        config = """\
+            defaults: &defaults
+              environment: {ORG_GRADLE_PROJECT_v: 17}
+            jobs:
+              test:
+                <<: *defaults
+                steps: [{run: ./gradlew test}]
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
+            ["ORG_GRADLE_PROJECT_v=17"],
+        )
+
+    def test_environment_that_is_expression(self):
+        """config_exports fails if an expression gives the variables of the failed step."""
+        expression = "${{ fromJSON(needs.setup.outputs.env) }}"
+        for workflow_env, job_env, step_env, expected in (
+            (expression, "{}", "{}", ["failed"]),
+            ("{}", expression, "{}", ["failed"]),
+            ("{}", "{}", expression, ["failed"]),
+            ("{}", "", "{ORG_GRADLE_PROJECT_v: 17}", ["ORG_GRADLE_PROJECT_v=17"]),
+        ):
+            with self.subTest(workflow_env=workflow_env, job_env=job_env, step_env=step_env):
+                workflow = f"""\
+                    env: {workflow_env}
+                    jobs:
+                      test:
+                        env: {job_env}
+                        steps:
+                          - run: ./gradlew test
+                            env: {step_env}
+                    """
+                self.assertEqual(self.config_exports({GITHUB_WORKFLOW: workflow}), expected)
+
+    def test_property_set_elsewhere_github(self):
+        """config_exports fails if a GitHub Actions job sets a property in an unsupported way."""
+        for variable, expected in (("ORG_GRADLE_PROJECT_v", ["failed"]), ("OTHER", [])):
+            for job in (
+                "{container: {image: x, env: {VARIABLE: 25}}, steps: [{run: ./gradlew test}]}",
+                "{steps: [{run: 'echo VARIABLE=25 >> $GITHUB_ENV'}, {run: ./gradlew test}]}",
+            ):
+                with self.subTest(job=job, variable=variable):
+                    workflow = "jobs: {test: " + job.replace("VARIABLE", variable) + "}"
+                    self.assertEqual(self.config_exports({GITHUB_WORKFLOW: workflow}), expected)
+
+    def test_property_set_elsewhere_circleci(self):
+        """config_exports fails if a CircleCI job sets a property in an unsupported way."""
+        image = "docker: [{image: x, environment: {VARIABLE: 25}}]"
+        steps = "steps: [{run: ./gradlew test}]"
+        write = "{run: 'echo export VARIABLE=25 >> $BASH_ENV'}"
+        for variable, expected in (("ORG_GRADLE_PROJECT_v", ["failed"]), ("OTHER", [])):
+            for config in (
+                f"jobs: {{test: {{{image}, {steps}}}}}",
+                f"{{executors: {{e: {{{image}}}}}, jobs: {{test: {{executor: e, {steps}}}}}}}",
+                f"jobs: {{test: {{steps: [{write}, {{run: ./gradlew test}}]}}}}",
+            ):
+                with self.subTest(config=config, variable=variable):
+                    text = config.replace("VARIABLE", variable)
+                    self.assertEqual(
+                        self.config_exports({CIRCLECI_CONFIG: text}, [CIRCLECI_FAILED_STEP]),
+                        expected,
+                    )
+
+    def test_empty_value(self):
+        """config_exports prints an empty value for a variable that has no value."""
+        workflow = """\
+            jobs:
+              test:
+                env:
+                  ORG_GRADLE_PROJECT_a:
+                  ORG_GRADLE_PROJECT_b: ""
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}),
+            ["ORG_GRADLE_PROJECT_a=", "ORG_GRADLE_PROJECT_b="],
+        )
+
+    def test_conflicting_values(self):
+        """config_exports omits a value if two failed steps give a property different values."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_same: 1}
+                steps:
+                  - {name: Run tests, run: ./gradlew test, env: {ORG_GRADLE_PROJECT_v: 17}}
+                  - {name: Run more, run: ./gradlew more, env: {ORG_GRADLE_PROJECT_v: 25}}
+            """
+        failed_steps = [
+            FAILED_STEP,
+            {**FAILED_STEP, "step": "Run more", "script": "./gradlew more"},
+        ]
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}, failed_steps),
+            ["ORG_GRADLE_PROJECT_same=1", "ORG_GRADLE_PROJECT_v"],
+        )
+
+    def test_property_of_one_failed_step(self):
+        """config_exports omits the value of a property that only one of two failed steps has."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_same: 1}
+                steps:
+                  - {name: Run tests, run: ./gradlew test}
+                  - {name: Run more, run: ./gradlew more, env: {ORG_GRADLE_PROJECT_v: 25}}
+            """
+        failed_steps = [
+            FAILED_STEP,
+            {**FAILED_STEP, "step": "Run more", "script": "./gradlew more"},
+        ]
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}, failed_steps),
+            ["ORG_GRADLE_PROJECT_same=1", "ORG_GRADLE_PROJECT_v"],
+        )
+
+    def test_property_of_one_workflow(self):
+        """config_exports omits the value of a property that only one of two workflows sets."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_same: 1}
+                steps:
+                  - run: ./gradlew test
+            """
+        nightly = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_same: 1, ORG_GRADLE_PROJECT_nightly: 1}
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports(
+                {GITHUB_WORKFLOW: workflow, ".github/workflows/nightly.yml": nightly}
+            ),
+            ["ORG_GRADLE_PROJECT_nightly", "ORG_GRADLE_PROJECT_same=1"],
+        )
+
+    def test_ci_service(self):
+        """config_exports reads only the configuration of the CI service that ran the step."""
+        files = {
+            CIRCLECI_CONFIG: """\
+                jobs:
+                  test:
+                    environment: {ORG_GRADLE_PROJECT_v: circleci}
+                    steps:
+                      - run: {name: Run tests, command: ./gradlew test}
+                """,
+            GITHUB_WORKFLOW: """\
+                jobs:
+                  test:
+                    env: {ORG_GRADLE_PROJECT_v: github}
+                    steps:
+                      - {name: Run tests, run: ./gradlew test}
+                """,
+        }
+        azure_step = {**FAILED_STEP, "url": "https://dev.azure.com/ORG/PROJECT/_build/results"}
+        for failed_step, expected in (
+            (CIRCLECI_FAILED_STEP, ["ORG_GRADLE_PROJECT_v=circleci"]),
+            (FAILED_STEP, ["ORG_GRADLE_PROJECT_v=github"]),
+            (azure_step, ["failed"]),
+        ):
+            with self.subTest(url=failed_step["url"]):
+                self.assertEqual(self.config_exports(files, [failed_step]), expected)
+
+    def test_same_script(self):
+        """config_exports distinguishes steps that have the same script by their names."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_same: 1}
+                steps:
+                  - {name: Run tests, run: ./gradlew test}
+                  - {name: JDK 25, run: ./gradlew test, env: {ORG_GRADLE_PROJECT_v: 25}}
+            """
+        for step, expected in (
+            ("Run tests", ["ORG_GRADLE_PROJECT_same=1"]),
+            ("JDK 25", ["ORG_GRADLE_PROJECT_same=1", "ORG_GRADLE_PROJECT_v=25"]),
+            # No step has the name, so every step with the script matches.
+            ("Run ./gradlew test", ["ORG_GRADLE_PROJECT_same=1", "ORG_GRADLE_PROJECT_v"]),
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(
+                    self.config_exports(
+                        {GITHUB_WORKFLOW: workflow}, [{**FAILED_STEP, "step": step}]
+                    ),
+                    expected,
+                )
+
+    def test_same_name(self):
+        """config_exports distinguishes steps that have the same name by their scripts."""
+        workflow = """\
+            jobs:
+              test:
+                steps:
+                  - {name: Run tests, run: ./gradlew test, env: {ORG_GRADLE_PROJECT_v: 17}}
+                  - {name: Run tests, run: ./gradlew more, env: {ORG_GRADLE_PROJECT_v: 25}}
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_v=17"]
+        )
+
+    def test_one_unrecognized_step(self):
+        """config_exports fails if it recognizes only one of two failed steps."""
+        workflow = """\
+            jobs:
+              test:
+                steps:
+                  - {run: "./gradlew test -Pn=${{ matrix.n }}", env: {ORG_GRADLE_PROJECT_v: 25}}
+                  - {name: Lint, run: ./lint.sh, env: {ORG_GRADLE_PROJECT_v: 17}}
+            """
+        lint_step = {**FAILED_STEP, "step": "Lint", "script": "./lint.sh"}
+        for step, script in (("Run ./gradlew test -Pn=1", "./gradlew test -Pn=1"), (None, None)):
+            with self.subTest(step=step):
+                self.assertEqual(
+                    self.config_exports(
+                        {GITHUB_WORKFLOW: workflow},
+                        [{**FAILED_STEP, "step": step, "script": script}, lint_step],
+                    ),
+                    ["failed"],
+                )
+
+    def test_step_that_timed_out(self):
+        """config_exports recognizes an unnamed CircleCI step by its name in CI, its command."""
+        config = """\
+            jobs:
+              test:
+                environment: {ORG_GRADLE_PROJECT_v: 17}
+                steps:
+                  - run: ./gradlew build
+                  - run:
+                      command: |
+                        ./gradlew test
+                      environment: {ORG_GRADLE_PROJECT_v: 25}
+            """
+        # `rerun-failed-ci` reports no script for a step that timed out.
+        for step, expected in (("./gradlew test", ["ORG_GRADLE_PROJECT_v=25"]), (None, ["failed"])):
+            with self.subTest(step=step):
+                failed_step = {**CIRCLECI_FAILED_STEP, "step": step, "script": None}
+                self.assertEqual(
+                    self.config_exports({CIRCLECI_CONFIG: config}, [failed_step]), expected
+                )
+
+    def test_renamed_circleci_job(self):
+        """config_exports fails for a job that a CircleCI workflow renames."""
+        config = """\
+            jobs:
+              test:
+                environment: {ORG_GRADLE_PROJECT_v: << parameters.jdk >>}
+                steps: [{run: ./gradlew test}]
+            workflows:
+              all:
+                jobs: [{test: {name: test_jdk25, jdk: 25}}]
+            """
+        failed_step = {**CIRCLECI_FAILED_STEP, "job": "test_jdk25"}
+        self.assertEqual(self.config_exports({CIRCLECI_CONFIG: config}, [failed_step]), ["failed"])
+
+    def test_step_that_contains_steps(self):
+        """config_exports fails if the failed step is within another step."""
+        commands = "commands: {run-tests: {steps: [{run: {name: Run tests, command: x}}]}}"
+        nested = "{condition: true, steps: [{run: {name: Run tests, command: x}}]}"
+        for step in (
+            "run-tests",
+            "run-tests: {jdk: 25}",
+            "gradle/test",
+            "gradle/test: {jdk: 25}",
+            f"when: {nested}",
+            f"unless: {nested}",
+        ):
+            with self.subTest(step=step):
+                config = f"""\
+                    {commands}
+                    jobs:
+                      test:
+                        environment: {{ORG_GRADLE_PROJECT_v: 17}}
+                        steps:
+                          - checkout
+                          - run: echo hello
+                          - {step}
+                    """
+                self.assertEqual(
+                    self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
+                    ["failed"],
+                )
+
+    def test_action(self):
+        """config_exports fails if the failed step runs an action rather than a script."""
+        for action in ("./.github/actions/test", "gradle/actions/setup-gradle@v6"):
+            with self.subTest(action=action):
+                workflow = f"""\
+                    jobs:
+                      test:
+                        env: {{ORG_GRADLE_PROJECT_v: 17}}
+                        steps:
+                          - run: echo hello
+                          - {{name: Test, uses: {action}, env: {{ORG_GRADLE_PROJECT_v: 25}}}}
+                    """
+                failed_step = {**FAILED_STEP, "step": "Test", "script": None}
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}, [failed_step]), ["failed"]
+                )
+
+    def test_job_id_that_is_name_of_other_job(self):
+        """config_exports recognizes a job that has a name only by that name, as in CI."""
+        workflow = """\
+            jobs:
+              test:
+                name: Build
+                env: {ORG_GRADLE_PROJECT_v: 1}
+                steps: [{name: Run tests, run: ./gradlew test}]
+              unit:
+                name: test
+                env: {ORG_GRADLE_PROJECT_v: 2}
+                steps: [{run: ./gradlew test}]
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}), ["ORG_GRADLE_PROJECT_v=2"]
+        )
+
+    def test_recognized_step_beside_step_that_contains_steps(self):
+        """config_exports prints the values of a step that it recognizes, whatever the others."""
+        config = """\
+            jobs:
+              test:
+                environment: {ORG_GRADLE_PROJECT_v: 17}
+                steps: [gradle/setup, {run: ./gradlew test}]
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
+            ["ORG_GRADLE_PROJECT_v=17"],
+        )
+
+    def test_matrix_job(self):
+        """config_exports recognizes a matrix job, whose name in CI contains the matrix's values."""
+        matrix = "strategy: {matrix: {jdk: [17, 25]}}"
+        for job, name in (
+            (f"test: {{{matrix}, ", "test (17)"),
+            (f"id: {{name: Run it, {matrix}, ", "Run it (17)"),
+            (f'id: {{name: "JDK ${{{{ matrix.jdk }}}} (Linux)", {matrix}, ', "JDK 17 (Linux)"),
+        ):
+            with self.subTest(job=job):
+                workflow = f"""\
+                    jobs:
+                      {job}
+                        env: {{
+                          ORG_GRADLE_PROJECT_a: 1, ORG_GRADLE_PROJECT_v: "${{{{ matrix.jdk }}}}"
+                        }},
+                        steps: [{{run: ./gradlew test}}]
+                      }}
+                    """
+                self.assertEqual(
+                    self.config_exports(
+                        {GITHUB_WORKFLOW: workflow}, [{**FAILED_STEP, "job": name}]
+                    ),
+                    ["ORG_GRADLE_PROJECT_a=1", "ORG_GRADLE_PROJECT_v"],
+                )
+
+    def test_not_a_matrix_job(self):
+        """config_exports does not confuse a job with a matrix job that has a similar name."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_wrong: 1}
+                steps: [{run: ./gradlew test}]
+              matrix:
+                name: test ${{ matrix.jdk }}
+                strategy: {matrix: {jdk: [17, 25]}}
+                env: {ORG_GRADLE_PROJECT_matrix: 1}
+                steps: [{run: ./gradlew test}]
+              any:
+                name: ${{ matrix.os }} / ${{ matrix.jdk }}
+                strategy: {matrix: {os: [linux], jdk: [17, 25]}}
+                env: {ORG_GRADLE_PROJECT_wrong: 1}
+                steps: [{run: ./gradlew test}]
+              exact:
+                name: test (17)
+                env: {ORG_GRADLE_PROJECT_exact: 1}
+                steps: [{run: ./gradlew test}]
+            """
+        for job, expected in (
+            ("test (17)", ["ORG_GRADLE_PROJECT_exact=1"]),
+            ("test 17", ["ORG_GRADLE_PROJECT_matrix=1"]),
+            ("retest 17", ["failed"]),
+            # A job of a reusable workflow, whose name an expression alone could give.
+            ("caller / test", ["failed"]),
+        ):
+            with self.subTest(job=job):
+                self.assertEqual(
+                    self.config_exports({GITHUB_WORKFLOW: workflow}, [{**FAILED_STEP, "job": job}]),
+                    expected,
+                )
+
+    def test_glob_characters_in_directory(self):
+        """config_exports finds a workflow in a directory whose name contains glob characters."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_a: 1}
+                steps: [{run: ./gradlew test}]
+            """
+        self.assertEqual(
+            self.config_exports({GITHUB_WORKFLOW: workflow}, directory_name="x[1]"),
+            ["ORG_GRADLE_PROJECT_a=1"],
+        )
+
+    def test_redefined_anchor(self):
+        """config_exports reads a file that defines an anchor twice, which YAML permits."""
+        config = """\
+            jobs:
+              other:
+                environment: &env {ORG_GRADLE_PROJECT_a: 1}
+              test:
+                environment: &env {ORG_GRADLE_PROJECT_a: 2}
+                steps:
+                  - run: {command: ./gradlew test, environment: *env}
+            """
+        self.assertEqual(
+            self.config_exports({CIRCLECI_CONFIG: config}, [CIRCLECI_FAILED_STEP]),
+            ["ORG_GRADLE_PROJECT_a=2"],
+        )
+
+    def test_invalid_yaml(self):
+        """config_exports ignores a file that is not valid YAML, but reads the other files."""
+        workflow = """\
+            jobs:
+              test:
+                env: {ORG_GRADLE_PROJECT_a: 1}
+                steps:
+                  - run: ./gradlew test
+            """
+        self.assertEqual(
+            self.config_exports(
+                {".github/workflows/invalid.yml": "jobs: [", GITHUB_WORKFLOW: workflow}
+            ),
+            ["ORG_GRADLE_PROJECT_a=1"],
+        )
+
+
+class JobExportsTest(unittest.TestCase):
+    """Tests of job_exports."""
+
+    def job_exports(
+        self, files: dict[str, str], failed_steps: list[dict[str, str | None]], setup: str = ""
+    ) -> list[str]:
+        """Return the lines that job_exports prints for the CI job "test".
+
+        Args:
+            files: the contents of each file of the repository, indexed by the file's path relative
+                to the top-level directory
+            failed_steps: the failed steps, each as a dict with the keys "job", "url", "step",
+                and "script"; if it is empty, there is no file of failed steps
+            setup: shell commands to run before job_exports
+
+        Returns:
+            the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1", "B=2"], and then
+            "failed" if it fails
+        """
+        program = shell_assignment("config_exports_py") + variable_assignment("shell_value_re")
+        program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            write_files(toplevel, files)
+            subprocess.run(
+                ["git", "init", "--quiet", toplevel],
+                check=True,
+                env=environment_for_other_repository(),
+            )
+            steps_file = Path(directory) / "failed-steps.json"
+            if failed_steps:
+                steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
+            return run_bash(
+                program
+                + setup
+                + "tmp_dir=$1; failed_steps_file=$2; job_exports test || echo failed",
+                directory,
+                steps_file,
+                cwd=toplevel,
+            )
+
+    def test_script_and_configuration(self):
+        """job_exports combines the exports of the scripts with those of the CI configuration."""
+        files = {
+            "ci/a.sh": """\
+                if [ -z "$ORG_GRADLE_PROJECT_c" ]; then
+                  export ORG_GRADLE_PROJECT_c=script
+                fi
+                export ORG_GRADLE_PROJECT_d=script
+                """,
+            CIRCLECI_CONFIG: """\
+                jobs:
+                  test:
+                    environment:
+                      ORG_GRADLE_PROJECT_a: configuration
+                      ORG_GRADLE_PROJECT_b: configuration
+                      ORG_GRADLE_PROJECT_c: configuration
+                    steps:
+                      - run: export ORG_GRADLE_PROJECT_a=step && ./ci/a.sh
+                """,
+        }
+        script = "export ORG_GRADLE_PROJECT_a=step && ./ci/a.sh"
+        failed_steps = [
+            {**CIRCLECI_FAILED_STEP, "step": script, "script": script},
+            {**CIRCLECI_FAILED_STEP, "job": "other", "script": "export OTHER=1"},
+        ]
+        self.assertEqual(
+            self.job_exports(files, failed_steps),
+            [
+                "ORG_GRADLE_PROJECT_b=configuration",
+                "`ORG_GRADLE_PROJECT_c=configuration` or `ORG_GRADLE_PROJECT_c=script`",
+                "ORG_GRADLE_PROJECT_a=step",
+                "ORG_GRADLE_PROJECT_d=script",
+            ],
+        )
+
+    def exports_with_configuration(
+        self, configuration: str | None, script: str, files: dict[str, str] | None = None
+    ) -> list[str]:
+        """Return the lines that job_exports prints for a step whose CI job has a Gradle property.
+
+        Args:
+            configuration: the value of ORG_GRADLE_PROJECT_v in the CI configuration, or None if the
+                configuration does not set that property
+            script: the script of the failed step
+            files: the contents of each script of the repository, indexed by the script's path
+                relative to the top-level directory, such as "ci/a.sh"
+
+        Returns:
+            the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_v=25"]
+        """
+        env = {} if configuration is None else {"ORG_GRADLE_PROJECT_v": configuration}
+        # JSON is a subset of YAML.
+        workflow = json.dumps({"jobs": {"test": {"env": env, "steps": [{"run": script}]}}})
+        failed_step = {**FAILED_STEP, "script": script}
+        return self.job_exports({GITHUB_WORKFLOW: workflow, **(files or {})}, [failed_step])
+
+    def test_step_script_overrides_configuration(self):
+        """An unconditional assignment in the step's script overrides the configuration's value."""
+        for script in (
+            "ORG_GRADLE_PROJECT_v=25 ./gradlew test",
+            "ORG_GRADLE_PROJECT_v=25 ./ci/a.sh",
+            "ORG_GRADLE_PROJECT_v=25; export ORG_GRADLE_PROJECT_v\n./gradlew test",
+            "export ORG_GRADLE_PROJECT_w=1 ORG_GRADLE_PROJECT_v=25\n./gradlew test",
+            "export ORG_GRADLE_PROJECT_v=25 && ./gradlew test",
+            "export ORG_GRADLE_PROJECT_w=1 && export ORG_GRADLE_PROJECT_v='25' && ./gradlew test",
+            "set -e\ncd \"${HOME}\"\necho 'a; b'\nexport ORG_GRADLE_PROJECT_v=25\n./gradlew test",
+            "echo a \\\n  b\nORG_GRADLE_PROJECT_v=25 \\\n  ./gradlew test",
+        ):
+            for configuration in ("17", "${{ matrix.jdk }}"):
+                with self.subTest(script=script, configuration=configuration):
+                    files = {"ci/a.sh": "./gradlew test"}
+                    self.assertIn(
+                        "ORG_GRADLE_PROJECT_v=25",
+                        self.exports_with_configuration(configuration, script, files),
+                    )
+
+    def test_step_script_might_not_override_configuration(self):
+        """A variable is undetermined if CI might use the configuration's value."""
+        export = "export ORG_GRADLE_PROJECT_v=21"
+        for script in (
+            f'if [ -z "$ORG_GRADLE_PROJECT_v" ]; then {export}; fi\n./gradlew test',
+            f'if [ -z "$ORG_GRADLE_PROJECT_v" ]; then\n  {export}\nfi\n./gradlew test',
+            f'[ -z "$ORG_GRADLE_PROJECT_v" ] && {export}\n./gradlew test',
+            f'[ -n "$ORG_GRADLE_PROJECT_v" ] || {export}\n./gradlew test',
+            f"f() {{\n  {export}\n}}\n./gradlew test",
+            f"({export})\n./gradlew test",
+            f"./gradlew assemble\n{export}\n./gradlew test",
+            f"./ci/a.sh\n{export}\n./gradlew test",
+            "ORG_GRADLE_PROJECT_v=21 ./gradlew assemble\n./gradlew test",
+            "ORG_GRADLE_PROJECT_v=21 make jar\n./gradlew test",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(
+                    self.exports_with_configuration("25", script),
+                    ["`ORG_GRADLE_PROJECT_v=25` or `ORG_GRADLE_PROJECT_v=21`"],
+                )
+
+    def test_value_that_extends_configuration(self):
+        """A variable is undetermined if a script adds text to the configuration's value."""
+        value = '"${ORG_GRADLE_PROJECT_v:-},extra"'
+        self.assertEqual(
+            self.exports_with_configuration(
+                "17", f"export ORG_GRADLE_PROJECT_v={value}\n./gradlew test"
+            ),
+            [f"`ORG_GRADLE_PROJECT_v=17` or `ORG_GRADLE_PROJECT_v={value}`"],
+        )
+
+    def test_default(self):
+        """A script's default has no effect if the configuration's value is known and not empty."""
+        for operator in (":-", "-", ":=", "="):
+            for quote in ('"', ""):
+                assignment = (
+                    f"ORG_GRADLE_PROJECT_v={quote}${{ORG_GRADLE_PROJECT_v{operator}21}}{quote}"
+                )
+                script = f"export {assignment}\n./gradlew test"
+                for configuration, expected in (
+                    ("17", "ORG_GRADLE_PROJECT_v=17"),
+                    ("", f"`ORG_GRADLE_PROJECT_v=` or `{assignment}`"),
+                    (None, f"`{assignment}`"),
+                    (
+                        "${{ matrix.jdk }}",
+                        f"`ORG_GRADLE_PROJECT_v` as the CI configuration sets it or `{assignment}`",
+                    ),
+                ):
+                    with self.subTest(assignment=assignment, configuration=configuration):
+                        self.assertEqual(
+                            self.exports_with_configuration(configuration, script), [expected]
+                        )
+
+    def test_unknown_script_value(self):
+        """A variable is undetermined if a script assigns an unknown value to it."""
+        files = {
+            "ci/a.sh": """\
+                export ORG_GRADLE_PROJECT_a="$(cat version)"
+                export ORG_GRADLE_PROJECT_b="${ORG_GRADLE_PROJECT_b:-script}"
+                """,
+            GITHUB_WORKFLOW: """\
+                jobs:
+                  test:
+                    env:
+                      ORG_GRADLE_PROJECT_a: configuration
+                      ORG_GRADLE_PROJECT_b: configuration
+                    steps:
+                      - run: ./ci/a.sh
+                """,
+        }
+        self.assertEqual(
+            self.job_exports(files, [{**FAILED_STEP, "script": "./ci/a.sh"}]),
+            [
+                '`ORG_GRADLE_PROJECT_a=configuration` or `ORG_GRADLE_PROJECT_a="$(cat version)"`',
+                "ORG_GRADLE_PROJECT_b=configuration",
+            ],
+        )
+
+    def test_unknown_configuration_value(self):
+        """job_exports does not use a script's default if the configuration's value is unknown."""
+        files = {
+            "ci/a.sh": """\
+                if [ -z "$ORG_GRADLE_PROJECT_v" ]; then export ORG_GRADLE_PROJECT_v=21; fi
+                """,
+            GITHUB_WORKFLOW: """\
+                jobs:
+                  test:
+                    env: {ORG_GRADLE_PROJECT_v: "${{ matrix.jdk }}"}
+                    steps: [{run: ./ci/a.sh}]
+                """,
+        }
+        self.assertEqual(
+            self.job_exports(files, [{**FAILED_STEP, "script": "./ci/a.sh"}]),
+            ["`ORG_GRADLE_PROJECT_v` as the CI configuration sets it or `ORG_GRADLE_PROJECT_v=21`"],
+        )
+
+    def test_unknown_configuration(self):
+        """job_exports prints the exports of scripts, and fails, if config_exports fails."""
+        failed_step = {**FAILED_STEP, "script": "export A=1"}
+        self.assertEqual(self.job_exports({}, [failed_step]), ["A=1", "failed"])
+
+    def test_no_yaml_module(self):
+        """job_exports fails if the Python program cannot run, as without the module yaml."""
+        files = {GITHUB_WORKFLOW: "jobs: {test: {steps: [{run: ./gradlew test}]}}"}
+        self.assertEqual(self.job_exports(files, [FAILED_STEP]), [])
+        self.assertEqual(
+            self.job_exports(files, [FAILED_STEP], "python3() { return 1; }; "), ["failed"]
+        )
+
+    def test_no_failed_steps_file(self):
+        """job_exports fails if `rerun-failed-ci` did not write the failed steps."""
+        self.assertEqual(self.job_exports({}, []), ["failed"])
+
+
+class RunFailedTaskInsteadTest(unittest.TestCase):
+    """Tests of run_failed_task_instead."""
+
+    def run_failed_task_instead(
+        self, script: str, properties: dict[str, str], url: str | None = FAILED_STEP["url"]
+    ) -> list[str]:
+        """Return the command that run_failed_task_instead runs for a step that several jobs ran.
+
+        This also sets `self.note` to the text for Claude Code that run_failed_task_instead sets.
+
+        Args:
+            script: the script of the failed step
+            properties: the value of the Gradle property "v" in the CI configuration of each job,
+                indexed by the job's name
+            url: the URL of each failed step
+
+        Returns:
+            a list that contains the command, such as ["ORG_GRADLE_PROJECT_v=1 ./gradlew :test"],
+            or an empty list if run_failed_task_instead runs no command
+        """
+        workflow = {
+            "jobs": {
+                job: {"env": {"ORG_GRADLE_PROJECT_v": value}, "steps": [{"run": script}]}
+                for job, value in properties.items()
+            }
+        }
+        failed_steps = [
+            {**FAILED_STEP, "job": job, "script": script, "url": url} for job in properties
+        ]
+        rerun_output = "\n".join(
+            f"  {job}: not transient; Gradle task :test failed" for job in properties
+        )
+        names = (*JOB_EXPORTS_FUNCTIONS, "comma_separated", "gradle_task_arguments")
+        program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
+        program += variable_assignment("shell_value_re")
+        program += "".join(function_definition(name) for name in names)
+        program += function_definition("run_failed_task_instead")
+        # This run_step prints the command, without the output file and the directory.
+        program += """
+            run_step() { shift 2; echo "$*"; }
+            step_runner=() step_env=()
+            tmp_dir=$1 failed_steps_file=$2 rerun_output=$3
+            run_failed_task_instead "$4" "xvfb-run: not found" "$PWD" "$tmp_dir/task.out" \\
+              2> /dev/null
+            printf '%s' "$missing_program_note" > "$tmp_dir/note"
+            """
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            # JSON is a subset of YAML.
+            write_files(toplevel, {GITHUB_WORKFLOW: json.dumps(workflow), "gradlew": ""})
+            (toplevel / "gradlew").chmod(0o755)
+            subprocess.run(
+                ["git", "init", "--quiet", toplevel],
+                check=True,
+                env=environment_for_other_repository(),
+            )
+            steps_file = Path(directory) / "failed-steps.json"
+            steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
+            step_json = json.dumps({"jobs": list(properties)})
+            result = run_bash(program, directory, steps_file, rerun_output, step_json, cwd=toplevel)
+            self.note = (Path(directory) / "note").read_text(encoding="utf-8")
+            return result
+
+    def test_jobs_with_same_assignments(self):
+        """run_failed_task_instead runs the task if every job has the same assignments."""
+        for script, properties, expected in (
+            ("./gradlew test", {"a": "17", "b": "17"}, "17"),
+            # The script overrides the values, which differ, in the CI configuration.
+            ("export ORG_GRADLE_PROJECT_v=25 && ./gradlew test", {"a": "17", "b": "21"}, "25"),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(
+                    self.run_failed_task_instead(script, properties),
+                    [f"ORG_GRADLE_PROJECT_v={expected} ./gradlew :test"],
+                )
+
+    def test_jobs_with_different_assignments(self):
+        """run_failed_task_instead does not run the task if the assignments of two jobs differ."""
+        self.assertEqual(self.run_failed_task_instead("./gradlew test", {"a": "17", "b": "21"}), [])
+
+    def test_undetermined_property(self):
+        """run_failed_task_instead does not run the task if a Gradle property is undetermined."""
+        unknown = "${{ matrix.jdk }}"
+        for script, properties in (
+            ("./gradlew test", {"a": unknown}),
+            ("./gradlew test", {"a": unknown, "b": unknown}),
+            ("export ORG_GRADLE_PROJECT_v=$JDK && ./gradlew test", {"a": "17"}),
+        ):
+            with self.subTest(script=script, properties=properties):
+                self.assertEqual(self.run_failed_task_instead(script, properties), [])
+                self.assertRegex(self.note, r"(?m)^  `ORG_GRADLE_PROJECT_v\b")
+
+    def test_unknown_configuration(self):
+        """run_failed_task_instead does not run the task if the configuration is unknown."""
+        url = "https://dev.azure.com/ORG/PROJECT/_build/results"
+        self.assertEqual(self.run_failed_task_instead("./gradlew test", {"a": "17"}, url), [])
+        self.assertIn("which Gradle properties the CI configuration sets", self.note)
+
+    def test_undetermined_variable(self):
+        """run_failed_task_instead omits an undetermined variable that is not a Gradle property."""
+        self.assertEqual(
+            self.run_failed_task_instead("export A=$B && ./gradlew test", {"a": "17"}),
+            ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test"],
+        )
+        self.assertIn("\n  `A=$B`", self.note)
+
+
+class GradleCommandTest(unittest.TestCase):
+    """Tests of gradle_command."""
+
+    def gradle_command(self, line: str, job_exports: str) -> list[str]:
+        """Return the lines that gradle_command prints.
+
+        Args:
+            line: a line of the output of `rerun-failed-ci`
+            job_exports: the body of a shell function to use as job_exports
+
+        Returns:
+            the lines that gradle_command prints, such as ["`A=1 ./gradlew :test`"]
+        """
+        program = function_definition("gradle_task_arguments")
+        program += function_definition("gradle_command")
+        return run_bash(program + f'job_exports() {{ {job_exports}; }}; gradle_command "$1"', line)
+
+    def test_gradle_command(self):
+        """gradle_command prints the command, with each assignment whose value is known."""
+        line = "  build: not transient; Gradle task :test failed"
+        for job_exports, expected in (
+            ("true", "`./gradlew :test`"),
+            ("printf '%s\\n' A=1 \"C=$1\"", "`A=1 C=build ./gradlew :test`"),
+        ):
+            with self.subTest(job_exports=job_exports):
+                self.assertEqual(self.gradle_command(line, job_exports), [expected])
+
+    def test_undetermined_variables(self):
+        """gradle_command gives every assignment to a variable whose value is not known."""
+        line = "  build: not transient; Gradle task :test failed"
+        lines = "'A=1' '`B=2` or `B=3`' '`C=$D`'"
+        (result,) = self.gradle_command(line, f"printf '%s\\n' {lines}")
+        self.assertRegex(result, r"^`A=1 \./gradlew :test` \(but first determine .*\)$")
+        self.assertTrue(result.endswith(":  `B=2` or `B=3`; `C=$D`)"), result)
+
+    def test_unknown_configuration(self):
+        """gradle_command says that it does not know the configuration if job_exports fails."""
+        line = "  build (17): timed out, not transient; Gradle task :test failed"
+        (result,) = self.gradle_command(line, "echo A=1; return 1")
+        self.assertRegex(result, r"^`A=1 \./gradlew :test` \(.* CI job `build \(17\)`.*\)$")
+
+    def test_no_gradle_task(self):
+        """gradle_command prints nothing for a line that names no failed Gradle task."""
+        self.assertEqual(self.gradle_command("  build: not transient; tests failed", "true"), [])
+
+
+class ShellcheckFilesCommandTest(unittest.TestCase):
+    """Tests of shellcheck_files_command."""
+
+    PREK = "prek run --all-files --show-diff-on-failure"
+    """The script that runs every hook under prek."""
+
+    OUTPUT = """\
+        shellcheck.....................Failed
+        - hook id: shellcheck
+        - exit code: 1
+
+          In ci/test.sh line 12:
+          echo $A
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+
+          In a.sh line 3:
+          echo $B
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+
+          In ci/test.sh line 20:
+          echo $C
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+        """
+    """The output of a run in which `shellcheck` reports problems in ci/test.sh and a.sh."""
+
+    def command(self, output: str, base: str = PREK, files: tuple[str, ...] = ()) -> list[str]:
+        """Return the lines that shellcheck_files_command prints.
+
+        The directory in which the hooks ran contains the files "a.sh", "b c.sh", and "ci/test.sh",
+        and each file in `files`.
+
+        Args:
+            output: the output of a run of the hooks, which can be indented
+            base: the script that runs every hook
+            files: the names of other files that the directory contains
+
+        Returns:
+            the lines that shellcheck_files_command prints
+        """
+        program = variable_assignment("plain_path_re")
+        program += function_definition("strip_ansi")
+        program += function_definition("shellcheck_files_command")
+        program += 'shellcheck_files_command "$@"'
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repo"
+            write_files(toplevel, dict.fromkeys(("a.sh", "b c.sh", "ci/test.sh", *files), ""))
+            output_file = Path(directory) / "hooks-1.out"
+            output_file.write_text(textwrap.dedent(output), encoding="utf-8")
+            return run_bash(program, base, output_file, toplevel)
+
+    def test_files(self):
+        """The command names each file that has a problem once."""
+        self.assertEqual(self.command(self.OUTPUT), ["prek run shellcheck --files a.sh ci/test.sh"])
+
+    def test_options(self):
+        """The command keeps each option that does not select files or show a diff."""
+        for base, start in (
+            (
+                "pre-commit run --show-diff-on-failure --color=always --all-files",
+                "pre-commit run --color=always",
+            ),
+            (
+                "pre-commit run --show-diff-on-failure --hook-stage manual -a --config ci/h.yaml",
+                "pre-commit run --hook-stage manual --config ci/h.yaml",
+            ),
+        ):
+            with self.subTest(base=base):
+                self.assertEqual(
+                    self.command(self.OUTPUT, base),
+                    [f"{start} shellcheck --files a.sh ci/test.sh"],
+                )
+
+    def test_not_all_files(self):
+        """No command is printed if the script selects files, which conflicts with `--files`."""
+        base = "pre-commit run --show-diff-on-failure --from-ref main --to-ref HEAD"
+        self.assertEqual(self.command(self.OUTPUT, base), [])
+
+    def test_indented(self):
+        """The output can be indented, as `prek` does if there are nested configuration files."""
+        output = "x <workspace>\n" + textwrap.indent(textwrap.dedent(self.OUTPUT), "  ")
+        self.assertEqual(self.command(output), ["prek run shellcheck --files a.sh ci/test.sh"])
+
+    def test_nested_project(self):
+        """No command is printed if `shellcheck` reports a problem in a nested project.
+
+        `prek` prints the file's path relative to the nested project, so "a.sh" is not the file
+        "a.sh" in the top-level directory.
+        """
+        workspace = "x <workspace>\n" + textwrap.indent(textwrap.dedent(self.OUTPUT), "  ")
+        nested = "x sub\n  - hook id: shellcheck\n\n    In a.sh line 2:\n"
+        self.assertEqual(self.command(nested), [])
+        self.assertEqual(self.command(nested + workspace), [])
+        other = "x sub\n  - hook id: other\n\n    In a.sh line 2:\n"
+        self.assertEqual(
+            self.command(other + workspace), ["prek run shellcheck --files a.sh ci/test.sh"]
+        )
+
+    def test_long_command(self):
+        """No command is printed if it would be long, because it is part of an argument."""
+        names = tuple(f"scripts/a-script-with-a-long-name-{i}.sh" for i in range(200))
+        output = "- hook id: shellcheck\n" + "".join(f"\n  In {name} line 1:\n" for name in names)
+        self.assertEqual(self.command(output, files=names), [])
+
+    def test_color(self):
+        """An ANSI escape sequence does not hide a file."""
+        output = "- hook id: shellcheck\n\n  \x1b[1mIn a.sh line 3:\x1b[0m\n"
+        self.assertEqual(self.command(output), ["prek run shellcheck --files a.sh"])
+
+    def test_other_hook(self):
+        """The command does not name a file that only another hook reports."""
+        other = "other....Failed\n- hook id: other\n\n  In a.sh line 3:\n"
+        self.assertEqual(self.command(other), [])
+        output = "- hook id: shellcheck\n\n  In ci/test.sh line 3:\n" + other
+        self.assertEqual(self.command(output), ["prek run shellcheck --files ci/test.sh"])
+
+    def test_unusable_file(self):
+        """No command is printed if a file does not exist or its name has a special character."""
+        for name in ("missing.sh", "b c.sh"):
+            with self.subTest(name=name):
+                output = f"- hook id: shellcheck\n\n  In a.sh line 1:\n\n  In {name} line 3:\n"
+                self.assertEqual(self.command(output), [])
+
+
+class RecordRerunHookChangesTest(unittest.TestCase):
+    """Tests of record_rerun_hook_changes."""
+
+    SCRIPT = "prek run --all-files --show-diff-on-failure"
+    """The script of the step that runs every hook."""
+
+    JOB_LINE = (
+        "  prek: not transient; formatting check failed: hook ruff-format modified files;"
+        " failed hooks: ruff-format"
+    )
+    """The line of `rerun-failed-ci` that reports that `ruff-format` failed in job "prek"."""
+
+    OUTPUT = """\
+        ruff check.....................Passed
+        ruff format....................Failed
+        - hook id: ruff-format
+        - files were modified by this hook
+
+          1 file reformatted
+        shellcheck.....................Passed
+        """
+    """The output of a rerun in which only `ruff-format` fails."""
+
+    def record(
+        self, output: str = OUTPUT, rerun_output: str = JOB_LINE, script: str = SCRIPT
+    ) -> list[str]:
+        """Return what record_rerun_hook_changes records for the job "prek".
+
+        Args:
+            output: the output of the rerun of the step, which can be indented
+            rerun_output: the output of `rerun-failed-ci`
+            script: the script of the step
+
+        Returns:
+            the patch, the shell, the hooks, the jobs, and then each line of the script, or an empty
+            list if the function records nothing
+        """
+        program = "".join(
+            variable_assignment(name) for name in ("hook_id_re", "hook_only_formatting_line_re")
+        )
+        program += "".join(
+            function_definition(name)
+            for name in (
+                "strip_ansi",
+                "only_hook_modified_files",
+                "hooks_that_modified_files",
+                "failed_hook_ids",
+                "hook_script",
+                "record_rerun_hook_changes",
+            )
+        )
+        program += """
+            rerun_output=$1
+            record_rerun_hook_changes prek "$2" "bash -e {0}" "$3" step-1.patch || exit 0
+            printf '%s\n' "${hook_change_patches[@]}" "${hook_change_shells[@]}" \
+              "${hook_change_hooks[@]}" "${hook_change_jobs[@]}" "${hook_change_scripts[@]}"
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            output_file = Path(directory) / "step-1.out"
+            output_file.write_text(textwrap.dedent(output), encoding="utf-8")
+            return run_bash(program, rerun_output, script, output_file)
+
+    def test_recorded(self):
+        """The recorded script runs only the hook that failed."""
+        self.assertEqual(
+            self.record(),
+            ["step-1.patch", "bash -e {0}", "ruff-format", "prek", f"{self.SCRIPT} ruff-format"],
+        )
+
+    def test_color(self):
+        """An ANSI escape sequence does not hide a hook."""
+        output = "\x1b[2m- hook id: ruff-format\x1b[0m\n"
+        self.assertEqual(self.record(output)[2:3], ["ruff-format"])
+
+    def test_diff(self):
+        """A line of the diff that prek prints after the hooks' output does not name a hook."""
+        output = textwrap.dedent(self.OUTPUT) + "All changes made by hooks:\n- hook id: shfmt\n"
+        self.assertEqual(self.record(output)[2:3], ["ruff-format"])
+
+    def test_other_hook_fails_on_head(self):
+        """Nothing is recorded if a hook that did not fail in CI fails in the rerun."""
+        output = textwrap.dedent(self.OUTPUT) + "shfmt....Failed\n- hook id: shfmt\n"
+        self.assertEqual(self.record(output), [])
+
+    def test_hook_does_not_fail_on_head(self):
+        """Nothing is recorded if the hook that failed in CI is not the one that fails."""
+        self.assertEqual(self.record("shfmt....Failed\n- hook id: shfmt\n"), [])
+
+    def test_other_failure_in_ci(self):
+        """Nothing is recorded if the job has another failure, which the changes do not fix."""
+        for suffix in (", shellcheck", "; error: a.py:3: bad"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.record(rerun_output=self.JOB_LINE + suffix), [])
+
+
+UPSTREAM_MERGE_PROGRAMS = {
+    "gh": """
+        #!/usr/bin/env bash
+        # Applies the `--jq` filter to JSON about the pull request, or prints the log of a CI job.
+        case "$1 $2" in
+          "pr view")
+            head=$(git ls-remote origin refs/heads/feature | cut -f 1)
+            json='{"headRefOid": "'$head'", "headRefName": "feature", "baseRefName": "main",
+              "statusCheckRollup": [
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]}' ;;
+          "repo view") json='{"url": "'$(git remote get-url origin)'"}' ;;
+          "run view")
+            for file in $CI_DIFF_FILES; do echo "diff --git a/$file b/$file"; done
+            exit ;;
+          *) exit 1 ;;
+        esac
+        while [ "$#" -gt 0 ] && [ "$1" != --jq ]; do shift; done
+        jq -r "${2:-.}" <<< "$json"
+        """,
+    "rerun-failed-ci": """
+        #!/usr/bin/env bash
+        # Reports the failed jobs and steps that environment variables hold.
+        if [ "$1" = --help ]; then
+          echo "--exit-5-if-blocked --failed-steps-file"
+          exit
+        fi
+        while [ "$1" != --failed-steps-file ]; do shift; done
+        printf '%s' "$FAILED_STEPS" > "$2"
+        printf '%s' "$RERUN_OUTPUT"
+        exit 4
+        """,
+    "git-pull-upstream": """
+        #!/usr/bin/env bash
+        git fetch -q origin && git merge -q --no-edit origin/main && git push -q origin feature
+        """,
+    "prek": """
+        #!/usr/bin/env bash
+        # Runs one hook, which replaces "ugly" by "pretty" in each Python file.
+        if ! grep -q ugly ./*.py; then exit; fi
+        sed -i.bak s/ugly/pretty/ ./*.py
+        rm -f ./*.bak
+        echo "- hook id: ruff-format"
+        exit 1
+        """,
+    "compile-project": """
+        #!/usr/bin/env bash
+        # Formats as `prek` does.
+        cd "$2" && { prek || true; }
+        """,
+    "claude": """
+        #!/usr/bin/env bash
+        echo "CLAUDE RUNS"
+        """,
+}
+"""Stubs of the programs that fix-ci runs, indexed by the program's name."""
+
+
+class UpstreamMergeTest(unittest.TestCase):
+    """Tests of the hooks' changes after `git-pull-upstream` changes the pull request's branch.
+
+    Each test runs all of fix-ci, with stubs of the programs that access the network.  In CI, a hook
+    modified files.
+    """
+
+    HOOK_LINE = RecordRerunHookChangesTest.JOB_LINE + "\n"
+    """The line of `rerun-failed-ci` that reports that `ruff-format` failed in job "prek"."""
+
+    BUILD_LINE = "  build: not transient; error: src/A.java:12: error: cannot find symbol\n"
+    """The line of `rerun-failed-ci` that reports that job "build" failed."""
+
+    FILES: ClassVar[dict[str, str]] = {
+        "a.py": "pretty",
+        "b.py": "pretty",
+        "c.py": "pretty\n\n\n\npretty",
+        "build.sh": "grep -q good config.txt",
+        "config.txt": "bad",
+        "prek.toml": "",
+    }
+    """The files on the default branch when the pull request's branch starts."""
+
+    def setUp(self) -> None:
+        """Create an empty repository, its remote, and the stubs."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name).resolve()
+        self.toplevel = self.directory / "repo"
+        self.programs = self.directory / "bin"
+        self.programs.mkdir()
+        for name, text in UPSTREAM_MERGE_PROGRAMS.items():
+            program = self.programs / name
+            program.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
+            program.chmod(0o755)
+        for name in ("bash", "git", "jq"):
+            program_path = shutil.which(name)
+            if program_path is None:
+                self.skipTest(f"{name} is not on the PATH")
+            (self.programs / name).symlink_to(program_path)
+        # The home directory and the PATH hide the configuration and the programs of the user.
+        self.environment = environment_for_other_repository() | {
+            "HOME": str(self.directory),
+            "PATH": f"{self.programs}:/usr/bin:/bin",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        self.git("init", "-q", "--bare", "-b", "main", "remote", cwd=self.directory)
+        self.git("init", "-q", "-b", "main", "repo", cwd=self.directory)
+        self.git("remote", "add", "origin", str(self.directory / "remote"))
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        """Run a git command and return its output.
+
+        Args:
+            args: the arguments of git
+            cwd: the directory in which to run git, or None for the repository under test
+
+        Returns:
+            the standard output, without the final newline
+        """
+        return subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            check=True,
+            cwd=cwd or self.toplevel,
+            env=self.environment,
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def push_commit(self, branch: str, files: dict[str, str]) -> None:
+        """Commit files to the current branch, and push it.
+
+        Args:
+            branch: the name of the current branch
+            files: a map from the path of each file to its new contents
+        """
+        write_files(self.toplevel, files)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"Change {branch}")
+        self.git("push", "-q", "-u", "origin", branch)
+
+    def run_fix_ci(
+        self,
+        base: dict[str, str],
+        feature: dict[str, str],
+        upstream: dict[str, str],
+        ci_diff_files: str,
+        rerun_output: str = HOOK_LINE,
+    ) -> str:
+        """Run fix-ci on a pull request.
+
+        Args:
+            base: the files that differ from FILES where the pull request's branch starts
+            feature: the files that the pull request changes
+            upstream: the files that the default branch changes after the pull request's CI run
+            ci_diff_files: the files that the hook modified in CI, separated by spaces
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            everything that fix-ci prints, which contains "CLAUDE RUNS" if it runs Claude Code
+        """
+        self.push_commit("main", self.FILES | base)
+        self.git("checkout", "-q", "-b", "feature")
+        self.push_commit("feature", feature)
+        self.git("checkout", "-q", "main")
+        self.push_commit("main", upstream)
+        self.git("checkout", "-q", "feature")
+        job_url = "https://github.com/ORG/REPO/actions/runs/1/job"
+        steps = [
+            {
+                "job": "prek",
+                "url": f"{job_url}/2",
+                "step": "Run j178/prek-action@v3.1.2",
+                "shell": None,
+                "script": None,
+            }
+        ]
+        if self.BUILD_LINE in rerun_output:
+            steps.append(
+                {
+                    "job": "build",
+                    "url": f"{job_url}/3",
+                    "step": "Build",
+                    "shell": "bash -e {0}",
+                    "script": "sh ./build.sh",
+                }
+            )
+        return subprocess.run(
+            ["bash", FIX_CI],
+            check=False,
+            cwd=self.toplevel,
+            env=self.environment
+            | {
+                "CI_DIFF_FILES": ci_diff_files,
+                "FAILED_STEPS": json.dumps(steps),
+                "RERUN_OUTPUT": rerun_output,
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        ).stdout
+
+    def pushed_file(self, path: str) -> str:
+        """Return the contents of a file on the pull request's branch in the remote.
+
+        Args:
+            path: the file's path relative to the top-level directory
+
+        Returns:
+            the contents, without the final newline
+        """
+        return self.git("show", f"feature:{path}", cwd=self.directory / "remote")
+
+    def pushed_message(self) -> str:
+        """Return the message of the head commit of the pull request's branch in the remote.
+
+        Returns:
+            the first line of the message
+        """
+        return self.git("log", "-1", "--format=%s", "feature", cwd=self.directory / "remote")
+
+    def assert_fixed(self, output: str) -> None:
+        """Assert that fix-ci pushed the hook's changes and did not run Claude Code.
+
+        Args:
+            output: everything that fix-ci printed
+        """
+        self.assertEqual(self.pushed_message(), "Apply the changes of hook ruff-format", output)
+        self.assertEqual(self.pushed_file("a.py"), "pretty", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+
+    def assert_not_committed(self, output: str) -> None:
+        """Assert that fix-ci did not push the hook's changes and ran Claude Code.
+
+        Args:
+            output: everything that fix-ci printed
+        """
+        self.assertIn("did not commit the changes of hook ruff-format", output)
+        self.assertEqual(self.pushed_file("a.py"), "ugly", output)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_merge_fixes_other_job(self):
+        """Claude Code does not run if the merge fixed each job other than the hook's."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "good"},
+            ci_diff_files="a.py",
+            rerun_output=self.BUILD_LINE + self.HOOK_LINE,
+        )
+        self.assert_fixed(output)
+
+    def test_other_job_still_fails(self):
+        """Claude Code runs if another job's step fails on HEAD."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "still bad"},
+            ci_diff_files="a.py",
+            rerun_output=self.BUILD_LINE + self.HOOK_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_merge_fixes_file(self):
+        """The changes are pushed if the merge changed a file that the hook modified only in CI."""
+        output = self.run_fix_ci(
+            base={"b.py": "ugly"},
+            feature={"a.py": "ugly"},
+            upstream={"b.py": "pretty"},
+            ci_diff_files="a.py b.py",
+        )
+        self.assert_fixed(output)
+
+    def test_unchanged_file_not_modified(self):
+        """Nothing is pushed if the hook leaves alone a file that it modified in CI.
+
+        The merge did not change the file, so the hook's version must differ from that in CI.
+        """
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "good"},
+            ci_diff_files="a.py b.py",
+        )
+        self.assert_not_committed(output)
+        self.assertIn("did not modify on this machine:  b.py", output)
+
+    def test_merge_breaks_file(self):
+        """Nothing is pushed if the hook modifies a file that the pull request does not change."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"b.py": "ugly"},
+            ci_diff_files="a.py",
+        )
+        self.assert_not_committed(output)
+        self.assertEqual(self.pushed_file("b.py"), "ugly")
+
+    def test_merge_breaks_file_of_pull_request(self):
+        """The changes are pushed if the merge broke a file that the pull request changes."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly", "c.py": "new\n\n\n\npretty"},
+            upstream={"c.py": "pretty\n\n\n\nugly"},
+            ci_diff_files="a.py",
+        )
+        self.assert_fixed(output)
+        self.assertEqual(self.pushed_file("c.py"), "new\n\n\n\npretty")
+
+
+class CommaSeparatedTest(unittest.TestCase):
+    """Tests of comma_separated."""
+
+    def test_comma_separated(self):
+        """comma_separated puts ", " between lines, and does not change a comma in a line."""
+        program = function_definition("comma_separated") + "printf '%s' \"$1\" | comma_separated"
+        for lines, expected in (
+            ("", []),
+            ("a", ["a"]),
+            ("A=1,2 x\nb\n", ["A=1,2 x, b"]),
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(run_bash(program, lines), expected)
+
+
+COVERAGE_GOALS_FUNCTIONS = (
+    "git_operation_in_progress",
+    "remote_branch_commit",
+    "set_pr_base",
+    "restore_tracked_files",
+    "set_fix_push_target",
+    "push_fix_commit",
+    "coverage_goals_jobs",
+    "ci_build_api_url",
+    "ci_build_jobs",
+    "save_failed_step_logs",
+    "jdk_is_installed",
+    "coverage_goals_undetermined_reason",
+    "update_coverage_goals_from_ci",
+)
+"""The names of update_coverage_goals_from_ci and of each function of fix-ci that it calls."""
+
+COVERAGE_GOALS_FILE = "src/systemTest/resources/test-covgoals/JDKTest.covgoals"
+"""The path of a coverage goals file, relative to the top-level directory."""
+
+COVERAGE_GOALS_JOB = "systemTest-jdk9927"
+"""The name of a CI job that uses a JDK that no machine has."""
+
+CIRCLECI_CHECK_URL = "https://app.circleci.com/workflow/ab-12?utm_source=github-checks-link"
+"""The URL of the check for a CircleCI workflow."""
+
+AZURE_CHECK_URL = "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=9493"
+"""The URL of the check for an Azure Pipelines build.
+
+The URL of the check for a job of the build has this as a prefix.
+"""
+
+CURL_STUB = """
+curl() {
+  case "${*: -1}" in
+    */workflow/ab-12/job) printf '%s' "$JOBS" ;;
+    */build/builds/9493/timeline*) printf '%s' "$AZURE_RECORDS" ;;
+    */output/raw/*/0/105) echo "log of step 105" ;;
+    */project/gh/*) echo '{"steps": [{"actions": [
+      {"index": 0, "step": 104, "status": "success"},
+      {"index": 0, "step": 105, "status": "failed"}]}]}' ;;
+    *) return 22 ;;
+  esac
+}
+"""
+"""A shell function that replaces the program `curl`, for the APIs of the CI services.
+
+The environment variable JOBS holds the JSON that lists the jobs of the CircleCI workflow, and
+AZURE_RECORDS holds the JSON that lists the jobs of the Azure Pipelines build.
+"""
+
+APPLY_COVERAGE_STUB = """\
+#!/bin/bash
+# Supports --ci-log.
+if [ "$1" != --ci-log ] || [ "$(cat "$2")" != "log of step 105" ]; then exit 1; fi
+goals=${*: -1}
+if grep -q "exclude9927 #" "$goals"; then echo "Not changing commented goals"; exit; fi
+if grep -q exclude9927 "$goals"; then echo "m(): changed"; sed -i /exclude9927/d "$goals"; fi
+"""
+"""A program that replaces Randoop's scripts/apply-coverage-to-goals.py."""
+
+
+class CoverageGoalsFromCiTest(unittest.TestCase):
+    """Tests of update_coverage_goals_from_ci and of the functions that it calls."""
+
+    def setUp(self) -> None:
+        """Create a repository whose current branch has outdated coverage goals."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name)
+        self.toplevel = self.directory / "repo"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.directory / "remote"), cwd=".")
+        self.git("init", "-q", "-b", "main", str(self.toplevel), cwd=".")
+        write_files(
+            self.toplevel,
+            {
+                COVERAGE_GOALS_FILE: "m() exclude9911\nm() exclude9927",
+                "scripts/apply-coverage-to-goals.py": APPLY_COVERAGE_STUB,
+                "src/main/A.java": "class A {}",
+            },
+        )
+        (self.toplevel / "scripts/apply-coverage-to-goals.py").chmod(0o755)
+        self.commit("Base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        write_files(self.toplevel, {"src/main/A.java": "class A { int i; }"})
+        self.commit("Change the main code")
+        self.git("remote", "add", "origin", str(self.directory / "remote"))
+        self.git("push", "-q", "origin", "main")
+        self.git("push", "-q", "-u", "origin", "feature")
+        self.jobs = {
+            COVERAGE_GOALS_JOB: "failed",
+            "systemTest-jdk9925": "success",
+            "misc": "failed",
+        }
+        self.azure_jobs: dict[str, str] = {}
+        self.check_urls = [CIRCLECI_CHECK_URL, "https://github.com/ORG/REPO/actions/runs/1/job/2"]
+        self.pr_base = "main"
+
+    def git(self, *args: str, cwd: str | None = None) -> str:
+        """Run a git command and return its output.
+
+        Args:
+            args: the arguments of git
+            cwd: the directory in which to run git, or None for the repository under test
+
+        Returns:
+            the standard output, without the final newline
+        """
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=cwd or self.toplevel,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str) -> None:
+        """Commit every change.
+
+        Args:
+            message: the commit message
+        """
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def commit_to_main(self, files: dict[str, str]) -> str:
+        """Commit files to the default branch, and push it.
+
+        Args:
+            files: a map from the path of each file to its new contents
+
+        Returns:
+            the new commit
+        """
+        self.git("checkout", "-q", "main")
+        write_files(self.toplevel, files)
+        self.commit("Change the default branch")
+        self.git("push", "-q", "origin", "main")
+        result = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "feature")
+        return result
+
+    def report(self, default_branch_suffix: str = "") -> str:
+        """Return output of `rerun-failed-ci` that reports a mismatch of coverage goals.
+
+        Args:
+            default_branch_suffix: text at the end of the line about the default branch
+
+        Returns:
+            the output
+        """
+        head = self.git("rev-parse", "HEAD")
+        return (
+            f"CircleCI workflow build: https://app.circleci.com/x (commit {head[:9]})\n"
+            f"  {COVERAGE_GOALS_JOB}: not transient; Gradle task :systemTest failed: X; "
+            "failed tests: RandoopSystemTest.runJDKTest\n"
+            "    first test failure: RandoopSystemTest > runJDKTest: java.lang.AssertionError: "
+            "Excluded methods that are covered (given lines adjust goals in "
+            f"{COVERAGE_GOALS_FILE}): m() include9927\n"
+            f"    on master, the latest {COVERAGE_GOALS_JOB} succeeded "
+            f"(commit {self.base[:9]}, 2026-12-22){default_branch_suffix}"
+        )
+
+    def run_update(self, report: str | None = None, setup: str = "") -> tuple[int, str]:
+        """Run update_coverage_goals_from_ci.
+
+        Args:
+            report: the output of `rerun-failed-ci`, or None for that of self.report()
+            setup: shell commands to run just before the function
+
+        Returns:
+            the exit status, which is 0 if the function exits and 9 if it returns, and
+            everything that the function prints
+        """
+        steps = self.directory / "failed-steps.json"
+        url = "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/ab-12/jobs/123"
+        # For simplicity, the log of the Azure Pipelines job is at the URL of the CircleCI job.
+        steps.write_text(
+            json.dumps(
+                [{"job": job, "url": url} for job in (COVERAGE_GOALS_JOB, "systemTest_jdk9927")]
+            ),
+            encoding="utf-8",
+        )
+        jobs = [{"name": name, "status": status} for name, status in self.jobs.items()]
+        azure_records = [
+            {"type": "Job", "name": name, "result": result}
+            for name, result in self.azure_jobs.items()
+        ]
+        variables = {
+            "JOBS": json.dumps({"items": jobs, "next_page_token": None}),
+            "AZURE_RECORDS": json.dumps({"records": azure_records}),
+            "PR": json.dumps(
+                {
+                    "headRefOid": self.git("rev-parse", "HEAD"),
+                    "headRefName": "feature",
+                    "baseRefName": self.pr_base,
+                    "statusCheckRollup": [{"detailsUrl": url} for url in self.check_urls],
+                }
+            ),
+            "REPO": json.dumps(
+                {
+                    "url": str(self.directory / "remote"),
+                    "defaultBranchRef": {"name": "main"},
+                }
+            ),
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "rerun_output": self.report() if report is None else report,
+            "failed_steps_file": str(steps),
+            "tmp_dir": str(self.directory),
+            "covgoals_toplevel": str(self.toplevel),
+            "covgoals_methods": "runJDKTest",
+        }
+        program = "\n".join(
+            [
+                "PROGRAM=fix-ci",
+                *map(variable_assignment, ("not_transient_line_re", "CIRCLECI_JOB_URL_RE")),
+                variable_assignment("AZURE_JOB_URL_RE"),
+                GH_STUB,
+                CURL_STUB,
+                *map(function_definition, COVERAGE_GOALS_FUNCTIONS),
+                setup,
+                "update_coverage_goals_from_ci",
+                "exit 9",
+            ]
+        )
+        result = subprocess.run(
+            ["bash", "-c", program],
+            check=False,
+            cwd=self.toplevel,
+            env=environment_for_other_repository() | variables,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        )
+        return result.returncode, result.stdout
+
+    def assert_not_updated(self, reason: str, result: tuple[int, str]) -> None:
+        """Assert that update_coverage_goals_from_ci returned without a change.
+
+        Args:
+            reason: text that the function must have printed
+            result: the result of run_update
+        """
+        status, output = result
+        self.assertIn(reason, output)
+        self.assertEqual(9, status, output)
+        self.assertNotIn("Update coverage goals", self.git("log", "-1", "--format=%s"))
+        self.assertIn("exclude9927", (self.toplevel / COVERAGE_GOALS_FILE).read_text())
+
+    def test_updates_and_pushes(self) -> None:
+        """The function commits the goals from the log and pushes the commit."""
+        status, output = self.run_update()
+        self.assertEqual(0, status, output)
+        self.assertEqual("m() exclude9911\n", (self.toplevel / COVERAGE_GOALS_FILE).read_text())
+        self.assertEqual("Update coverage goals for JDK 9927", self.git("log", "-1", "--format=%s"))
+        self.assertEqual("", self.git("status", "--porcelain"))
+        self.assertEqual(
+            self.git("rev-parse", "HEAD"),
+            self.git("rev-parse", "feature", cwd=str(self.directory / "remote")),
+        )
+
+    def test_installed_jdk(self) -> None:
+        """A JDK that is installed can be measured."""
+        result = self.run_update(setup="JAVA9927_HOME=/jdk")
+        self.assert_not_updated("JDK 9927 is installed on this machine", result)
+
+    def test_job_of_other_jdk_did_not_succeed(self) -> None:
+        """The CI results do not say what the goals are for a JDK whose job did not run."""
+        self.jobs["systemTest-jdk9921"] = "not_run"
+        self.assert_not_updated("job systemTest-jdk9921, which runs the same", self.run_update())
+
+    def test_no_job_of_other_jdk(self) -> None:
+        """Some job that runs the same tests must succeed."""
+        del self.jobs["systemTest-jdk9925"]
+        self.assert_not_updated("no job that runs the same tests", self.run_update())
+
+    def test_default_branch_failed_the_same_way(self) -> None:
+        """A mismatch that the default branch had might not come from the current branch."""
+        report = self.report(", but it failed the same way at commit 6acf662bd (2026-12-19)")
+        self.assert_not_updated("succeeds on the default branch", self.run_update(report))
+
+    def test_default_branch_changed_goals(self) -> None:
+        """The current branch should merge corrected goals rather than change them."""
+        self.base = self.commit_to_main({COVERAGE_GOALS_FILE: "m() exclude9911"})
+        self.assert_not_updated("the default branch changed", self.run_update())
+
+    def test_main_code_unchanged(self) -> None:
+        """A branch that does not change the main code does not explain a mismatch.
+
+        The default branch changed the main code after its job succeeded, and the current branch
+        merged that change, which is not the current branch's own.
+        """
+        write_files(self.toplevel, {"src/main/A.java": "class A {}", "README": "Text"})
+        self.commit("Change only the documentation")
+        self.commit_to_main({"src/main/B.java": "class B {}"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.git("push", "-q", "origin", "feature")
+        self.assert_not_updated("changes no file in src/main", self.run_update())
+
+    def test_merged_main_code_after_success(self) -> None:
+        """A default-branch change that no successful job tested can explain a mismatch."""
+        self.commit_to_main({"src/main/B.java": "class B {}"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.git("push", "-q", "origin", "feature")
+        self.assert_not_updated("the default branch changed src/main or", self.run_update())
+
+    def test_merged_main_code_before_success(self) -> None:
+        """A default-branch change that a successful job tested does not prevent the update."""
+        self.base = self.commit_to_main({"src/main/B.java": "class B {}"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.git("push", "-q", "origin", "feature")
+        status, output = self.run_update()
+        self.assertEqual(0, status, output)
+
+    def test_base_is_not_default_branch(self) -> None:
+        """The goals might belong in the pull request whose branch is the base branch."""
+        self.git("push", "-q", "origin", "main:other")
+        self.pr_base = "other"
+        self.assert_not_updated("other, is not the default branch", self.run_update())
+
+    def test_other_service_succeeded(self) -> None:
+        """If a job for the same JDK passed on the same commit, new goals would break it."""
+        self.check_urls += [AZURE_CHECK_URL, f"{AZURE_CHECK_URL}&view=logs&jobId=cd-34"]
+        self.azure_jobs = {"systemTest_jdk9927": "succeeded", "systemTest_jdk9925": "succeeded"}
+        self.assert_not_updated(
+            "job systemTest_jdk9927, which runs the same tests as systemTest-jdk9927 on the same"
+            " JDK, succeeded",
+            self.run_update(),
+        )
+
+    def test_other_service_unfinished(self) -> None:
+        """A job for the same JDK that has not finished might pass."""
+        self.check_urls.append(AZURE_CHECK_URL)
+        self.azure_jobs = {"systemTest_jdk9927": ""}
+        self.assert_not_updated(
+            "job systemTest_jdk9927, which runs the same tests as systemTest-jdk9927 on the same"
+            " JDK, did not fail with a mismatch",
+            self.run_update(),
+        )
+
+    def test_other_service_failed_with_other_goals(self) -> None:
+        """A job for the same JDK that found a mismatch only in another file passed this test."""
+        self.check_urls.append(AZURE_CHECK_URL)
+        self.azure_jobs = {"systemTest_jdk9927": "failed"}
+        report = self.report()
+        other = report.replace(COVERAGE_GOALS_JOB, "systemTest_jdk9927").replace("JDKTest", "X")
+        self.assert_not_updated(
+            f"did not fail with a mismatch in {COVERAGE_GOALS_FILE}",
+            self.run_update(f"{report}\n{other}"),
+        )
+
+    def test_other_service_failed_the_same_way(self) -> None:
+        """If the jobs for the JDK agree, the function updates the goals."""
+        self.check_urls.append(AZURE_CHECK_URL)
+        self.azure_jobs = {"systemTest_jdk9927": "failed", "systemTest_jdk9925": "succeeded"}
+        report = self.report()
+        other = report.replace(COVERAGE_GOALS_JOB, "systemTest_jdk9927")
+        status, output = self.run_update(f"{report}\n{other}")
+        self.assertEqual(0, status, output)
+
+    def test_unreadable_build(self) -> None:
+        """A build whose jobs cannot be read might contain a job that passed."""
+        self.check_urls.append("https://circleci.com/gh/ORG/REPO/123")
+        self.assert_not_updated("/ORG/REPO/123 could not be read", self.run_update())
+
+    def test_ci_tested_another_commit(self) -> None:
+        """The log of another commit can concern other goals."""
+        report = self.report().replace(self.git("rev-parse", "HEAD")[:9], self.base[:9])
+        self.assert_not_updated("which is not HEAD", self.run_update(report))
+
+    def test_unknown_tested_commit(self) -> None:
+        """The log of an unknown commit can concern other goals.
+
+        A build without a failed job, whose commit is known, does not matter.
+        """
+        head = self.git("rev-parse", "HEAD")[:9]
+        report = self.report().replace(f"/x (commit {head})", "/x")
+        report = f"Azure Pipelines build b: https://dev.azure.com/x (commit {head})\n{report}"
+        self.assert_not_updated("does not report the commit", self.run_update(report))
+
+    def test_commented_goals(self) -> None:
+        """If the script does not change the goals, because of a comment, neither does this."""
+        write_files(self.toplevel, {COVERAGE_GOALS_FILE: "m() exclude9927 # flaky"})
+        self.git("commit", "-q", "-a", "--amend", "--no-edit")
+        self.git("push", "-q", "--force", "origin", "feature")
+        self.assert_not_updated("did not make", self.run_update())
+
+    def test_push_fails(self) -> None:
+        """If the push fails, the function undoes the commit."""
+        hook = self.directory / "remote/hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.assert_not_updated("so this undid it", self.run_update())
+
+    def test_jobs_of_two_builds(self) -> None:
+        """coverage_goals_jobs prints a line for each job."""
+        report = self.report()
+        program = (
+            variable_assignment("not_transient_line_re")
+            + function_definition("coverage_goals_jobs")
+            + 'coverage_goals_jobs "$1"'
+        )
+        second = report.replace(COVERAGE_GOALS_JOB, "systemTest_jdk9925")
+        self.assertEqual(
+            [
+                f"{COVERAGE_GOALS_JOB}\t{COVERAGE_GOALS_FILE}\t{self.base[:9]}",
+                f"systemTest_jdk9925\t{COVERAGE_GOALS_FILE}\t{self.base[:9]}",
+            ],
+            run_bash(program, f"{report}\n{second}"),
+        )
+
+
+class PullRequest(NamedTuple):
+    """An open pull request other than the one that fix-ci fixes.
+
+    Attributes:
+        number: the pull request's number, such as 12
+        branch: the name of its head branch
+        base: the name of its base branch
+        trusted: true if fix-ci permits Claude Code to read the CI logs of the pull request
+    """
+
+    number: int
+    branch: str
+    base: str = "main"
+    trusted: bool = True
+
+
+class OtherPrsContextTest(unittest.TestCase):
+    """Tests of set_other_prs_context."""
+
+    def setUp(self):
+        """Create a repository whose branch "main" has one commit, and a clone of it.
+
+        The clone plays the role of the base repository on GitHub.
+        """
+        self.environment = environment_for_other_repository()
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.repository = Path(temporary_directory.name) / "repository"
+        self.repository.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.commit("main")
+        self.base_repository = Path(temporary_directory.name) / "base.git"
+        self.git("clone", "-q", "--bare", ".", str(self.base_repository))
+
+    def git(self, *args: str) -> str:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "rev-parse" and "HEAD"
+
+        Returns:
+            the standard output of git, without its trailing newline
+        """
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=self.environment,
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str) -> None:
+        """Make an empty commit on the current branch.
+
+        Args:
+            message: the commit message
+        """
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def create_branch(self, name: str, start: str = "main", merged: str | None = None) -> None:
+        """Create and check out a branch, and make a commit on it.
+
+        Args:
+            name: the name of the new branch
+            start: the branch at whose head the new branch starts
+            merged: a branch to merge into the new branch before the commit, or None
+        """
+        self.git("checkout", "-q", "-b", name, start)
+        if merged is not None:
+            self.git("merge", "-q", "--no-ff", "-m", f"Merge {merged}", merged)
+        self.commit(name)
+
+    def other_prs_context(
+        self, *prs: PullRequest, base: str = "main", rerun_output: str = ""
+    ) -> str:
+        """Return the text that set_other_prs_context computes when branch "feature" is checked out.
+
+        Args:
+            prs: the other open pull requests
+            base: the name of the base branch of the pull request whose head branch is "feature"
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the value of variable other_prs_context
+        """
+        self.git("push", "-q", str(self.base_repository), "--all")
+        base_oid = self.git("rev-parse", base)
+        self.git("checkout", "-q", "feature")
+        lines = [
+            f"{pr.number} {self.git('rev-parse', pr.branch)} {str(pr.trusted).lower()} {pr.base}"
+            for pr in prs
+        ]
+        # Each stub replaces a program or function that reads GitHub.
+        script = f"""
+            PROGRAM=fix-ci
+            rerun_output=$RERUN_OUTPUT
+            {variable_assignment("not_transient_line_re")}
+            other_prs_context=""
+            pr_base_url=file://{self.base_repository}
+            pr_base_oid={base_oid}
+            set_pr_base() {{ return 0; }}
+            failed_job_names() {{ echo lint; }}
+            same_jobs_elsewhere() {{ echo "; there, $2 failed"; }}
+            other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {function_definition("only_own_commits_since_success")}
+            {function_definition("own_commits")}
+            {function_definition("newest_contained")}
+            {function_definition("set_other_prs_context")}
+            set_other_prs_context
+            printf '%s' "$other_prs_context"
+        """
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            check=False,
+            cwd=self.repository,
+            env={**self.environment, "RERUN_OUTPUT": rerun_output, "PRS": "\n".join(lines)},
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def listed(self, text: str) -> list[int]:
+        """Return the number of each pull request in the lists in a text, in order.
+
+        Args:
+            text: a text with lines such as "- #12 (at 9f51fe10f); there, lint failed"
+
+        Returns:
+            the pull requests' numbers, such as [12]
+        """
+        return [
+            int(number)
+            for number in re.findall(
+                r"^- #(\d+) \(at [0-9a-f]{9}\); there, lint failed$", text, re.MULTILINE
+            )
+        ]
+
+    def test_prerequisites(self):
+        """A pull request on which this one builds is listed before one that builds on it."""
+        self.create_branch("first")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        text = self.other_prs_context(PullRequest(3, "second"), PullRequest(7, "first"))
+        self.assertEqual(self.listed(text), [7, 3])
+        self.assertIn("contains commits of these other open pull requests", text)
+        self.assertNotIn("some of this pull request's own commits", text)
+
+    def test_dependent(self):
+        """A pull request that builds on this one is listed only as containing its commits."""
+        self.create_branch("feature")
+        self.create_branch("merges-feature", merged="feature")
+        self.create_branch("starts-at-feature", start="feature")
+        text = self.other_prs_context(
+            PullRequest(3, "merges-feature"), PullRequest(7, "starts-at-feature")
+        )
+        self.assertEqual(self.listed(text), [3, 7])
+        self.assertIn("contain some of this pull request's own commits", text)
+        self.assertNotIn("contains commits of these other open pull requests", text)
+
+    def test_prerequisite_and_dependent(self):
+        """The prerequisites are listed before the pull requests that build on this one."""
+        self.create_branch("first")
+        self.create_branch("feature", merged="first")
+        self.create_branch("last", merged="feature")
+        text = self.other_prs_context(PullRequest(3, "last"), PullRequest(7, "first"))
+        self.assertEqual(self.listed(text), [7, 3])
+
+    def test_unrelated(self):
+        """A pull request that shares only commits of the default branch is not listed."""
+        self.create_branch("feature")
+        self.create_branch("unrelated")
+        self.assertEqual(self.other_prs_context(PullRequest(3, "unrelated")), "")
+
+    def assert_only_prerequisites(self, text: str, numbers: list[int]) -> None:
+        """Assert that a text lists certain pull requests, all as ones that this one builds on.
+
+        Args:
+            text: the value of variable other_prs_context
+            numbers: the expected pull requests' numbers, in order
+        """
+        self.assertEqual(self.listed(text), numbers)
+        self.assertIn("contains commits of these other open pull requests", text)
+        self.assertNotIn("some of this pull request's own commits", text)
+
+    def test_starts_at_prerequisite(self):
+        """A pull request at whose head this one's branch starts is a prerequisite."""
+        self.create_branch("first")
+        self.create_branch("second", start="first")
+        self.create_branch("feature", start="second")
+        text = self.other_prs_context(PullRequest(3, "second"), PullRequest(7, "first"))
+        self.assert_only_prerequisites(text, [7, 3])
+
+    def test_base_is_prerequisite(self):
+        """A pull request whose head branch is this one's base branch is a prerequisite."""
+        self.create_branch("first")
+        self.create_branch("feature", start="first")
+        text = self.other_prs_context(PullRequest(7, "first"), base="first")
+        self.assert_only_prerequisites(text, [7])
+
+    def test_prerequisite_advanced(self):
+        """The order does not depend on commits that the later pull request has not merged."""
+        self.create_branch("first")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        self.git("checkout", "-q", "first")
+        for i in range(5):
+            self.commit(f"first {i}")
+        text = self.other_prs_context(PullRequest(3, "second"), PullRequest(7, "first"))
+        self.assert_only_prerequisites(text, [7, 3])
+
+    def test_sibling_of_merged_prerequisite(self):
+        """A pull request that starts at a prerequisite that this one merged is not listed."""
+        self.create_branch("first")
+        self.create_branch("sibling", start="first")
+        self.create_branch("feature", merged="first")
+        text = self.other_prs_context(PullRequest(7, "first"), PullRequest(9, "sibling"))
+        self.assert_only_prerequisites(text, [7])
+
+    def test_sibling_of_starting_prerequisite(self):
+        """A pull request that starts at the same prerequisite as this one is not listed."""
+        self.create_branch("first")
+        self.create_branch("sibling", start="first")
+        self.create_branch("feature", start="first")
+        text = self.other_prs_context(PullRequest(7, "first"), PullRequest(9, "sibling"))
+        self.assert_only_prerequisites(text, [7])
+
+    def test_other_base_branch(self):
+        """A pull request that shares only commits of its own base branch is not listed."""
+        self.create_branch("develop")
+        self.create_branch("other", start="develop")
+        self.create_branch("feature", merged="develop")
+        self.assertEqual(self.other_prs_context(PullRequest(9, "other", base="develop")), "")
+
+    def test_untrusted_prerequisite(self):
+        """The text names only a commit that HEAD contains if someone else controls the branch."""
+        self.create_branch("first")
+        contained = self.git("rev-parse", "first")
+        self.create_branch("feature", merged="first")
+        self.git("checkout", "-q", "first")
+        self.commit("later")
+        later = self.git("rev-parse", "first")
+        text = self.other_prs_context(PullRequest(7, "first", trusted=False))
+        self.assertIn(f"- #7 (at {contained[:9]}); someone else controls its branch", text)
+        self.assertNotIn(later[:9], text)
+
+    def test_only_own_commits_since_success(self):
+        """A prerequisite is listed only if the failure might come from a commit that it added."""
+        self.create_branch("first")
+        self.create_branch("feature", merged="first")
+        self.create_branch("last", start="feature")
+        self.git("checkout", "-q", "feature")
+        self.commit("feature 2")
+        prs = [PullRequest(3, "last"), PullRequest(7, "first")]
+        # "feature~2" is the merge of "first", and "feature~3" precedes it.
+        for commit, numbers in [("feature~2", [3]), ("feature~3", [7, 3])]:
+            with self.subTest(commit=commit):
+                rerun_output = (
+                    "  lint: not transient; error: A.java:1: error: cannot find symbol\n"
+                    f"    last succeeded at commit {self.git('rev-parse', '--short=9', commit)}"
+                    " (1 tested commit earlier)"
+                )
+                text = self.other_prs_context(*prs, rerun_output=rerun_output)
+                self.assertEqual(self.listed(text), numbers)
+
+
+class FailingCommitContextTest(unittest.TestCase):
+    """Tests of set_failing_commit_context and the functions that it calls."""
+
+    CHECK_STATE = '#!/bin/sh\necho checking\n[ "$(cat state)" = good ]\n'
+    """A test script that succeeds if file "state" contains "good"."""
+
+    ALWAYS_SUCCEED = "#!/bin/sh\nexit 0\n"
+    """A test script that succeeds."""
+
+    def setUp(self):
+        """Create a repository whose branch "main" has a test script that succeeds."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name).resolve()
+        self.repository = self.directory / "repository"
+        self.repository.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        self.commit("start", {"state": "good\n", "tests/test-a.sh": self.CHECK_STATE})
+        self.git("checkout", "-q", "-b", "feature")
+
+    def git(self, *args: str) -> str:
+        """Run a git command in the repository.
+
+        Args:
+            args: the arguments of `git`
+
+        Returns:
+            the standard output, without its final newline
+        """
+        return subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str, files: dict[str, str] | None = None) -> str:
+        """Commit to the current branch.
+
+        Args:
+            message: the commit message
+            files: the new contents of each file, indexed by the file's path relative to the
+                top-level directory; a file whose name ends with ".sh" is made executable
+
+        Returns:
+            the abbreviated hash of the commit
+        """
+        for path, contents in (files or {}).items():
+            file = self.repository / path
+            file.parent.mkdir(exist_ok=True)
+            file.write_text(contents, encoding="utf-8")
+            if file.suffix == ".sh":
+                file.chmod(0o755)
+        self.git("add", ".")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "--short", "HEAD")
+
+    def run_functions(self, command: str, log: str) -> subprocess.CompletedProcess[str]:
+        """Run a command that can call the functions under test.
+
+        Args:
+            command: a Bash command, in which "$1" is a file that holds `log`
+            log: the log of a failed CI job
+
+        Returns:
+            the completed process
+        """
+        log_file = self.directory / "job.log"
+        log_file.write_text(log, encoding="utf-8")
+        names = (
+            "remove_worktree_directory",
+            "remove_test_worktree",
+            "repository_state",
+            "run_step",
+            "failed_test_scripts",
+            "run_test_script_at",
+            "set_unfinished_text",
+            "find_failing_commit",
+            "set_failing_commit_context",
+        )
+        functions = "\n".join(function_definition(name) for name in names)
+        program = f"""
+            PROGRAM=fix-ci
+            tmp_dir=$(mktemp -d {self.directory}/tmp.XXXXXX)
+            step_env=(env)
+            step_env_description="only some variables"
+            test_script_runner=(timeout 2)
+            test_script_time_limit_seconds=2
+            test_script_time_limit_text="2 seconds"
+            find_failing_commit_seconds=60
+            max_failed_test_scripts=3
+            test_worktree=""
+            failing_commit_context=""
+            pr_base_name=main
+            set_pr_base() {{ pr_base_oid=$(git rev-parse main); }}
+            {shell_assignment("risky_jq")}
+            {functions}
+            {command}
+        """
+        return subprocess.run(
+            ["bash", "-c", program, "bash", log_file],
+            capture_output=True,
+            check=False,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=60,
+        )
+
+    def context(self, log: str = "FAILED: test-a.sh\n") -> str:
+        """Return the value to which set_failing_commit_context sets failing_commit_context.
+
+        This also asserts that the function leaves no temporary worktree and does not change the
+        working copy.
+
+        Args:
+            log: the log of a failed CI job
+
+        Returns:
+            the text for Claude Code
+        """
+        head = self.git("rev-parse", "HEAD")
+        result = self.run_functions(
+            'set_failing_commit_context "$1"; printf "%s" "$failing_commit_context"', log
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
+        self.assertEqual(list(self.directory.glob("fix-ci-test-*")), [])
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        return result.stdout
+
+    def failed_test_scripts(self, log: str) -> list[str]:
+        """Return the lines that failed_test_scripts prints.
+
+        Args:
+            log: the log of a failed CI job
+
+        Returns:
+            the path of each test script
+        """
+        result = self.run_functions('failed_test_scripts "$1"', log)
+        self.assertEqual(result.stderr, "")
+        return result.stdout.splitlines()
+
+    def test_own_commit(self):
+        """The text names the pull request's commit that makes the test script fail."""
+        for bad in range(5):
+            with self.subTest(bad=bad):
+                self.git("checkout", "-q", "-B", "feature", "main")
+                hashes = [
+                    self.commit(f"commit {i}", {"state": "good\n" if i < bad else f"bad {i}\n"})
+                    for i in range(5)
+                ]
+                text = self.context()
+                self.assertIn(
+                    f"`tests/test-a.sh` fails at commit {hashes[bad]} commit {bad}\n", text
+                )
+                self.assertIn("one of the pull request's own commits", text)
+                for i, commit in enumerate(hashes):
+                    if i != bad:
+                        self.assertNotIn(f"{commit} commit {i}", text)
+
+    def test_fails_on_base_branch(self):
+        """The text says that a test script fails at the head of the base branch too."""
+        self.commit("own commit")
+        self.git("checkout", "-q", "main")
+        base = self.commit("break main", {"state": "bad\n"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+        text = self.context()
+        self.assertIn(f"`tests/test-a.sh` also fails at {base}, the head of", text)
+        self.assertNotIn("own commit\n", text)
+
+    def test_merge_commit(self):
+        """The text says so if the commit that makes the test script fail is a merge."""
+        self.git("checkout", "-q", "main")
+        self.commit("lax test", {"tests/test-a.sh": self.ALWAYS_SUCCEED})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("change state", {"state": "changed\n"})
+        self.git("checkout", "-q", "main")
+        self.commit("strict test", {"tests/test-a.sh": self.CHECK_STATE})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "-m", "merge main", "main")
+        merge = self.git("rev-parse", "--short", "HEAD")
+        self.commit("later commit")
+        text = self.context()
+        self.assertIn(f"`tests/test-a.sh` fails at commit {merge} merge main\n", text)
+        self.assertIn("is a merge commit", text)
+
+    def test_script_that_merge_adds(self):
+        """The text says so if the test script does not exist at the commit's parent."""
+        self.commit("change state", {"state": "changed\n"})
+        self.git("checkout", "-q", "main")
+        self.commit("add test", {"tests/test-b.sh": self.CHECK_STATE})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "-m", "merge main", "main")
+        merge = self.git("rev-parse", "--short", "HEAD")
+        text = self.context("FAILED: test-b.sh\n")
+        self.assertIn(f"`tests/test-b.sh` fails at commit {merge} merge main\n", text)
+        self.assertIn("does not exist at that commit's first parent", text)
+
+    def test_fails_at_fork_point(self):
+        """The text names no commit if the test script fails where the pull request starts."""
+        self.git("checkout", "-q", "main")
+        fork_point = self.commit("break main", {"state": "bad\n"})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("own commit")
+        self.git("checkout", "-q", "main")
+        self.commit("fix main", {"state": "good\n"})
+        self.git("checkout", "-q", "feature")
+        text = self.context()
+        self.assertIn(f"already fails at {fork_point}, the commit at which", text)
+
+    def test_succeeds_at_head(self):
+        """The text says so if the test script succeeds when run by itself."""
+        self.commit("own commit")
+        text = self.context()
+        self.assertIn("`tests/test-a.sh` succeeds at HEAD when", text)
+        self.assertNotIn("HEAD lacks", text)
+
+    def test_succeeds_at_head_that_lacks_base_commits(self):
+        """The text says that a commit of the base branch might cause the failure in CI."""
+        self.commit("own commit")
+        self.git("checkout", "-q", "main")
+        base = self.commit("break main", {"state": "bad\n"})
+        self.git("checkout", "-q", "feature")
+        text = self.context()
+        self.assertIn("`tests/test-a.sh` succeeds at HEAD when", text)
+        self.assertIn(f"HEAD lacks some commits of main, whose head is {base}", text)
+
+    def test_script_not_executable_on_base_branch(self):
+        """A shell script that is not executable at some commit runs as a shell script there."""
+        self.git("checkout", "-q", "main")
+        (self.repository / "tests/test-a.sh").chmod(0o644)
+        self.commit("make the test not executable")
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("make the test executable", {"tests/test-a.sh": self.CHECK_STATE})
+        bad = self.commit("break", {"state": "bad\n"})
+        self.assertIn(f"`tests/test-a.sh` fails at commit {bad} break\n", self.context())
+
+    def test_script_that_exits_with_status_of_timeout(self):
+        """A test script that itself exits with status 124 or 137 fails; it is not unfinished."""
+        for status in (124, 137):
+            with self.subTest(status=status):
+                self.git("checkout", "-q", "-B", "feature", "main")
+                bad = self.commit("break", {"tests/test-a.sh": f"#!/bin/sh\nexit {status}\n"})
+                self.assertIn(f"`tests/test-a.sh` fails at commit {bad} break\n", self.context())
+
+    def test_risky_script(self):
+        """A test script is not run at a commit where it contains a command such as "git push"."""
+        marker = self.directory / "marker"
+        risky = f"#!/bin/sh\ntouch {marker}\ngit push\nexit 1\n"
+        self.commit("risky at HEAD", {"tests/test-a.sh": risky})
+        self.assertIn("at HEAD, it contains a command", self.context())
+        self.assertFalse(marker.exists())
+        self.git("checkout", "-q", "main")
+        self.commit("risky on main", {"tests/test-a.sh": risky})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("break", {"tests/test-a.sh": "#!/bin/sh\nexit 1\n"})
+        self.assertIn("base branch, main, it contains a command", self.context())
+        self.assertFalse(marker.exists())
+
+    def test_rebase_in_progress(self):
+        """During a rebase, when HEAD is an intermediate commit, no test script runs."""
+        self.commit("break", {"state": "bad\n"})
+        (self.repository / ".git/rebase-merge").mkdir()
+        self.assertEqual(self.context(), "")
+
+    def test_files_searched(self):
+        """The output of the rerun steps is searched if a step was rerun, and the logs if not."""
+        match = re.search(
+            r"^if [^\n]*\n  set_failing_commit_context .*?^fi\n",
+            FIX_CI.read_text(encoding="utf-8"),
+            re.DOTALL | re.MULTILINE,
+        )
+        assert match is not None
+        for context, commit, expected in (
+            ("text", "3dc3d19", ["step-1.out"]),
+            ("text", "", ["logs/ci-logs/1.log"]),
+            ("", "", ["logs/ci-logs/1.log"]),
+        ):
+            with self.subTest(context=context, commit=commit):
+                write_files(self.directory, {"logs/ci-logs/1.log": ""})
+                program = f"""
+                    set_failing_commit_context() {{ printf '%s\\n' "$@"; }}
+                    tmp_dir=logs saved_logs=text
+                    rerun_steps_context="{context}" reran_steps_commit="{commit}"
+                    rerun_failure_files=({"step-1.out" if commit else ""})
+                    {match.group()}
+                """
+                self.assertEqual(run_bash(program, cwd=self.directory), expected)
+
+    def test_time_limit(self):
+        """The text says so if a test script does not finish within the time limit."""
+        self.commit("hang", {"tests/test-a.sh": "#!/bin/sh\nexec sleep 20\n"})
+        self.assertIn("at HEAD, it did not finish within 2 seconds", self.context())
+
+    def test_script_that_pull_request_adds(self):
+        """A test script that the base branch lacks yields nothing."""
+        self.commit("add test", {"tests/test-b.sh": "#!/bin/sh\nexit 1\n"})
+        self.assertEqual(self.context("FAILED: test-b.sh\n"), "")
+
+    def test_no_failed_test_script(self):
+        """A log that names no test script yields nothing."""
+        self.commit("break", {"state": "bad\n"})
+        self.assertEqual(self.context("FAILED: some other thing\nerror: x\n"), "")
+
+    def test_several_scripts(self):
+        """The text describes at most max_failed_test_scripts test scripts, and says so."""
+        self.git("checkout", "-q", "main")
+        self.commit("add tests", {f"tests/test-{c}.sh": self.CHECK_STATE for c in "bcd"})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        self.commit("break", {"state": "bad\n"})
+        text = self.context("".join(f"FAILED: test-{c}.sh\n" for c in "abcd"))
+        for c in "abc":
+            self.assertIn(f"`tests/test-{c}.sh` fails at commit", text)
+        self.assertNotIn("`tests/test-d.sh` fails", text)
+        self.assertIn("did not run these other test scripts that failed:  tests/test-d.sh", text)
+
+    def test_changed_configuration(self):
+        """If a test script changes the repository's configuration, fix-ci stops."""
+        self.commit("bad test", {"tests/test-a.sh": "#!/bin/sh\ngit config a.b c\nexit 1\n"})
+        result = self.run_functions('set_failing_commit_context "$1"', "FAILED: test-a.sh\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("changed the working copy", result.stderr)
+
+    def test_log_formats(self):
+        """The name of a failed test script is found in each form of a log."""
+        for line in (
+            "FAILED: test-a.sh",
+            "FAILED: tests/test-a.sh",
+            "\x1b[31mFAILED: test-a.sh\x1b[0m\r",
+            "build\tRun tests\t2026-12-22T23:01:40.9347146Z FAILED: test-a.sh",
+            "build\tRun tests\t\ufeff2026-12-22T23:01:40.9347146Z FAILED: test-a.sh",
+            "2026-12-22T23:01:40.9347146Z FAILED: test-a.sh",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.failed_test_scripts(f"x\n{line}\n{line}\n"), ["tests/test-a.sh"]
+                )
+
+    def test_log_names_no_test_script(self):
+        """A name is ignored if it is not that of exactly one test script."""
+        self.commit(
+            "add files",
+            {
+                "tests/notes": "",
+                "tests/test-c.py": "",
+                "deploy.sh": self.ALWAYS_SUCCEED,
+                "latest/publish.py": "",
+                "tests/test-dup.sh": self.CHECK_STATE,
+                "other/test-dup.sh": self.CHECK_STATE,
+            },
+        )
+        for name, scripts in (
+            ("state", []),
+            ("notes", []),
+            ("a.sh", []),
+            ("deploy.sh", []),
+            ("publish.py", []),
+            ("test-missing.sh", []),
+            ("test-dup.sh", []),
+            ("other/test-dup.sh", ["other/test-dup.sh"]),
+            ("test-c.py", ["tests/test-c.py"]),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.failed_test_scripts(f"FAILED: {name}\n"), scripts)
 
 
 if __name__ == "__main__":
