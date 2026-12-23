@@ -178,7 +178,8 @@
 #    RandoopSystemTest.runJDKTest`, in the same way and in the same environment as it
 #    reruns a script, plus each variable that the script exports with a command `export
 #    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`, and each Gradle
-#    property that a repository script that it names exports likewise.  It gives Claude
+#    property that a repository script that it names sets.  (If this does not determine
+#    the value of such a Gradle property, it does not run the task.)  It gives Claude
 #    Code the line that shows the missing program, the command, its exit status, the end
 #    of its output in place of the end of the script's output, and the file that holds
 #    its output.  If this does not run such a task, it gives Claude Code the line and
@@ -472,17 +473,21 @@
 # in `ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest` for the script
 # `export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh`,
 # because such a variable can select how the task runs, such as the JDK on which it runs
-# the tests.  The command also sets each Gradle property that is exported by a shell
+# the tests.  The command also sets each Gradle property that is set by a shell
 # script of the repository that the step's script names, or that such a script sources or
 # runs, as in `ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew :checker:test` for the
 # script `./checker/bin-devel/test-cftests-junit.sh part2`, which sources
 # `clone-related.sh`, which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.
 # The step's script must name the shell script by a path that ends in ".sh" or ".bash" and
-# is relative to the top-level directory of the working copy.  The command omits a variable
-# whose value contains a character that is special to the shell, such as "$".  If several
-# commands export the same variable, the command sets it once, preferring the value in the
-# step's script.  This does not determine whether CI executed each `export` command, so it
-# tells Claude Code that CI might not have set each variable.
+# is relative to the top-level directory of the working copy.  The command sets a variable
+# only if every assignment to the variable that this finds gives it the same value, that
+# value contains no character that is special to the shell, such as "$", and the variable
+# is set for every Gradle command that this finds in the scripts.  (An `export` command in
+# a script that the step runs, rather than sources, has no effect on the step's other
+# commands.)  For any other variable, this gives Claude Code every assignment that it
+# finds, and tells it to determine which one was in effect in CI.  This does not determine
+# whether CI executed each assignment, so it tells Claude Code that CI might not have set
+# each variable.
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
@@ -4148,40 +4153,48 @@ missing_program_line() {
   printf '%s\n' "$line"
 }
 
-# Prints, one per line, each assignment NAME=VALUE that the script in file $1 exports
-# with a command `export NAME=VALUE`, as "ORG_GRADLE_PROJECT_jdkTestVersion=25" for the
-# script "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh".
-# It omits an assignment whose value contains a character that is special to the shell,
-# such as "$" or a quote, because the shell would change such a value.  It ignores a
-# comment, which starts with a "#" at the beginning of a line or after whitespace, as in
-# "# export ORG_GRADLE_PROJECT_jdkTestVersion=8".
-script_exports() {
-  sed -E -e 's/(^|[[:space:]])#.*$//' -- "$1" \
-    | grep -o -E '(^|[[:space:];&|(])export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:=,+@%-]*([[:space:];&|)]|$)' \
-    | sed -E -e 's/^.*export[[:space:]]+//' -e 's/[[:space:];&|)]$//'
+# Prints the shell script in file $1 without its comments.  A comment starts with a "#" at
+# the beginning of a line or after whitespace.
+without_comments() {
+  sed -E -e 's/(^|[[:space:]])#.*$//' -- "$1"
 }
 
-# Prints, one per line, each assignment of a Gradle property, such as
-# "ORG_GRADLE_PROJECT_useJdk21Compiler=true", that the shell script $1 exports, as
-# script_exports prints it, after those of each script that $1 sources with `source` or
-# `.`, or runs, directly or indirectly.  $1 is a path relative to $2, the top-level
-# directory of the working copy, such as "checker/bin-devel/test-cftests-junit.sh".  This
-# assumes that a variable or a command substitution at the start of the path of a script
-# gives the directory of the script that contains the path, as in
-# `source "$SCRIPT_DIR"/clone-related.sh`, `. "$(dirname "$0")/../ci/env.sh"`, or
-# `exec "$SCRIPT_DIR"/test-beam.sh part1`, and that the relative path of a sourced script
-# is relative to that directory.  This ignores a script that $1 runs, rather than sources,
-# if its path does not start with a variable or a command substitution or does not end in
-# ".sh" or ".bash".  Prints nothing if $1 is not a file or is in `visited`, an array of
-# the caller, to which this adds $1 and each script that $1 sources or runs.
-# This prints only Gradle properties, because a script of the repository can export
-# another variable, such as JAVA21_HOME, that suits only the CI machine.
-script_gradle_properties() {
-  local path=$1 toplevel=$2 other
-  if ! [ -f "$toplevel/$path" ] || [[ " ${visited[*]} " == *" $path "* ]]; then
-    return 0
-  fi
-  visited+=("$path")
+# Prints, one per line, each assignment NAME=VALUE in the script in file $1 that is in a
+# command `export NAME=VALUE`, as "ORG_GRADLE_PROJECT_jdkTestVersion=25" for the script
+# "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh", or that
+# sets a Gradle property in any other way, as in `ORG_GRADLE_PROJECT_jdkTestVersion=25
+# ./gradlew test`.  Prints VALUE as the script writes it, as in "A=$B", but without quotes
+# that surround characters that are not special to the shell, as "A=1" for `export A="1"`.
+# If VALUE contains an unmatched quote or an array, prints only the start of VALUE, which
+# includes the quote or "(".
+script_assignments() {
+  local name='(export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*|ORG_GRADLE_PROJECT_[A-Za-z0-9_]*)'
+  local value="(\\\$\([^)]*\)|\"[^\"]*\"|'[^']*'|[^[:space:];&|()\"'])*[(\"']?"
+  without_comments "$1" | grep -o -E "(^|[[:space:];&|(])${name}=${value}" \
+    | sed -E -e 's/^[[:space:];&|(]//' -e 's/^export[[:space:]]+//' \
+      -e "s/=([\"'])([A-Za-z0-9_.\/:=,+@%-]*)\1$/=\2/"
+}
+
+# Prints, one per line, the path of each script that the shell script in file $2 sources
+# with `source` or `.` (if $1 is "source") or runs (if $1 is "run").  $3 is the top-level
+# directory of the working copy.  If the path in the script starts with a variable or a
+# command substitution, as in `source "$SCRIPT_DIR"/clone-related.sh`,
+# `. "$(dirname "$0")/../ci/env.sh"`, or `exec "$SCRIPT_DIR"/test-beam.sh part1`, this
+# ignores that start, whose value it does not know.  It resolves the rest of the path
+# against the directory of file $2 or, if no such file exists, against directory $3, and
+# prints nothing if that file does not exist either.
+# This ignores a script that file $2 runs, rather than sources, if its path does not start
+# with a variable or a command substitution or does not end in ".sh" or ".bash".  It also
+# ignores:
+#  * all but one of the scripts that a single line sources, and likewise of those that it
+#    runs, as in `source "$D"/a.sh; source "$D"/b.sh`.
+#  * a command that follows anything but the start of a line, ";", "&", "|", or `then`, as
+#    in `else source "$D"/a.sh`, `part1) "$D"/a.sh ;;`, `{ source "$D"/a.sh; }`, or
+#    `A=1 "$D"/a.sh`.
+#  * a script that is an argument of `bash` or `sh` after an option, as in
+#    `bash -e "$D"/a.sh`.
+called_scripts() {
+  local kind=$1 file=$2 toplevel=$3 pattern path directory
   # These match the parts of a line that sources or runs a script:  the text before the
   # command, the directory at the start of the script's path, the rest of the path, and
   # the text after the path.
@@ -4189,58 +4202,176 @@ script_gradle_properties() {
   local dir='(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(.*\))\/'
   local name='[A-Za-z0-9_.-][A-Za-z0-9_./-]*'
   local after='([[:space:];&|)].*)?$'
-  while IFS= read -r other; do
-    other=$(realpath -m -s --relative-to="$toplevel" -- "$toplevel/$(dirname -- "$path")/$other")
-    script_gradle_properties "$other" "$toplevel"
-  done < <(sed -E -e 's/(^|[[:space:]])#.*$//' -e 's/"//g' -- "$toplevel/$path" \
-    | sed -n -E -e "s/${before}(source|\.)[[:space:]]+(${dir})?(${name})${after}/\6/p" \
-      -e "s/${before}((exec|bash|sh)[[:space:]]+)*${dir}(${name}\.(sh|bash))${after}/\6/p")
-  script_exports "$toplevel/$path" | grep -E '^ORG_GRADLE_PROJECT_'
+  if [ "$kind" = source ]; then
+    pattern="${before}(source|\.)[[:space:]]+(${dir})?(${name})${after}"
+  else
+    pattern="${before}((exec|bash|sh)[[:space:]]+)*${dir}(${name}\.(sh|bash))${after}"
+  fi
+  while IFS= read -r path; do
+    for directory in "$(dirname -- "$file")" "$toplevel"; do
+      if [ -f "$directory/$path" ]; then
+        realpath -s -- "$directory/$path"
+        break
+      fi
+    done
+  done < <(without_comments "$file" | sed -e 's/"//g' | sed -n -E -e "s/${pattern}/\6/p")
 }
 
-# Prints, one per line, the assignments NAME=VALUE that can take effect when a CI step
-# runs the script in file $1, such as "./checker/bin-devel/test-cftests-junit.sh part2":
-# those that the script itself exports, as script_exports prints them, and those that
-# script_gradle_properties prints for each shell script of the repository that the script
-# in file $1 names by a path that contains "/", ends in ".sh" or ".bash", and is relative
-# to $2, the top-level directory of the working copy.  This ignores a script that is named
-# in another way, as in `bash "$PWD/ci/test.sh"`, `cd ci && ./test.sh`, or `./ci/test`.
-# Prints one assignment for each variable:  the last one in the script in file $1 or, if
-# that script does not export the variable, the last one in the repository scripts.  The
-# script in file $1 takes precedence because a repository script often exports a variable
-# only if the variable is not already set.
-# This does not determine whether CI executed an `export` command, as when the command is
-# in an `if` statement, nor whether the step runs a script that it names.
+# Prints the variable assignments in each shell process that runs the script in file $2,
+# or that runs a script that such a process runs.  $1 is the top-level directory of the
+# working copy.  Each other argument is the path of a script that the script in file $2
+# runs, in addition to those that called_scripts prints.
+# For each process, this prints a line "gradle" if a script that the process runs or
+# sources contains a command such as `gradle`, `./gradlew`, or `gradle_retry`, and a line
+# "other" if not.  Then this prints, one per line and in no particular order relative to
+# the scripts' commands, each assignment that can be in effect in the process.  Those are:
+#  * the assignments that a caller put in `assignments`, which the process inherits.
+#  * each assignment of a Gradle property, such as "ORG_GRADLE_PROJECT_useJdk21Compiler=true",
+#    in a script that the process runs or sources, as script_assignments prints it.
+#    This excludes other variables, because a script of the repository can export a
+#    variable, such as JAVA21_HOME, that suits only the CI machine.
+# An assignment does not affect the process's parent, just as in the shell.
+# This ignores each script in `scripts`, an array of the caller that holds the scripts that
+# this process's ancestors run or source.  This must run in a subshell, because it adds to
+# `scripts` and `assignments`.
+process_assignments() {
+  local toplevel=$1 file=$2 first=${#scripts[@]} kind=other script i
+  shift 2
+  local run_scripts=("$@")
+  scripts+=("$file")
+  # The loop body adds to `scripts`.
+  for ((i = first; i < ${#scripts[@]}; i++)); do
+    file=${scripts[i]}
+    while IFS= read -r script; do
+      if [[ " ${scripts[*]} " != *" $script "* ]]; then
+        scripts+=("$script")
+      fi
+    done < <(called_scripts source "$file" "$toplevel")
+    mapfile -t -O "${#run_scripts[@]}" run_scripts < <(called_scripts run "$file" "$toplevel")
+    assignments+=$(script_assignments "$file" | grep -E '^ORG_GRADLE_PROJECT_')$'\n'
+    if without_comments "$file" | grep -E '(^|[^A-Za-z0-9_.-])gradle' > /dev/null; then
+      kind=gradle
+    fi
+  done
+  printf '%s\n' "$kind" "$assignments"
+  for script in "${run_scripts[@]}"; do
+    if [[ " ${scripts[*]} " != *" $script "* ]]; then
+      (process_assignments "$toplevel" "$script")
+    fi
+  done
+}
+
+# Prints the variables that can be set when a CI step runs a Gradle command.  $2 is the
+# file that holds the step's script, such as
+# "./checker/bin-devel/test-cftests-junit.sh part2", and $3 is the top-level directory of
+# the working copy.  A variable is "determined" if every assignment to it that this finds
+# gives it the same value, that value contains no character that is special to the shell,
+# such as "$", and the variable is set in every process that contains a Gradle command.
+#  * If $1 is "determined", prints the assignment NAME=VALUE of each determined variable,
+#    one per line, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25".
+#  * If $1 is "undetermined", prints one line for each other variable, which gives every
+#    assignment to it, such as "`ORG_GRADLE_PROJECT_v=8` or `ORG_GRADLE_PROJECT_v=25`" or
+#    "`ORG_GRADLE_PROJECT_v=8` or no assignment to `ORG_GRADLE_PROJECT_v`".
+# The variables are each one that the step's script exports, and each Gradle property that
+# is assigned in the step's script or in a shell script of the repository that the step
+# runs.  This finds a script that the step's script names by a path that contains "/", ends
+# in ".sh" or ".bash", and is relative to directory $3, and those that called_scripts
+# finds, directly or indirectly.  This ignores a script that is named in another way, as in
+# `cd ci && ./test.sh` or `./ci/test`.  In `cd sub && ./ci/test.sh` or `/ci/test.sh`, this
+# reads the wrong script, "ci/test.sh" in directory $3, if that file exists.
+# This considers only processes that contain a Gradle command, as process_assignments
+# determines, because no other process affects a Gradle task; but if no process contains
+# one, as when `make` runs Gradle, then this considers every assignment in any process.
+# This does not determine whether CI executed an assignment, as when the assignment is in
+# an `if` statement, nor whether the step runs a script that it names.
+step_assignments() {
+  local script_file=$2 toplevel=$3 path scripts=() step_scripts=() assignments
+  while IFS= read -r path; do
+    if [ -f "$toplevel/$path" ]; then
+      step_scripts+=("$(realpath -s -- "$toplevel/$path")")
+    fi
+  done < <(without_comments "$script_file" \
+    | grep -o -E '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+' | grep -E '\.(sh|bash)$' | sort -u)
+  assignments=$(script_assignments "$script_file")$'\n'
+  # In the awk program, `kind` is "gradle" or "other", as process_assignments prints it.
+  # shellcheck disable=SC2016 # The "$" characters are in an awk program.
+  (process_assignments "$toplevel" "$script_file" "${step_scripts[@]}") | awk -v which="$1" '
+    $0 == "" { next }
+    !/=/ { kind = $0; process++; processes[kind]++; next }
+    {
+      name = substr($0, 1, index($0, "=") - 1)
+      if (!known[name]++) { names[++num_names] = name }
+      if (!in_process[process, name]++) { processes_with[kind, name]++ }
+      if (!printed[kind, $0]++) {
+        num_values[kind, name]++
+        last[kind, name] = $0
+        choices[kind, name] = choices[kind, name] (num_values[kind, name] > 1 ? " or " : "") "`" $0 "`"
+      }
+    }
+    END {
+      kind = processes["gradle"] ? "gradle" : "other"
+      for (i = 1; i <= num_names; i++) {
+        name = names[i]
+        if (!num_values[kind, name]) { continue }
+        unset = kind == "gradle" && processes_with[kind, name] < processes[kind]
+        determined = num_values[kind, name] == 1 && !unset \
+          && last[kind, name] ~ /^[A-Za-z0-9_.\/:=,+@%-]*$/
+        if (which == "determined" && determined) {
+          print last[kind, name]
+        } else if (which == "undetermined" && !determined) {
+          print choices[kind, name] (unset ? " or no assignment to `" name "`" : "")
+        }
+      }
+    }'
+}
+
+# Prints, one per line, the assignment NAME=VALUE of each variable whose value fix-ci
+# determines for the CI step whose script is in file $1, such as
+# "ORG_GRADLE_PROJECT_jdkTestVersion=25".  $2 is the top-level directory of the working
+# copy.  step_assignments defines when fix-ci determines a variable's value.
 step_exports() {
-  local script_file=$1 toplevel=$2 path
-  local visited=()
-  {
-    while IFS= read -r path; do
-      script_gradle_properties "$path" "$toplevel"
-    done < <(sed -E -e 's/(^|[[:space:]])#.*$//' -- "$script_file" \
-      | grep -o -E '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+' \
-      | sed -E -e 's,^(\./)+,,' | grep -E '\.(sh|bash)$')
-    script_exports "$script_file"
-  } | tac | awk -F= '!seen[$1]++' | tac
+  step_assignments determined "$1" "$2"
 }
 
-# Prints, separated by spaces, the assignments NAME=VALUE that can take effect in the
-# failed steps of CI job $1, such as "systemTest_jdk25", as step_exports prints them, such
-# as "ORG_GRADLE_PROJECT_jdkTestVersion=25".  Such a variable can select how a
-# Gradle task runs, such as the JDK on which it runs the tests.  Prints nothing if
-# `rerun-failed-ci` did not write the failed steps or if `jq` cannot read them.
-job_exports() {
+# Prints a line for each variable that the CI step whose script is in file $1 can set but
+# whose value fix-ci does not determine, such as
+# "`ORG_GRADLE_PROJECT_v=8` or `ORG_GRADLE_PROJECT_v=25`".  $2 is the top-level directory of
+# the working copy.  step_assignments defines when fix-ci determines a variable's value.
+step_undetermined_exports() {
+  step_assignments undetermined "$1" "$2"
+}
+
+# Prints what function $1, which is step_exports or step_undetermined_exports, prints for
+# the script that consists of the scripts of the failed steps of CI job $2, such as
+# "systemTest_jdk25".  Prints nothing if `rerun-failed-ci` did not write the failed steps
+# or if `jq` cannot read them.
+for_job_script() {
   local toplevel step_script
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
   if [ -z "$failed_steps_file" ] || ! [ -s "$failed_steps_file" ]; then
     return 0
   fi
   toplevel=$(git rev-parse --show-toplevel) || return 0
-  # step_exports reads its file more than once, so the file cannot be a pipe.
+  # Function $1 reads its file more than once, so the file cannot be a pipe.
   step_script=$tmp_dir/job-exports-script
-  jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
+  jq -r --arg job "$2" '.[]? | select(.job == $job) | .script // empty' \
     "$failed_steps_file" > "$step_script" 2> /dev/null
-  step_exports "$step_script" "$toplevel" | paste -s -d ' ' -
+  "$1" "$step_script" "$toplevel"
+}
+
+# Prints, separated by spaces, the assignments NAME=VALUE that step_exports prints for the
+# failed steps of CI job $1, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25" for
+# "systemTest_jdk25".  Such a variable can select how a Gradle task runs, such as the JDK
+# on which it runs the tests.
+job_exports() {
+  for_job_script step_exports "$1" | paste -s -d ' ' -
+}
+
+# Prints, separated by "; ", the lines that step_undetermined_exports prints for the failed
+# steps of CI job $1, such as "systemTest_jdk25".
+job_undetermined_exports() {
+  # shellcheck disable=SC2016 # The backticks are in a regular expression.
+  for_job_script step_undetermined_exports "$1" | paste -s -d ';' - | sed -e 's/;`/; `/g'
 }
 
 # Text for Claude Code that run_failed_task_instead set, which follows the text about a
@@ -4264,7 +4395,9 @@ missing_program_task_output=""
 # them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
 # has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
 # of a job, not of a step), the command does not match `risky` (which risky_jq defines,
-# as for a script that publishes), and directory $4 holds an executable `gradlew`, then
+# as for a script that publishes), step_undetermined_exports prints no Gradle property for
+# the script (because without the property's value, the task can run differently than in
+# CI, as on another JDK), and directory $4 holds an executable `gradlew`, then
 # this runs `./gradlew` with those arguments in directory $4, as rerun_failed_steps runs
 # a script:  under step_runner and in the environment step_env, to which it adds the
 # variables that the script exports (as step_exports prints them).  It sets
@@ -4299,8 +4432,16 @@ machine lacks a program that the CI machine has:
 
 So the script stopped before the commands that follow that program, such as the build or \
 the tests that failed in CI, and its failure tells nothing about the CI failure."
-  local exports=()
+  local exports=() undetermined undetermined_note=""
   mapfile -t exports < <(step_exports "$script_file" "$toplevel")
+  undetermined=$(step_undetermined_exports "$script_file" "$toplevel" | sed -e 's/^/  /')
+  if [ -n "$undetermined" ]; then
+    undetermined_note="  \`fix-ci\` did not determine the value in CI of each variable \
+that the script, or a repository script that it names, assigns as follows, one variable \
+per line:
+
+$undetermined"
+  fi
   local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
     && [ "$(jq -n --arg script "$command_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
@@ -4310,10 +4451,11 @@ reports as failed in CI, because it can publish or change this machine's configu
     return 0
   fi
   if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
-    || [ "$other_steps" = true ] || ! [ -x "$toplevel/gradlew" ]; then
+    || [ "$other_steps" = true ] || ! [ -x "$toplevel/gradlew" ] \
+    || [[ $undetermined == *'`ORG_GRADLE_PROJECT_'* ]]; then
     missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
 other way, such as by running the Gradle task that failed in CI, if \`rerun-failed-ci\` \
-names one, with the environment variables that the script sets."
+names one, with the environment variables that the script sets.$undetermined_note"
     return 0
   fi
   local task_args=() status start_seconds timeout_note="" result
@@ -4339,13 +4481,13 @@ stopped it"
   missing_program_note+="  Therefore, in place of the script, \`fix-ci\` ran the Gradle task \
 that \`rerun-failed-ci\` reports as failed in CI, in the top-level directory of the \
 working copy, in the same environment as the script, to which it added the variables \
-that the script, or a repository script that it names, exports:
+that the script, or a repository script that it names, sets:
 
   $command_text
 
 That command $result.  File $task_output_file holds its output.  A variable that the \
 command sets might not have been set in CI, because \`fix-ci\` does not determine \
-whether CI executed each \`export\` command, such as one in an \`if\` statement."
+whether CI executed each assignment, such as one in an \`if\` statement.$undetermined_note"
 }
 
 # Matches the last component of the name of a Gradle formatting task, as in
@@ -6975,7 +7117,7 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   # ...", as in "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or
   # the empty string if no Gradle task failed.  gradle_task_arguments gives the
   # arguments of each command.  The command starts with the variables that the job's
-  # failed steps export, or that repository scripts that they name export, as job_exports
+  # failed steps export, or that repository scripts that they name set, as job_exports
   # prints them, as in
   # "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`", because without them
   # the task can run differently than in CI, as on another JDK.
@@ -6986,6 +7128,27 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
       echo "\`${job_assignments}${job_assignments:+ }./gradlew $arguments\`"
     fi
   done <<< "$rerun_output" | sort -u | paste -s -d , - | sed 's/,/, /g')
+  # Text that gives the variables that those commands omit because fix-ci does not
+  # determine their values, as in "  In job test_jdk25:  `ORG_GRADLE_PROJECT_v=8` or
+  # `ORG_GRADLE_PROJECT_v=25`.", or the empty string if there are none.
+  gradle_undetermined=$(while IFS= read -r line; do
+    if gradle_task_arguments "$line" > /dev/null \
+      && [[ $line =~ ^\ \ ([^ ].*):\ (timed\ out,\ )?not\ transient ]]; then
+      job=${BASH_REMATCH[1]}
+      job_undetermined=$(job_undetermined_exports "$job")
+      if [ -n "$job_undetermined" ]; then
+        echo "  In job $job:  $job_undetermined."
+      fi
+    fi
+  done <<< "$rerun_output" | sort -u | paste -s -d '' -)
+  if [ -n "$gradle_undetermined" ]; then
+    gradle_undetermined="  The commands omit each variable whose value in CI \`fix-ci\` \
+did not determine.  These are the assignments to those variables in the scripts, with a \
+semicolon between variables.$gradle_undetermined  Before you run a command, determine from \
+the scripts and the CI job's log which assignment to each variable, if any, was in effect \
+when CI ran the task, and add that assignment to the start of the command if it can affect \
+the task."
+  fi
   gradle_context=""
   if [ -n "$gradle_commands" ]; then
     gradle_context="
@@ -6994,11 +7157,11 @@ To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run th
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
 Run each of these commands as written, except for a variable that CI did not set:  a \
 variable assignment at its start sets a variable that the job's failed step, or a \
-repository script that the step names, exports, which can select how the task runs, such \
+repository script that the step names, sets, which can select how the task runs, such \
 as the JDK on which it runs the tests.  \`fix-ci\` does not determine whether CI executed \
-each \`export\` command, such as one in an \`if\` statement, so if the failure does not \
+each assignment, such as one in an \`if\` statement, so if the failure does not \
 recur, check in the scripts and the CI job's log whether CI set each variable, and omit \
-each one that it did not set.  A \`--tests\` option in a command selects a test \
+each one that it did not set.$gradle_undetermined  A \`--tests\` option in a command selects a test \
 that failed, or every test of a class when \`rerun-failed-ci\` names the class alone, \
 and a command without one runs the whole task.  If \
 Gradle reports \"No tests found for given includes\", run the task without any \
