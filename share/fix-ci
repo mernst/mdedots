@@ -4655,26 +4655,39 @@ PREFIX = "ORG_GRADLE_PROJECT_"
 # Matches the inside of "$(...)", which can contain nested parentheses.
 NESTED = r"(?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*"
 
+# Matches "${...}", which can contain a quoted string or another "${...}".
+EXPANSION = r"\$\{(?:[^}\"\\$]|\\.|\"[^\"]*\"|\$\{[^{}]*\}|\$(?!\{))*\}|\$\{[^}]*\}"
+
 # Matches a part of a word of a shell script.  The last alternative is an unmatched quote.
 PIECE = (
-    r"\\.|\$\(" + NESTED + r"\)|\$\{[^}]*\}|[<>]\(" + NESTED + r"\)"
+    r"\\.|\$\(" + NESTED + r"\)|" + EXPANSION + r"|[<>]\(" + NESTED + r"\)"
     r"|\"(?:[^\"\\$]|\\.|\$(?!\()|\$\(" + NESTED + r"\))*\""
-    r"|\x27[^\x27]*\x27|`[^`]*`|(?<==)\([^)]*\)|\d*[<>]+&?-?|&>+"
+    r"|\x27[^\x27]*\x27|`[^`]*`|(?<==)\(" + NESTED + r"\)|(?<==)\([^)]*\)"
     r"|[^\s;&|()<>\"\x27`\\]|[\"\x27`]"
 )
+
+# Matches a redirection operator, such as "2>&", "&>", or ">&-".
+REDIRECTION = r"(?:\d*[<>]+(?:&-?)?(?!\()|&>+)"
 
 # Matches a token of a shell script.
 TOKEN = re.compile(
     r"(?P<blank>(?:[ \t\r]|\\\n)+)"
     r"|(?P<comment>#[^\n]*)"
-    r"|(?P<heredoc><<-?[ \t]*\\?[\"\x27]?(?P<delimiter>\w+)[\"\x27]?)"
-    r"|(?P<word>\[\[(?=\s)[^\n]*?\s\]\]|\(\([^\n]*?\)\)|(?:" + PIECE + r")+)"
+    r"|(?P<heredoc><<-?[ \t]*\\?[\"\x27]?(?P<delimiter>[^\s;&|()<>\"\x27\\]+)[\"\x27]?)"
+    r"|(?P<word>" + REDIRECTION + r"|\[\[(?=\s)[^\n]*?\s\]\]|\(\([^\n]*?\)\)|(?:" + PIECE + r")+)"
     r"|(?P<operator>;;&?|;&|&&|\|\||\|&|[;&|()\n])"
     r"|(?P<other>.)",
     re.DOTALL,
 )
 
 ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)\+?=(.*)", re.ASCII | re.DOTALL)
+
+# Matches text that looks like an assignment of a Gradle property, wherever it is in a script.
+PROPERTY_TEXT = re.compile(
+    r"(?<![\w$])(" + PREFIX + r"\w+)\+?="
+    r"(\"[^\"\n]*\"|\x27[^\x27\n]*\x27|[^\s;&|()<>\"\x27`]*)",
+    re.ASCII,
+)
 
 # Matches a command that runs Gradle, within a word such as "./gradlew" or "cd x && ./gradlew test".
 GRADLE = re.compile(r"(?:^|[\s;&|(/])gradlew?(?=$|[\s;&|)])")
@@ -4698,31 +4711,56 @@ OPENERS = {
 }  # fmt: skip
 
 # The maximum number of scripts and functions to read, in case they run one another.
-MAX_CALLS = 1000
+MAX_CALLS = 10000
 
 
-def tokens_of(text):
+class Word(str):
+    """A word of a shell script.
+
+    Attributes:
+        position: a tuple of the index of the word in its script.  For a word of a script that is
+            an argument, as in `bash -c "A=1"`, the tuple starts with the position of the argument.
+    """
+
+    def __new__(cls, text, position):
+        """Creates a Word."""
+        word = super().__new__(cls, text)
+        word.position = position
+        return word
+
+
+def tokens_of(text, origin=()):
     """Return the tokens of a shell script, each as a pair of a kind and its text.
 
-    The kind is "word" or "operator"; a newline is an operator.  The tokens do not include comments
-    and here-documents.
+    If the script is an argument, `origin` is the position of the argument; see Word.
+
+    The kind is "word" or "operator"; a newline is an operator.  The text of a word is a Word.  A here-document is a word that
+    starts with "<<" and a newline, at the position of its redirection.  The tokens do not include
+    comments, nor a here-document that has no end.
     """
     result = []
+    # Each element is a delimiter and the index in `result` of the here-document.
     delimiters = []
     position = 0
     while position < len(text):
         match = TOKEN.match(text, position)
+        word_position = (*origin, position)
         position = match.end()
         kind = match.lastgroup
         if kind == "delimiter" or match["heredoc"]:
-            delimiters.append(match["delimiter"])
+            delimiters.append((match["delimiter"], len(result)))
+            result.append(("word", Word("<<\n", word_position)))
         elif kind in ("word", "other"):
-            result.append(("word", match.group()))
+            result.append(("word", Word(match.group(), word_position)))
         elif kind == "operator":
             result.append((kind, match.group()))
         if match.group() == "\n":
-            for delimiter in delimiters:
-                end = re.compile(r"^\t*" + delimiter + r"$\n?", re.MULTILINE).search(text, position)
+            for delimiter, index in delimiters:
+                pattern = re.compile(r"^\t*" + re.escape(delimiter) + r"$\n?", re.MULTILINE)
+                end = pattern.search(text, position)
+                if end:
+                    here_document = "<<\n" + text[position : end.start()]
+                    result[index] = ("word", Word(here_document, result[index][1].position))
                 position = end.end() if end else len(text)
             delimiters = []
     return result
@@ -4740,6 +4778,56 @@ def read_file(file):
 def unquote(word):
     """Return a word without its quotes and backslashes."""
     return re.sub(r"[\"\x27\\]", "", word)
+
+
+def without_quotes(value):
+    """Return a value without quotes that surround characters that are not special to the shell."""
+    if value[:1] in ("\"", "\x27") and value[-1:] == value[:1] and is_plain(value[1:-1]):
+        return value[1:-1]
+    return value
+
+
+def without_comments(text):
+    """Return a shell script without its comments.  This also omits text that looks like one."""
+    return re.sub(r"(^|\s)#.*", r"\1", text)
+
+
+def mentioned_scripts(file):
+    """Return the path of each repository script whose name is in the text of the script `file`.
+
+    This tries to omit each initial component of a path, as in "$SCRIPT_DIR/test.sh".
+    """
+    directories = [toplevel] if file == script_file else [os.path.dirname(file), toplevel]
+    text = unquote(without_comments(read_file(file)))
+    result = []
+    for path in re.findall(r"[\w./-]+\.(?:sh|bash)\b", text):
+        parts = [part for part in path.split("/") if part]
+        paths = [
+            os.path.normpath(os.path.join(directory, *parts[i:]))
+            for i in range(len(parts))
+            for directory in directories
+        ]
+        result += [path for path in paths if os.path.isfile(path)][:1]
+    return result
+
+
+def missed_assignments():
+    """Return each assignment of a Gradle property that the simulation did not understand.
+
+    The result is a dict from the name of each property to a tuple of values.  It contains each text
+    that looks like an assignment, in the step script or in a script that a script mentions, unless
+    the simulation executed the assignment or found that it is text, as in `echo "A=1"`.
+    """
+    result = {}
+    files = [script_file]
+    # The loop body adds to `files`.
+    for file in files:
+        files += [script for script in union([mentioned_scripts(file)]) if script not in files]
+        found = PROPERTY_TEXT.findall(without_comments(read_file(file)))
+        for name, value in union([found]):
+            if found.count((name, value)) > len(understood.get((file, name, value), ())):
+                result[name] = union((result.get(name, ()), (without_quotes(value),)))
+    return result
 
 
 def is_plain(value):
@@ -4794,7 +4882,15 @@ def join(states):
 #  * "unknown", for a command that might run Gradle, such as `make test`.
 #  * "final", for the environment of a shell process when it ends.
 environments = []
+# The assignments of Gradle properties that the program understood.  This is a dict from a tuple of a
+# script, a name, and a value, as PROPERTY_TEXT matches them, to the set of their positions.
+understood = {}
 calls = 0
+
+
+def is_harmless(program):
+    """Return True if a program neither runs Gradle nor sets a variable that this tracks."""
+    return program in HARMLESS or program.startswith(("[[", "(("))
 
 
 class List:
@@ -4804,23 +4900,34 @@ class List:
         operator: the operator before the current command, or None if it is the first command
         succeeded: the possible states if the commands before `operator` succeeded
         failed: the possible states if the commands before `operator` failed
+        before: the state before the list
+        pipeline_before: the state before the current command, which can be a pipeline
+        is_pipeline: True if the current command is a pipeline
     """
 
-    def __init__(self):
-        """Creates a List that contains no command."""
+    def __init__(self, state):
+        """Creates a List that contains no command.  `state` is the state before the list."""
+        self.before = dict(state)
+        self.pipeline_before = self.before
+        self.is_pipeline = False
         self.operator = None
         self.succeeded = []
         self.failed = []
 
     def add(self, state):
         """Record the state after the current command, which might have succeeded or failed."""
+        if self.is_pipeline:
+            # Each command of a pipeline runs in a subshell.
+            state = self.pipeline_before
         self.succeeded = (self.succeeded if self.operator == "||" else []) + [state]
         self.failed = (self.failed if self.operator == "&&" else []) + [state]
 
     def next_state(self, operator):
         """Return the state before the command that follows `operator`."""
         self.operator = operator
-        return join(self.succeeded if operator == "&&" else self.failed)
+        self.pipeline_before = join(self.succeeded if operator == "&&" else self.failed)
+        self.is_pipeline = False
+        return dict(self.pipeline_before)
 
     def end_state(self):
         """Return the state after the list."""
@@ -4837,6 +4944,8 @@ class Block:
         ends: the state at the end of each earlier part of the block
         outer_list: the List that contains the block
         exhaustive: True if the block has an `else` branch
+        loop_start: for a loop whose body the program is reading for the first time, the index of
+            its first token; otherwise, None
     """
 
     def __init__(self, kind, before, outer_list):
@@ -4846,6 +4955,7 @@ class Block:
         self.ends = []
         self.outer_list = outer_list
         self.exhaustive = False
+        self.loop_start = None
 
 
 class Shell:
@@ -4857,6 +4967,8 @@ class Shell:
         functions: a dict from the name of each function to its tokens and the file that defines it
         active: the files and functions that the process is reading, to detect recursion
         export_all: True if the shell exports each variable that it sets, as after `set -a`
+        hidden: a dict from the name of each local variable of the current function to the Variable
+            that it hides, or None if it hides none; None if the shell is not in a function
     """
 
     def __init__(self, state, file, active):
@@ -4866,21 +4978,31 @@ class Shell:
         self.functions = {}
         self.active = active
         self.export_all = False
+        self.hidden = None
 
     def record(self, kind):
         """Add to `environments` the environment of a command that this shell runs."""
         environment = {name: v.values for name, v in self.state.items() if v.exported and v.values}
         environments.append((kind, environment))
 
+    def understand(self, word):
+        """Record the text in a word that looks like an assignment of a Gradle property.
+
+        This ignores a word of several lines, because it can result from a misunderstood quote.
+        """
+        if "\n" not in word or word.startswith("<<\n"):
+            for match in PROPERTY_TEXT.finditer(word):
+                positions = understood.setdefault((self.file, *match.groups()), set())
+                positions.add((*word.position, match.start()))
+
     def assign(self, word, export):
         """Execute an assignment, such as "A=1"."""
+        self.understand(word)
         name, value = ASSIGNMENT.fullmatch(word).groups()
         if not name.startswith(PREFIX) and self.file != script_file:
             return
-        # Omit quotes that surround characters that are not special to the shell.
         value = " ".join(value.split())
-        if value[:1] in ("\"", "\x27") and value[-1:] == value[:1] and is_plain(value[1:-1]):
-            value = value[1:-1]
+        value = without_quotes(value)
         old = self.state.get(name)
         exported = export or self.export_all or (old is not None and old.exported)
         values = (value,)
@@ -4937,20 +5059,29 @@ class Shell:
         self.run(tokens)
         self.file, self.active = old_file, old_active
 
-    def run_process(self, text, file):
-        """Read a script that this shell runs, rather than sources."""
+    def run_process(self, text, file, origin=()):
+        """Read a script that this shell runs, rather than sources.  `origin` is as for tokens_of."""
         exported = {name: v for name, v in self.state.items() if v.exported}
         shell = Shell(exported, file, self.active)
-        shell.call(file if file != self.file else text, tokens_of(text), file)
+        shell.call(file if file != self.file else text, tokens_of(text, origin), file)
         shell.record("final")
+
+    def restore(self, variables):
+        """Give variables their old values; a value is None if the variable did not exist."""
+        for name, variable in variables.items():
+            self.state.pop(name, None)
+            if variable is not None:
+                self.state[name] = variable
 
     def command(self, words):
         """Execute a simple command."""
+        all_words = words
         # Omit each redirection.
         words = [
             word
             for previous, word in zip([""] + words, words)
-            if not re.match(r"\d*[<>]|&>", word) and not re.fullmatch(r"\d*[<>]+|&>+", previous)
+            if not re.match(r"\d*[<>]|&>", word)
+            and (previous.endswith("-") or not re.fullmatch(REDIRECTION, previous))
         ]
         assignments = []
         wrapper = ""
@@ -4959,6 +5090,9 @@ class Shell:
                 assignments.append(words[0])
             elif unquote(words[0]) in WRAPPERS:
                 wrapper = unquote(words[0])
+            elif wrapper == "command" and re.match(r"-p?[vV]", words[0]):
+                # This only tests whether a program exists.
+                return
             elif not wrapper or not re.match(r"-|\d+[smhd]?$", words[0]):
                 break
             words = words[1:]
@@ -4967,15 +5101,19 @@ class Shell:
                 self.assign(word, False)
             return
         # An assignment at the start of a command affects only that command.
-        old_state = dict(self.state)
+        names = [ASSIGNMENT.fullmatch(word)[1] for word in assignments]
+        old_variables = {name: self.state.get(name) for name in names}
         for word in assignments:
             self.assign(word, True)
-        self.command_without_assignments(unquote(words[0]), words[1:])
-        for word in assignments:
-            name = ASSIGNMENT.fullmatch(word)[1]
-            self.state.pop(name, None)
-            if name in old_state:
-                self.state[name] = old_state[name]
+        program = unquote(words[0])
+        if is_harmless(program) and program not in self.functions:
+            # A string that is an argument of `alias` or `trap` contains commands.
+            if program not in ("alias", "trap"):
+                for word in all_words:
+                    self.understand(word)
+        else:
+            self.command_without_assignments(program, words[1:])
+        self.restore(old_variables)
 
     def command_without_assignments(self, program, arguments):
         """Execute a simple command that does not start with an assignment."""
@@ -4984,6 +5122,10 @@ class Shell:
             if not any(option in ("-n", "-f") for option in options):
                 self.declare(arguments, True)
         elif program in ("declare", "local", "readonly", "typeset"):
+            if self.hidden is not None and program != "readonly" and "-g" not in options:
+                for word in arguments:
+                    name = word.partition("=")[0]
+                    self.hidden.setdefault(name, self.state.get(name))
             self.declare(arguments, any("x" in option for option in options))
         elif program == "unset":
             for word in arguments:
@@ -4998,18 +5140,24 @@ class Shell:
             else:
                 self.record("unknown")
         elif program in self.functions:
+            outer_hidden, self.hidden = self.hidden, {}
             self.call(program, *self.functions[program])
-        elif program in HARMLESS or program.startswith(("[[", "((")):
-            pass
+            self.restore(self.hidden)
+            self.hidden = outer_hidden
         elif program in ("bash", "sh") and any(re.match(r"-[a-z]*c$", o) for o in options):
             text = next((word for word in arguments if not re.match(r"[-+]", word)), "")
-            self.run_process(text[1:-1] if text[:1] in ("\"", "\x27") else text, self.file)
+            if text:
+                script = text[1:-1] if text[0] in ("\"", "\x27") else text
+                self.run_process(script, self.file, text.position)
+        elif self.find_script(program):
+            file = self.find_script(program)
+            self.run_process(read_file(file), file)
         elif "gradle" in os.path.basename(program) or any(
             GRADLE.search(unquote(word)) for word in arguments
         ):
             self.record("gradle")
         else:
-            files = [self.find_script(word) for word in [program] + arguments]
+            files = [self.find_script(word) for word in arguments]
             file = next((file for file in files if file), None)
             if file:
                 self.run_process(read_file(file), file)
@@ -5020,7 +5168,7 @@ class Shell:
         """Execute the commands in a list of tokens."""
         blocks = []
         words = []
-        current_list = List()
+        current_list = List(self.state)
         in_pattern = False
         operator = "\n"
 
@@ -5035,14 +5183,18 @@ class Shell:
             end_command()
             current_list.add(self.state)
             self.state = current_list.end_state()
-            current_list = List()
+            current_list = List(self.state)
 
         def end_part():
             """End a part of the innermost block, such as a branch of an `if` statement."""
+            nonlocal current_list
             end_list()
             blocks[-1].ends.append(self.state)
             self.state = dict(blocks[-1].before)
+            current_list = List(self.state)
 
+        # The index of the first token of each loop whose body the program is reading again.
+        repeated = set()
         i = 0
         while i < len(tokens):
             kind, text = tokens[i]
@@ -5060,7 +5212,12 @@ class Shell:
                     end_part()
                 elif text in OPENERS:
                     blocks.append(Block(OPENERS[text], dict(self.state), current_list))
-                    current_list = List()
+                    current_list = List(self.state)
+                    if OPENERS[text] == "loop":
+                        if i - 1 in repeated:
+                            repeated.remove(i - 1)
+                        else:
+                            blocks[-1].loop_start = i - 1
                     in_pattern = text == "case"
                     if text in ("for", "select"):
                         # The rest of the command is not a command.
@@ -5072,6 +5229,10 @@ class Shell:
                         skipped = [] if block.exhaustive else [block.before]
                         self.state = join(skipped + block.ends + [self.state])
                     current_list = block.outer_list
+                    if block.loop_start is not None:
+                        # Read the loop again, because an assignment affects the next iteration.
+                        repeated.add(block.loop_start)
+                        i = block.loop_start
                 elif text == "function" and i < len(tokens):
                     # The next token is the name.  Parentheses can follow it.
                     if tokens[i + 1 : i + 3] != [("operator", "("), ("operator", ")")]:
@@ -5095,7 +5256,7 @@ class Shell:
             elif text == "(":
                 end_command()
                 blocks.append(Block("(", dict(self.state), current_list))
-                current_list = List()
+                current_list = List(self.state)
             elif text == ")":
                 end_list()
                 if blocks and blocks[-1].kind == "(":
@@ -5108,9 +5269,17 @@ class Shell:
                 self.state = current_list.next_state(text)
             elif text in ("|", "|&"):
                 end_command()
+                current_list.is_pipeline = True
+                self.state = dict(current_list.pipeline_before)
             elif text == "\n" and not words and operator in ("&&", "||", "|", "|&"):
                 # The list continues on the next line.
                 continue
+            elif text == "&":
+                # The list runs in a subshell.
+                before = current_list.before
+                end_list()
+                self.state = dict(before)
+                current_list = List(self.state)
             else:
                 end_list()
                 if text.startswith(";") and len(text) > 1 and blocks and blocks[-1].kind == "case":
@@ -5127,21 +5296,30 @@ def describe(name, value):
     return f"`{name}={value}`"
 
 
-state = {}
+configured = {}
 for line in configuration.splitlines():
     if line:
         name, equals, value = line.partition("=")
-        state[name] = Variable((value if equals else None,), True)
-root = Shell(state, script_file, frozenset())
+        configured[name] = Variable((value if equals else None,), True)
+root = Shell(dict(configured), script_file, frozenset())
 root.call(script_file, tokens_of(read_file(script_file)), script_file)
 root.record("final")
+if calls > MAX_CALLS:
+    sys.exit(1)
 
 # If no command surely runs Gradle, then this program does not understand which one does.
 gradle = [environment for kind, environment in environments if kind == "gradle"]
 used = [environment for kind, environment in environments if kind != "final" or not gradle]
-for name in union(used):
-    values = union(environment[name] for environment in used if name in environment)
-    is_unset = any(name not in environment for environment in gradle)
+missed = missed_assignments()
+for name in missed:
+    if name in configured:
+        missed[name] = union([configured[name].values, missed[name]])
+for name in union(used + [missed]):
+    values = union(environment[name] for environment in used + [missed] if name in environment)
+    # If no command runs Gradle, then a variable that only some environments contain is not
+    # undetermined, unless the simulation missed an assignment to it.
+    relevant = gradle or (used if name in missed else [])
+    is_unset = any(name not in environment for environment in relevant)
     if len(values) == 1 and is_plain(values[0]) and not is_unset:
         print(f"{name}={values[0]}")
     else:
@@ -5167,7 +5345,8 @@ for name in union(used):
 # The variables are each one that the step's script exports, and each Gradle property that
 # the CI configuration or a script sets.  This excludes another variable that a script of the
 # repository sets, such as JAVA21_HOME, because its value can suit only the CI machine.
-# Prints nothing and returns a nonzero status if `python3` cannot run.
+# Prints nothing and returns a nonzero status if `python3` cannot run or if the scripts call
+# too many functions and scripts.
 #
 # This simulates the step's script and each script of the repository that it sources or
 # runs, directly or indirectly.  It tracks the possible values of each variable, and it
@@ -5189,9 +5368,16 @@ for name in union(used):
 # directory.  It ignores a variable or a command substitution at the start of the path, as in
 # `source "$SCRIPT_DIR"/clone-related.sh` or `. "$(dirname "$0")/../ci/env.sh"`.  It does not
 # account for a `cd` command.
+# The simulation does not understand every script.  For example, it does not find the script
+# that `retry ./ci/a.sh` runs if `retry` is a function.  Therefore, this also searches the
+# text of the step's script and of each script that a script mentions.  If it finds an
+# assignment of a Gradle property that the simulation did not reach, such as one in a
+# function that no script calls, then the assignment's value and the CI configuration's value
+# are possible values of the property.
 # This does not determine whether CI executed a command, as when an `if` statement contains
 # the only assignment to a variable; then it disregards the possibility that CI skipped the
-# assignment.  It ignores a command within a command substitution.
+# assignment.  It ignores a command within a command substitution.  It does not account for
+# `exit`, for a `*)` pattern, for `;&`, or for a function whose body is a subshell.
 step_assignments() {
   python3 -I -c "$step_assignments_py" "$1" "$2" "$3"
 }
