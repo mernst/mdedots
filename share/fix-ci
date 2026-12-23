@@ -555,16 +555,25 @@
 # happens only if all of the following hold:
 #  * Each failure that `rerun-failed-ci` reports as not transient is such a mismatch, in a
 #    CircleCI or Azure Pipelines job whose name ends with "jdk" and a version.
-#  * CI tested HEAD, `git-pull-upstream` did not fail, this reran no failed step, and the
-#    working copy has no uncommitted changes or untracked files.
+#  * `rerun-failed-ci` reports that the build of each such job tested HEAD,
+#    `git-pull-upstream` did not fail, this reran no failed step, and the working copy has
+#    no uncommitted changes or untracked files.
 #  * `scripts/apply-coverage-to-goals.py` supports `--ci-log`.
+#  * The pull request's base branch is the default branch.  Otherwise, the new goals might
+#    belong in the pull request whose branch is the base branch.
 #  * The job of the same name succeeds on the default branch, whose goals file has not
-#    changed since the current branch diverged from the default branch.
-#  * The current branch changes a file in src/main.
+#    changed since the current branch diverged from the default branch.  The current branch
+#    contains no change to src/main or the goals file that the default branch made after
+#    the commit at which the job succeeded.
+#  * The pull request itself changes a file in src/main.
 #  * This machine lacks the JDK of each failed job, so that a local measurement could not
 #    give the goals.
-#  * In the build of each failed job, each job that runs the same tests on another JDK
-#    succeeded or failed with such a mismatch, and at least one of them succeeded.
+#  * In the CircleCI and Azure Pipelines builds of the pull request's head commit, each job
+#    that runs the same tests as a failed job on another JDK succeeded or failed with such
+#    a mismatch, and at least one of them succeeded.
+#  * In those builds, each job that runs the same tests as a failed job on the same JDK
+#    failed with a mismatch in the same goals file.  Otherwise, the coverage is
+#    nondeterministic, and new goals could make a job fail that now succeeds.
 # Otherwise, this says on standard error which condition does not hold.  If the push
 # fails, this undoes the commit and tells Claude Code so.
 #
@@ -8621,26 +8630,36 @@ CIRCLECI_JOB_URL_RE='^https://app\.circleci\.com/pipelines/(gh/[^/]+/[^/]+)/[0-9
 # BASH_REMATCH[2], and the job's UUID as BASH_REMATCH[3].
 AZURE_JOB_URL_RE='^(https://dev\.azure\.com/[^/]+/[^/]+)/_build/results\?buildId=([0-9]+)&view=logs&j=([-0-9a-f]+)$'
 
-# Prints the name of each job of the CircleCI workflow or the Azure Pipelines build that
-# contains the job at URL $1, a tab, and "success" if the job succeeded or "other" if it
-# did not (as when it failed, did not run, or has not finished), as in
-# "systemTest-jdk25<TAB>success".  Returns a nonzero status if $1 is not the URL of such a
-# job or if the CI service does not list the jobs.
-ci_build_jobs() {
-  local json
-  if [[ $1 =~ $CIRCLECI_JOB_URL_RE ]]; then
-    json=$(curl -sSf --max-time 60 "https://circleci.com/api/v2/workflow/${BASH_REMATCH[2]}/job") || return 1
-    # A workflow with many jobs has another page of them.
-    jq -e -r 'if .next_page_token then error("too many jobs") else .items[] end
-      | "\(.name)\t\(if .status == "success" then "success" else "other" end)"' <<< "$json" 2> /dev/null
-  elif [[ $1 =~ $AZURE_JOB_URL_RE ]]; then
-    json=$(curl -sSf --max-time 60 \
-      "${BASH_REMATCH[1]}/_apis/build/builds/${BASH_REMATCH[2]}/timeline?api-version=7.0") || return 1
-    jq -e -r '.records[] | select(.type == "Job")
-      | "\(.name)\t\(if .result == "succeeded" then "success" else "other" end)"' <<< "$json" 2> /dev/null
+# Prints the URL at which a CI service's API lists the jobs of a build, such as
+# https://circleci.com/api/v2/workflow/WORKFLOW/job .  $1 is the URL of the CircleCI
+# workflow or Azure Pipelines build, or of one of its jobs, as `rerun-failed-ci` or a
+# GitHub check gives it, such as
+# https://app.circleci.com/workflow/WORKFLOW?utm_source=github-checks-link .  Returns a
+# nonzero status if $1 is not such a URL.
+ci_build_api_url() {
+  if [[ $1 =~ ^https://app\.circleci\.com/(pipelines/.*/workflows|workflow)/([-0-9a-f]+) ]]; then
+    echo "https://circleci.com/api/v2/workflow/${BASH_REMATCH[2]}/job"
+  elif [[ $1 =~ ^(https://dev\.azure\.com/[^/]+/[^/]+)/_build/results\?buildId=([0-9]+) ]]; then
+    echo "${BASH_REMATCH[1]}/_apis/build/builds/${BASH_REMATCH[2]}/timeline?api-version=7.0"
   else
     return 1
   fi
+}
+
+# Prints the name of each job of a CircleCI workflow or an Azure Pipelines build, a tab,
+# and "success" if the job succeeded or "other" if it did not (as when it failed, did not
+# run, or has not finished), as in "systemTest-jdk25<TAB>success".  $1 is a URL that
+# ci_build_api_url prints.  Returns a nonzero status if the CI service does not list the
+# jobs.
+ci_build_jobs() {
+  local json
+  json=$(curl -sSf --max-time 60 "$1") || return 1
+  # The two services' responses have different keys:  "items" for CircleCI and "records"
+  # for Azure Pipelines.  A CircleCI workflow with many jobs has another page of them.
+  jq -e -r 'if .next_page_token then error("too many jobs")
+    elif .items then .items[] | {name, success: (.status == "success")}
+    else .records[] | select(.type == "Job") | {name, success: (.result == "succeeded")} end
+    | "\(.name)\t\(if .success then "success" else "other" end)"' <<< "$json" 2> /dev/null
 }
 
 # Writes to file $2 the logs of the failed steps of the CircleCI or Azure Pipelines job at
@@ -8679,64 +8698,114 @@ jdk_is_installed() {
 # Prints why the CI results do not determine the new coverage goals, as in "JDK 25 is
 # installed on this machine", or prints nothing if they do.  $1 is the output of
 # coverage_goals_jobs, $2 is a file that `rerun-failed-ci --failed-steps-file` wrote, and
-# $3 is the top-level directory of the working copy.  The CI results determine the goals
-# if, for each job that $1 names:
+# $3 is the top-level directory of the working copy.  Call this only after set_pr_base
+# returns 0, and only if the pull request's base branch is the default branch.  The CI
+# results determine the goals if, for each job that $1 names:
 #  * This machine lacks the job's JDK, so a measurement on this machine cannot give the
 #    goals.
-#  * The default branch, at the commit at which the job succeeded there, has not changed
-#    the goals file since the current branch diverged from it.
-#  * The current branch changes a file in src/main since then, which can explain the
-#    mismatch.
-#  * In the job's build, each job that runs the same tests on another JDK succeeded or is
-#    named in $1, and at least one of them succeeded.
+#  * The default branch has not changed the goals file since the current branch diverged
+#    from it.
+#  * The current branch contains no change to src/main or the goals file that the default
+#    branch made after the commit at which the job succeeded there.  Such a change might
+#    explain the mismatch.
+#  * The current branch changes a file in src/main since it diverged from the default
+#    branch, which can explain the mismatch.
+#  * In the builds of the pull request's head commit, each job that runs the same tests on
+#    another JDK succeeded or is named in $1, and at least one of them succeeded.
+#  * In those builds, each job that runs the same tests on the same JDK, such as
+#    systemTest_jdk27 of Azure Pipelines for systemTest-jdk27 of CircleCI, is named in $1
+#    with the same goals file.
 coverage_goals_undetermined_reason() {
-  local job goals commit jdk merge_base url urls name result build_jobs any_success
-  local job_names
-  job_names=$(cut -f 1 <<< "$1")
+  local job goals commit jdk fork_point tested urls url name result any_success
+  local api_url api_urls="" build_jobs="" same_tests
+  if ! fork_point=$(git -C "$3" merge-base HEAD "$pr_base_oid" 2> /dev/null); then
+    echo "the current branch and the default branch have no common commit"
+    return
+  fi
+  # The CI services show a check for each build of the pull request's head commit.
+  if ! urls=$(gh pr view --json statusCheckRollup --jq '.statusCheckRollup[]
+      | .detailsUrl // .targetUrl // empty
+      | select(test("^https://((app\\.)?circleci\\.com|dev\\.azure\\.com)/"))' 2> /dev/null); then
+    echo "the checks of the pull request could not be read"
+    return
+  fi
   while IFS=$'\t' read -r job goals commit; do
     jdk=${job##*jdk}
     if jdk_is_installed "$jdk"; then
       echo "JDK $jdk is installed on this machine"
       return
     fi
-    if ! merge_base=$(git -C "$3" merge-base HEAD "$commit" 2> /dev/null); then
+    # The newest commit of the default branch that both the current branch and the job's
+    # successful build contain.
+    if ! tested=$(git -C "$3" merge-base "$fork_point" "$commit" 2> /dev/null); then
       echo "this repository lacks commit $commit, at which $job succeeded on the default branch"
       return
     fi
-    if ! git -C "$3" diff --quiet "$merge_base" "$commit" -- "$goals"; then
+    if ! git -C "$3" diff --quiet "$fork_point" "$pr_base_oid" -- "$goals"; then
       echo "the default branch changed $goals, and the current branch lacks that change"
       return
     fi
-    if git -C "$3" diff --quiet "$merge_base" HEAD -- src/main; then
+    if git -C "$3" diff --quiet "$fork_point" HEAD -- src/main; then
       echo "the current branch changes no file in src/main"
       return
     fi
-    urls=$(jq -r --arg job "$job" '[.[] | select(.job == $job) | .url // empty] | unique[]' "$2" 2> /dev/null)
-    if [ -z "$urls" ]; then
+    if ! git -C "$3" diff --quiet "$tested" "$fork_point" -- src/main "$goals"; then
+      echo "the default branch changed src/main or $goals after commit $commit, at which $job succeeded, and the current branch contains that change"
+      return
+    fi
+    url=$(jq -r --arg job "$job" '.[] | select(.job == $job) | .url // empty' "$2" 2> /dev/null)
+    if [ -z "$url" ]; then
       echo "\`rerun-failed-ci\` did not report the URL of job $job"
       return
     fi
-    while IFS= read -r url; do
-      if ! build_jobs=$(ci_build_jobs "$url"); then
-        echo "the jobs of the build that contains $url could not be read"
-        return
-      fi
-      any_success=false
-      while IFS=$'\t' read -r name result; do
-        if ! [[ $name =~ ^"${job%"$jdk"}"[0-9]+$ ]]; then
-          continue
-        elif [ "$result" = success ]; then
-          any_success=true
-        elif ! grep -q -x -F -e "$name" <<< "$job_names"; then
-          echo "job $name, which runs the same tests as $job, did not succeed"
+    urls+=$'\n'$url
+  done <<< "$1"
+  # Many URLs can name the same build, so read the jobs of each build only once.
+  while IFS= read -r url; do
+    if [ -z "$url" ]; then
+      continue
+    fi
+    if ! api_url=$(ci_build_api_url "$url"); then
+      echo "the jobs of the build that contains $url could not be read"
+      return
+    fi
+    api_urls+=$api_url$'\n'
+  done <<< "$urls"
+  while IFS= read -r api_url; do
+    if ! build_jobs+=$(ci_build_jobs "$api_url")$'\n'; then
+      echo "the jobs of a build could not be read from $api_url"
+      return
+    fi
+  done < <(printf '%s' "$api_urls" | sort -u)
+  while IFS=$'\t' read -r job goals commit; do
+    jdk=${job##*jdk}
+    # The CI services can separate the parts of a name differently, as in
+    # systemTest-jdk27 and systemTest_jdk27.
+    same_tests=${job%"$jdk"}
+    same_tests=${same_tests//-/_}
+    any_success=false
+    while IFS=$'\t' read -r name result; do
+      if ! [[ ${name//-/_} =~ ^"$same_tests"([0-9]+)$ ]]; then
+        continue
+      elif [ "${BASH_REMATCH[1]}" = "$jdk" ]; then
+        if [ "$result" = success ]; then
+          echo "job $name, which runs the same tests as $job on the same JDK, succeeded"
+          return
+        elif [[ $'\n'$1 != *$'\n'"$name"$'\t'"$goals"$'\t'* ]]; then
+          echo "job $name, which runs the same tests as $job on the same JDK, did not fail with a mismatch in $goals"
           return
         fi
-      done <<< "$build_jobs"
-      if [ "$any_success" = false ]; then
-        echo "no job that runs the same tests as $job succeeded"
+      elif [ "$result" = success ]; then
+        any_success=true
+      elif [[ $'\n'$1 != *$'\n'"$name"$'\t'* ]]; then
+        echo "job $name, which runs the same tests as $job, did not succeed"
         return
       fi
-    done <<< "$urls"
+    done <<< "$build_jobs"
+    if [ "$any_success" = false ]; then
+      echo "no job that runs the same tests as $job on another JDK succeeded"
+      return
+    fi
   done <<< "$1"
 }
 
@@ -8768,16 +8837,39 @@ update_coverage_goals_from_ci() {
     echo "$PROGRAM: \`rerun-failed-ci\` does not report that each failed job succeeds on the default branch, $not_done" >&2
     return 0
   fi
-  # The goals that CI tested must be the current ones.
-  local commit head
+  # The goals that CI tested must be the current ones.  The line that names a build
+  # precedes the lines about the build's jobs, and it ends with the commit that the build
+  # tested, if `rerun-failed-ci` could determine the commit.
+  local line commit="" head default_branch
+  local build_re='^[^ ].*: https://[^ ]+( \(commit ([0-9a-f]+)\))?$'
   head=$(git rev-parse HEAD)
-  while IFS= read -r commit; do
-    if [[ $head != "$commit"* ]]; then
-      echo "$PROGRAM: CI tested commit $commit, which is not HEAD, $not_done" >&2
-      return 0
+  while IFS= read -r line; do
+    if [[ $line =~ $build_re ]]; then
+      commit=${BASH_REMATCH[2]}
+    elif [[ $line =~ $not_transient_line_re ]]; then
+      if [ -z "$commit" ]; then
+        echo "$PROGRAM: \`rerun-failed-ci\` does not report the commit that a failed job tested, $not_done" >&2
+        return 0
+      elif [[ $head != "$commit"* ]]; then
+        echo "$PROGRAM: CI tested commit $commit, which is not HEAD, $not_done" >&2
+        return 0
+      fi
     fi
-  done < <(sed -n -E 's/^[^ ].* \(commit ([0-9a-f]+)\)$/\1/p' <<< "$rerun_output")
+  done <<< "$rerun_output"
   if ! set_fix_push_target "update the coverage goals from the CI logs"; then
+    return 0
+  fi
+  if ! set_pr_base; then
+    echo "$PROGRAM: the head of the pull request's base branch could not be read, $not_done" >&2
+    return 0
+  fi
+  default_branch=$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2> /dev/null)
+  if [ -z "$default_branch" ]; then
+    echo "$PROGRAM: the name of the default branch could not be read, $not_done" >&2
+    return 0
+  fi
+  if [ "$pr_base_name" != "$default_branch" ]; then
+    echo "$PROGRAM: the pull request's base branch, $pr_base_name, is not the default branch, $not_done" >&2
     return 0
   fi
   reason=$(coverage_goals_undetermined_reason "$jobs" "$failed_steps_file" "$toplevel")
