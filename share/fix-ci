@@ -376,7 +376,10 @@
 # change in place and exits with a failure status, without running Claude Code.  This
 # gives Claude Code the command, its exit status, the end of its output (at most 100 lines
 # and 16384 bytes, omitting nested shell tracing as for a rerun script), and the file
-# that holds its whole output.  If the hooks succeed on HEAD, and HEAD is the head commit
+# that holds its whole output.  If the hook `shellcheck` reported problems, this also gives
+# Claude Code a command that runs that hook on only the files that have the problems,
+# because running it on every file can take minutes.
+# If the hooks succeed on HEAD, and HEAD is the head commit
 # of the pull request, which CI tested, this tells Claude Code that they fail in CI but
 # not on this machine.  If they succeed on HEAD and HEAD is another commit, as when HEAD
 # has a commit that is not pushed, this tells Claude Code that the difference between
@@ -574,6 +577,36 @@
 # when no variable JAVA27_HOME names it, so that a range such as `exclude25-` might need
 # to become `exclude`.  This does not run the script itself, which takes 20 minutes or
 # more.
+#
+# But if the CI results determine the new goals, then this updates the goals without
+# measuring anything and without running Claude Code.  It runs
+# `scripts/apply-coverage-to-goals.py --ci-log LOG` on the log of each failed job,
+# commits the new goals with a message such as "Update coverage goals for JDK 27", pushes
+# the commit to the pull request's branch, which starts a new CI run, and exits.  This
+# happens only if all of the following hold:
+#  * Each failure that `rerun-failed-ci` reports as not transient is such a mismatch, in a
+#    CircleCI or Azure Pipelines job whose name ends with "jdk" and a version.
+#  * `rerun-failed-ci` reports that the build of each such job tested HEAD,
+#    `git-pull-upstream` did not fail, this reran no failed step, and the working copy has
+#    no uncommitted changes or untracked files.
+#  * `scripts/apply-coverage-to-goals.py` supports `--ci-log`.
+#  * The pull request's base branch is the default branch.  Otherwise, the new goals might
+#    belong in the pull request whose branch is the base branch.
+#  * The job of the same name succeeds on the default branch, whose goals file has not
+#    changed since the current branch diverged from the default branch.  The current branch
+#    contains no change to src/main or the goals file that the default branch made after
+#    the commit at which the job succeeded.
+#  * The pull request itself changes a file in src/main.
+#  * This machine lacks the JDK of each failed job, so that a local measurement could not
+#    give the goals.
+#  * In the CircleCI and Azure Pipelines builds of the pull request's head commit, each job
+#    that runs the same tests as a failed job on another JDK succeeded or failed with such
+#    a mismatch, and at least one of them succeeded.
+#  * In those builds, each job that runs the same tests as a failed job on the same JDK
+#    failed with a mismatch in the same goals file.  Otherwise, the coverage is
+#    nondeterministic, and new goals could make a job fail that now succeeds.
+# Otherwise, this says on standard error which condition does not hold.  If the push
+# fails, this undoes the commit and tells Claude Code so.
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -6277,6 +6310,10 @@ failed_hooks_line_re='^  ([^ ].*): (timed out, )?not transient(;.*)?; failed hoo
 # "markdownlint-cli2" or "gradle-spotless".
 hook_id_re='^[A-Za-z0-9_.+@:-]+$'
 
+# Matches a file's path that the shell does not treat specially and that a program does not
+# treat as an option, such as "ci/test.sh".
+plain_path_re='^[A-Za-z0-9_./][A-Za-z0-9_./+@:,-]*$'
+
 # Matches a hook's id that names a hook that runs a build tool, such as
 # "gradle-spotless", whose run waits for build-slot.
 build_hook_re='gradle|spotless|maven|mvn'
@@ -6360,6 +6397,64 @@ hook_script() {
     echo 'exit "$status"'
   else
     printf '%s %s\n' "$base" "$*"
+  fi
+}
+
+# Prints a command that runs the hook `shellcheck` on only the files in which it reported a
+# problem, such as "prek run shellcheck --files ci/test.sh".  $1 is the script that runs
+# every hook, such as "prek run --all-files --show-diff-on-failure"; file $2 holds the
+# output of a run of the hooks; and $3 is the directory in which the hooks ran.  The
+# command has each option of $1, such as "--hook-stage manual", except the option that
+# selects every file, which conflicts with `--files`, and `--show-diff-on-failure`, which
+# would show the uncommitted fix that the command checks.
+# Prints nothing if any of these is true:
+#  * The output reports no problem of `shellcheck`.
+#  * $1 does not select every file with `--all-files` or `-a`.
+#  * `shellcheck` reported a problem in a nested project of `prek`, because `prek` prints
+#    the path of such a file relative to the nested project, not relative to $3.
+#  * Some file with a problem does not exist in $3 or has a name that contains a character
+#    that the shell might treat specially.
+#  * The command is longer than 4096 characters.  The prompt of Claude Code, which contains
+#    the command, is one argument, whose length Linux limits to 128 KiB.
+shellcheck_files_command() {
+  local base=$1 output_file=$2 toplevel=$3 names file word command
+  local words=() command_words=() problem_files=() all_files=false
+  read -r -a words <<< "$base"
+  for word in "${words[@]}"; do
+    case $word in
+      --all-files | -a) all_files=true ;;
+      --show-diff-on-failure) ;;
+      *) command_words+=("$word") ;;
+    esac
+  done
+  [ "$all_files" = true ] || return 0
+  # A line such as "  In ci/test.sh line 12:" starts each problem in the hook's output.
+  # In a repository that has nested configuration files, `prek` indents the output of each
+  # hook further, under an unindented line that names the project, such as "× sub" or, for
+  # the top-level project, "× <workspace>".
+  names=$(strip_ansi "$output_file" | awk '
+    /^[^ ]/ { workspace = ($0 ~ / <workspace>$/) }
+    /^ *- hook id: / {
+      shellcheck = ($0 ~ /: shellcheck *$/)
+      nested = ($0 ~ /^ / && !workspace)
+    }
+    shellcheck && /^ *In .+ line [0-9]+:$/ {
+      if (nested) nested_problem = 1
+      sub(/^ *In /, "")
+      sub(/ line [0-9]+:$/, "")
+      print
+    }
+    END { exit nested_problem }') || return 0
+  [ -n "$names" ] || return 0
+  while IFS= read -r file; do
+    if ! [[ $file =~ $plain_path_re ]] || ! [ -f "$toplevel/$file" ]; then
+      return 0
+    fi
+    problem_files+=("$file")
+  done < <(sort -u <<< "$names")
+  command="${command_words[*]} shellcheck --files ${problem_files[*]}"
+  if [ "${#command}" -le 4096 ]; then
+    printf '%s\n' "$command"
   fi
 }
 
@@ -6470,7 +6565,7 @@ which CI tested.  A difference between them, which \`git diff $pr_head HEAD\` sh
 might be what makes the hooks succeed on HEAD"
   fi
   local script_file output_file runner=() status state_before start_seconds
-  local timeout_note restored_note result
+  local timeout_note restored_note result quick_command
   # For each linter in rewrap_hook_line_res, the index of the first script whose run
   # failed and whose output shows that the linter's hook failed and reported that a line
   # is too long, or the empty string if there is none.
@@ -6562,6 +6657,21 @@ $output_file holds its whole output.  The end of its output (at most 100 lines a
 16384 bytes) was:
 
 $(output_end_without_nested_trace "$output_file" 100 | tail -c 16384)"
+      quick_command=$(shellcheck_files_command "${bases[i]}" "$output_file" "$toplevel")
+      if [ -n "$quick_command" ]; then
+        result+="
+
+Running the hook \`shellcheck\` on every file can take minutes.  To check a fix of the \
+problems that it reported, run this command in the same directory, which checks only the \
+files that have those problems.  If you change another shell script, add its name to the \
+command.  The command can report a problem that the run on every file does not, such as \
+SC1091 (\"was not specified as input\") or SC2154 (\"referenced but not assigned\"), \
+because \`shellcheck\` might not read a file that a script sources unless the command names \
+that file.  Do not change code or suppress a warning because of such a problem; instead, \
+add the name of the sourced file to the command.
+
+$quick_command"
+      fi
     fi
     failed_hooks_context+="
 
@@ -7964,6 +8074,10 @@ fi
 # with keys "job", "url", "step", "shell", and "script" (unrunnable_steps_jq describes
 # them), or the empty string if `rerun-failed-ci` does not write them.
 failed_steps_file=""
+# The test methods whose coverage goals need to change, one per line, such as
+# "runJDKTest", if coverage_goals_test_methods prints them and Randoop's
+# `scripts/update-coverage-goals.sh` exists, or else the empty string.
+covgoals_methods=""
 if command -v rerun-failed-ci > /dev/null; then
   rerun_help=$(rerun-failed-ci --help 2> /dev/null)
   if ! grep -q -e --exit-5-if-blocked <<< "$rerun_help"; then
@@ -8207,6 +8321,11 @@ check each goal whose range includes a JDK that the script did not measure, such
 JDK 27:  for example, if the script measured that a method is now excluded on every JDK \
 that it measured, then a range such as \`exclude25-\` might need to become \
 \`exclude\`."
+    if grep -q -s -e --ci-log "$covgoals_toplevel/scripts/update-coverage-goals.sh"; then
+      covgoals_context+="  If the failed job used a JDK that the script does not find, save \
+the job's log in a file LOG and add the option \`--ci-log LOG\` to the command, so that \
+the script updates the goals for that JDK from the log."
+    fi
   fi
   # Set lint_diff_paths from lines of the output of `rerun-failed-ci` such as "  build:
   # not transient; error: ...; ci-lint-diff reported it, from the diagnostics in
@@ -8679,8 +8798,368 @@ only_hook_change_failures() {
   [ "$found" = true ]
 }
 
+# Prints one line for each job that $1, the output of `rerun-failed-ci`, reports as not
+# transient:  the job's name, a tab, the goals file that the job's first test failure
+# names, a tab, and the commit at which the latest job of the same name on the default
+# branch succeeded, as in "systemTest-jdk27<TAB>src/JDKTest.covgoals<TAB>8cfeb9d1e".  $1
+# must be output for which coverage_goals_test_methods returns status 0.  Prints nothing
+# and returns status 1 if some job's name does not end with "jdk" and a number, or if the
+# line about the default branch is missing or does not say just that the job succeeded, as
+# when it also says that the job failed the same way at an earlier commit.
+coverage_goals_jobs() {
+  local line job="" file="" commit="" result=""
+  local job_re='^  ([^ :]*jdk[0-9]+): (timed out, )?not transient'
+  local file_re='^    first test failure: .* \(given lines adjust goals in ([^() ]+\.covgoals)\)'
+  local default_branch_re='^    on [^ ]+, the latest ([^ ]+) succeeded \(commit ([0-9a-f]+), [-0-9]+\)$'
+  # The last line of the input matches not_transient_line_re, so that the loop handles
+  # the last job.
+  while IFS= read -r line; do
+    if [[ $line =~ $not_transient_line_re ]]; then
+      if [ -n "$job" ]; then
+        if [ -z "$file" ] || [ -z "$commit" ]; then
+          return 1
+        fi
+        result+="$job"$'\t'"$file"$'\t'"$commit"$'\n'
+      fi
+      if [ "$line" = "  END: not transient" ]; then
+        break
+      fi
+      if ! [[ $line =~ $job_re ]]; then
+        return 1
+      fi
+      job=${BASH_REMATCH[1]} file="" commit=""
+    elif [ -n "$job" ] && [[ $line =~ $file_re ]]; then
+      file=${BASH_REMATCH[1]}
+    elif [ -n "$job" ] && [[ $line =~ $default_branch_re ]] \
+      && [ "${BASH_REMATCH[1]}" = "$job" ]; then
+      commit=${BASH_REMATCH[2]}
+    fi
+  done <<< "$1"$'\n'"  END: not transient"
+  printf '%s' "$result"
+}
+
+# Matches the URL of a CircleCI job, such as
+# https://app.circleci.com/pipelines/gh/ORG/REPO/16923/workflows/WORKFLOW/jobs/354992 .
+# Captures "gh/ORG/REPO" as BASH_REMATCH[1], the workflow's UUID as BASH_REMATCH[2], and
+# the job's number as BASH_REMATCH[3].
+CIRCLECI_JOB_URL_RE='^https://app\.circleci\.com/pipelines/(gh/[^/]+/[^/]+)/[0-9]+/workflows/([-0-9a-f]+)/jobs/([0-9]+)$'
+
+# Matches the URL of an Azure Pipelines job, such as
+# https://dev.azure.com/ORG/PROJECT/_build/results?buildId=12345&view=logs&j=JOB .
+# Captures "https://dev.azure.com/ORG/PROJECT" as BASH_REMATCH[1], the build's id as
+# BASH_REMATCH[2], and the job's UUID as BASH_REMATCH[3].
+AZURE_JOB_URL_RE='^(https://dev\.azure\.com/[^/]+/[^/]+)/_build/results\?buildId=([0-9]+)&view=logs&j=([-0-9a-f]+)$'
+
+# Prints the URL at which a CI service's API lists the jobs of a build, such as
+# https://circleci.com/api/v2/workflow/WORKFLOW/job .  $1 is the URL of the CircleCI
+# workflow or Azure Pipelines build, or of one of its jobs, as `rerun-failed-ci` or a
+# GitHub check gives it, such as
+# https://app.circleci.com/workflow/WORKFLOW?utm_source=github-checks-link .  Returns a
+# nonzero status if $1 is not such a URL.
+ci_build_api_url() {
+  if [[ $1 =~ ^https://app\.circleci\.com/(pipelines/.*/workflows|workflow)/([-0-9a-f]+) ]]; then
+    echo "https://circleci.com/api/v2/workflow/${BASH_REMATCH[2]}/job"
+  elif [[ $1 =~ ^(https://dev\.azure\.com/[^/]+/[^/]+)/_build/results\?buildId=([0-9]+) ]]; then
+    echo "${BASH_REMATCH[1]}/_apis/build/builds/${BASH_REMATCH[2]}/timeline?api-version=7.0"
+  else
+    return 1
+  fi
+}
+
+# Prints the name of each job of a CircleCI workflow or an Azure Pipelines build, a tab,
+# and "success" if the job succeeded or "other" if it did not (as when it failed, did not
+# run, or has not finished), as in "systemTest-jdk25<TAB>success".  $1 is a URL that
+# ci_build_api_url prints.  Returns a nonzero status if the CI service does not list the
+# jobs.
+ci_build_jobs() {
+  local json
+  json=$(curl -sSf --max-time 60 "$1") || return 1
+  # The two services' responses have different keys:  "items" for CircleCI and "records"
+  # for Azure Pipelines.  A CircleCI workflow with many jobs has another page of them.
+  jq -e -r 'if .next_page_token then error("too many jobs")
+    elif .items then .items[] | {name, success: (.status == "success")}
+    else .records[] | select(.type == "Job") | {name, success: (.result == "succeeded")} end
+    | "\(.name)\t\(if .success then "success" else "other" end)"' <<< "$json" 2> /dev/null
+}
+
+# Writes to file $2 the logs of the failed steps of the CircleCI or Azure Pipelines job at
+# URL $1.  Returns a nonzero status if $1 is not the URL of such a job, if the job has no
+# failed step, or if the CI service does not provide some log.
+save_failed_step_logs() {
+  local json urls url
+  if [[ $1 =~ $CIRCLECI_JOB_URL_RE ]]; then
+    local slug=${BASH_REMATCH[1]} number=${BASH_REMATCH[3]}
+    json=$(curl -sSf --max-time 60 "https://circleci.com/api/v1.1/project/$slug/$number") || return 1
+    # The "output_url" of an action serves only the end of a long log, so this does not
+    # use it.
+    urls=$(jq -r --arg prefix "https://circleci.com/api/private/output/raw/$slug/$number/output" \
+      '.steps[].actions[] | select(.status == "failed") | "\($prefix)/\(.index)/\(.step)"' <<< "$json") || return 1
+  elif [[ $1 =~ $AZURE_JOB_URL_RE ]]; then
+    json=$(curl -sSf --max-time 60 \
+      "${BASH_REMATCH[1]}/_apis/build/builds/${BASH_REMATCH[2]}/timeline?api-version=7.0") || return 1
+    urls=$(jq -r --arg job "${BASH_REMATCH[3]}" '.records[]
+      | select(.type == "Task" and .parentId == $job and .result == "failed") | .log.url // empty' <<< "$json") || return 1
+  fi
+  if [ -z "$urls" ]; then
+    return 1
+  fi
+  while IFS= read -r url; do
+    curl -sSf --max-time 60 "$url" || return 1
+  done <<< "$urls" > "$2"
+}
+
+# Returns status 0 if Randoop's scripts/update-coverage-goals.sh finds JDK version $1,
+# such as "27", on this machine.
+jdk_is_installed() {
+  local home_variable="JAVA${1}_HOME"
+  [ -n "${!home_variable:-}" ] || compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
+}
+
+# Prints why the CI results do not determine the new coverage goals, as in "JDK 25 is
+# installed on this machine", or prints nothing if they do.  $1 is the output of
+# coverage_goals_jobs, $2 is a file that `rerun-failed-ci --failed-steps-file` wrote, and
+# $3 is the top-level directory of the working copy.  Call this only after set_pr_base
+# returns 0, and only if the pull request's base branch is the default branch.  The CI
+# results determine the goals if, for each job that $1 names:
+#  * This machine lacks the job's JDK, so a measurement on this machine cannot give the
+#    goals.
+#  * The default branch has not changed the goals file since the current branch diverged
+#    from it.
+#  * The current branch contains no change to src/main or the goals file that the default
+#    branch made after the commit at which the job succeeded there.  Such a change might
+#    explain the mismatch.
+#  * The current branch changes a file in src/main since it diverged from the default
+#    branch, which can explain the mismatch.
+#  * In the builds of the pull request's head commit, each job that runs the same tests on
+#    another JDK succeeded or is named in $1, and at least one of them succeeded.
+#  * In those builds, each job that runs the same tests on the same JDK, such as
+#    systemTest_jdk27 of Azure Pipelines for systemTest-jdk27 of CircleCI, is named in $1
+#    with the same goals file.
+coverage_goals_undetermined_reason() {
+  local job goals commit jdk fork_point tested urls url name result any_success
+  local api_url api_urls="" build_jobs="" same_tests
+  if ! fork_point=$(git -C "$3" merge-base HEAD "$pr_base_oid" 2> /dev/null); then
+    echo "the current branch and the default branch have no common commit"
+    return
+  fi
+  # The CI services show a check for each build of the pull request's head commit.
+  if ! urls=$(gh pr view --json statusCheckRollup --jq '.statusCheckRollup[]
+      | .detailsUrl // .targetUrl // empty
+      | select(test("^https://((app\\.)?circleci\\.com|dev\\.azure\\.com)/"))' 2> /dev/null); then
+    echo "the checks of the pull request could not be read"
+    return
+  fi
+  while IFS=$'\t' read -r job goals commit; do
+    jdk=${job##*jdk}
+    if jdk_is_installed "$jdk"; then
+      echo "JDK $jdk is installed on this machine"
+      return
+    fi
+    # The newest commit of the default branch that both the current branch and the job's
+    # successful build contain.
+    if ! tested=$(git -C "$3" merge-base "$fork_point" "$commit" 2> /dev/null); then
+      echo "this repository lacks commit $commit, at which $job succeeded on the default branch"
+      return
+    fi
+    if ! git -C "$3" diff --quiet "$fork_point" "$pr_base_oid" -- "$goals"; then
+      echo "the default branch changed $goals, and the current branch lacks that change"
+      return
+    fi
+    if git -C "$3" diff --quiet "$fork_point" HEAD -- src/main; then
+      echo "the current branch changes no file in src/main"
+      return
+    fi
+    if ! git -C "$3" diff --quiet "$tested" "$fork_point" -- src/main "$goals"; then
+      echo "the default branch changed src/main or $goals after commit $commit, at which $job succeeded, and the current branch contains that change"
+      return
+    fi
+    url=$(jq -r --arg job "$job" '.[] | select(.job == $job) | .url // empty' "$2" 2> /dev/null)
+    if [ -z "$url" ]; then
+      echo "\`rerun-failed-ci\` did not report the URL of job $job"
+      return
+    fi
+    urls+=$'\n'$url
+  done <<< "$1"
+  # Many URLs can name the same build, so read the jobs of each build only once.
+  while IFS= read -r url; do
+    if [ -z "$url" ]; then
+      continue
+    fi
+    if ! api_url=$(ci_build_api_url "$url"); then
+      echo "the jobs of the build that contains $url could not be read"
+      return
+    fi
+    api_urls+=$api_url$'\n'
+  done <<< "$urls"
+  while IFS= read -r api_url; do
+    if ! build_jobs+=$(ci_build_jobs "$api_url")$'\n'; then
+      echo "the jobs of a build could not be read from $api_url"
+      return
+    fi
+  done < <(printf '%s' "$api_urls" | sort -u)
+  while IFS=$'\t' read -r job goals commit; do
+    jdk=${job##*jdk}
+    # The CI services can separate the parts of a name differently, as in
+    # systemTest-jdk27 and systemTest_jdk27.
+    same_tests=${job%"$jdk"}
+    same_tests=${same_tests//-/_}
+    any_success=false
+    while IFS=$'\t' read -r name result; do
+      if ! [[ ${name//-/_} =~ ^"$same_tests"([0-9]+)$ ]]; then
+        continue
+      elif [ "${BASH_REMATCH[1]}" = "$jdk" ]; then
+        if [ "$result" = success ]; then
+          echo "job $name, which runs the same tests as $job on the same JDK, succeeded"
+          return
+        elif [[ $'\n'$1 != *$'\n'"$name"$'\t'"$goals"$'\t'* ]]; then
+          echo "job $name, which runs the same tests as $job on the same JDK, did not fail with a mismatch in $goals"
+          return
+        fi
+      elif [ "$result" = success ]; then
+        any_success=true
+      elif [[ $'\n'$1 != *$'\n'"$name"$'\t'* ]]; then
+        echo "job $name, which runs the same tests as $job, did not succeed"
+        return
+      fi
+    done <<< "$build_jobs"
+    if [ "$any_success" = false ]; then
+      echo "no job that runs the same tests as $job on another JDK succeeded"
+      return
+    fi
+  done <<< "$1"
+}
+
+# Text for Claude Code that says that update_coverage_goals_from_ci could not push its
+# commit, or the empty string if it did not try to.
+covgoals_push_context=""
+
+# If each failure that `rerun-failed-ci` reports as not transient is a mismatch of coverage
+# goals, and the CI results determine the new goals, then updates the goals from the logs
+# of the failed jobs, commits, pushes the commit to the pull request's branch, and exits
+# with status 0.  "Coverage goals" in the header comment of this file gives the details.
+# Otherwise, says why not on standard error, restores the goals files, and returns 0.
+update_coverage_goals_from_ci() {
+  if [ -z "$covgoals_methods" ] || [ -n "$pull_upstream_context" ] || [ -n "$rerun_steps_context" ]; then
+    return 0
+  fi
+  local toplevel=$covgoals_toplevel jobs reason="" script
+  local not_done="so this did not update the coverage goals from the CI logs."
+  script=$toplevel/scripts/apply-coverage-to-goals.py
+  if ! grep -q -s -e --ci-log "$script"; then
+    echo "$PROGRAM: $script does not support --ci-log, $not_done" >&2
+    return 0
+  fi
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "$PROGRAM: the working copy has uncommitted changes or untracked files, $not_done" >&2
+    return 0
+  fi
+  if ! jobs=$(coverage_goals_jobs "$rerun_output"); then
+    echo "$PROGRAM: \`rerun-failed-ci\` does not report that each failed job succeeds on the default branch, $not_done" >&2
+    return 0
+  fi
+  # The goals that CI tested must be the current ones.  The line that names a build
+  # precedes the lines about the build's jobs, and it ends with the commit that the build
+  # tested, if `rerun-failed-ci` could determine the commit.
+  local line commit="" head default_branch
+  local build_re='^[^ ].*: https://[^ ]+( \(commit ([0-9a-f]+)\))?$'
+  head=$(git rev-parse HEAD)
+  while IFS= read -r line; do
+    if [[ $line =~ $build_re ]]; then
+      commit=${BASH_REMATCH[2]}
+    elif [[ $line =~ $not_transient_line_re ]]; then
+      if [ -z "$commit" ]; then
+        echo "$PROGRAM: \`rerun-failed-ci\` does not report the commit that a failed job tested, $not_done" >&2
+        return 0
+      elif [[ $head != "$commit"* ]]; then
+        echo "$PROGRAM: CI tested commit $commit, which is not HEAD, $not_done" >&2
+        return 0
+      fi
+    fi
+  done <<< "$rerun_output"
+  if ! set_fix_push_target "update the coverage goals from the CI logs"; then
+    return 0
+  fi
+  if ! set_pr_base; then
+    echo "$PROGRAM: the head of the pull request's base branch could not be read, $not_done" >&2
+    return 0
+  fi
+  default_branch=$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2> /dev/null)
+  if [ -z "$default_branch" ]; then
+    echo "$PROGRAM: the name of the default branch could not be read, $not_done" >&2
+    return 0
+  fi
+  if [ "$pr_base_name" != "$default_branch" ]; then
+    echo "$PROGRAM: the pull request's base branch, $pr_base_name, is not the default branch, $not_done" >&2
+    return 0
+  fi
+  reason=$(coverage_goals_undetermined_reason "$jobs" "$failed_steps_file" "$toplevel")
+  if [ -n "$reason" ]; then
+    echo "$PROGRAM: $reason, $not_done" >&2
+    return 0
+  fi
+  local goals job url log_file log_args output goals_files=() count=0
+  while IFS= read -r goals; do
+    goals_files+=("$goals")
+    log_args=()
+    while IFS=$'\t' read -r job url; do
+      count=$((count + 1))
+      log_file=$tmp_dir/coverage-goals-$count.log
+      if ! save_failed_step_logs "$url" "$log_file"; then
+        reason="the log of job $job could not be read"
+        break 2
+      fi
+      log_args+=(--ci-log "$log_file")
+    done < <(awk -F '\t' -v goals="$goals" '$2 == goals { print $1 }' <<< "$jobs" | sort -u \
+      | jq -R -r --slurpfile steps "$failed_steps_file" \
+        '. as $job | [$steps[0][] | select(.job == $job) | .url // empty] | unique[] | "\($job)\t\(.)"')
+    echo "$PROGRAM: updating $goals from the CI logs." >&2
+    if ! "$script" "${log_args[@]}" "$toplevel/$goals" >&2; then
+      reason="$script failed"
+      break
+    fi
+    # The script prints nothing if the goals match the logs.  It does not change goals
+    # that have a comment.
+    if ! output=$("$script" "${log_args[@]}" "$toplevel/$goals") || [ -n "$output" ]; then
+      reason="$script did not make $goals match the CI logs"
+      break
+    fi
+  done < <(cut -f 2 <<< "$jobs" | sort -u)
+  # The JDK versions, such as "27" or "25, 27".
+  local jdks
+  jdks=$(sed -E 's/^[^\t]*jdk([0-9]+)\t.*/\1/' <<< "$jobs" | sort -n -u | paste -s -d ',' | sed 's/,/, /g')
+  if [ -z "$reason" ]; then
+    if git diff --quiet HEAD; then
+      reason="the goals already match the CI logs"
+    else
+      git --no-pager diff HEAD >&2
+      if ! git commit -q -m "Update coverage goals for JDK $jdks" -- "${goals_files[@]/#/$toplevel/}"; then
+        reason="\`git commit\` failed"
+      fi
+    fi
+  fi
+  if [ -n "$reason" ]; then
+    restore_tracked_files
+    echo "$PROGRAM: $reason, $not_done" >&2
+    return 0
+  fi
+  if ! push_fix_commit "updates the coverage goals for JDK $jdks"; then
+    covgoals_push_context="
+
+\`fix-ci\` updated the coverage goals for JDK $jdks from the CI logs, but it could not \
+push its commit, so it undid the commit.  The output of \`git push $fix_push_remote \
+HEAD:$fix_pr_branch\` was:
+
+$fix_push_output"
+    return 0
+  fi
+  echo "$PROGRAM: the only failures that are not transient are mismatches of coverage goals, and the push of the new goals fixes them, so this does not run Claude." >&2
+  echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that remains." >&2
+  exit 0
+}
+
 fast_forward_to_pr_branch
 pull_upstream
+update_coverage_goals_from_ci
 reformat_and_push
 if [ "$reformat_pushed_to_current_branch" = true ] \
   && [ -z "$pull_upstream_context" ] \
@@ -8881,7 +9360,7 @@ test then passes, ignore that failure.  If it fails again with the same warning,
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}${failing_commit_context}\
-${failed_hooks_context}${rewrap_context}${hook_change_context}${reformat_context}\
+${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\
 ${merged_context}${jtreg_context}${other_prs_context}${default_branch_context}${readable_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \

@@ -54,6 +54,7 @@ gh() {
   case "$1 $2" in
     "pr view") json=$PR ;;
     "pr list") json=$PRS ;;
+    "repo view") json=$REPO ;;
     "api graphql")
       if [ -z "$VIEWER_RESPONSE" ]; then echo '{"message": "Bad credentials"}'; return 1; fi
       json=$VIEWER_RESPONSE ;;
@@ -1939,6 +1940,131 @@ class GradleCommandTest(unittest.TestCase):
         self.assertEqual(self.gradle_command("  build: not transient; tests failed", "true"), [])
 
 
+class ShellcheckFilesCommandTest(unittest.TestCase):
+    """Tests of shellcheck_files_command."""
+
+    PREK = "prek run --all-files --show-diff-on-failure"
+    """The script that runs every hook under prek."""
+
+    OUTPUT = """\
+        shellcheck.....................Failed
+        - hook id: shellcheck
+        - exit code: 1
+
+          In ci/test.sh line 12:
+          echo $A
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+
+          In a.sh line 3:
+          echo $B
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+
+          In ci/test.sh line 20:
+          echo $C
+               ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+        """
+    """The output of a run in which `shellcheck` reports problems in ci/test.sh and a.sh."""
+
+    def command(self, output: str, base: str = PREK, files: tuple[str, ...] = ()) -> list[str]:
+        """Return the lines that shellcheck_files_command prints.
+
+        The directory in which the hooks ran contains the files "a.sh", "b c.sh", and "ci/test.sh",
+        and each file in `files`.
+
+        Args:
+            output: the output of a run of the hooks, which can be indented
+            base: the script that runs every hook
+            files: the names of other files that the directory contains
+
+        Returns:
+            the lines that shellcheck_files_command prints
+        """
+        program = variable_assignment("plain_path_re")
+        program += function_definition("strip_ansi")
+        program += function_definition("shellcheck_files_command")
+        program += 'shellcheck_files_command "$@"'
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repo"
+            write_files(toplevel, dict.fromkeys(("a.sh", "b c.sh", "ci/test.sh", *files), ""))
+            output_file = Path(directory) / "hooks-1.out"
+            output_file.write_text(textwrap.dedent(output), encoding="utf-8")
+            return run_bash(program, base, output_file, toplevel)
+
+    def test_files(self):
+        """The command names each file that has a problem once."""
+        self.assertEqual(self.command(self.OUTPUT), ["prek run shellcheck --files a.sh ci/test.sh"])
+
+    def test_options(self):
+        """The command keeps each option that does not select files or show a diff."""
+        for base, start in (
+            (
+                "pre-commit run --show-diff-on-failure --color=always --all-files",
+                "pre-commit run --color=always",
+            ),
+            (
+                "pre-commit run --show-diff-on-failure --hook-stage manual -a --config ci/h.yaml",
+                "pre-commit run --hook-stage manual --config ci/h.yaml",
+            ),
+        ):
+            with self.subTest(base=base):
+                self.assertEqual(
+                    self.command(self.OUTPUT, base),
+                    [f"{start} shellcheck --files a.sh ci/test.sh"],
+                )
+
+    def test_not_all_files(self):
+        """No command is printed if the script selects files, which conflicts with `--files`."""
+        base = "pre-commit run --show-diff-on-failure --from-ref main --to-ref HEAD"
+        self.assertEqual(self.command(self.OUTPUT, base), [])
+
+    def test_indented(self):
+        """The output can be indented, as `prek` does if there are nested configuration files."""
+        output = "x <workspace>\n" + textwrap.indent(textwrap.dedent(self.OUTPUT), "  ")
+        self.assertEqual(self.command(output), ["prek run shellcheck --files a.sh ci/test.sh"])
+
+    def test_nested_project(self):
+        """No command is printed if `shellcheck` reports a problem in a nested project.
+
+        `prek` prints the file's path relative to the nested project, so "a.sh" is not the file
+        "a.sh" in the top-level directory.
+        """
+        workspace = "x <workspace>\n" + textwrap.indent(textwrap.dedent(self.OUTPUT), "  ")
+        nested = "x sub\n  - hook id: shellcheck\n\n    In a.sh line 2:\n"
+        self.assertEqual(self.command(nested), [])
+        self.assertEqual(self.command(nested + workspace), [])
+        other = "x sub\n  - hook id: other\n\n    In a.sh line 2:\n"
+        self.assertEqual(
+            self.command(other + workspace), ["prek run shellcheck --files a.sh ci/test.sh"]
+        )
+
+    def test_long_command(self):
+        """No command is printed if it would be long, because it is part of an argument."""
+        names = tuple(f"scripts/a-script-with-a-long-name-{i}.sh" for i in range(200))
+        output = "- hook id: shellcheck\n" + "".join(f"\n  In {name} line 1:\n" for name in names)
+        self.assertEqual(self.command(output, files=names), [])
+
+    def test_color(self):
+        """An ANSI escape sequence does not hide a file."""
+        output = "- hook id: shellcheck\n\n  \x1b[1mIn a.sh line 3:\x1b[0m\n"
+        self.assertEqual(self.command(output), ["prek run shellcheck --files a.sh"])
+
+    def test_other_hook(self):
+        """The command does not name a file that only another hook reports."""
+        other = "other....Failed\n- hook id: other\n\n  In a.sh line 3:\n"
+        self.assertEqual(self.command(other), [])
+        output = "- hook id: shellcheck\n\n  In ci/test.sh line 3:\n" + other
+        self.assertEqual(self.command(output), ["prek run shellcheck --files ci/test.sh"])
+
+    def test_unusable_file(self):
+        """No command is printed if a file does not exist or its name has a special character."""
+        for name in ("missing.sh", "b c.sh"):
+            with self.subTest(name=name):
+                output = f"- hook id: shellcheck\n\n  In a.sh line 1:\n\n  In {name} line 3:\n"
+                self.assertEqual(self.command(output), [])
+
+
 class CommaSeparatedTest(unittest.TestCase):
     """Tests of comma_separated."""
 
@@ -1952,6 +2078,427 @@ class CommaSeparatedTest(unittest.TestCase):
         ):
             with self.subTest(lines=lines):
                 self.assertEqual(run_bash(program, lines), expected)
+
+
+COVERAGE_GOALS_FUNCTIONS = (
+    "git_operation_in_progress",
+    "remote_branch_commit",
+    "set_pr_base",
+    "restore_tracked_files",
+    "set_fix_push_target",
+    "push_fix_commit",
+    "coverage_goals_jobs",
+    "ci_build_api_url",
+    "ci_build_jobs",
+    "save_failed_step_logs",
+    "jdk_is_installed",
+    "coverage_goals_undetermined_reason",
+    "update_coverage_goals_from_ci",
+)
+"""The names of update_coverage_goals_from_ci and of each function of fix-ci that it calls."""
+
+COVERAGE_GOALS_FILE = "src/systemTest/resources/test-covgoals/JDKTest.covgoals"
+"""The path of a coverage goals file, relative to the top-level directory."""
+
+COVERAGE_GOALS_JOB = "systemTest-jdk9927"
+"""The name of a CI job that uses a JDK that no machine has."""
+
+CIRCLECI_CHECK_URL = "https://app.circleci.com/workflow/ab-12?utm_source=github-checks-link"
+"""The URL of the check for a CircleCI workflow."""
+
+AZURE_CHECK_URL = "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=9493"
+"""The URL of the check for an Azure Pipelines build.
+
+The URL of the check for a job of the build has this as a prefix.
+"""
+
+CURL_STUB = """
+curl() {
+  case "${*: -1}" in
+    */workflow/ab-12/job) printf '%s' "$JOBS" ;;
+    */build/builds/9493/timeline*) printf '%s' "$AZURE_RECORDS" ;;
+    */output/raw/*/0/105) echo "log of step 105" ;;
+    */project/gh/*) echo '{"steps": [{"actions": [
+      {"index": 0, "step": 104, "status": "success"},
+      {"index": 0, "step": 105, "status": "failed"}]}]}' ;;
+    *) return 22 ;;
+  esac
+}
+"""
+"""A shell function that replaces the program `curl`, for the APIs of the CI services.
+
+The environment variable JOBS holds the JSON that lists the jobs of the CircleCI workflow, and
+AZURE_RECORDS holds the JSON that lists the jobs of the Azure Pipelines build.
+"""
+
+APPLY_COVERAGE_STUB = """\
+#!/bin/bash
+# Supports --ci-log.
+if [ "$1" != --ci-log ] || [ "$(cat "$2")" != "log of step 105" ]; then exit 1; fi
+goals=${*: -1}
+if grep -q "exclude9927 #" "$goals"; then echo "Not changing commented goals"; exit; fi
+if grep -q exclude9927 "$goals"; then echo "m(): changed"; sed -i /exclude9927/d "$goals"; fi
+"""
+"""A program that replaces Randoop's scripts/apply-coverage-to-goals.py."""
+
+
+class CoverageGoalsFromCiTest(unittest.TestCase):
+    """Tests of update_coverage_goals_from_ci and of the functions that it calls."""
+
+    def setUp(self) -> None:
+        """Create a repository whose current branch has outdated coverage goals."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name)
+        self.toplevel = self.directory / "repo"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.directory / "remote"), cwd=".")
+        self.git("init", "-q", "-b", "main", str(self.toplevel), cwd=".")
+        write_files(
+            self.toplevel,
+            {
+                COVERAGE_GOALS_FILE: "m() exclude9911\nm() exclude9927",
+                "scripts/apply-coverage-to-goals.py": APPLY_COVERAGE_STUB,
+                "src/main/A.java": "class A {}",
+            },
+        )
+        (self.toplevel / "scripts/apply-coverage-to-goals.py").chmod(0o755)
+        self.commit("Base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        write_files(self.toplevel, {"src/main/A.java": "class A { int i; }"})
+        self.commit("Change the main code")
+        self.git("remote", "add", "origin", str(self.directory / "remote"))
+        self.git("push", "-q", "origin", "main")
+        self.git("push", "-q", "-u", "origin", "feature")
+        self.jobs = {
+            COVERAGE_GOALS_JOB: "failed",
+            "systemTest-jdk9925": "success",
+            "misc": "failed",
+        }
+        self.azure_jobs: dict[str, str] = {}
+        self.check_urls = [CIRCLECI_CHECK_URL, "https://github.com/ORG/REPO/actions/runs/1/job/2"]
+        self.pr_base = "main"
+
+    def git(self, *args: str, cwd: str | None = None) -> str:
+        """Run a git command and return its output.
+
+        Args:
+            args: the arguments of git
+            cwd: the directory in which to run git, or None for the repository under test
+
+        Returns:
+            the standard output, without the final newline
+        """
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=cwd or self.toplevel,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str) -> None:
+        """Commit every change.
+
+        Args:
+            message: the commit message
+        """
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def commit_to_main(self, files: dict[str, str]) -> str:
+        """Commit files to the default branch, and push it.
+
+        Args:
+            files: a map from the path of each file to its new contents
+
+        Returns:
+            the new commit
+        """
+        self.git("checkout", "-q", "main")
+        write_files(self.toplevel, files)
+        self.commit("Change the default branch")
+        self.git("push", "-q", "origin", "main")
+        result = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "feature")
+        return result
+
+    def report(self, default_branch_suffix: str = "") -> str:
+        """Return output of `rerun-failed-ci` that reports a mismatch of coverage goals.
+
+        Args:
+            default_branch_suffix: text at the end of the line about the default branch
+
+        Returns:
+            the output
+        """
+        head = self.git("rev-parse", "HEAD")
+        return (
+            f"CircleCI workflow build: https://app.circleci.com/x (commit {head[:9]})\n"
+            f"  {COVERAGE_GOALS_JOB}: not transient; Gradle task :systemTest failed: X; "
+            "failed tests: RandoopSystemTest.runJDKTest\n"
+            "    first test failure: RandoopSystemTest > runJDKTest: java.lang.AssertionError: "
+            "Excluded methods that are covered (given lines adjust goals in "
+            f"{COVERAGE_GOALS_FILE}): m() include9927\n"
+            f"    on master, the latest {COVERAGE_GOALS_JOB} succeeded "
+            f"(commit {self.base[:9]}, 2026-12-22){default_branch_suffix}"
+        )
+
+    def run_update(self, report: str | None = None, setup: str = "") -> tuple[int, str]:
+        """Run update_coverage_goals_from_ci.
+
+        Args:
+            report: the output of `rerun-failed-ci`, or None for that of self.report()
+            setup: shell commands to run just before the function
+
+        Returns:
+            the exit status, which is 0 if the function exits and 9 if it returns, and
+            everything that the function prints
+        """
+        steps = self.directory / "failed-steps.json"
+        url = "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/ab-12/jobs/123"
+        # For simplicity, the log of the Azure Pipelines job is at the URL of the CircleCI job.
+        steps.write_text(
+            json.dumps(
+                [{"job": job, "url": url} for job in (COVERAGE_GOALS_JOB, "systemTest_jdk9927")]
+            ),
+            encoding="utf-8",
+        )
+        jobs = [{"name": name, "status": status} for name, status in self.jobs.items()]
+        azure_records = [
+            {"type": "Job", "name": name, "result": result}
+            for name, result in self.azure_jobs.items()
+        ]
+        variables = {
+            "JOBS": json.dumps({"items": jobs, "next_page_token": None}),
+            "AZURE_RECORDS": json.dumps({"records": azure_records}),
+            "PR": json.dumps(
+                {
+                    "headRefOid": self.git("rev-parse", "HEAD"),
+                    "headRefName": "feature",
+                    "baseRefName": self.pr_base,
+                    "statusCheckRollup": [{"detailsUrl": url} for url in self.check_urls],
+                }
+            ),
+            "REPO": json.dumps(
+                {
+                    "url": str(self.directory / "remote"),
+                    "defaultBranchRef": {"name": "main"},
+                }
+            ),
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "rerun_output": self.report() if report is None else report,
+            "failed_steps_file": str(steps),
+            "tmp_dir": str(self.directory),
+            "covgoals_toplevel": str(self.toplevel),
+            "covgoals_methods": "runJDKTest",
+        }
+        program = "\n".join(
+            [
+                "PROGRAM=fix-ci",
+                *map(variable_assignment, ("not_transient_line_re", "CIRCLECI_JOB_URL_RE")),
+                variable_assignment("AZURE_JOB_URL_RE"),
+                GH_STUB,
+                CURL_STUB,
+                *map(function_definition, COVERAGE_GOALS_FUNCTIONS),
+                setup,
+                "update_coverage_goals_from_ci",
+                "exit 9",
+            ]
+        )
+        result = subprocess.run(
+            ["bash", "-c", program],
+            check=False,
+            cwd=self.toplevel,
+            env=environment_for_other_repository() | variables,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        )
+        return result.returncode, result.stdout
+
+    def assert_not_updated(self, reason: str, result: tuple[int, str]) -> None:
+        """Assert that update_coverage_goals_from_ci returned without a change.
+
+        Args:
+            reason: text that the function must have printed
+            result: the result of run_update
+        """
+        status, output = result
+        self.assertIn(reason, output)
+        self.assertEqual(9, status, output)
+        self.assertNotIn("Update coverage goals", self.git("log", "-1", "--format=%s"))
+        self.assertIn("exclude9927", (self.toplevel / COVERAGE_GOALS_FILE).read_text())
+
+    def test_updates_and_pushes(self) -> None:
+        """The function commits the goals from the log and pushes the commit."""
+        status, output = self.run_update()
+        self.assertEqual(0, status, output)
+        self.assertEqual("m() exclude9911\n", (self.toplevel / COVERAGE_GOALS_FILE).read_text())
+        self.assertEqual("Update coverage goals for JDK 9927", self.git("log", "-1", "--format=%s"))
+        self.assertEqual("", self.git("status", "--porcelain"))
+        self.assertEqual(
+            self.git("rev-parse", "HEAD"),
+            self.git("rev-parse", "feature", cwd=str(self.directory / "remote")),
+        )
+
+    def test_installed_jdk(self) -> None:
+        """A JDK that is installed can be measured."""
+        result = self.run_update(setup="JAVA9927_HOME=/jdk")
+        self.assert_not_updated("JDK 9927 is installed on this machine", result)
+
+    def test_job_of_other_jdk_did_not_succeed(self) -> None:
+        """The CI results do not say what the goals are for a JDK whose job did not run."""
+        self.jobs["systemTest-jdk9921"] = "not_run"
+        self.assert_not_updated("job systemTest-jdk9921, which runs the same", self.run_update())
+
+    def test_no_job_of_other_jdk(self) -> None:
+        """Some job that runs the same tests must succeed."""
+        del self.jobs["systemTest-jdk9925"]
+        self.assert_not_updated("no job that runs the same tests", self.run_update())
+
+    def test_default_branch_failed_the_same_way(self) -> None:
+        """A mismatch that the default branch had might not come from the current branch."""
+        report = self.report(", but it failed the same way at commit 6acf662bd (2026-12-19)")
+        self.assert_not_updated("succeeds on the default branch", self.run_update(report))
+
+    def test_default_branch_changed_goals(self) -> None:
+        """The current branch should merge corrected goals rather than change them."""
+        self.base = self.commit_to_main({COVERAGE_GOALS_FILE: "m() exclude9911"})
+        self.assert_not_updated("the default branch changed", self.run_update())
+
+    def test_main_code_unchanged(self) -> None:
+        """A branch that does not change the main code does not explain a mismatch.
+
+        The default branch changed the main code after its job succeeded, and the current branch
+        merged that change, which is not the current branch's own.
+        """
+        write_files(self.toplevel, {"src/main/A.java": "class A {}", "README": "Text"})
+        self.commit("Change only the documentation")
+        self.commit_to_main({"src/main/B.java": "class B {}"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.git("push", "-q", "origin", "feature")
+        self.assert_not_updated("changes no file in src/main", self.run_update())
+
+    def test_merged_main_code_after_success(self) -> None:
+        """A default-branch change that no successful job tested can explain a mismatch."""
+        self.commit_to_main({"src/main/B.java": "class B {}"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.git("push", "-q", "origin", "feature")
+        self.assert_not_updated("the default branch changed src/main or", self.run_update())
+
+    def test_merged_main_code_before_success(self) -> None:
+        """A default-branch change that a successful job tested does not prevent the update."""
+        self.base = self.commit_to_main({"src/main/B.java": "class B {}"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.git("push", "-q", "origin", "feature")
+        status, output = self.run_update()
+        self.assertEqual(0, status, output)
+
+    def test_base_is_not_default_branch(self) -> None:
+        """The goals might belong in the pull request whose branch is the base branch."""
+        self.git("push", "-q", "origin", "main:other")
+        self.pr_base = "other"
+        self.assert_not_updated("other, is not the default branch", self.run_update())
+
+    def test_other_service_succeeded(self) -> None:
+        """If a job for the same JDK passed on the same commit, new goals would break it."""
+        self.check_urls += [AZURE_CHECK_URL, f"{AZURE_CHECK_URL}&view=logs&jobId=cd-34"]
+        self.azure_jobs = {"systemTest_jdk9927": "succeeded", "systemTest_jdk9925": "succeeded"}
+        self.assert_not_updated(
+            "job systemTest_jdk9927, which runs the same tests as systemTest-jdk9927 on the same"
+            " JDK, succeeded",
+            self.run_update(),
+        )
+
+    def test_other_service_unfinished(self) -> None:
+        """A job for the same JDK that has not finished might pass."""
+        self.check_urls.append(AZURE_CHECK_URL)
+        self.azure_jobs = {"systemTest_jdk9927": ""}
+        self.assert_not_updated(
+            "job systemTest_jdk9927, which runs the same tests as systemTest-jdk9927 on the same"
+            " JDK, did not fail with a mismatch",
+            self.run_update(),
+        )
+
+    def test_other_service_failed_with_other_goals(self) -> None:
+        """A job for the same JDK that found a mismatch only in another file passed this test."""
+        self.check_urls.append(AZURE_CHECK_URL)
+        self.azure_jobs = {"systemTest_jdk9927": "failed"}
+        report = self.report()
+        other = report.replace(COVERAGE_GOALS_JOB, "systemTest_jdk9927").replace("JDKTest", "X")
+        self.assert_not_updated(
+            f"did not fail with a mismatch in {COVERAGE_GOALS_FILE}",
+            self.run_update(f"{report}\n{other}"),
+        )
+
+    def test_other_service_failed_the_same_way(self) -> None:
+        """If the jobs for the JDK agree, the function updates the goals."""
+        self.check_urls.append(AZURE_CHECK_URL)
+        self.azure_jobs = {"systemTest_jdk9927": "failed", "systemTest_jdk9925": "succeeded"}
+        report = self.report()
+        other = report.replace(COVERAGE_GOALS_JOB, "systemTest_jdk9927")
+        status, output = self.run_update(f"{report}\n{other}")
+        self.assertEqual(0, status, output)
+
+    def test_unreadable_build(self) -> None:
+        """A build whose jobs cannot be read might contain a job that passed."""
+        self.check_urls.append("https://circleci.com/gh/ORG/REPO/123")
+        self.assert_not_updated("/ORG/REPO/123 could not be read", self.run_update())
+
+    def test_ci_tested_another_commit(self) -> None:
+        """The log of another commit can concern other goals."""
+        report = self.report().replace(self.git("rev-parse", "HEAD")[:9], self.base[:9])
+        self.assert_not_updated("which is not HEAD", self.run_update(report))
+
+    def test_unknown_tested_commit(self) -> None:
+        """The log of an unknown commit can concern other goals.
+
+        A build without a failed job, whose commit is known, does not matter.
+        """
+        head = self.git("rev-parse", "HEAD")[:9]
+        report = self.report().replace(f"/x (commit {head})", "/x")
+        report = f"Azure Pipelines build b: https://dev.azure.com/x (commit {head})\n{report}"
+        self.assert_not_updated("does not report the commit", self.run_update(report))
+
+    def test_commented_goals(self) -> None:
+        """If the script does not change the goals, because of a comment, neither does this."""
+        write_files(self.toplevel, {COVERAGE_GOALS_FILE: "m() exclude9927 # flaky"})
+        self.git("commit", "-q", "-a", "--amend", "--no-edit")
+        self.git("push", "-q", "--force", "origin", "feature")
+        self.assert_not_updated("did not make", self.run_update())
+
+    def test_push_fails(self) -> None:
+        """If the push fails, the function undoes the commit."""
+        hook = self.directory / "remote/hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.assert_not_updated("so this undid it", self.run_update())
+
+    def test_jobs_of_two_builds(self) -> None:
+        """coverage_goals_jobs prints a line for each job."""
+        report = self.report()
+        program = (
+            variable_assignment("not_transient_line_re")
+            + function_definition("coverage_goals_jobs")
+            + 'coverage_goals_jobs "$1"'
+        )
+        second = report.replace(COVERAGE_GOALS_JOB, "systemTest_jdk9925")
+        self.assertEqual(
+            [
+                f"{COVERAGE_GOALS_JOB}\t{COVERAGE_GOALS_FILE}\t{self.base[:9]}",
+                f"systemTest_jdk9925\t{COVERAGE_GOALS_FILE}\t{self.base[:9]}",
+            ],
+            run_bash(program, f"{report}\n{second}"),
+        )
 
 
 class PullRequest(NamedTuple):
