@@ -168,19 +168,18 @@ def run_bash(program: str, *args: str | Path, cwd: Path | None = None) -> list[s
     return result.stdout.splitlines()
 
 
-def variable_definition(name: str) -> str:
-    """Return the assignment that sets a shell variable in fix-ci.
+def variable_assignment(name: str) -> str:
+    """Return the assignment of a shell variable in fix-ci.
 
     Args:
-        name: the name of a variable that a line "NAME='VALUE'" sets
+        name: the name of a variable that a line "NAME=VALUE" of fix-ci assigns
 
     Returns:
-        the text of the line
+        the text of the first such line
     """
-    pattern = rf"^{re.escape(name)}='.*'$"
-    match = re.search(pattern, FIX_CI.read_text(encoding="utf-8"), re.MULTILINE)
+    match = re.search(rf"^{re.escape(name)}=.*\n", FIX_CI.read_text(encoding="utf-8"), re.MULTILINE)
     if match is None:
-        message = f"fix-ci does not set {name}"
+        message = f"fix-ci does not assign {name}"
         raise AssertionError(message)
     return match.group()
 
@@ -405,9 +404,9 @@ class ReadablePrsContextTest(unittest.TestCase):
         self.assertIn("read no other pull request", self.readable_prs_context(None))
 
     def test_prompt(self):
-        """The prompt contains the text, after the text about other pull requests."""
+        """The text takes precedence over the text above it, so only the closing request follows."""
         self.assertIn(
-            "${other_prs_context}${readable_prs_context}\n", FIX_CI.read_text(encoding="utf-8")
+            "${readable_prs_context}\n\nWhen you have", FIX_CI.read_text(encoding="utf-8")
         )
 
 
@@ -578,6 +577,278 @@ class StepExportsTest(unittest.TestCase):
             "ci/a.sh": 'if [ "$1" = part2 ]; then export ORG_GRADLE_PROJECT_a=1; fi',
         }
         self.assertEqual(self.step_exports("./ci/a.sh part1", files), ["ORG_GRADLE_PROJECT_a=1"])
+
+
+class DefaultBranchFailureTest(unittest.TestCase):
+    """Tests of the functions that handle a failure that also occurs on the default branch."""
+
+    SAME_WAY = (
+        "    on master, the latest build failed the same way (commit 6acf662bd, 2026-12-19)\n"
+    )
+    """The line that rerun-failed-ci prints after the line of a job that also fails on master, if
+    the logs show a specific cause, such as a compiler error."""
+
+    POSSIBLY_SAME_WAY = (
+        "    on master, the latest build failed, possibly in the same way (commit 6acf662bd,"
+        " 2026-12-19)\n"
+    )
+    """The line that rerun-failed-ci prints after the line of a job that also fails on master, if
+    the logs show no specific cause, as when only a formatting check or a hook failed."""
+
+    COMPILE = "  build: not transient; error: src/A.java:12: error: cannot find symbol\n"
+    """The line of a job that a compiler error made fail."""
+
+    SPOTLESS = (
+        "  format: not transient; formatting check failed: The following files had format"
+        " violations:\n"
+    )
+    """The line of a job whose Spotless check failed."""
+
+    HOOK = (
+        "  prek: not transient; formatting check failed: hook ruff-format modified files; failed"
+        " hooks: ruff-format\n"
+    )
+    """The line of a job in which a hook modified files."""
+
+    MARKDOWNLINT = "  lint: not transient; failed hooks: markdownlint-cli2\n"
+    """The line of a job in which a hook that modifies no file failed."""
+
+    LINT_DIFF = (
+        "  misc: not transient; error: src/A.java:12: warning: [nullness:redundant.anno] Annotation"
+        " @Nullable is redundant; ci-lint-diff reported it, from the diagnostics in"
+        " /tmp/warnings.txt\n"
+    )
+    """The line of a job in which ci-lint-diff reported a diagnostic."""
+
+    def run_shell(self, functions: tuple[str, ...], script: str, rerun_output: str) -> str:
+        """Return what a shell script prints on standard output and standard error.
+
+        Args:
+            functions: the names of the functions of fix-ci that the script uses
+            script: the script, which runs after the definitions of those functions
+            rerun_output: the output of rerun-failed-ci, which is the value of $rerun_output
+
+        Returns:
+            the output of the script
+        """
+        variables = (
+            "not_transient_line_re",
+            "default_branch_failure_line_re",
+            "failed_hooks_line_re",
+            "default_branch_context",
+        )
+        definitions = "".join(variable_assignment(name) for name in variables)
+        definitions += "".join(function_definition(name) for name in functions)
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"PROGRAM=fix-ci\nrerun_output=$1\n{definitions}{script}",
+                "bash",
+                rerun_output,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        return result.stdout
+
+    def default_branch_failures(self, rerun_output: str) -> str:
+        """Return what default_branch_failures prints.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the lines of the jobs that also fail on the default branch
+        """
+        return self.run_shell(
+            ("default_branch_failures",), 'default_branch_failures "$rerun_output"', rerun_output
+        )
+
+    def test_default_branch_failures(self):
+        """Only a job whose own lines say that it fails the same way on master is printed."""
+        last_succeeded = "    last succeeded at commit 9e246778e (1 tested commit earlier)\n"
+        for line in (self.SAME_WAY, self.POSSIBLY_SAME_WAY):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.default_branch_failures(
+                        self.SPOTLESS + self.COMPILE + last_succeeded + line + self.HOOK
+                    ),
+                    self.COMPILE,
+                )
+
+    def test_no_default_branch_failure(self):
+        """A job that succeeds, or fails in a different way, on master is not printed."""
+        for line in (
+            (
+                "    on master, the latest build failed in a different way (commit 6acf662bd,"
+                " 2026-12-19)\n"
+            ),
+            (
+                "    on master, the latest build succeeded (commit 6b49d9dd6, 2026-12-22), but it"
+                " failed the same way at commit 6acf662bd (2026-12-19)\n"
+            ),
+            "    on master, the latest build failed (commit 6acf662bd, 2026-12-19)\n",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.default_branch_failures(self.COMPILE + line), "")
+
+    def test_line_after_other_job(self):
+        """The line is not attributed to a job that precedes the job that it describes."""
+        output = self.COMPILE + "  lint: transient; Connection reset by peer\n" + self.SAME_WAY
+        self.assertEqual(self.default_branch_failures(output), "")
+
+    def reformat(self, rerun_output: str) -> str:
+        """Return what reformat_and_push prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of reformat_and_push, and "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            ("default_branch_failures", "default_branch_failure_contains", "reformat_and_push"),
+            "blocked_context=\ncompile-project() { :; }\n"
+            "git_operation_in_progress() { echo REACHED; return 0; }\nreformat_and_push",
+            rerun_output,
+        )
+
+    def test_reformat(self):
+        """reformat_and_push stops only if a formatting check also fails on the default branch."""
+        self.assertIn("REACHED", self.reformat(self.SPOTLESS))
+        self.assertIn("REACHED", self.reformat(self.SPOTLESS + self.COMPILE + self.SAME_WAY))
+        for output in (
+            self.SPOTLESS + self.POSSIBLY_SAME_WAY,
+            # The hook of a GitHub Actions job, which rerun-failed-ci does not compare, can
+            # report the same violation.
+            self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK,
+        ):
+            with self.subTest(output=output):
+                self.assertNotIn("REACHED", self.reformat(output))
+                self.assertIn("also fails on the default branch", self.reformat(output))
+
+    def test_run_failed_hooks(self):
+        """run_failed_hooks ignores a job that also fails on the default branch."""
+        script = "reformat_pushed=true\nrun_failed_hooks"
+        functions = ("default_branch_failures", "run_failed_hooks")
+        # With reformat_pushed set, run_failed_hooks says so if it has some hook to run.
+        self.assertIn("does not run the hooks", self.run_shell(functions, script, self.HOOK))
+        self.assertEqual(self.run_shell(functions, script, self.HOOK + self.POSSIBLY_SAME_WAY), "")
+
+    def rewrap(self, rerun_output: str) -> str:
+        """Return what rewrap_long_lines prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of rewrap_long_lines, and "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            ("default_branch_failures", "default_branch_failure_contains", "rewrap_long_lines"),
+            "set_fix_push_target() { echo REACHED; return 1; }\n"
+            "rewrap_long_lines . hooks.out 'prek run' 'bash {0}' '' '' ''",
+            rerun_output,
+        )
+
+    def test_rewrap_long_lines(self):
+        """rewrap_long_lines stops only if a hook also fails on the default branch."""
+        # A GitHub Actions job, which rerun-failed-ci does not compare to the default branch.
+        prek = "  prek: not transient; failed hooks: markdownlint-cli2\n"
+        self.assertIn("REACHED", self.rewrap(prek))
+        self.assertIn("REACHED", self.rewrap(self.COMPILE + self.SAME_WAY + prek))
+        output = self.rewrap(self.MARKDOWNLINT + self.POSSIBLY_SAME_WAY + prek)
+        self.assertNotIn("REACHED", output)
+        self.assertIn("also fails on the default branch", output)
+
+    def fix_diagnostics(self, rerun_output: str) -> str:
+        """Return what fix_simple_diagnostics prints when nothing but the failures can stop it.
+
+        A stub reports that it got past the check of the failures, and then stops it.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the messages of fix_simple_diagnostics, which contain "REACHED" if it called the stub
+        """
+        return self.run_shell(
+            (
+                "default_branch_failures",
+                "default_branch_failure_contains",
+                "fix_simple_diagnostics",
+            ),
+            "simple_diagnostic_fix() { echo REACHED; return 1; }\n"
+            "fix_simple_diagnostics base . 'src/A.java:12: warning: [redundant.anno] m' 1",
+            rerun_output,
+        )
+
+    def test_fix_simple_diagnostics(self):
+        """fix_simple_diagnostics stops only if ci-lint-diff also fails on the default branch."""
+        self.assertIn("REACHED", self.fix_diagnostics(self.LINT_DIFF))
+        self.assertIn(
+            "REACHED", self.fix_diagnostics(self.COMPILE + self.SAME_WAY + self.LINT_DIFF)
+        )
+        output = self.fix_diagnostics(self.LINT_DIFF + self.SAME_WAY)
+        self.assertNotIn("REACHED", output)
+        self.assertIn("also fails on the default branch", output)
+
+    def test_commit_hook_changes(self):
+        """commit_hook_changes stops if a formatting check also fails on the default branch."""
+        script = "hook_change_patches=(patch)\nrewrap_pushed=true\ncommit_hook_changes"
+        functions = (
+            "default_branch_failures",
+            "default_branch_failure_contains",
+            "commit_hook_changes",
+        )
+        output = self.run_shell(
+            functions, script, self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK
+        )
+        self.assertIn("also fails on the default branch", output)
+        output = self.run_shell(functions, script, self.SPOTLESS + self.HOOK)
+        self.assertNotIn("also fails on the default branch", output)
+
+    def default_branch_context(self, rerun_output: str) -> str:
+        """Return the value to which set_default_branch_context sets default_branch_context.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            the text for Claude Code, or "" if there is none
+        """
+        return self.run_shell(
+            ("default_branch_failures", "set_default_branch_context"),
+            "set_default_branch_context\nprintf '%s' \"$default_branch_context\"",
+            rerun_output,
+        )
+
+    def test_context(self):
+        """The text tells Claude Code not to fix a failure of the default branch."""
+        for output in (self.COMPILE + self.SAME_WAY, self.SPOTLESS + self.POSSIBLY_SAME_WAY):
+            with self.subTest(output=output):
+                self.assertIn(
+                    "do not fix it in this pull request", self.default_branch_context(output)
+                )
+
+    def test_no_context(self):
+        """Without a failure of the default branch, there is no text."""
+        self.assertEqual(self.default_branch_context(self.COMPILE), "")
+
+    def test_context_order(self):
+        """The text follows each text that it takes precedence over."""
+        self.assertIn(
+            "${other_prs_context}${default_branch_context}${readable_prs_context}\n",
+            FIX_CI.read_text(encoding="utf-8"),
+        )
 
 
 class SameJobsElsewhereTest(unittest.TestCase):
@@ -1710,7 +1981,7 @@ class ShellcheckFilesCommandTest(unittest.TestCase):
         Returns:
             the lines that shellcheck_files_command prints
         """
-        program = variable_definition("plain_path_re") + "\n"
+        program = variable_assignment("plain_path_re")
         program += function_definition("strip_ansi")
         program += function_definition("shellcheck_files_command")
         program += 'shellcheck_files_command "$@"'
@@ -2031,8 +2302,8 @@ class CoverageGoalsFromCiTest(unittest.TestCase):
         program = "\n".join(
             [
                 "PROGRAM=fix-ci",
-                *map(variable_definition, ("not_transient_line_re", "CIRCLECI_JOB_URL_RE")),
-                variable_definition("AZURE_JOB_URL_RE"),
+                *map(variable_assignment, ("not_transient_line_re", "CIRCLECI_JOB_URL_RE")),
+                variable_assignment("AZURE_JOB_URL_RE"),
                 GH_STUB,
                 CURL_STUB,
                 *map(function_definition, COVERAGE_GOALS_FUNCTIONS),
@@ -2216,8 +2487,7 @@ class CoverageGoalsFromCiTest(unittest.TestCase):
         """coverage_goals_jobs prints a line for each job."""
         report = self.report()
         program = (
-            variable_definition("not_transient_line_re")
-            + "\n"
+            variable_assignment("not_transient_line_re")
             + function_definition("coverage_goals_jobs")
             + 'coverage_goals_jobs "$1"'
         )
@@ -2330,7 +2600,7 @@ class OtherPrsContextTest(unittest.TestCase):
         script = f"""
             PROGRAM=fix-ci
             rerun_output=$RERUN_OUTPUT
-            {variable_definition("not_transient_line_re")}
+            {variable_assignment("not_transient_line_re")}
             other_prs_context=""
             pr_base_url=file://{self.base_repository}
             pr_base_oid={base_oid}

@@ -28,6 +28,31 @@
 # version of `rerun-failed-ci` that lacks `--exit-6-if-no-pr`, this runs Claude Code even
 # then.)
 #
+# A failure on the default branch:  When the default branch is broken, a job fails for
+# every pull request, and `rerun-failed-ci` says that the job "failed the same way" there,
+# or "failed, possibly in the same way" if the two failures look the same but the logs show
+# no specific cause, as when only a formatting check or a hook failed.  A fix of such a
+# failure in this pull request would duplicate or conflict with the fix of the default
+# branch.  So if `rerun-failed-ci` says either of these about some job, this does the
+# following:
+#  * This tells Claude Code not to fix that failure in this pull request, but to say which
+#    open pull request, if any, fixes it.  Claude Code looks for the fix only in the pull
+#    requests that other_open_prs says are trusted.  For a mismatch with Randoop's coverage
+#    goals, Claude Code still follows the steps described under "Coverage goals" below,
+#    which can change this pull request.
+#  * This does not run the hooks that failed in such a job (see "Running the failed
+#    hooks" below).
+#  * If such a job's formatting check failed, this neither reformats the project nor
+#    commits the changes of any hook.
+#  * If a hook failed in such a job, this does not rewrap long lines.
+#  * If `ci-lint-diff` reported an error in such a job, this neither removes a redundant
+#    annotation nor rewrites a call of `equals`.
+# Each of the last three items applies even to a failure of another job, because the other
+# job can report the same violation:  `rerun-failed-ci` does not compare a GitHub Actions
+# job to the default branch.
+# A version of `rerun-failed-ci` that does not compare a failure to the default branch does
+# not print such a line, and then this does none of that.
+#
 # If no AI agent is working in the working copy, then before it runs `git-pull-upstream`,
 # this fast-forwards the current branch to the pull request's branch in the remote that
 # `git push` pushes to, if the current branch is behind it, as when another clone or a
@@ -324,8 +349,10 @@
 # "; failed hooks: ", as in "  prek: not transient; failed hooks: markdownlint-cli2"),
 # and this did not rerun the job's step that ran the hooks, as when `git-pull-upstream`
 # did not change the pull request's branch, and this did not push a commit of the
-# formatter's changes, then this runs those hooks on HEAD before it runs Claude Code,
-# so that Claude Code learns their errors without reading the CI log.
+# formatter's changes, and `rerun-failed-ci` does not say that the job failed the same way,
+# or possibly the same way, on the default branch, then this runs those hooks on HEAD
+# before it runs Claude Code, so that Claude Code learns their errors without reading the
+# CI log.
 # It runs them in the top-level directory of the working copy, with the shell and the
 # script with which it would rerun that step (as described above), followed by the id of
 # each hook that failed, as in `prek run --all-files --show-diff-on-failure
@@ -448,15 +475,15 @@
 # transient; failed hooks: markdownlint-cli2" and no other suffix), and no other run of
 # the failed hooks shows a failure of a markdownlint or ruff hook, then this exits
 # without running Claude Code, and you can run this command again after the new CI run
-# finishes.  This does not rewrap under the conditions under which it does not reformat
-# (described below), except that the working copy is always clean here:  the pull request
-# is blocked by an open prerequisite, HEAD is not the head commit of the pull request,
-# the pull request's branch in the push remote is not at that commit, or a merge, rebase,
-# cherry-pick, or revert is in progress.  If it cannot rewrap, if the hooks fail or
-# change files after the rewrapping, or if the commit fails, this restores the files to
-# HEAD and tells Claude Code why.  If the push fails, it handles the failure as it
-# handles a failed push of the formatter's changes, described below, and tells Claude
-# Code to rewrap the lines too.
+# finishes.  This does not rewrap if a hook also fails on the default branch, nor under the
+# conditions under which it does not reformat (described below), except that the working
+# copy is always clean here:  the pull request is blocked by an open prerequisite, HEAD is
+# not the head commit of the pull request, the pull request's branch in the push remote is
+# not at that commit, or a merge, rebase, cherry-pick, or revert is in progress.  If it
+# cannot rewrap, if the hooks fail or change files after the rewrapping, or if the commit
+# fails, this restores the files to HEAD and tells Claude Code why.  If the push fails, it
+# handles the failure as it handles a failed push of the formatter's changes, described
+# below, and tells Claude Code to rewrap the lines too.
 #
 # Committing the changes of hooks:  A hook that fixes files, such as the formatter
 # `ruff-format`, fails in CI by modifying files, and `rerun-failed-ci` reports such a
@@ -477,7 +504,8 @@
 # `git-pull-upstream` did not fail, the rerunning of the failed steps left nothing for
 # Claude Code to do, and each job that a rerun does not fix is one whose hooks' changes
 # the commit holds, then this exits without running Claude Code, and you can run this
-# command again after the new CI run finishes.  This does not commit the changes if it
+# command again after the new CI run finishes.  This does not commit the changes if a
+# formatting check also fails on the default branch, if it
 # pushed a commit that rewraps long lines, if the working copy has uncommitted changes
 # or untracked files, or under the conditions under which it does not rewrap.  It applies
 # the changes of two runs that make the same changes only once.  If `git apply` cannot
@@ -811,6 +839,8 @@
 #  * This ran the command that writes each FILE, as described above, in the top-level
 #    directory of the working copy, not in a temporary worktree, each command finished
 #    within the time limit, and `lint-diff.py` succeeded on the output of each command.
+#  * `rerun-failed-ci` does not say that some job in which `ci-lint-diff` reported an error
+#    failed the same way, or possibly the same way, on the default branch.
 #  * Each diagnostic that `lint-diff.py` selected reports a redundant annotation or a
 #    possibly-null argument of `equals`.  A diagnostic is a line that contains
 #    ": warning: " or ": error: ".  A diagnostic that reports a redundant annotation is
@@ -935,6 +965,8 @@
 # This does not reformat if any of the following holds:
 #  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
 #    a version of it that does not recognize formatting checks does.
+#  * `rerun-failed-ci` says that some job whose formatting check failed also failed the
+#    same way, or possibly the same way, on the default branch.
 #  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
 #    would cancel the CI run that the push starts.
 #  * `compile-project` is not on the PATH.
@@ -1250,6 +1282,10 @@ reformat_held_branch=""
 reformat_and_push() {
   # rerun_output and blocked_context are set by the code that runs `rerun-failed-ci`.
   if ! grep -q -e '; formatting check failed: ' <<< "$rerun_output"; then
+    return 0
+  fi
+  if default_branch_failure_contains "; formatting check failed: "; then
+    echo "$PROGRAM: a formatting check also fails on the default branch, so this did not reformat." >&2
     return 0
   fi
   if [ -n "$blocked_context" ]; then
@@ -3115,14 +3151,20 @@ objects_equals_fix() {
 # run_lint_diff_writers again, commits the fixes, and pushes the commit, as the header
 # comment of this file describes.  Then exits with status 0 if no other failure needs
 # Claude Code; otherwise, if this made some fix, appends text to lint_diff_run_context
-# that reports what this did.  $1 is the head commit of the pull request's base branch,
-# $2 is the top-level directory of the working copy, $3 is the lines that `lint-diff.py`
-# selected from the output of the commands, and $4 is the number of commands, as in the
-# arrays ran_texts and ran_paths of run_lint_diff_writers.  Exits with status 1 if a
+# that reports what this did.  Makes no fix if `ci-lint-diff` also reported an error in a
+# job that failed the same way, or possibly the same way, on the default branch.  $1 is the
+# head commit of the pull request's base branch, $2 is the top-level directory of the
+# working copy, $3 is the lines that `lint-diff.py` selected from the output of the
+# commands, and $4 is the number of commands, as in the arrays ran_texts and ran_paths of
+# run_lint_diff_writers.  Exits with status 1 if a
 # command changes the working copy other than by the fixes, HEAD, the branch that HEAD
 # names, or the repository's configuration file.
 fix_simple_diagnostics() {
   local base=$1 toplevel=$2 selected=$3 count=$4
+  if default_branch_failure_contains "; ci-lint-diff reported it"; then
+    echo "$PROGRAM: \`ci-lint-diff\` also fails on the default branch, so this makes no fix of the diagnostics." >&2
+    return 0
+  fi
   # The diagnostics among the selected lines, each once, such as
   # "/src/Foo.java:12: warning: [nullness:redundant.anno] Annotation ...".
   local diagnostics
@@ -4402,6 +4444,92 @@ hook_runners() {
 # or "  build: timed out, not transient".  It does not match a line of a job's run
 # history, such as "    run 1: not transient; ...", which names a run rather than a job.
 not_transient_line_re='^  [^ ].*: (timed out, )?not transient'
+
+# Matches a line of the output of `rerun-failed-ci` that reports that the latest job of the
+# same name on the default branch failed the same way, or possibly the same way, as in
+# "    on master, the latest systemTest_jdk25 failed the same way (commit 6acf662bd,
+# 2026-12-19)" or "    on master, the latest format failed, possibly in the same way
+# (commit 6acf662bd, 2026-12-19)".  `rerun-failed-ci` prints the latter if the two failures
+# look the same but the logs show no compiler error, failed test, or crash, as when only a
+# formatting check or a hook failed.
+default_branch_failure_line_re='^    on [^ ]+, the latest .* failed(, possibly in)? the same way \(commit [0-9a-f]+, [0-9-]+\)$'
+
+# Prints each line of $1, the output of `rerun-failed-ci`, that reports a job that a rerun
+# does not fix (a line that not_transient_line_re matches) and that failed the same way, or
+# possibly the same way, on the default branch.  A line that default_branch_failure_line_re
+# matches says so; it is among the lines, each indented by 4 spaces, that follow the job's
+# line.
+default_branch_failures() {
+  local line job_line=""
+  while IFS= read -r line; do
+    if [[ $line =~ $not_transient_line_re ]]; then
+      job_line=$line
+    elif [[ $line != "    "* ]]; then
+      job_line=""
+    elif [ -n "$job_line" ] && [[ $line =~ $default_branch_failure_line_re ]]; then
+      printf '%s\n' "$job_line"
+      job_line=""
+    fi
+  done <<< "$1"
+}
+
+# Returns 0 if some line that default_branch_failures prints for the output of
+# `rerun-failed-ci`, $rerun_output, contains $1, such as "; formatting check failed: ".
+# Then a commit that fixes failures of that kind, even failures of another job, could fix
+# the default branch's failure in this pull request.  Returns 1 otherwise.
+default_branch_failure_contains() {
+  [[ $(default_branch_failures "$rerun_output") == *"$1"* ]]
+}
+
+# Text that tells Claude Code not to fix a failure of the default branch in this pull
+# request, or the empty string if `rerun-failed-ci` reports no such failure.
+default_branch_context=""
+
+# Sets default_branch_context.  It relies on readable_prs_context, which follows it in the
+# prompt, to say in which open pull requests Claude Code can look for a fix.
+set_default_branch_context() {
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  if [ -z "$(default_branch_failures "$rerun_output")" ]; then
+    return 0
+  fi
+  default_branch_context="
+
+\`rerun-failed-ci\` says that some job \"failed the same way\" or \"failed, possibly \
+in the same way\" on the repository's default branch.  The rest of these instructions \
+about the default branch apply to each such failure, and to the same failure in another \
+job, such as a GitHub Actions job, which \`rerun-failed-ci\` does not compare to the \
+default branch.  They take precedence over every instruction above to fix a failure, \
+including a failure that recurs on HEAD.
+
+Verify in the two logs that the failures are the same.  If they are, then the pull \
+request's change does not cause the failure, so do not fix it in this pull request, \
+where the fix would duplicate or conflict with a fix of the default branch.  Tell me \
+that the default branch has the failure, and tell me which open pull request, if any, \
+fixes it:  one in which the job ran and passed, on code that contains the commit of the \
+default branch at which the job failed.  A job that passed on code without that commit \
+is not evidence of a fix.  Look for that pull request only among those that the end of \
+these instructions says you can read, and check first each of them that a \"Land after\" \
+line of this pull request's description names.  If a \"Land after\" line names a pull \
+request that you cannot read, tell me its number, and that you did not read it.  If you \
+find no pull request that fixes the failure, then tell me its cause and the fix that you \
+propose.  Do not land any pull request.
+
+Still finish a merge, and push a commit that \`fix-ci\` made, if an instruction above \
+tells you to, even though the CI will still fail because of the default branch.  Other \
+than that, if every failure that is not transient is a failure of the default branch, \
+then commit nothing, push nothing, and rerun no job."
+  # covgoals_context is set by the code that runs `rerun-failed-ci`.
+  if [ -n "$covgoals_context" ]; then
+    default_branch_context+="
+
+There is one exception:  the numbered steps above about coverage goals already account \
+for a mismatch on the base branch, so follow them even for a failure of the default \
+branch.  If they say to merge the base branch, to regenerate a test's goals, or to edit \
+a goal by hand, then do so, and commit and push the result.  But when they say to look \
+for an open pull request, look only among those that the end of these instructions says \
+you can read."
+  fi
+}
 
 # Matches a line of the output of `rerun-failed-ci` that reports that a job's formatting
 # check failed, as in "  build: not transient; formatting check failed: The following
@@ -6333,7 +6461,8 @@ shellcheck_files_command() {
 # Runs on HEAD the hooks of prek or pre-commit that `rerun-failed-ci` reports as failed
 # in a job (with a line that failed_hooks_line_re matches) whose step that ran the hooks
 # rerun_failed_steps did not rerun, and sets failed_hooks_context to describe each run.
-# Does nothing if reformat_and_push pushed a commit of the formatter's changes.
+# Does nothing if reformat_and_push pushed a commit of the formatter's changes.  Ignores a
+# job that failed the same way, or possibly the same way, on the default branch.
 # Restores the files that a hook changed, as restore_hook_changes does.  If a run changes
 # the working copy otherwise, HEAD, the branch that HEAD names, or the repository's
 # configuration file, exits with status 1.  "Running the failed hooks" in the header
@@ -6341,7 +6470,8 @@ shellcheck_files_command() {
 run_failed_hooks() {
   # rerun_output and failed_steps_file are set by the code that runs `rerun-failed-ci`.
   local lines
-  lines=$(grep -E -e "$failed_hooks_line_re" <<< "$rerun_output")
+  lines=$(grep -E -e "$failed_hooks_line_re" <<< "$rerun_output" \
+    | grep -v -x -F -f <(default_branch_failures "$rerun_output"))
   if [ -z "$lines" ]; then
     return 0
   fi
@@ -7660,6 +7790,8 @@ push_fix_commit() {
 # the change with a message such as "Rewrap long Markdown lines" and pushes the commit to
 # the pull request's branch.  If a markdownlint hook, or a ruff hook, reported another
 # error, this does not rewrap the Markdown lines, or the Python lines, that it reported.
+# Rewraps nothing if a hook failed in a job that failed the same way, or possibly the same
+# way, on the default branch.
 # Sets rewrap_context, and if the push succeeds, rewrap_pushed and rewrap_fixed_hooks.
 # "Rewrapping long Markdown lines" and "Rewrapping long lines of Python comments and
 # docstrings" in the header comment of this file give the details.  If a step fails,
@@ -7670,6 +7802,10 @@ rewrap_long_lines() {
   shift
   # For each linter, the output file, base script, and shell of its run.
   local outputs=("$1" "$4") run_bases=("$2" "$5") run_shells=("$3" "$6")
+  if default_branch_failure_contains "; failed hooks: "; then
+    echo "$PROGRAM: a hook also fails on the default branch, so this did not rewrap long lines." >&2
+    return 0
+  fi
   if ! set_fix_push_target "rewrap long lines"; then
     return 0
   fi
@@ -8501,6 +8637,10 @@ commit_hook_changes() {
   if [ "${#hook_change_patches[@]}" -eq 0 ]; then
     return 0
   fi
+  if default_branch_failure_contains "; formatting check failed: "; then
+    echo "$PROGRAM: a formatting check also fails on the default branch, so this did not commit the changes of the hooks." >&2
+    return 0
+  fi
   if [ "$rewrap_pushed" = true ]; then
     echo "$PROGRAM: this pushed a commit that rewraps long lines, which started a new CI run, so this did not commit the changes of the hooks." >&2
     return 0
@@ -9050,6 +9190,7 @@ if [ "$hook_change_pushed" = true ] \
 fi
 set_merged_context
 set_other_prs_context
+set_default_branch_context
 set_readable_prs_context
 set_lint_diff_context
 set_jtreg_context
@@ -9220,7 +9361,7 @@ the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}${failing_commit_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\
-${merged_context}${jtreg_context}${other_prs_context}${readable_prs_context}
+${merged_context}${jtreg_context}${other_prs_context}${default_branch_context}${readable_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \
