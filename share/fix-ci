@@ -501,7 +501,12 @@
 # After it runs the failed hooks of every job, this applies the saved changes of every
 # such run, and checks, for each such job, that the changed files include each file that
 # the job's CI log shows a diff of (as for pushing a held commit of the formatter's
-# changes, described below), because CI can run another version of a hook.  Then it
+# changes, described below), because CI can run another version of a hook.  If
+# `git-pull-upstream` changed the pull request's branch, then HEAD is not the commit that
+# CI tested, so this disregards each file of the log that differs between the two
+# commits, such as one that the merge fixed; and this also checks that the log shows a
+# diff of each changed file that the pull request does not change, so that this does not
+# fix in the pull request a file that is wrong on the default branch.  Then it
 # runs those hooks again, with the same command, under `timeout` and, if a hook's id
 # names a build tool, under `build-slot`.  If they succeed and change no file, this
 # commits the changes with the message "Apply the changes of hook HOOK-ID", as in "Apply
@@ -509,17 +514,16 @@
 # which starts a new CI run, and tells Claude Code so.  If the push succeeds,
 # `git-pull-upstream` did not fail, the rerunning of the failed steps left nothing for
 # Claude Code to do other than those hooks' changes, and each job that a rerun does not
-# fix is one whose hooks' changes
-# the commit holds, then this exits without running Claude Code, and you can run this
-# command again after the new CI run finishes.  This does not commit the changes if a
-# formatting check also fails on the default branch, if it
-# pushed a commit that rewraps long lines, if the working copy has uncommitted changes
+# fix is one whose hooks' changes the commit holds or one whose failed steps all
+# succeeded when this reran them on HEAD, then this exits without running Claude Code,
+# and you can run this command again after the new CI run finishes.  This does not commit
+# the changes if a formatting check also fails on the default branch, if it pushed a commit that rewraps long lines, if the working copy has uncommitted changes
 # or untracked files, or under the conditions under which it does not rewrap.  It applies
 # the changes of two runs that make the same changes only once.  If `git apply` cannot
 # apply the changes of a run, if the changes of two runs conflict, if it cannot read the
-# CI log or the log shows a diff of another file, if the hooks fail or change files
-# again, or if the commit fails, this restores the files to HEAD and tells Claude Code
-# why.  If the push fails, it handles the failure as it handles a failed push of the
+# CI log, if the changed files fail one of the checks above, if the hooks fail or change
+# files again, or if the commit fails, this restores the files to HEAD and tells Claude
+# Code why.  If the push fails, it handles the failure as it handles a failed push of the
 # rewrapped lines.
 #
 # If `rerun-failed-ci` reports that a Gradle task failed (with a line that contains
@@ -975,8 +979,9 @@
 #  * `rerun-failed-ci` says that some job whose formatting check failed also failed the
 #    same way, or possibly the same way, on the default branch.
 #  * This saved the changes of the hooks that failed when it reran the failed steps, and
-#    each job that a rerun does not fix is one of those hooks' jobs.  Then this commits
-#    those changes instead (see "Committing the changes of hooks" above).
+#    each job that a rerun does not fix is one of those hooks' jobs or is one whose failed
+#    steps all succeeded when this reran them.  Then this commits those changes instead
+#    (see "Committing the changes of hooks" above).
 #  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
 #    would cancel the CI run that the push starts.
 #  * `compile-project` is not on the PATH.
@@ -3591,12 +3596,17 @@ $short_commit, for example by setting the uncommitted changes aside, running \
 committing the uncommitted changes and then running \`git merge $short_commit\`."
 }
 
+# The head commit of the pull request that CI tested, such as
+# "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d", if the pull request's branch changed while
+# `git-pull-upstream` ran, or else the empty string.
+ci_tested_commit=""
+
 # Runs `git-pull-upstream`, which merges the upstream repository's default branch into
 # the current branch, builds, and pushes the result.  If `git-pull-upstream` fails, sets
 # pull_upstream_context.  If the pull request's branch, in the remote that `git push`
-# pushes to, changes meanwhile, a new CI run has started, so this calls
-# rerun_failed_steps, which reruns the failed steps on HEAD, and which can exit (its
-# documentation says when) or set rerun_steps_context.  If that branch cannot be read
+# pushes to, changes meanwhile, a new CI run has started, so this sets ci_tested_commit
+# and calls rerun_failed_steps, which reruns the failed steps on HEAD, and which can exit
+# (its documentation says when) or set rerun_steps_context.  If that branch cannot be read
 # after `git-pull-upstream` runs, exits with status 1.  The header comment of this file
 # lists the conditions under which this does not run `git-pull-upstream`.
 pull_upstream() {
@@ -3648,6 +3658,7 @@ pull_upstream() {
     if [ "$pull_status" -ne 0 ]; then
       set_pull_upstream_context "$pull_status" "$pull_output"
     fi
+    ci_tested_commit=$branch_before
     rerun_failed_steps "$branch_after"
     return 0
   fi
@@ -5216,6 +5227,11 @@ reran_steps_jobs=""
 # one per line, such as "build", or the empty string if there is none.
 skipped_steps_jobs=""
 
+# The names of the CI jobs that have a failed step whose script failed, or changed files,
+# when rerun_failed_steps reran it, one per line, such as "build", or the empty string if
+# there is none.
+rerun_failed_jobs=""
+
 # A file that rerun_failed_steps creates just before it reruns the script of the first
 # failed step, so that a file whose modification time is later was written by the rerun.
 rerun_steps_marker=""
@@ -5807,6 +5823,7 @@ $restored_files
     failure_output_files+=("${missing_program_task_output:-$step_output_file}")
     rerun_failure_files+=("${missing_program_task_output:-$step_output_file}")
     failure_steps+=("$step")
+    rerun_failed_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 ${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
@@ -8711,12 +8728,67 @@ hook_change_pushed=false
 # fixes, one per line, or the empty string if it pushed no commit.
 hook_change_fixed_jobs=""
 
+# Prints why commit_hook_changes must not commit the changes that hooks made on HEAD, as a
+# clause such as "the hooks of job prek modified files in CI that they did not modify on
+# this machine:  src/a.py", or prints nothing if the changes match those that the hooks
+# made in CI.  $1 is the names of the CI jobs that ran the hooks, one per line, and $2 is
+# the files that the hooks modified on HEAD, one per line and sorted.  The changes do not
+# match if any of these is true:
+#  * The CI log of some job cannot be read or parsed.
+#  * The hooks of some job modified in CI a file that is not in $2, as when CI runs
+#    another version of a hook.  If ci_tested_commit is set, this disregards a file that
+#    differs between that commit and HEAD, because the difference can fix the file.
+#  * ci_tested_commit is set, and $2 contains a file that the hooks modified in no job and
+#    that the pull request did not change as of that commit.  The file is probably wrong
+#    on the default branch, so the pull request should not fix it.
+hook_changes_mismatch() {
+  local jobs=$1 head_files=$2
+  local job url log_files missing extra ci_files="" merged_files="" pr_files=""
+  if [ -n "$ci_tested_commit" ]; then
+    # With --no-renames, the output names the old path of a renamed file too.  If a
+    # command fails, its list is empty, so this can only report more mismatches.
+    merged_files=$(git diff --name-only --no-renames "$ci_tested_commit" HEAD 2> /dev/null)
+    if set_pr_base; then
+      pr_files=$(git diff --name-only --no-renames --merge-base "$pr_base_oid" \
+        "$ci_tested_commit" 2> /dev/null)
+    fi
+  fi
+  while IFS= read -r job; do
+    [ -n "$job" ] || continue
+    url=""
+    if [ -n "$failed_steps_file" ] && [ -f "$failed_steps_file" ]; then
+      url=$(jq -r --arg job "$job" 'first(.[] | select(.job == $job) | .url) // ""' \
+        "$failed_steps_file" 2> /dev/null)
+    fi
+    if ! log_files=$(ci_log_diff_files "$url") || [ -z "$log_files" ]; then
+      echo "it could not read or parse from the log of job $job which files its hooks modified in CI"
+      return
+    fi
+    ci_files+=$log_files$'\n'
+    missing=$(comm -23 <(printf '%s\n' "$log_files") \
+      <(printf '%s\n' "$head_files" "$merged_files" | sort -u))
+    if [ -n "$missing" ]; then
+      echo "the hooks of job $job modified files in CI that they did not modify on \
+this machine:  $(paste -s -d ' ' <<< "$missing")"
+      return
+    fi
+  done <<< "$jobs"
+  if [ -n "$ci_tested_commit" ]; then
+    extra=$(comm -23 <(printf '%s\n' "$head_files") \
+      <(printf '%s\n' "$ci_files" "$pr_files" | sort -u))
+    if [ -n "$extra" ]; then
+      echo "the hooks modified files on this machine that they did not modify in CI and \
+that the pull request does not change, so the files are probably wrong on the default \
+branch:  $(paste -s -d ' ' <<< "$extra")"
+    fi
+  fi
+}
+
 # Commits and pushes the changes that hooks of prek or pre-commit made when
 # run_failed_hooks or rerun_failed_steps ran them, for each run that hook_change_patches
 # records.  Applies those
 # changes, runs the same hooks again, and if they then succeed and change no file, and
-# the commit changes each file that the hooks modified in CI, commits the changes with
-# a message such as "Apply the changes of hook ruff-format" and pushes the commit to the
+# hook_changes_mismatch prints nothing, commits the changes with a message such as "Apply the changes of hook ruff-format" and pushes the commit to the
 # pull request's branch.  Sets hook_change_context, and if the push succeeds,
 # hook_change_pushed and hook_change_fixed_jobs.  "Committing the changes of hooks" in
 # the header comment of this file gives the details.  If a step fails, restores the
@@ -8741,7 +8813,7 @@ commit_hook_changes() {
   if ! set_fix_push_target "commit the changes of the hooks"; then
     return 0
   fi
-  local toplevel i job url log_files commit_files missing
+  local toplevel i commit_files
   # The jobs, one per line, and why this did not commit the changes, or the empty string
   # if it did.
   local jobs="" not_fixed=""
@@ -8774,28 +8846,9 @@ commit_hook_changes() {
   if [[ $hooks_text == *,* ]]; then
     hook_word=hooks
   fi
-  # The run of the hooks in CI could have modified files that the run on HEAD did not,
-  # as when CI runs another version of a hook.
   if [ -z "$not_fixed" ]; then
     commit_files=$(git diff --name-only HEAD | sort -u)
-    while IFS= read -r job; do
-      [ -n "$job" ] || continue
-      url=""
-      if [ -n "$failed_steps_file" ] && [ -f "$failed_steps_file" ]; then
-        url=$(jq -r --arg job "$job" 'first(.[] | select(.job == $job) | .url) // ""' \
-          "$failed_steps_file" 2> /dev/null)
-      fi
-      if ! log_files=$(ci_log_diff_files "$url") || [ -z "$log_files" ]; then
-        not_fixed="it could not read or parse from the log of job $job which files its hooks modified in CI"
-        break
-      fi
-      missing=$(comm -23 <(printf '%s\n' "$log_files") <(printf '%s\n' "$commit_files"))
-      if [ -n "$missing" ]; then
-        not_fixed="the hooks of job $job modified files in CI that they did not modify on \
-this machine:  $(paste -s -d ' ' <<< "$missing")"
-        break
-      fi
-    done <<< "$jobs"
+    not_fixed=$(hook_changes_mismatch "$jobs" "$commit_files")
   fi
   local script_file=$tmp_dir/hook-changes.sh check_file=$tmp_dir/hook-changes.out
   local state_before diff_before runner=() status=0
@@ -8870,19 +8923,33 @@ pushed that commit, which is HEAD now and which started a new CI run.  So rerun 
 and do not make those changes again.  Fix each other failure that is not transient, commit, and push."
 }
 
+# Returns 0 if rerun_failed_steps reran each failed step of each CI job named $1, such as
+# "build", and each succeeded and changed no file.  Returns 1 otherwise.
+rerun_fixed_job() {
+  grep -q -x -F -e "$1" <<< "$reran_steps_jobs" \
+    && ! grep -q -x -F -e "$1" <<< "$skipped_steps_jobs" \
+    && ! grep -q -x -F -e "$1" <<< "$rerun_failed_jobs"
+}
+
 # Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job
-# that a rerun does not fix, and each such job is in $1, one per line.  That is,
-# each line that not_transient_line_re matches, and there is at least one, names such a
-# job.  run_failed_hooks or rerun_failed_steps recorded a job only if its line matches
-# hook_only_formatting_line_re and names no other failed hook.  Returns 1 otherwise.
+# that is in $1, one per line, and each job that it reports as one that a rerun does not
+# fix (in a line that not_transient_line_re matches) is in $1 or satisfies
+# rerun_fixed_job.  run_failed_hooks or rerun_failed_steps recorded a job only if its line
+# matches hook_only_formatting_line_re and names no other failed hook.  Returns 1
+# otherwise.
 only_hook_change_failures() {
-  local line found=false
+  local line job found=false
   while IFS= read -r line; do
-    if ! [[ $line =~ $hook_only_formatting_line_re ]] \
-      || ! grep -q -x -F -e "${BASH_REMATCH[1]}" <<< "$1"; then
-      return 1
+    if [[ $line =~ $hook_only_formatting_line_re ]] \
+      && grep -q -x -F -e "${BASH_REMATCH[1]}" <<< "$1"; then
+      found=true
+      continue
     fi
-    found=true
+    # The job's name, such as "build" in "  build: timed out, not transient".
+    job=${line#"  "}
+    job=${job%%: not transient*}
+    job=${job%%: timed out, not transient*}
+    rerun_fixed_job "$job" || return 1
   done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
   [ "$found" = true ]
 }
@@ -9273,7 +9340,7 @@ if [ "$hook_change_pushed" = true ] \
   && [ -z "$pull_upstream_context" ] \
   && { [ -z "$rerun_steps_context" ] || [ "$rerun_failed_only_recorded_hooks" = true ]; } \
   && only_hook_change_failures "$hook_change_fixed_jobs"; then
-  echo "$PROGRAM: the only failures that are not transient are of hooks that modified files, and the push of their changes fixes them, so this does not run Claude." >&2
+  echo "$PROGRAM: the only failures that are not transient and that recur on HEAD are of hooks that modified files, and the push of their changes fixes them, so this does not run Claude." >&2
   echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that those failures hid." >&2
   exit 0
 fi
