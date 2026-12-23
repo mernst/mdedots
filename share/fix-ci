@@ -552,21 +552,20 @@
 # Gradle property that `.circleci/config.yml` (with the key `environment`) or a GitHub
 # Actions workflow (with the key `env`) sets for the step, such as
 # `ORG_GRADLE_PROJECT_jdkTestVersion: 25`, if `python3` has the module `yaml`.  The command
-# sets a variable only if every assignment to the variable that this finds, in the scripts
-# and in the CI configuration, gives it the same value, that value contains no character
-# that is special to the shell, such as "$", and the variable is set for every Gradle
-# command that this finds in the scripts.  (An `export` command in a script that the step
-# runs, rather than sources, has no effect on the step's other commands.)  There are two
-# exceptions.  An assignment in the step's script overrides one in the CI configuration, if
-# this can tell that CI executed the former before it ran Gradle.  An assignment in the CI
-# configuration overrides a default in a script, as in `export A="${A:-8}"`.  For any other
-# variable, this gives Claude Code every assignment that it finds, and tells it to
-# determine which one was in effect in CI.  This does not determine whether CI executed
-# each assignment, so it tells Claude Code that CI might not have set each variable, and
-# that the command might omit a variable that CI set.  If this does not find each failed
-# step of the job in the CI configuration, as for a job of Azure Pipelines, then it ignores
-# the configuration and tells Claude Code to determine which Gradle properties the
-# configuration sets.
+# sets a variable only if this finds that the variable has the same value for every command
+# in the scripts that can run Gradle, and that value contains no character that is special
+# to the shell, such as "$".  To find the values, this simulates the scripts:  a later
+# assignment replaces an earlier one or the CI configuration's, unless CI might have skipped
+# the later one, as in an `if` statement.  An assignment in a script that the step runs,
+# rather than sources, has no effect on the step's other commands.  An assignment that
+# supplies a default, as in `export A="${A:-8}"`, has no effect if the variable already has
+# a value.  For any other variable, this gives Claude Code every value that it finds,
+# and tells it to determine which one was in effect in CI.  This does not determine
+# whether CI executed each assignment, so it tells Claude Code that CI might not have
+# set each variable, and that the command might omit a variable that CI set.  If this
+# does not find each failed step of the job in the CI configuration, as for a job of
+# Azure Pipelines, then it ignores the configuration and tells Claude Code to determine
+# which Gradle properties the configuration sets.
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
@@ -4641,279 +4640,560 @@ missing_program_line() {
   printf '%s\n' "$line"
 }
 
-# Matches the value in an assignment in a shell script, as the script writes it, such as
-# "25", "'a b'", or "$(cat version)".
-shell_value_re="(\\\$\([^)]*\)|\"[^\"]*\"|'[^']*'|[^[:space:];&|()\"'])*"
+# A Python program that prints what step_assignments prints.  Its arguments are those of
+# step_assignments.  It contains no single quote, because this shell string cannot.
+# shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
+step_assignments_py='
+import os
+import re
+import sys
 
-# Prints the shell script in file $1 without its comments.  A comment starts with a "#" at
-# the beginning of a line or after whitespace.
-without_comments() {
-  sed -E -e 's/(^|[[:space:]])#.*$//' -- "$1"
-}
+script_file, toplevel, configuration = sys.argv[1:]
 
-# Prints, one per line, each assignment NAME=VALUE in the script in file $1 that is in a
-# command `export NAME=VALUE`, as "ORG_GRADLE_PROJECT_jdkTestVersion=25" for the script
-# "export ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh", or that
-# sets a Gradle property in any other way, as in `ORG_GRADLE_PROJECT_jdkTestVersion=25
-# ./gradlew test`.  Prints VALUE as the script writes it, as in "A=$B", but without quotes
-# that surround characters that are not special to the shell, as "A=1" for `export A="1"`.
-# If VALUE contains an unmatched quote or an array, prints only the start of VALUE, which
-# includes the quote or "(".
-script_assignments() {
-  local name='(export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*|ORG_GRADLE_PROJECT_[A-Za-z0-9_]*)'
-  local value="${shell_value_re}[(\"']?"
-  without_comments "$1" | grep -o -E "(^|[[:space:];&|(])${name}=${value}" \
-    | sed -E -e 's/^[[:space:];&|(]//' -e 's/^export[[:space:]]+//' \
-      -e "s/=([\"'])([A-Za-z0-9_.\/:=,+@%-]*)\1$/=\2/"
-}
+PREFIX = "ORG_GRADLE_PROJECT_"
 
-# Prints, one per line, the path of each script that the shell script in file $2 sources
-# with `source` or `.` (if $1 is "source") or runs (if $1 is "run").  $3 is the top-level
-# directory of the working copy.  If the path in the script starts with a variable or a
-# command substitution, as in `source "$SCRIPT_DIR"/clone-related.sh`,
-# `. "$(dirname "$0")/../ci/env.sh"`, or `exec "$SCRIPT_DIR"/test-beam.sh part1`, this
-# ignores that start, whose value it does not know.  It resolves the rest of the path
-# against the directory of file $2 or, if no such file exists, against directory $3, and
-# prints nothing if that file does not exist either.
-# This ignores a script that file $2 runs, rather than sources, if its path does not start
-# with a variable or a command substitution or does not end in ".sh" or ".bash".  It also
-# ignores:
-#  * all but one of the scripts that a single line sources, and likewise of those that it
-#    runs, as in `source "$D"/a.sh; source "$D"/b.sh`.
-#  * a command that follows anything but the start of a line, ";", "&", "|", or `then`, as
-#    in `else source "$D"/a.sh`, `part1) "$D"/a.sh ;;`, `{ source "$D"/a.sh; }`, or
-#    `A=1 "$D"/a.sh`.
-#  * a script that is an argument of `bash` or `sh` after an option, as in
-#    `bash -e "$D"/a.sh`.
-called_scripts() {
-  local kind=$1 file=$2 toplevel=$3 pattern path directory
-  # These match the parts of a line that sources or runs a script:  the text before the
-  # command, the directory at the start of the script's path, the rest of the path, and
-  # the text after the path.
-  local before='^(.*[;&|]|(.*[[:space:];])?then[[:space:]])?[[:space:]]*'
-  local dir='(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(.*\))\/'
-  local name='[A-Za-z0-9_.-][A-Za-z0-9_./-]*'
-  local after='([[:space:];&|)].*)?$'
-  if [ "$kind" = source ]; then
-    pattern="${before}(source|\.)[[:space:]]+(${dir})?(${name})${after}"
-  else
-    pattern="${before}((exec|bash|sh)[[:space:]]+)*${dir}(${name}\.(sh|bash))${after}"
-  fi
-  while IFS= read -r path; do
-    for directory in "$(dirname -- "$file")" "$toplevel"; do
-      if [ -f "$directory/$path" ]; then
-        realpath -s -- "$directory/$path"
-        break
-      fi
-    done
-  done < <(without_comments "$file" | sed -e 's/"//g' | sed -n -E -e "s/${pattern}/\6/p")
-}
+# Matches the inside of "$(...)", which can contain nested parentheses.
+NESTED = r"(?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*"
 
-# Prints the variable assignments in each shell process that runs the script in file $2,
-# or that runs a script that such a process runs.  $1 is the top-level directory of the
-# working copy.  Each other argument is the path of a script that the script in file $2
-# runs, in addition to those that called_scripts prints.
-# For each process, this prints a line "gradle" if a script that the process runs or
-# sources contains a command such as `gradle`, `./gradlew`, or `gradle_retry`, and a line
-# "other" if not.  Then this prints, one per line and in no particular order relative to
-# the scripts' commands, each assignment that can be in effect in the process.  Those are:
-#  * the assignments that a caller put in `assignments`, which the process inherits.
-#  * each assignment of a Gradle property, such as "ORG_GRADLE_PROJECT_useJdk21Compiler=true",
-#    in a script that the process runs or sources, as script_assignments prints it.
-#    This excludes other variables, because a script of the repository can export a
-#    variable, such as JAVA21_HOME, that suits only the CI machine.
-# An assignment does not affect the process's parent, just as in the shell.
-# This ignores each script in `scripts`, an array of the caller that holds the scripts that
-# this process's ancestors run or source.  This must run in a subshell, because it adds to
-# `scripts` and `assignments`.
-process_assignments() {
-  local toplevel=$1 file=$2 first=${#scripts[@]} kind=other script i
-  shift 2
-  local run_scripts=("$@")
-  scripts+=("$file")
-  # The loop body adds to `scripts`.
-  for ((i = first; i < ${#scripts[@]}; i++)); do
-    file=${scripts[i]}
-    while IFS= read -r script; do
-      if [[ " ${scripts[*]} " != *" $script "* ]]; then
-        scripts+=("$script")
-      fi
-    done < <(called_scripts source "$file" "$toplevel")
-    mapfile -t -O "${#run_scripts[@]}" run_scripts < <(called_scripts run "$file" "$toplevel")
-    assignments+=$(script_assignments "$file" | grep -E '^ORG_GRADLE_PROJECT_')$'\n'
-    if without_comments "$file" | grep -E '(^|[^A-Za-z0-9_.-])gradle' > /dev/null; then
-      kind=gradle
-    fi
-  done
-  printf '%s\n' "$kind" "$assignments"
-  for script in "${run_scripts[@]}"; do
-    if [[ " ${scripts[*]} " != *" $script "* ]]; then
-      (process_assignments "$toplevel" "$script")
-    fi
-  done
-}
+# Matches a part of a word of a shell script.  The last alternative is an unmatched quote.
+PIECE = (
+    r"\\.|\$\(" + NESTED + r"\)|\$\{[^}]*\}|[<>]\(" + NESTED + r"\)"
+    r"|\"(?:[^\"\\$]|\\.|\$(?!\()|\$\(" + NESTED + r"\))*\""
+    r"|\x27[^\x27]*\x27|`[^`]*`|(?<==)\([^)]*\)|\d*[<>]+&?-?|&>+"
+    r"|[^\s;&|()<>\"\x27`\\]|[\"\x27`]"
+)
 
-# Prints, one per line, the name of each variable for which the CI configuration's value has
-# no effect on Gradle, because the CI step whose script is in file $1 replaces the value
-# before the step runs Gradle.  This prints a variable only if one of these is true:
-#  * A command that consists only of assignments, such as `export A=1 B=2` or `A=1`,
-#    assigns the variable.
-#  * The variable is assigned at the start of a command that runs Gradle or a script, as in
-#    `A=1 ./gradlew test`, and no later command does so.
-# This ignores an assignment that uses the variable's old value, as in `A="${A:-1}"`.  To
-# be sure that CI executed the assignment, this stops at the first command that it does not
-# understand, that contains "gradle" or the name of a script, or that is in a compound
-# command, such as an `if` statement, or in a list, such as `[ -n "$A" ] || export A=1`.
-# But this does read the command after `&&` if only assignments precede the `&&`, as in
-# `export A=1 && ./gradlew test`.
-# A variable that the script assigns, but that this does not print, might have the
-# configuration's value.
-overridden_variables() {
-  local text command words word name newline=$'\n'
-  local assignment="[A-Za-z_][A-Za-z0-9_]*=${shell_value_re}"
-  local assignments="((export[[:blank:]]+)?${assignment}([[:blank:]]+${assignment})*)"
-  local runs_gradle='gradle|\.(sh|bash)([^A-Za-z0-9]|$)'
-  local compound='^(if|while|until|for|case|select|function|\{)([[:space:]]|$)'
-  # Each of these matches a command at the start of the rest of the script.
-  local only_assignments="^${assignments}[[:blank:]]*(;|&&|${newline}|\$)"
-  local assignments_first="^${assignments}[[:blank:]]+[^;&|${newline}]+"
-  local simple_command="^([^;&|()<\"'\`${newline}]|\"[^\"]*\"|'[^']*')+(;|${newline}|\$)"
-  # The `sed` command joins each line that ends with a backslash to the next line.
-  text=$(without_comments "$1" | sed -e ':a' -e '/\\$/{' -e 'N' -e 's/\\\n/ /' -e 'ta' -e '}')
-  while :; do
-    text=${text#"${text%%[![:space:];]*}"}
-    words=""
-    if [[ $text =~ $only_assignments ]]; then
-      words=${BASH_REMATCH[1]}
-      text=${text:${#BASH_REMATCH[0]}}
-    elif [[ $text =~ $assignments_first ]]; then
-      command=${BASH_REMATCH[0]}
-      words=${BASH_REMATCH[1]}
-      text=${text:${#command}}
-      if ! [[ ${command:${#words}} =~ $runs_gradle ]] || [[ $text =~ $runs_gradle ]]; then
-        return 0
-      fi
-      text=""
-    elif [[ $text =~ $simple_command ]]; then
-      command=${BASH_REMATCH[0]}
-      text=${text:${#command}}
-      if [[ $command =~ $compound ]] || [[ $command =~ $runs_gradle ]]; then
-        return 0
-      fi
-      continue
-    else
-      return 0
-    fi
-    while IFS= read -r word; do
-      name=${word%%=*}
-      if [[ $word != *"\$$name"* ]] && [[ $word != *"\${$name"* ]]; then
-        printf '%s\n' "$name"
-      fi
-    done < <(grep -o -E "(^|[[:blank:]])${assignment}" <<< "$words" | sed -E -e 's/^[[:blank:]]//')
-  done
-}
+# Matches a token of a shell script.
+TOKEN = re.compile(
+    r"(?P<blank>(?:[ \t\r]|\\\n)+)"
+    r"|(?P<comment>#[^\n]*)"
+    r"|(?P<heredoc><<-?[ \t]*\\?[\"\x27]?(?P<delimiter>\w+)[\"\x27]?)"
+    r"|(?P<word>\[\[(?=\s)[^\n]*?\s\]\]|\(\([^\n]*?\)\)|(?:" + PIECE + r")+)"
+    r"|(?P<operator>;;&?|;&|&&|\|\||\|&|[;&|()\n])"
+    r"|(?P<other>.)",
+    re.DOTALL,
+)
+
+ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)\+?=(.*)", re.ASCII | re.DOTALL)
+
+# Matches a command that runs Gradle, within a word such as "./gradlew" or "cd x && ./gradlew test".
+GRADLE = re.compile(r"(?:^|[\s;&|(/])gradlew?(?=$|[\s;&|)])")
+
+# Programs that run another program, which their arguments name.
+WRAPPERS = set("builtin command env exec nice nohup sudo time timeout".split())
+
+# Commands that neither run Gradle nor set a variable that this program tracks.
+HARMLESS = set(
+    """: [ alias apk apt apt-get awk basename break brew cat cd chmod chown cmp continue cp curl cut
+    date df diff dirname dnf dpkg du echo egrep exit false free git grep gunzip gzip hash head
+    hostname id java javac jq kill ln ls mkdir mv pip pip3 popd printf ps pushd pwd read readlink
+    realpath return rm rmdir sed sha256sum shift shopt sleep sort tail tar tee test touch tr trap
+    true type ulimit umask uname uniq unzip wait wc wget which whoami yum zip""".split()
+)
+
+CLOSERS = {"fi": ("if",), "done": ("loop",), "esac": ("case",), "}": ("{",)}
+OPENERS = {
+    "if": "if", "while": "loop", "until": "loop", "for": "loop", "select": "loop", "case": "case",
+    "{": "{",
+}  # fmt: skip
+
+# The maximum number of scripts and functions to read, in case they run one another.
+MAX_CALLS = 1000
+
+
+def tokens_of(text):
+    """Return the tokens of a shell script, each as a pair of a kind and its text.
+
+    The kind is "word" or "operator"; a newline is an operator.  The tokens do not include comments
+    and here-documents.
+    """
+    result = []
+    delimiters = []
+    position = 0
+    while position < len(text):
+        match = TOKEN.match(text, position)
+        position = match.end()
+        kind = match.lastgroup
+        if kind == "delimiter" or match["heredoc"]:
+            delimiters.append(match["delimiter"])
+        elif kind in ("word", "other"):
+            result.append(("word", match.group()))
+        elif kind == "operator":
+            result.append((kind, match.group()))
+        if match.group() == "\n":
+            for delimiter in delimiters:
+                end = re.compile(r"^\t*" + delimiter + r"$\n?", re.MULTILINE).search(text, position)
+                position = end.end() if end else len(text)
+            delimiters = []
+    return result
+
+
+def read_file(file):
+    """Return the contents of a file, or the empty string if it cannot be read."""
+    try:
+        with open(file, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def unquote(word):
+    """Return a word without its quotes and backslashes."""
+    return re.sub(r"[\"\x27\\]", "", word)
+
+
+def is_plain(value):
+    """Return True if a value is known and contains no character that is special to the shell."""
+    return value is not None and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value) is not None
+
+
+class Variable:
+    """The possible values of a shell variable at some point of a script.
+
+    Attributes:
+        values: a tuple of the values that this program finds for the variable, each as the script
+            writes it, such as "25" or "$JDK"; None is a value that the CI configuration gives and
+            that is unknown.  The tuple is empty if the variable is exported but has no value.
+        exported: True if the variable is in the environment of the commands that the shell runs
+        maybe_unset: True if CI might have skipped every assignment to the variable
+    """
+
+    def __init__(self, values, exported, maybe_unset=False):
+        """Creates a Variable."""
+        self.values = values
+        self.exported = exported
+        self.maybe_unset = maybe_unset
+
+
+def union(sequences):
+    """Return a tuple of the distinct elements of several sequences, in order."""
+    return tuple(dict.fromkeys(element for sequence in sequences for element in sequence))
+
+
+def join(states):
+    """Return the state after a point that the shell can reach in any of several states.
+
+    A state is a dict from the name of each variable to a Variable.  If only some of the states have
+    a variable, then this disregards the others, as when only one branch of an `if` statement sets
+    the variable, because this program does not know which branch CI executed.
+    """
+    result = {}
+    for name in union(states):
+        variables = [state[name] for state in states if name in state]
+        result[name] = Variable(
+            union(variable.values for variable in variables),
+            any(variable.exported for variable in variables),
+            len(variables) < len(states) or any(variable.maybe_unset for variable in variables),
+        )
+    return result
+
+
+# The environment of each command that can run Gradle, in order, each as a pair of a kind and a dict
+# from the name of each variable to its values.  The kind is one of:
+#  * "gradle", for a command that runs Gradle.
+#  * "unknown", for a command that might run Gradle, such as `make test`.
+#  * "final", for the environment of a shell process when it ends.
+environments = []
+calls = 0
+
+
+class List:
+    """A list of commands that `&&` and `||` separate, which the program is reading.
+
+    Attributes:
+        operator: the operator before the current command, or None if it is the first command
+        succeeded: the possible states if the commands before `operator` succeeded
+        failed: the possible states if the commands before `operator` failed
+    """
+
+    def __init__(self):
+        """Creates a List that contains no command."""
+        self.operator = None
+        self.succeeded = []
+        self.failed = []
+
+    def add(self, state):
+        """Record the state after the current command, which might have succeeded or failed."""
+        self.succeeded = (self.succeeded if self.operator == "||" else []) + [state]
+        self.failed = (self.failed if self.operator == "&&" else []) + [state]
+
+    def next_state(self, operator):
+        """Return the state before the command that follows `operator`."""
+        self.operator = operator
+        return join(self.succeeded if operator == "&&" else self.failed)
+
+    def end_state(self):
+        """Return the state after the list."""
+        # Each of `succeeded` and `failed` contains the state after the last command.
+        return join(self.failed if self.operator == "&&" else self.succeeded)
+
+
+class Block:
+    """A compound command, such as an `if` statement, that the program is reading.
+
+    Attributes:
+        kind: a value of OPENERS, or "(" for a subshell
+        before: the state before the current part of the block, such as a branch
+        ends: the state at the end of each earlier part of the block
+        outer_list: the List that contains the block
+        exhaustive: True if the block has an `else` branch
+    """
+
+    def __init__(self, kind, before, outer_list):
+        """Creates a Block that has no earlier part."""
+        self.kind = kind
+        self.before = before
+        self.ends = []
+        self.outer_list = outer_list
+        self.exhaustive = False
+
+
+class Shell:
+    """A simulation of a shell process, which tracks the possible values of variables.
+
+    Attributes:
+        state: the current state, as for join
+        file: the script that the process is reading
+        functions: a dict from the name of each function to its tokens and the file that defines it
+        active: the files and functions that the process is reading, to detect recursion
+        export_all: True if the shell exports each variable that it sets, as after `set -a`
+    """
+
+    def __init__(self, state, file, active):
+        """Creates a Shell that has run no command."""
+        self.state = state
+        self.file = file
+        self.functions = {}
+        self.active = active
+        self.export_all = False
+
+    def record(self, kind):
+        """Add to `environments` the environment of a command that this shell runs."""
+        environment = {name: v.values for name, v in self.state.items() if v.exported and v.values}
+        environments.append((kind, environment))
+
+    def assign(self, word, export):
+        """Execute an assignment, such as "A=1"."""
+        name, value = ASSIGNMENT.fullmatch(word).groups()
+        if not name.startswith(PREFIX) and self.file != script_file:
+            return
+        # Omit quotes that surround characters that are not special to the shell.
+        value = " ".join(value.split())
+        if value[:1] in ("\"", "\x27") and value[-1:] == value[:1] and is_plain(value[1:-1]):
+            value = value[1:-1]
+        old = self.state.get(name)
+        exported = export or self.export_all or (old is not None and old.exported)
+        values = (value,)
+        if old is not None and re.search(r"\$\{?" + name + r"\b|^\w+\+=", word):
+            default = r"\"?\$\{" + name + r":?[-=](?:[^{}]|\{[^{}]*\})*\}\"?"
+            is_default = re.fullmatch(default, value) and word.startswith(name + "=")
+            # A default has no effect if the variable already has a nonempty value.
+            is_set = not old.maybe_unset and all(v and is_plain(v) for v in old.values)
+            if is_default and is_set:
+                values = old.values
+            else:
+                values = union((old.values, values))
+        self.state[name] = Variable(values, exported)
+
+    def declare(self, words, export):
+        """Execute the arguments of a command such as `export` or `declare`."""
+        for word in words:
+            if ASSIGNMENT.fullmatch(word):
+                self.assign(word, export)
+            elif word in self.state or (export and word.startswith(PREFIX)):
+                old = self.state.get(word, Variable((), False, True))
+                self.state[word] = Variable(old.values, export or old.exported, old.maybe_unset)
+
+    def find_script(self, word, any_name=False):
+        """Return the path of the repository script that a word names, or None if there is none.
+
+        If the path starts with a variable or a command substitution, as in "$SCRIPT_DIR"/test.sh,
+        this ignores that start, whose value it does not know.  It looks for the rest of the path in
+        the directory of the current script, then in the top-level directory.  It requires that the
+        path ends in ".sh" or ".bash" unless any_name is true.
+        """
+        path = re.sub(r"^(\$\w+|\$\{[^}]*\}|\$\(.*\))/+", "", unquote(word))
+        if path.startswith("/") or "$" in path:
+            return None
+        if not any_name and not re.search(r"\.(sh|bash)$", path):
+            return None
+        directories = [toplevel]
+        if self.file != script_file:
+            directories.insert(0, os.path.dirname(self.file))
+        for directory in directories:
+            file = os.path.normpath(os.path.join(directory, path))
+            if os.path.isfile(file):
+                return file
+        return None
+
+    def call(self, key, tokens, file):
+        """Read tokens, those of a function or a sourced script, in this process."""
+        global calls
+        calls += 1
+        if key in self.active or calls > MAX_CALLS:
+            return
+        old_file, old_active = self.file, self.active
+        self.file, self.active = file, self.active | {key}
+        self.run(tokens)
+        self.file, self.active = old_file, old_active
+
+    def run_process(self, text, file):
+        """Read a script that this shell runs, rather than sources."""
+        exported = {name: v for name, v in self.state.items() if v.exported}
+        shell = Shell(exported, file, self.active)
+        shell.call(file if file != self.file else text, tokens_of(text), file)
+        shell.record("final")
+
+    def command(self, words):
+        """Execute a simple command."""
+        # Omit each redirection.
+        words = [
+            word
+            for previous, word in zip([""] + words, words)
+            if not re.match(r"\d*[<>]|&>", word) and not re.fullmatch(r"\d*[<>]+|&>+", previous)
+        ]
+        assignments = []
+        wrapper = ""
+        while words:
+            if ASSIGNMENT.fullmatch(words[0]):
+                assignments.append(words[0])
+            elif unquote(words[0]) in WRAPPERS:
+                wrapper = unquote(words[0])
+            elif not wrapper or not re.match(r"-|\d+[smhd]?$", words[0]):
+                break
+            words = words[1:]
+        if not words:
+            for word in assignments:
+                self.assign(word, False)
+            return
+        # An assignment at the start of a command affects only that command.
+        old_state = dict(self.state)
+        for word in assignments:
+            self.assign(word, True)
+        self.command_without_assignments(unquote(words[0]), words[1:])
+        for word in assignments:
+            name = ASSIGNMENT.fullmatch(word)[1]
+            self.state.pop(name, None)
+            if name in old_state:
+                self.state[name] = old_state[name]
+
+    def command_without_assignments(self, program, arguments):
+        """Execute a simple command that does not start with an assignment."""
+        options = [word for word in arguments if re.match(r"[-+]", word)]
+        if program == "export":
+            if not any(option in ("-n", "-f") for option in options):
+                self.declare(arguments, True)
+        elif program in ("declare", "local", "readonly", "typeset"):
+            self.declare(arguments, any("x" in option for option in options))
+        elif program == "unset":
+            for word in arguments:
+                self.state.pop(word, None)
+        elif program == "set":
+            if "allexport" in arguments or any(re.match(r"[-+][a-z]*a", o) for o in options):
+                self.export_all = not any(option.startswith("+") for option in options)
+        elif program in ("source", "."):
+            file = self.find_script(arguments[0], any_name=True) if arguments else None
+            if file:
+                self.call(file, tokens_of(read_file(file)), file)
+            else:
+                self.record("unknown")
+        elif program in self.functions:
+            self.call(program, *self.functions[program])
+        elif program in HARMLESS or program.startswith(("[[", "((")):
+            pass
+        elif program in ("bash", "sh") and any(re.match(r"-[a-z]*c$", o) for o in options):
+            text = next((word for word in arguments if not re.match(r"[-+]", word)), "")
+            self.run_process(text[1:-1] if text[:1] in ("\"", "\x27") else text, self.file)
+        elif "gradle" in os.path.basename(program) or any(
+            GRADLE.search(unquote(word)) for word in arguments
+        ):
+            self.record("gradle")
+        else:
+            files = [self.find_script(word) for word in [program] + arguments]
+            file = next((file for file in files if file), None)
+            if file:
+                self.run_process(read_file(file), file)
+            else:
+                self.record("unknown")
+
+    def run(self, tokens):
+        """Execute the commands in a list of tokens."""
+        blocks = []
+        words = []
+        current_list = List()
+        in_pattern = False
+        operator = "\n"
+
+        def end_command():
+            nonlocal words
+            if words:
+                command, words = words, []
+                self.command(command)
+
+        def end_list():
+            nonlocal current_list
+            end_command()
+            current_list.add(self.state)
+            self.state = current_list.end_state()
+            current_list = List()
+
+        def end_part():
+            """End a part of the innermost block, such as a branch of an `if` statement."""
+            end_list()
+            blocks[-1].ends.append(self.state)
+            self.state = dict(blocks[-1].before)
+
+        i = 0
+        while i < len(tokens):
+            kind, text = tokens[i]
+            i += 1
+            if in_pattern and text != "esac":
+                in_pattern = text != ")"
+            elif kind == "word" and words:
+                words.append(text)
+            elif kind == "word":
+                in_pattern = False
+                if text in ("then", "do", "!", "time"):
+                    pass
+                elif text in ("else", "elif") and blocks and blocks[-1].kind == "if":
+                    blocks[-1].exhaustive = text == "else"
+                    end_part()
+                elif text in OPENERS:
+                    blocks.append(Block(OPENERS[text], dict(self.state), current_list))
+                    current_list = List()
+                    in_pattern = text == "case"
+                    if text in ("for", "select"):
+                        # The rest of the command is not a command.
+                        words = [":"]
+                elif text in CLOSERS and blocks and blocks[-1].kind in CLOSERS[text]:
+                    end_list()
+                    block = blocks.pop()
+                    if block.kind != "{":
+                        skipped = [] if block.exhaustive else [block.before]
+                        self.state = join(skipped + block.ends + [self.state])
+                    current_list = block.outer_list
+                elif text == "function" and i < len(tokens):
+                    # The next token is the name.  Parentheses can follow it.
+                    if tokens[i + 1 : i + 3] != [("operator", "("), ("operator", ")")]:
+                        tokens[i + 1 : i + 1] = [("operator", "("), ("operator", ")")]
+                else:
+                    words.append(text)
+            elif text == "(" and len(words) == 1 and tokens[i : i + 1] == [("operator", ")")]:
+                name, words = words[0], []
+                start = i + 1
+                while start < len(tokens) and tokens[start][1] == "\n":
+                    start += 1
+                end = start
+                depth = 0
+                while end < len(tokens):
+                    depth += {"{": 1, "}": -1}.get(tokens[end][1], 0)
+                    end += 1
+                    if depth == 0:
+                        break
+                self.functions[name] = (tokens[start:end], self.file)
+                i = end
+            elif text == "(":
+                end_command()
+                blocks.append(Block("(", dict(self.state), current_list))
+                current_list = List()
+            elif text == ")":
+                end_list()
+                if blocks and blocks[-1].kind == "(":
+                    block = blocks.pop()
+                    self.state = block.before
+                    current_list = block.outer_list
+            elif text in ("&&", "||"):
+                end_command()
+                current_list.add(self.state)
+                self.state = current_list.next_state(text)
+            elif text in ("|", "|&"):
+                end_command()
+            elif text == "\n" and not words and operator in ("&&", "||", "|", "|&"):
+                # The list continues on the next line.
+                continue
+            else:
+                end_list()
+                if text.startswith(";") and len(text) > 1 and blocks and blocks[-1].kind == "case":
+                    end_part()
+                    in_pattern = True
+            operator = text
+        end_list()
+
+
+def describe(name, value):
+    """Return text that gives an assignment to the variable `name`."""
+    if value is None:
+        return f"`{name}` as the CI configuration sets it"
+    return f"`{name}={value}`"
+
+
+state = {}
+for line in configuration.splitlines():
+    if line:
+        name, equals, value = line.partition("=")
+        state[name] = Variable((value if equals else None,), True)
+root = Shell(state, script_file, frozenset())
+root.call(script_file, tokens_of(read_file(script_file)), script_file)
+root.record("final")
+
+# If no command surely runs Gradle, then this program does not understand which one does.
+gradle = [environment for kind, environment in environments if kind == "gradle"]
+used = [environment for kind, environment in environments if kind != "final" or not gradle]
+for name in union(used):
+    values = union(environment[name] for environment in used if name in environment)
+    is_unset = any(name not in environment for environment in gradle)
+    if len(values) == 1 and is_plain(values[0]) and not is_unset:
+        print(f"{name}={values[0]}")
+    else:
+        choices = [describe(name, value) for value in values]
+        print(" or ".join(choices + [f"no assignment to `{name}`"] * is_unset))
+'
 
 # Prints the variables that can be set when a CI step runs a Gradle command.  $1 is the
 # file that holds the step's script, such as
-# "./checker/bin-devel/test-cftests-junit.sh part2"; $2 is the top-level directory of
-# the working copy; and $3 is the assignments that the CI configuration makes, one per
-# line, as config_exports prints them.  A variable is "determined" if every assignment to
-# it that this finds gives it the same value, that value contains no character that is
-# special to the shell, such as "$", and the variable is set in every process that contains
-# a Gradle command.  Prints one line for each variable:
+# "./checker/bin-devel/test-cftests-junit.sh part2"; $2 is the top-level directory of the
+# working copy; and $3 is the assignments that the CI configuration makes, one per line, as
+# config_exports prints them.  A variable is "determined" if this finds that the variable is
+# set, to the same value, for every command that can run Gradle, and that value contains no
+# character that is special to the shell, such as "$".  Prints one line for each variable:
 #  * For a determined variable, prints the assignment NAME=VALUE, such as
 #    "ORG_GRADLE_PROJECT_jdkTestVersion=25".
-#  * For any other variable, prints a line that starts with a backtick and gives every
-#    assignment to the variable, such as
+#  * For any other variable, prints a line that starts with a backtick and gives each value
+#    that the variable can have, such as
 #    "`ORG_GRADLE_PROJECT_v=8` or `ORG_GRADLE_PROJECT_v=25`",
 #    "`ORG_GRADLE_PROJECT_v=8` or no assignment to `ORG_GRADLE_PROJECT_v`", or, if
 #    config_exports did not determine the value in the CI configuration,
 #    "`ORG_GRADLE_PROJECT_v` as the CI configuration sets it".
 # The variables are each one that the step's script exports, and each Gradle property that
-# is assigned in $3, in the step's script, or in a shell script of the repository that the
-# step runs.  This finds a script that the step's script names by a path that contains "/",
-# ends in ".sh" or ".bash", and is relative to directory $2, and those that called_scripts
-# finds, directly or indirectly.  This ignores a script that is named in another way, as in
-# `cd ci && ./test.sh` or `./ci/test`.  In `cd sub && ./ci/test.sh` or `/ci/test.sh`, this
-# reads the wrong script, "ci/test.sh" in directory $2, if that file exists.
-# This considers only processes that contain a Gradle command, as process_assignments
-# determines, because no other process affects a Gradle task; but if no process contains
-# one, as when `make` runs Gradle, then this considers every assignment in any process.
-# Every process inherits the assignments in $3.  However, this ignores the assignment in $3
-# to each variable that overridden_variables prints.  Conversely, if $3 gives a variable a
-# known, nonempty value that is not ignored, then this ignores each assignment in a script
-# that only supplies a default, as in `export A="${A:-8}"`.
-# This does not determine whether CI executed an assignment, as when the assignment is in
-# an `if` statement, nor whether the step runs a script that it names.
+# the CI configuration or a script sets.  This excludes another variable that a script of the
+# repository sets, such as JAVA21_HOME, because its value can suit only the CI machine.
+# Prints nothing and returns a nonzero status if `python3` cannot run.
+#
+# This simulates the step's script and each script of the repository that it sources or
+# runs, directly or indirectly.  It tracks the possible values of each variable, and it
+# records them at each command that runs Gradle.  An assignment replaces the earlier values.
+# An assignment that CI might have skipped, because it is in an `if` statement or follows
+# `&&` or `||`, adds a value.  An assignment that a process makes does not affect the process
+# that ran it, and one at the start of a command, as in `A=1 ./gradlew test`, affects only
+# that command.  An assignment that supplies a default, as in `export A="${A:-8}"`, has no
+# effect if the variable has a known, nonempty value.
+# A command runs Gradle if its program's name contains "gradle", such as `gradle_retry`
+# (unless a script defines that function, which this reads instead), or if it runs a program
+# such as `./gradlew` by way of another program, as in `xvfb-run ./gradlew test`.  A command
+# that this does not know, such as `make test` or `./ci/test`, might run Gradle, so this uses
+# the values of the variables that are set there, but it does not consider a variable that
+# is not set there to be undetermined.  If no command runs Gradle, this also uses the values
+# at the end of each process.
+# This finds a script whose path ends in ".sh" or ".bash", or that is sourced, relative to the
+# directory of the script that names it (except for the step's script) or to the top-level
+# directory.  It ignores a variable or a command substitution at the start of the path, as in
+# `source "$SCRIPT_DIR"/clone-related.sh` or `. "$(dirname "$0")/../ci/env.sh"`.  It does not
+# account for a `cd` command.
+# This does not determine whether CI executed a command, as when an `if` statement contains
+# the only assignment to a variable; then it disregards the possibility that CI skipped the
+# assignment.  It ignores a command within a command substitution.
 step_assignments() {
-  local script_file=$1 toplevel=$2 configuration=$3
-  local path scripts=() step_scripts=() assignments
-  while IFS= read -r path; do
-    if [ -f "$toplevel/$path" ]; then
-      step_scripts+=("$(realpath -s -- "$toplevel/$path")")
-    fi
-  done < <(without_comments "$script_file" \
-    | grep -o -E '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+' | grep -E '\.(sh|bash)$' | sort -u)
-  assignments=$(script_assignments "$script_file")$'\n'
-  # In the awk program, `kind` is "gradle" or "other", as process_assignments prints it.
-  # shellcheck disable=SC2016 # The "$" characters are in an awk program.
-  awk '
-    function name_of(assignment) {
-      return index(assignment, "=") ? substr(assignment, 1, index(assignment, "=") - 1) : assignment
-    }
-    # Returns true if the assignment has no effect because it only supplies a default for a
-    # variable to which the CI configuration gives a known, nonempty value.
-    function is_unused_default(assignment, name,    value, prefix) {
-      if (configuration[name] !~ /=./) { return 0 }
-      value = substr(assignment, length(name) + 2)
-      sub(/^"/, "", value)
-      prefix = "${" name
-      return substr(value, 1, length(prefix)) == prefix \
-        && substr(value, length(prefix) + 1) ~ /^:?[-=][^{}]*\}"?$/
-    }
-    # Records that the assignment can be in effect in the current process.
-    function add(assignment,    name) {
-      name = name_of(assignment)
-      if (!known[name]++) { names[++num_names] = name }
-      if (!in_process[process, name]++) { processes_with[kind, name]++ }
-      if (!printed[kind, assignment]++) {
-        num_values[kind, name]++
-        last[kind, name] = assignment
-        choices[kind, name] = choices[kind, name] (num_values[kind, name] > 1 ? " or " : "") \
-          "`" assignment "`" (index(assignment, "=") ? "" : " as the CI configuration sets it")
-      }
-    }
-    $0 == "" { next }
-    source == "overridden" { overridden[$0]; next }
-    source == "configuration" {
-      if (!(name_of($0) in overridden)) {
-        configuration[name_of($0)] = $0
-        configured[++num_configured] = $0
-      }
-      next
-    }
-    !/=/ {
-      kind = $0; process++; processes[kind]++
-      for (i = 1; i <= num_configured; i++) { add(configured[i]) }
-      next
-    }
-    !is_unused_default($0, name_of($0)) { add($0) }
-    END {
-      kind = processes["gradle"] ? "gradle" : "other"
-      for (i = 1; i <= num_names; i++) {
-        name = names[i]
-        if (!num_values[kind, name]) { continue }
-        unset = kind == "gradle" && processes_with[kind, name] < processes[kind]
-        if (num_values[kind, name] == 1 && !unset \
-          && last[kind, name] ~ /^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.\/:=,+@%-]*$/) {
-          print last[kind, name]
-        } else {
-          print choices[kind, name] (unset ? " or no assignment to `" name "`" : "")
-        }
-      }
-    }' source=overridden <(overridden_variables "$script_file") \
-    source=configuration <(printf '%s\n' "$configuration") \
-    source=scripts <(process_assignments "$toplevel" "$script_file" "${step_scripts[@]}")
+  python3 -I -c "$step_assignments_py" "$1" "$2" "$3"
 }
 
 # A Python program that prints what config_exports prints.  Its arguments are the CI job's
@@ -5159,12 +5439,11 @@ job_exports() {
     return 1
   fi
   toplevel=$(git rev-parse --show-toplevel) || return 1
-  # step_assignments reads its file more than once, so the file cannot be a pipe.
   step_script=$tmp_dir/job-exports-script
   jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
     "$failed_steps_file" > "$step_script" 2> /dev/null
   configuration=$(config_exports "$1" "$toplevel") || status=1
-  step_assignments "$step_script" "$toplevel" "$configuration"
+  step_assignments "$step_script" "$toplevel" "$configuration" || status=1
   return "$status"
 }
 

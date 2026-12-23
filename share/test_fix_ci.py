@@ -18,18 +18,8 @@ from typing import ClassVar, NamedTuple
 
 FIX_CI = Path(__file__).parent / "fix-ci"
 
-STEP_ASSIGNMENTS_FUNCTIONS = (
-    "without_comments",
-    "script_assignments",
-    "called_scripts",
-    "process_assignments",
-    "overridden_variables",
-    "step_assignments",
-)
-"""The names of step_assignments and of each function of fix-ci that it calls."""
-
 JOB_EXPORTS_FUNCTIONS = (
-    *STEP_ASSIGNMENTS_FUNCTIONS,
+    "step_assignments",
     "config_exports",
     "job_exports",
 )
@@ -423,8 +413,8 @@ class StepAssignmentsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Extract the functions under test."""
-        cls.program = variable_assignment("shell_value_re")
-        cls.program += "".join(function_definition(name) for name in STEP_ASSIGNMENTS_FUNCTIONS)
+        cls.program = shell_assignment("step_assignments_py")
+        cls.program += function_definition("step_assignments")
 
     def step_assignments(
         self, step: str, files: dict[str, str] | None = None, configuration: str = ""
@@ -487,12 +477,7 @@ class StepAssignmentsTest(unittest.TestCase):
             "A=b\\ c",
         ):
             with self.subTest(assignment=assignment):
-                shown = {
-                    'A="unterminated': 'A="',
-                    "A=(1)": "A=(",
-                    "A=b\\ c": "A=b\\",
-                }.get(assignment, assignment)
-                self.assertEqual(self.step_assignments(f"export {assignment}"), [f"`{shown}`"])
+                self.assertEqual(self.step_assignments(f"export {assignment}"), [f"`{assignment}`"])
 
     def test_default_value(self):
         """A default is undetermined, because the variable might already have a value."""
@@ -585,7 +570,7 @@ class StepAssignmentsTest(unittest.TestCase):
         }
         self.assertEqual(
             self.step_assignments("./ci/a.sh", files),
-            ["ORG_GRADLE_PROJECT_a=1", "ORG_GRADLE_PROJECT_b=2"],
+            ["ORG_GRADLE_PROJECT_b=2", "ORG_GRADLE_PROJECT_a=1"],
         )
 
     def test_script_that_runs_itself(self):
@@ -630,28 +615,114 @@ class StepAssignmentsTest(unittest.TestCase):
                     [f"`ORG_GRADLE_PROJECT_v={value}` or `ORG_GRADLE_PROJECT_v=8`"],
                 )
 
-    def test_script_disagrees_with_itself(self):
-        """A variable is undetermined if one script gives it several values."""
-        self.assertEqual(self.step_assignments("export V=8\nexport V=25"), ["`V=8` or `V=25`"])
-        files = {
-            "ci/a.sh": 'if [ "$1" = part1 ]; then export ORG_GRADLE_PROJECT_q=true; '
-            "else export ORG_GRADLE_PROJECT_q=false; fi"
-        }
+    def test_branches_disagree(self):
+        """A variable is undetermined if the branches of a script give it several values."""
+        for script in (
+            """\
+            if [ "$1" = part1 ]; then
+              export ORG_GRADLE_PROJECT_v=1
+            else
+              export ORG_GRADLE_PROJECT_v=2
+            fi
+            """,
+            """\
+            export ORG_GRADLE_PROJECT_v=1
+            case "$1" in
+              part1 | part2) ;;
+              *) export ORG_GRADLE_PROJECT_v=2 ;;
+            esac
+            """,
+            "export ORG_GRADLE_PROJECT_v=1\n[ $1 = part1 ] || export ORG_GRADLE_PROJECT_v=2",
+            "export ORG_GRADLE_PROJECT_v=1\n[ $1 = 1 ] && { export ORG_GRADLE_PROJECT_v=2; }",
+            "export ORG_GRADLE_PROJECT_v=1\nfor x in $y; do\nexport ORG_GRADLE_PROJECT_v=2\ndone",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(
+                    self.step_assignments(
+                        "./ci/a.sh part1", {"ci/a.sh": textwrap.dedent(script) + "\n./gradlew test"}
+                    ),
+                    ["`ORG_GRADLE_PROJECT_v=1` or `ORG_GRADLE_PROJECT_v=2`"],
+                )
+
+    def test_list(self):
+        """The commands of a list take effect according to whether earlier commands succeed."""
+        for step, expected in (
+            ("true || export V=2 && ./gradlew test", "`V=1` or `V=2`"),
+            ("true && export V=2 || ./gradlew test", "`V=1` or `V=2`"),
+            ("true || false && export V=2 && ./gradlew test", "V=2"),
+            ("true &&\n  export V=2 &&\n  ./gradlew test", "V=2"),
+            ('true || export V=2\nexport V="${V:-3}"\n./gradlew test', "`V=1` or `V=2`"),
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(self.step_assignments(f"export V=1\n{step}"), [expected])
+        # The default takes effect if CI skips the assignment.
         self.assertEqual(
-            self.step_assignments("./ci/a.sh part1", files),
-            ["`ORG_GRADLE_PROJECT_q=true` or `ORG_GRADLE_PROJECT_q=false`"],
+            self.step_assignments('true || export V=2\nexport V="${V:-3}"\n./gradlew test'),
+            ['`V=2` or `V="${V:-3}"`'],
         )
 
-    def test_script_disagrees_with_sourced_script(self):
-        """A variable is undetermined if a script and a script that it sources disagree."""
+    def test_assignment_before_function_call(self):
+        """An assignment at the start of a command is undone after the command."""
+        self.assertEqual(
+            self.step_assignments("f() { export V=3; }\nexport V=1\nV=2 f\n./gradlew test"),
+            ["V=1"],
+        )
+
+    def test_branch_that_runs_gradle(self):
+        """An assignment replaces an earlier value for a later command in the same branch."""
+        for step in (
+            'if [ "$JDK" = 25 ]; then export V=25; ./gradlew test; fi',
+            "cd sub && export V=25 && ./gradlew test",
+            "(cd sub; export V=25; ./gradlew test)",
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(self.step_assignments(f"export V=8\n{step}"), ["V=25"])
+
+    def test_later_assignment(self):
+        """A later assignment, even in a sourced script, replaces an earlier one."""
+        self.assertEqual(self.step_assignments("export V=8\nexport V=25"), ["V=25"])
+        self.assertEqual(
+            self.step_assignments("export V=8\n./gradlew assemble\nexport V=25\n./gradlew test"),
+            ["`V=8` or `V=25`"],
+        )
         files = {
             "ci/a.sh": 'export ORG_GRADLE_PROJECT_v=25\nsource "$SCRIPT_DIR"/env.sh',
             "ci/env.sh": "export ORG_GRADLE_PROJECT_v=8",
         }
-        self.assertEqual(
-            self.step_assignments("./ci/a.sh", files),
-            ["`ORG_GRADLE_PROJECT_v=25` or `ORG_GRADLE_PROJECT_v=8`"],
-        )
+        self.assertEqual(self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_v=8"])
+
+    def test_function(self):
+        """An assignment in a function has an effect only if a script calls the function."""
+        for definition in (
+            "f() { export V=25; }",
+            "f()\n{\n  export V=25\n}",
+            "function f {\n  if x; then { export V=25; }; fi\n}",
+            "function f() { export V=25; }",
+        ):
+            for call, expected in (("", "V=8"), ("f", "V=25")):
+                with self.subTest(definition=definition, call=call):
+                    step = f"export V=8\n{definition}\n{call}\n./gradlew test"
+                    if "if x" in definition and call:
+                        expected = "`V=8` or `V=25`"
+                    self.assertEqual(self.step_assignments(step), [expected])
+
+    def test_command_that_runs_gradle_indirectly(self):
+        """step_assignments recognizes Gradle when another program runs it."""
+        for command in (
+            "xvfb-run -a ./gradlew test",
+            "timeout 60m ./gradlew test",
+            "sudo -E ./gradlew test",
+            "gradle_retry test",
+            "bash -c './gradlew test'",
+            'su -c "cd x && ./gradlew test"',
+            "if ! ./gradlew test; then exit 1; fi",
+            "./gradlew test 2>&1 | tee log",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.step_assignments(f"{command}\nexport V=2\n./gradlew x"),
+                    ["`V=2` or no assignment to `V`"],
+                )
 
     def test_export_does_not_reach_caller(self):
         """An `export` in a script that the step runs does not affect the step's own Gradle task."""
@@ -701,8 +772,125 @@ class StepAssignmentsTest(unittest.TestCase):
             self.step_assignments("./ci/a.sh part1", files), ["ORG_GRADLE_PROJECT_a=1"]
         )
 
+    def test_command_that_might_run_gradle(self):
+        """A variable that is set for a command that might run Gradle is not omitted."""
+        export = "export ORG_GRADLE_PROJECT_v=25\n"
+        expected = ["no assignment to `ORG_GRADLE_PROJECT_v`", "`ORG_GRADLE_PROJECT_v=25`"]
+        for step, files in (
+            (
+                "./ci/setup.sh && ./ci/test.sh",
+                {"ci/setup.sh": "./gradlew assemble", "ci/test.sh": export + "make test"},
+            ),
+            (
+                "./gradlew --version; ./ci/test.sh",
+                {"ci/test.sh": export + "./ci/run", "ci/run": "./gradlew test"},
+            ),
+            (
+                "./gradlew --version; ./ci/test.sh",
+                {"ci/test.sh": export + "./ci/run.sh", "ci/run.sh": "./gradlew test"},
+            ),
+        ):
+            with self.subTest(step=step, files=files):
+                (line,) = self.step_assignments(step, files)
+                self.assertEqual(sorted(line.split(" or ")), sorted(expected))
+
+    def test_assignment_to_one_command(self):
+        """An assignment at the start of a command affects only that command."""
+        one = "ORG_GRADLE_PROJECT_v=21 ./gradlew assemble"
+        undetermined = "`ORG_GRADLE_PROJECT_v=21` or no assignment to `ORG_GRADLE_PROJECT_v`"
+        for script, expected in (
+            (one, ["ORG_GRADLE_PROJECT_v=21"]),
+            (f"{one}\n./gradlew test", [undetermined]),
+            (f"{one}\nORG_GRADLE_PROJECT_v=21 ./gradlew test", ["ORG_GRADLE_PROJECT_v=21"]),
+            ("env ORG_GRADLE_PROJECT_v=21 ./gradlew test", ["ORG_GRADLE_PROJECT_v=21"]),
+        ):
+            for step, files in ((script, {}), ("./ci/a.sh", {"ci/a.sh": script})):
+                with self.subTest(step=step, files=files):
+                    self.assertEqual(self.step_assignments(step, files), expected)
+
+    def test_unused_default(self):
+        """A default has no effect if the caller gives the variable a nonempty value."""
+        files = {
+            "ci/a.sh": 'export ORG_GRADLE_PROJECT_v="${ORG_GRADLE_PROJECT_v:-21}"\n./gradlew test'
+        }
+        step = "export ORG_GRADLE_PROJECT_v=25 && ./ci/a.sh"
+        for configuration in ("", "ORG_GRADLE_PROJECT_v=17"):
+            with self.subTest(configuration=configuration):
+                self.assertEqual(
+                    self.step_assignments(step, files, configuration), ["ORG_GRADLE_PROJECT_v=25"]
+                )
+
+    def test_command_that_mentions_gradle(self):
+        """A command that mentions Gradle but does not run it has no effect."""
+        files = {"ci/a.sh": "export ORG_GRADLE_PROJECT_v=25\n./gradlew test"}
+        for command in (
+            "chmod +x gradlew",
+            "sudo chmod +x ./gradlew",
+            "cd gradle-plugin",
+            'echo "running gradle"',
+            "ls ~/.gradle",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.step_assignments(f"{command}\n./ci/a.sh", files),
+                    ["ORG_GRADLE_PROJECT_v=25"],
+                )
+
+    def test_configuration_reaches_earlier_command(self):
+        """A variable is undetermined if an earlier command might use the configuration's value."""
+        for command in ("make build", "./ci/build", "source ./ci/env"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.step_assignments(
+                        f"{command}\nexport ORG_GRADLE_PROJECT_v=21\n./gradlew test",
+                        configuration="ORG_GRADLE_PROJECT_v=17",
+                    ),
+                    ["`ORG_GRADLE_PROJECT_v=17` or `ORG_GRADLE_PROJECT_v=21`"],
+                )
+
+    def test_text_that_looks_like_assignment(self):
+        """Text that is not in the position of an assignment has no effect."""
+        for command in (
+            'echo "set ORG_GRADLE_PROJECT_v=9"',
+            "echo ORG_GRADLE_PROJECT_v=9",
+            "echo 'first line\nexport ORG_GRADLE_PROJECT_v=9'",
+            "cat <<EOF\nexport ORG_GRADLE_PROJECT_v=9\nEOF",
+            "cat <<-'EOF'\n\texport ORG_GRADLE_PROJECT_v=9\n\tEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.step_assignments(f"{command}\n./gradlew test"), [])
+
+    def test_library_that_two_processes_source(self):
+        """Each process that sources a library has the functions of the library."""
+        files = {
+            "ci/lib.sh": 'gr() {\n  ./gradlew "$@"\n}',
+            "ci/g.sh": 'source "$D"/lib.sh\n"$D"/h.sh',
+            "ci/h.sh": 'source "$D"/lib.sh\nexport ORG_GRADLE_PROJECT_v=25\ngr test',
+        }
+        for step in ("./ci/g.sh", "./ci/h.sh"):
+            with self.subTest(step=step):
+                self.assertEqual(self.step_assignments(step, files), ["ORG_GRADLE_PROJECT_v=25"])
+
+    def test_variable_that_is_not_exported(self):
+        """An assignment has no effect on Gradle unless the variable is exported."""
+        assignment = "ORG_GRADLE_PROJECT_v=21"
+        for script, configuration, expected in (
+            (assignment, "", []),
+            (f"{assignment}\nexport ORG_GRADLE_PROJECT_v", "", [assignment]),
+            (f"export ORG_GRADLE_PROJECT_v\n{assignment}", "", [assignment]),
+            ("export ORG_GRADLE_PROJECT_v", "", []),
+            (f"export ORG_GRADLE_PROJECT_v=1\n{assignment}", "", [assignment]),
+            (f"set -a\n{assignment}", "", [assignment]),
+            (assignment, "ORG_GRADLE_PROJECT_v=17", [assignment]),
+        ):
+            with self.subTest(script=script, configuration=configuration):
+                self.assertEqual(
+                    self.step_assignments(f"{script}\n./gradlew test", configuration=configuration),
+                    expected,
+                )
+
     def test_configuration(self):
-        """A variable is undetermined if a repository script and the CI configuration disagree."""
+        """A variable is undetermined if CI might execute an assignment that disagrees with it."""
 
         def line(name: str, value: str | int) -> str:
             return f"ORG_GRADLE_PROJECT_{name}={value}"
@@ -738,7 +926,8 @@ class StepAssignmentsTest(unittest.TestCase):
             ([line("a", "b=1")], [line("b", 2)], [line("b", 2), line("a", "b=1")]),
         ):
             with self.subTest(script=script, configuration=configuration):
-                files = {"ci/a.sh": "\n".join([*(f"export {a}" for a in script), "./gradlew test"])}
+                exports = [f'[ "$1" = x ] && export {assignment}' for assignment in script]
+                files = {"ci/a.sh": "\n".join([*exports, "./gradlew test"])}
                 self.assertEqual(
                     self.step_assignments("./ci/a.sh", files, "\n".join(configuration)), expected
                 )
@@ -751,7 +940,7 @@ class StepAssignmentsTest(unittest.TestCase):
         }
         for value, expected in (
             ("1", "ORG_GRADLE_PROJECT_a=1"),
-            ("2", "`ORG_GRADLE_PROJECT_a=2` or `ORG_GRADLE_PROJECT_a=1`"),
+            ("2", "`ORG_GRADLE_PROJECT_a=1` or `ORG_GRADLE_PROJECT_a=2`"),
         ):
             with self.subTest(value=value):
                 self.assertEqual(
@@ -1812,7 +2001,7 @@ class JobExportsTest(unittest.TestCase):
             the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1", "B=2"], and then
             "failed" if it fails
         """
-        program = shell_assignment("config_exports_py") + variable_assignment("shell_value_re")
+        program = shell_assignment("config_exports_py") + shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
@@ -1862,9 +2051,9 @@ class JobExportsTest(unittest.TestCase):
         self.assertEqual(
             self.job_exports(files, failed_steps),
             [
+                "ORG_GRADLE_PROJECT_a=step",
                 "ORG_GRADLE_PROJECT_b=configuration",
                 "`ORG_GRADLE_PROJECT_c=configuration` or `ORG_GRADLE_PROJECT_c=script`",
-                "ORG_GRADLE_PROJECT_a=step",
                 "ORG_GRADLE_PROJECT_d=script",
             ],
         )
@@ -1918,17 +2107,29 @@ class JobExportsTest(unittest.TestCase):
             f'if [ -z "$ORG_GRADLE_PROJECT_v" ]; then\n  {export}\nfi\n./gradlew test',
             f'[ -z "$ORG_GRADLE_PROJECT_v" ] && {export}\n./gradlew test',
             f'[ -n "$ORG_GRADLE_PROJECT_v" ] || {export}\n./gradlew test',
-            f"f() {{\n  {export}\n}}\n./gradlew test",
-            f"({export})\n./gradlew test",
             f"./gradlew assemble\n{export}\n./gradlew test",
             f"./ci/a.sh\n{export}\n./gradlew test",
             "ORG_GRADLE_PROJECT_v=21 ./gradlew assemble\n./gradlew test",
             "ORG_GRADLE_PROJECT_v=21 make jar\n./gradlew test",
         ):
             with self.subTest(script=script):
+                (line,) = self.exports_with_configuration("25", script)
                 self.assertEqual(
-                    self.exports_with_configuration("25", script),
-                    ["`ORG_GRADLE_PROJECT_v=25` or `ORG_GRADLE_PROJECT_v=21`"],
+                    sorted(line.split(" or ")),
+                    ["`ORG_GRADLE_PROJECT_v=21`", "`ORG_GRADLE_PROJECT_v=25`"],
+                )
+
+    def test_assignment_that_does_not_reach_gradle(self):
+        """The configuration's value is in effect if Gradle does not get the script's value."""
+        export = "export ORG_GRADLE_PROJECT_v=21"
+        for script in (
+            f"f() {{\n  {export}\n}}\n./gradlew test",
+            f"({export})\n./gradlew test",
+            f"bash -c '{export}'\n./gradlew test",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(
+                    self.exports_with_configuration("25", script), ["ORG_GRADLE_PROJECT_v=25"]
                 )
 
     def test_value_that_extends_configuration(self):
@@ -1969,6 +2170,7 @@ class JobExportsTest(unittest.TestCase):
             "ci/a.sh": """\
                 export ORG_GRADLE_PROJECT_a="$(cat version)"
                 export ORG_GRADLE_PROJECT_b="${ORG_GRADLE_PROJECT_b:-script}"
+                ./gradlew test
                 """,
             GITHUB_WORKFLOW: """\
                 jobs:
@@ -1982,10 +2184,7 @@ class JobExportsTest(unittest.TestCase):
         }
         self.assertEqual(
             self.job_exports(files, [{**FAILED_STEP, "script": "./ci/a.sh"}]),
-            [
-                '`ORG_GRADLE_PROJECT_a=configuration` or `ORG_GRADLE_PROJECT_a="$(cat version)"`',
-                "ORG_GRADLE_PROJECT_b=configuration",
-            ],
+            ['`ORG_GRADLE_PROJECT_a="$(cat version)"`', "ORG_GRADLE_PROJECT_b=configuration"],
         )
 
     def test_unknown_configuration_value(self):
@@ -2058,7 +2257,7 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         )
         names = (*JOB_EXPORTS_FUNCTIONS, "comma_separated", "gradle_task_arguments")
         program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
-        program += variable_assignment("shell_value_re")
+        program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in names)
         program += function_definition("run_failed_task_instead")
         # This run_step prints the command, without the output file and the directory.
