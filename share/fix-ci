@@ -321,6 +321,29 @@
 # Except for the scripts that this refuses, running a script from CI on this machine runs
 # whatever the repository's CI configuration says, as building the project does.
 #
+# Finding the commit that makes a test fail:  Before it runs Claude Code, this looks for
+# lines such as "FAILED: test-foo.sh", each of which names a tracked file that is
+# executable or whose name ends with ".py", and whose path contains a word that starts
+# with "test", in the output of the scripts that failed when this reran the failed
+# steps, or if it reran none of them, in the logs of the failed GitHub Actions jobs.
+# For each such test script that the pull request's base branch also has, this runs the
+# script by itself, in the environment of a rerun of a failed step, in a temporary
+# linked worktree beside the working copy, at HEAD and then at the head of the base
+# branch.  If it fails at HEAD but not on the base branch, this runs it at the commit at
+# which the pull request starts and then does a binary search among the pull request's
+# own commits, including its merge commits, for a commit at which the script fails but
+# at whose first parent it does not.  This tells Claude Code which commit that is, or
+# that the script also fails on the base branch, or that it succeeds at HEAD when run by
+# itself.  This runs at most 3 test scripts, each for at most 10 minutes at each commit,
+# and once 30 minutes have passed, it starts no other test script and continues no
+# search among the pull request's commits.  It does not run a script at a commit where
+# the script contains a command, such as `sudo` or `git push`, for which this refuses to
+# rerun a failed step.  It does none of this if `timeout` is not on the PATH, if a
+# rebase is in progress, or if the head of the base branch cannot be read.  If a script
+# changes the working copy, HEAD, the branch that HEAD names, or the repository's
+# configuration file, this leaves the change in place and exits with a failure status,
+# without running Claude Code.
+#
 # Running the failed hooks:  If `rerun-failed-ci` reports that hooks of prek or
 # pre-commit failed in a job that a rerun does not fix (with a line that contains
 # "; failed hooks: ", as in "  prek: not transient; failed hooks: markdownlint-cli2"),
@@ -545,7 +568,8 @@
 # regenerate the goals, because the new goals would conflict with those of the pull
 # request that fixes the base branch, unless this pull request is the one that fixes it.
 # If the base branch already has corrected goals, then Claude Code should merge the base
-# branch instead.  It also tells Claude Code
+# branch instead.  Because too many builds at once change the coverage, this tells
+# Claude Code to run no other build during a run.  It also tells Claude Code
 # that the script keeps the old goals for each JDK that it cannot find, such as JDK 27
 # when no variable JAVA27_HOME names it, so that a range such as `exclude25-` might need
 # to become `exclude`.  This does not run the script itself, which takes 20 minutes or
@@ -607,10 +631,18 @@
 # can rely on behavior that the pull request changes.  failed_test_files says how this
 # finds the source file of a test.
 #
-# When this tells Claude Code to run a Gradle task, it also tells Claude Code not to run
-# another Gradle command, edit files, or commit in the directory where the task runs,
-# because that can rewrite files that the tests are using, and to run a long task in a
-# separate worktree instead.
+# When this tells Claude Code to run a Gradle task, it also tells Claude Code not to start
+# another build in any directory while the task runs, and not to edit files or commit in
+# the directory where the task runs, because each of these can make the task's tests fail.
+# To edit files or commit during a long task, Claude Code is to run the task in a separate
+# worktree and to read the task's test reports there.  A commit hook is then permitted to
+# run a build during the task.  Each command runs `./gradlew` under `build-slot` if
+# `build-slot` is on the PATH.
+#
+# If the repository has a jtreg test suite, and the `jtreg` on the PATH is so old that it
+# cannot run tests in `-agentvm` mode with JDK 18 or later, this prints a warning, and it
+# tells Claude Code which `jtreg` options avoid the problem.  Without those options, the
+# tests fail on this machine, whatever the code under test does.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -669,9 +701,10 @@
 # that fetches BASE from the pull request's base repository.  If this cannot read BASE,
 # it tells Claude Code to fetch the pull request's base branch from that repository with
 # `git fetch URL BRANCH` and to diff with `git diff --merge-base FETCH_HEAD`.  It tells
-# Claude Code not to run the command while another build runs in the same working copy
-# directory, because the two builds can write the same outputs, as `./gradlew
-# compileJava -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.
+# Claude Code not to run the command while another build runs in any directory.  In the
+# same directory, the two builds can write the same outputs, as `./gradlew compileJava
+# -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.  In another
+# directory, the load of one build can make a test of the other build time out.
 #
 # So that Claude Code learns the diagnostics on changed lines without running the
 # command that writes FILE, this runs that command on HEAD before it runs Claude Code.
@@ -1009,6 +1042,12 @@ reformat_branch=""
 # `git worktree add` succeeds.  The EXIT trap removes it.
 lint_worktree=""
 
+# The directory of the temporary linked worktree in which set_failing_commit_context runs
+# test scripts, such as /home/me/src/fix-ci-test-AbC123, or the empty string if there is
+# none.  The directory exists as soon as this is set, but it becomes a worktree only when
+# `git worktree add` succeeds.  The EXIT trap removes it.
+test_worktree=""
+
 # Removes the directory $1, such as /home/me/src/fix-ci-reformat-AbC123, and makes git
 # forget the worktree in it, if there is one.  If the directory remains, says so.
 remove_worktree_directory() {
@@ -1063,6 +1102,16 @@ remove_lint_worktree() {
   if [ -n "$lint_worktree" ]; then
     remove_worktree_directory "$lint_worktree"
     lint_worktree=""
+  fi
+}
+
+# Removes the directory $test_worktree, if there is one, and makes git forget the
+# worktree in it, if there is one.  Sets test_worktree to the empty string.  If the
+# directory remains, says so.
+remove_test_worktree() {
+  if [ -n "$test_worktree" ]; then
+    remove_worktree_directory "$test_worktree"
+    test_worktree=""
   fi
 }
 
@@ -2058,6 +2107,56 @@ the job passed there.  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
 }
 
+# Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
+# `-agentvm` mode with JDK 18 or later, and which options avoid the problem.  The empty
+# string if that `jtreg` can, if there is no `jtreg` on the PATH, or if the repository has
+# no jtreg test suite.
+jtreg_context=""
+
+# Sets jtreg_context, and prints a warning if it is nonempty.  The root directory of a
+# jtreg test suite contains a file named TEST.ROOT.
+set_jtreg_context() {
+  # The oldest version of jtreg that does not set a security manager with JDK 18 or later.
+  # An older version sets one only in `-agentvm` mode.
+  # See https://github.com/openjdk/jtreg/blob/master/CHANGELOG.md .
+  local oldest_usable=6.1
+  local toplevel version
+  toplevel=$(git rev-parse --show-toplevel 2> /dev/null) || return 0
+  if [ -z "$(git -C "$toplevel" ls-files -- ':(glob)**/TEST.ROOT')" ]; then
+    return 0
+  fi
+  # The first line of the output is like "jtreg, version 5.1 src b01" or "jtreg 8.1+1".
+  version=$(jtreg -version 2> /dev/null \
+    | sed -n -E '1s/^jtreg,? (version )?([0-9]+(\.[0-9]+)*).*$/\2/p')
+  if [ -z "$version" ] \
+    || [ "$(printf '%s\n' "$version" "$oldest_usable" | sort -V | head -n 1)" = "$oldest_usable" ]; then
+    return 0
+  fi
+  echo "$PROGRAM: jtreg $version, which is on the PATH, cannot run tests in \`-agentvm\` mode with JDK 18 or later; install jtreg $oldest_usable or later." >&2
+  jtreg_context="
+
+The \`jtreg\` on this machine's PATH is version $version.  A version of jtreg before \
+$oldest_usable cannot run tests in \`-agentvm\` mode with JDK 18 or later, because it sets a \
+security manager in that mode.  Each test that runs in that mode then fails with \"Agent \
+communication error\", often along with a java.lang.UnsupportedOperationException about the \
+security manager.  Such a failure says nothing about the code under test, and a CI machine \
+probably has a later version of jtreg.  Any other test failure might be a real one.
+
+To run the tests with JDK 18 through 23, pass \`-vmoption:-Djava.security.manager=allow\` to \
+\`jtreg\`.  JDK 24 and later reject that option.  With them, pass \`-othervm\` in place of \
+\`-agentvm\` or its synonyms \`-avm\`, \`-samevm\`, \`-svm\`, and \`-s\`; \`jtreg\` rejects a \
+command that contains both.  In \`-othervm\` mode, an option \`-vmoptions:-classpath PATH\` \
+makes each test that runs a \`main\` method fail with \"Could not find or load main class \
+com.sun.javatest.regtest.agent.MainWrapper\", so pass \`-cpa:PATH\` in place of that option.  \
+That mode is also slower, so a test might time out.
+
+If a build tool such as Gradle runs \`jtreg\`, do not edit the buildfile.  Instead, put first \
+on the PATH, in a scratch directory, an executable script named \`jtreg\` that runs \
+\`$(command -v jtreg)\` with the script's arguments, changed as above.  Run Gradle with \
+\`--no-daemon\`, because a Gradle daemon that is already running does not use the new PATH to \
+find \`jtreg\`."
+}
+
 # Prints an extended regular expression that matches $1 literally:  $1, with a backslash
 # before each character that is special in an extended regular expression, as in
 # "/tmp/warnings\.txt" for "/tmp/warnings.txt".
@@ -2275,10 +2374,11 @@ https://github.com/plume-lib/plume-scripts , which prints only the diagnostics o
 changed lines.  If the command runs a Gradle task for every subproject, as \
 \`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
 file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
-less time.  Do not run the command while another build runs in the same working copy \
-directory, such as a Gradle task that reproduces another failure:  the command can \
+less time.  Do not run the command while another build runs in any directory, such as a \
+Gradle task that reproduces another failure.  In the same directory, the command can \
 write the same build outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the \
-compiled classes that \`./gradlew test\` uses, and then either build can fail."
+compiled classes that \`./gradlew test\` uses, and then either build can fail.  In \
+another directory, the load of the command can make a test of the other build time out."
   if [ "$base_status" -eq 0 ]; then
     run_lint_diff_writers "$pr_base_oid"
   else
@@ -4846,10 +4946,12 @@ job_exports() {
 # the arguments of the command.  The command starts with each assignment whose value
 # job_exports determines, as in "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew
 # :systemTest`", because without it the task can run differently than in CI, as on another
-# JDK.  If job_exports does not know which properties the CI configuration sets, a note in
-# parentheses follows the command.  Prints nothing and returns status 1 if line $1 names no
-# such task.
+# JDK.  If `build-slot` is on the PATH, the command runs `./gradlew` under it, as in
+# "`build-slot ./gradlew :test`".  If job_exports does not know which properties the CI
+# configuration sets, a note in parentheses follows the command.  Prints nothing and
+# returns status 1 if line $1 names no such task.
 gradle_command() {
+  # gradle_runner is set by the code that runs `rerun-failed-ci`.
   local arguments job assignments note=""
   arguments=$(gradle_task_arguments "$1") || return 1
   [[ $1 =~ ^\ \ ([^ ].*):\ (timed\ out,\ )?not\ transient ]] || return 1
@@ -4857,7 +4959,7 @@ gradle_command() {
   assignments=$(job_exports "$job") \
     || note=" (but first add each Gradle property that the CI configuration sets for CI job \`$job\`, which \`fix-ci\` could not determine)"
   assignments=$(grep '=' <<< "$assignments" | paste -s -d ' ' -)
-  printf '%s\n' "\`$assignments${assignments:+ }./gradlew $arguments\`$note"
+  printf '%s\n' "\`$assignments${assignments:+ }${gradle_runner}./gradlew $arguments\`$note"
 }
 
 # Prints the lines of standard input on one line, separated by ", ".
@@ -5199,6 +5301,9 @@ if the command fails."
         end)' \
     "$steps_file" > "$steps_file.lint" && mv "$steps_file.lint" "$steps_file"
 }
+
+# The files that hold the output of each script that rerun_failed_steps ran and that failed.
+rerun_failure_files=()
 
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
@@ -5635,6 +5740,7 @@ $restored_files
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("${missing_program_task_output:-$step_output_file}")
+    rerun_failure_files+=("${missing_program_task_output:-$step_output_file}")
     failure_steps+=("$step")
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
@@ -5832,6 +5938,330 @@ $pushed${quick_jobs_note}${succeeded}"
   fi
   echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
   exit 0
+}
+
+# The words with which a test script that run_test_script_at runs starts:  `build-slot`, if
+# it is on the PATH, and `timeout`, so that the script runs for a limited time.  Empty if
+# `timeout` is not on the PATH, and then set_failing_commit_context does nothing.
+test_script_runner=()
+# The time limit in test_script_runner, in seconds and in words.
+test_script_time_limit_seconds=600
+test_script_time_limit_text="10 minutes"
+if command -v timeout > /dev/null; then
+  if command -v build-slot > /dev/null; then
+    test_script_runner=(build-slot)
+  fi
+  test_script_runner+=(timeout --kill-after=1m "${test_script_time_limit_seconds}s")
+fi
+# How long, in seconds, after it starts running test scripts, set_failing_commit_context can
+# start another test script or continue a search among the pull request's commits.
+find_failing_commit_seconds=1800
+# The most test scripts that set_failing_commit_context runs.
+max_failed_test_scripts=3
+
+# Prints the path at HEAD, relative to the top-level directory, of each test script that
+# a line of files $1... reports as failed, one per line and each once, such as
+# "tests/test-foo.sh" for the line "FAILED: test-foo.sh".  Each file holds the output of
+# a script or the log of a GitHub Actions job, in which the job's name, the step's name,
+# and the time can precede "FAILED: ".  The line names the script by the last components
+# of its path.  A test script is a tracked file that is executable or whose name ends
+# with ".py", and whose path contains a word that starts with "test", as in
+# "tests/a.sh", "foo_test.py", or "FooTest.sh", but not "deploy.sh" or
+# "latest/deploy.sh".  Ignores a name that is not that of exactly one test script.
+failed_test_scripts() {
+  local names
+  names=$(LC_ALL=C sed -E -n -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\r$//' \
+    -e 's/^([^\t]*\t[^\t]*\t)?(\xef\xbb\xbf)?([0-9T:.-]+Z )?FAILED: ([^[:space:]]+)$/\4/p' "$@" \
+    | LC_ALL=C sort -u)
+  if [ -z "$names" ]; then
+    return 0
+  fi
+  # Each line of the output of `git ls-tree` is "MODE blob HASH\tPATH".  The names go to
+  # awk through the environment, because `awk -v` would interpret backslashes in them.
+  git -c core.quotePath=false ls-tree -r --full-tree HEAD \
+    | NAMES=$names awk '
+      BEGIN { n = split(ENVIRON["NAMES"], names, "\n") }
+      {
+        path = substr($0, index($0, "\t") + 1)
+        if ($1 != "100755" && !($1 == "100644" && path ~ /\.py$/)) { next }
+        if (path !~ /(^|[^A-Za-z])test|Test/) { next }
+        for (i = 1; i <= n; i++) {
+          start = length(path) - length(names[i])
+          if (path == names[i] || (start > 0 && substr(path, start) == "/" names[i])) {
+            count[i]++
+            paths[i] = path
+          }
+        }
+      }
+      END { for (i = 1; i <= n; i++) { if (count[i] == 1) { print paths[i] } } }' \
+    | sort -u
+}
+
+# The file that holds the output of the latest run of run_test_script_at, such as
+# "/tmp/tmp.AbC123/tests-test-foo.sh-31627429c.out".
+test_script_output=""
+
+# If the latest run of run_test_script_at returned 3, a clause that says why, such as "it did
+# not finish within 10 minutes".
+test_script_problem=""
+
+# Runs test script $1, such as "tests/test-foo.sh", at commit $2, in the top-level
+# directory of the temporary worktree $test_worktree, and sets test_script_output.
+# Returns 0 if the script succeeds, 1 if it fails, and 2 if the commit lacks it.
+# Returns 3 and sets test_script_problem if `timeout` stopped the script, if the commit
+# could not be checked out, or if the script's text matches `risky`, which risky_jq
+# defines, so that this did not run the script.  If the script changes the working copy
+# (that is, not the temporary worktree), HEAD, the branch that HEAD names, or the
+# repository's configuration file, exits with status 1.
+run_test_script_at() {
+  # In the temporary worktree, "HEAD" would name the commit that is checked out there.
+  local script=$1 commit short state_before start_seconds status
+  commit=$(git rev-parse "$2")
+  short=$(git rev-parse --short "$commit")
+  if ! git cat-file -e "$commit:$script" 2> /dev/null; then
+    return 2
+  fi
+  if [ "$(git cat-file blob "$commit:$script" | jq -R -s "$risky_jq"' test(risky)' 2> /dev/null)" != false ]; then
+    test_script_problem="it contains a command, such as \`sudo\` or \`git push\`, that \
+could change this machine or a remote repository, so \`fix-ci\` did not run it"
+    return 3
+  fi
+  # An earlier run can have changed files or left files, even ignored ones.
+  if ! git -C "$test_worktree" checkout -q --force --detach "$commit" \
+    || ! git -C "$test_worktree" clean -q -ffdx; then
+    echo "$PROGRAM: could not check out commit $short in $test_worktree." >&2
+    test_script_problem="\`fix-ci\` could not check out the commit"
+    return 3
+  fi
+  test_script_output=$tmp_dir/${script//\//-}-$short.out
+  local command=("./$script")
+  if [ ! -x "$test_worktree/$script" ]; then
+    if [[ $script == *.py ]]; then
+      command=(python3 "$script")
+    else
+      # The script is executable at HEAD.  The next checkout undoes this change.
+      chmod u+x "$test_worktree/$script"
+    fi
+  fi
+  echo "$PROGRAM: running $script at commit $short in a temporary worktree, $test_worktree:" >&2
+  state_before=$(repository_state && git status --porcelain && git diff --no-ext-diff --binary | sha256sum)
+  start_seconds=$SECONDS
+  run_step "$test_script_output" "$test_worktree" "${test_script_runner[@]}" "${step_env[@]}" "${command[@]}"
+  status=$?
+  if [ "$(repository_state && git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" \
+    != "$state_before" ]; then
+    echo "$PROGRAM: $script, which ran in $test_worktree, changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+    git status --short --branch >&2
+    echo "This left the changes in place.  Inspect them, undo them, and run $PROGRAM again." >&2
+    exit 1
+  fi
+  # `timeout` exits with status 124 when it stops the command, or 137 when it has to kill
+  # it.  The script itself can exit with those statuses too, but sooner.
+  if { [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; } \
+    && [ $((SECONDS - start_seconds)) -ge "$test_script_time_limit_seconds" ]; then
+    test_script_problem="it did not finish within $test_script_time_limit_text"
+    return 3
+  fi
+  [ "$status" -eq 0 ]
+}
+
+# The text for Claude Code that find_failing_commit made, or the empty string.
+failing_commit_text=""
+
+# Sets failing_commit_text to say that test_script_problem prevented test script $1 from
+# succeeding or failing at $2, such as "HEAD".
+set_unfinished_text() {
+  failing_commit_text="\`fix-ci\` does not know which commit makes \`$1\` fail:  at $2, \
+$test_script_problem."
+}
+
+# Finds a commit of the current branch that makes test script $1, such as
+# "tests/test-foo.sh", fail, and sets failing_commit_text to describe it, or to say why
+# there is none.  $2 is the head commit of the pull request's base branch, which has the
+# script; $3 is the value of $SECONDS after which this continues no search; $4 is the commit at
+# which the pull request starts; and $5... are the pull request's own commits (the
+# first-parent ancestors of HEAD that the base branch lacks), oldest first, so that the last
+# is HEAD.
+find_failing_commit() {
+  local script=$1 base=$2 deadline=$3
+  shift 3
+  local commits=("$@")
+  local short_base head_output commit where
+  short_base=$(git rev-parse --short "$base")
+  run_test_script_at "$script" HEAD
+  case $? in
+    0)
+      failing_commit_text="\`$script\` succeeds at HEAD when \`fix-ci\` runs it by \
+itself.  So the failure might be flaky, or might depend on the environment or on what \
+runs before it or at the same time."
+      if ! git merge-base --is-ancestor "$base" HEAD; then
+        failing_commit_text+="  Or a change to the base branch might cause the failure:  \
+HEAD lacks some commits of $pr_base_name, whose head is $short_base, and a GitHub Actions \
+run of a pull request tests the merge of the pull request's head into its base branch.  \
+\`fix-ci\` did not run the script on such a merge, so do that before you conclude that the \
+failure is flaky."
+      fi
+      return
+      ;;
+    1) head_output=$test_script_output ;;
+    *)
+      set_unfinished_text "$script" HEAD
+      return
+      ;;
+  esac
+  where="$short_base, the head of the pull request's base branch, $pr_base_name"
+  run_test_script_at "$script" "$base"
+  case $? in
+    0) ;;
+    1)
+      failing_commit_text="\`$script\` also fails at $where.  Compare \
+$test_script_output, its output there, with $head_output, its output at HEAD.  If the \
+errors are the same, then either the base branch has the failure or the script cannot \
+succeed in the temporary worktree; the pull request does not cause the failure on this \
+machine."
+      return
+      ;;
+    *)
+      set_unfinished_text "$script" "$where"
+      return
+      ;;
+  esac
+  # The script fails at commits[bad].  After the first iteration, it does not fail at
+  # commits[good]:  it succeeds, or if good_status is 2, the commit lacks it.  So the
+  # script starts to fail at some commit between them, even if it fails at some earlier
+  # commit too.  The first iteration tests commits[0], where the pull request starts.
+  local good=0 bad=$((${#commits[@]} - 1)) middle=0 good_status=0 status
+  local bad_output=$head_output
+  while :; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      failing_commit_text="\`$script\` succeeds at $where, but fails at commit \
+$(git log -1 --format='%h %s' "${commits[bad]}").  \`fix-ci\` ran out of time to look for \
+an earlier commit that makes it fail."
+      return
+    fi
+    commit=${commits[middle]}
+    run_test_script_at "$script" "$commit"
+    status=$?
+    if [ "$status" -eq 3 ]; then
+      set_unfinished_text "$script" "$(git rev-parse --short "$commit")"
+      return
+    elif [ "$status" -ne 1 ]; then
+      good=$middle
+      good_status=$status
+    elif [ "$middle" -eq 0 ]; then
+      failing_commit_text="\`$script\` succeeds at $where, but it already fails at \
+$(git rev-parse --short "$commit"), the commit at which the pull request starts (its \
+output there is in $test_script_output).  So a later commit of $pr_base_name might fix \
+the failure, and the pull request's branch might lack that commit or conflict with it."
+      return
+    else
+      bad=$middle
+      bad_output=$test_script_output
+    fi
+    if [ $((bad - good)) -le 1 ]; then
+      break
+    fi
+    middle=$(((good + bad) / 2))
+  done
+  local parent_text="it succeeds at that commit's first parent"
+  if [ "$good_status" -eq 2 ]; then
+    parent_text="it does not exist at that commit's first parent"
+  fi
+  failing_commit_text="\`$script\` fails at commit $(git log -1 --format='%h %s' "${commits[bad]}")
+  (its output there is in $bad_output), but $parent_text, and it succeeds at $where.  "
+  if git rev-parse -q --verify "${commits[bad]}^2" > /dev/null; then
+    failing_commit_text+="That commit is a merge commit, so the failure probably comes \
+from an interaction between the commits that it merges and the pull request's earlier \
+commits, or from the resolution of a conflict."
+  else
+    failing_commit_text+="That commit is one of the pull request's own commits, so its \
+changes probably cause the failure, even if the fix belongs in the test."
+  fi
+}
+
+# Text for Claude Code about the commits that make the failed test scripts fail, or the
+# empty string if set_failing_commit_context ran no test script.
+failing_commit_context=""
+
+# For each test script that files $1... report as failed, as failed_test_scripts finds
+# it, and that the pull request's base branch also has, runs the script at several
+# commits, by calling find_failing_commit, and sets failing_commit_context to say which
+# commit makes it fail.  Does nothing during a rebase.  "Finding the commit that makes a
+# test fail" in the header comment of this file gives the details.
+set_failing_commit_context() {
+  local all_scripts script scripts=() omitted=()
+  if [ "${#test_script_runner[@]}" -eq 0 ] || [ "$#" -eq 0 ]; then
+    return 0
+  fi
+  all_scripts=$(failed_test_scripts "$@")
+  if [ -z "$all_scripts" ]; then
+    return 0
+  fi
+  if [ -d "$(git rev-parse --git-path rebase-merge)" ] \
+    || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+    echo "$PROGRAM: a rebase is in progress, so HEAD is an intermediate commit of the rebase, and this does not look for the commit that makes a test fail." >&2
+    return 0
+  fi
+  if ! set_pr_base; then
+    echo "$PROGRAM: the head of the pull request's base branch could not be read, so this does not look for the commit that makes a test fail." >&2
+    return 0
+  fi
+  while IFS= read -r script; do
+    if ! git cat-file -e "$pr_base_oid:$script" 2> /dev/null; then
+      continue
+    elif [ "${#scripts[@]}" -lt "$max_failed_test_scripts" ]; then
+      scripts+=("$script")
+    else
+      omitted+=("$script")
+    fi
+  done <<< "$all_scripts"
+  local commits fork_point toplevel
+  mapfile -t commits < <(git rev-list --first-parent --reverse HEAD "^$pr_base_oid")
+  if [ "${#scripts[@]}" -eq 0 ] || [ "${#commits[@]}" -eq 0 ] \
+    || ! fork_point=$(git rev-parse -q --verify "${commits[0]}^1"); then
+    return 0
+  fi
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  # The directory is beside the working copy, and its name does not start with ".", for the
+  # reasons that run_lint_diff_writers gives.
+  if ! test_worktree=$(mktemp -d "${toplevel%/*}/fix-ci-test-XXXXXX"); then
+    test_worktree=""
+    echo "$PROGRAM: could not make a temporary directory, so this does not look for the commit that makes a test fail." >&2
+    return 0
+  fi
+  if ! git worktree add -q --detach "$test_worktree" HEAD; then
+    remove_test_worktree
+    echo "$PROGRAM: could not make a temporary worktree, so this does not look for the commit that makes a test fail." >&2
+    return 0
+  fi
+  local deadline=$((SECONDS + find_failing_commit_seconds)) texts=""
+  for script in "${scripts[@]}"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      omitted+=("$script")
+      continue
+    fi
+    find_failing_commit "$script" "$pr_base_oid" "$deadline" "$fork_point" "${commits[@]}"
+    echo "$PROGRAM: $failing_commit_text" >&2
+    texts+="
+
+- $failing_commit_text"
+  done
+  remove_test_worktree
+  failing_commit_context="
+
+To find the commit that makes a test fail, \`fix-ci\` ran each of these failed test \
+scripts by itself at several commits, in the top-level directory of a temporary \
+worktree (which \`fix-ci\` has since removed), in an environment that holds \
+$step_env_description.  The worktree had no ignored files, such as build output or \
+local configuration, and no initialized submodules, so a script can fail there for a \
+reason that does not apply in CI:  before you rely on a result, compare the output of \
+the script with the CI log.${texts}"
+  if [ "${#omitted[@]}" -gt 0 ]; then
+    failing_commit_context+="
+
+To limit the time that it takes, \`fix-ci\` did not run these other test scripts that \
+failed:  $(printf '%s\n' "${omitted[@]}" | paste -s -d ',' | sed 's/,/, /g')"
+  fi
 }
 
 # Matches a line of the output of `rerun-failed-ci` that reports a job that a rerun does
@@ -7482,6 +7912,7 @@ lock_dir=""
 cleanup() {
   remove_reformat_worktree
   remove_lint_worktree
+  remove_test_worktree
   rm -rf "$tmp_dir"
   if [ -n "$lock_dir" ]; then
     working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"
@@ -7628,6 +8059,12 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
+  # What precedes `./gradlew` in each command that gradle_command prints:  "build-slot " if
+  # `build-slot` is on the PATH, or else the empty string.
+  gradle_runner=""
+  if command -v build-slot > /dev/null; then
+    gradle_runner="build-slot "
+  fi
   # What gradle_command prints for each Gradle task that failed, as in
   # "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or the empty
   # string if no Gradle task failed.
@@ -7666,20 +8103,33 @@ After you fix the failure, run the task again without any \
 \`--tests\` option to confirm the fix, because the fix might break another test of the \
 task.
 
-While a Gradle task that runs tests is running, do not run another Gradle command in the \
-same directory, and do not edit files or commit there, because a commit hook can run \
-Gradle.  Such a command can rewrite a file that the tests are using, such as a jar file, \
-and then tests fail for a reason that has nothing to do with the code, as with a \
-\`NoClassDefFoundError\`.  Disregard the result of a run that was disturbed that way, \
-and run the task again.  To commit, or to run another task, while a long task runs, run \
+While a Gradle task that runs tests is running, do not start another build in any \
+directory, and do not edit files or commit in the directory where the task runs, because \
+a commit hook can run Gradle.  In the same directory, another build can rewrite a file \
+that the tests are using, such as a jar file, and then tests fail for a reason that has \
+nothing to do with the code, as with a \`NoClassDefFoundError\`.  In another directory, \
+another build can change a sibling directory that both builds use, as when each build of \
+the Checker Framework updates \`../jdk\`, and its load can make a test time out or report \
+a warning that type-checking was slow.  Disregard the result of a run that was disturbed \
+in any of these ways, and run the task again.
+
+To edit files or commit while a long task runs, run \
 the long task in a separate worktree:  commit your own changes first (but not any \
 uncommitted change that was there before you started), make a worktree with \
 \`git worktree add --detach WORKTREE\`, and run the same command, including its \
 variable assignments and arguments, with \`-p WORKTREE\` added after \
 \`./gradlew\`.  Make WORKTREE a new directory beside the working copy, so \
 that a build that uses a sibling directory of the working copy, such as \`../jdk\`, \
-finds it.  When you no longer need the worktree, remove it with \
-\`git worktree remove --force WORKTREE\`."
+finds it.  The worktree has no ignored files, such as local configuration, and no \
+initialized submodules, so the task might fail there although it succeeds in the working \
+copy.  If the task fails for lack of such a file or submodule, copy the file or \
+initialize the submodule, or run the task in the working copy instead.  \
+Gradle writes the test reports of that run under WORKTREE, as in \
+\`WORKTREE/framework/build/test-results/test\`, so read the reports there; those in the \
+working copy are from an earlier run.  When you no longer need the worktree or its test \
+reports, remove it with \`git worktree remove --force WORKTREE\`.  While the long task \
+runs in the worktree, you are permitted to commit in the working copy even if a commit \
+hook runs a build, but do not start any other build."
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
@@ -7744,7 +8194,8 @@ below.
 To regenerate the goals of every test that fails, run in the background, as one job, \
 \`$covgoals_command\`.  If the steps above say to regenerate the goals of only some of \
 the tests, then omit the command for each other test.  \
-Do not run measurements in separate jobs at the same time:  too many builds at once \
+While a measurement runs, do not run any other build, such as another measurement or a \
+Gradle task that reproduces another failure:  too many builds at once \
 make Randoop time out, which changes its coverage.  Each run of the script measures \
 the coverage of its test on each JDK at HEAD (so commit first) and \
 rewrites its file of goals; a run takes 20 minutes or more.  Then check the resulting \
@@ -8263,6 +8714,7 @@ set_other_prs_context
 set_default_branch_context
 set_readable_prs_context
 set_lint_diff_context
+set_jtreg_context
 echo "$PROGRAM: running Claude." >&2
 
 # Mark the current directory as trusted, so that Claude Code does not ask whether to
@@ -8332,6 +8784,15 @@ if [ -n "$saved_logs" ]; then
 These files already hold the logs of failed GitHub Actions jobs; search them rather \
 than fetching those logs again:
 $saved_logs"
+fi
+
+# If this reran a failed step, the output shows which tests fail at HEAD.  Otherwise, the CI
+# logs show which tests failed.  rerun_steps_context does not tell which is the case, because
+# rerun_failed_steps also sets it when it cannot rerun any step.
+if [ -n "$reran_steps_commit" ]; then
+  set_failing_commit_context "${rerun_failure_files[@]}"
+elif [ -n "$saved_logs" ]; then
+  set_failing_commit_context "$tmp_dir"/ci-logs/*.log
 fi
 
 # This file, for Claude Code's suggestions.
@@ -8419,9 +8880,9 @@ test while no other build runs on this machine (\`ps\` shows other builds).  If 
 test then passes, ignore that failure.  If it fails again with the same warning, treat \
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
-${rerun_steps_context}\
+${rerun_steps_context}${failing_commit_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${reformat_context}\
-${merged_context}${other_prs_context}${default_branch_context}${readable_prs_context}
+${merged_context}${jtreg_context}${other_prs_context}${default_branch_context}${readable_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \
