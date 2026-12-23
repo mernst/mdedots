@@ -1611,14 +1611,16 @@ class ShellcheckFilesCommandTest(unittest.TestCase):
         """
     """The output of a run in which `shellcheck` reports problems in ci/test.sh and a.sh."""
 
-    def command(self, output: str, base: str = PREK) -> list[str]:
+    def command(self, output: str, base: str = PREK, files: tuple[str, ...] = ()) -> list[str]:
         """Return the lines that shellcheck_files_command prints.
 
-        The directory in which the hooks ran contains the files "a.sh", "b c.sh", and "ci/test.sh".
+        The directory in which the hooks ran contains the files "a.sh", "b c.sh", and "ci/test.sh",
+        and each file in `files`.
 
         Args:
             output: the output of a run of the hooks, which can be indented
             base: the script that runs every hook
+            files: the names of other files that the directory contains
 
         Returns:
             the lines that shellcheck_files_command prints
@@ -1629,25 +1631,63 @@ class ShellcheckFilesCommandTest(unittest.TestCase):
         program += 'shellcheck_files_command "$@"'
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repo"
-            write_files(toplevel, {"a.sh": "", "b c.sh": "", "ci/test.sh": ""})
+            write_files(toplevel, dict.fromkeys(("a.sh", "b c.sh", "ci/test.sh", *files), ""))
             output_file = Path(directory) / "hooks-1.out"
             output_file.write_text(textwrap.dedent(output), encoding="utf-8")
             return run_bash(program, base, output_file, toplevel)
 
     def test_files(self):
-        """The command names each file that has a problem once, and uses the same program."""
-        arguments = "run shellcheck --files a.sh ci/test.sh"
-        for base, program in (
-            (self.PREK, "prek"),
-            ("pre-commit run --show-diff-on-failure --color=always --all-files", "pre-commit"),
+        """The command names each file that has a problem once."""
+        self.assertEqual(self.command(self.OUTPUT), ["prek run shellcheck --files a.sh ci/test.sh"])
+
+    def test_options(self):
+        """The command keeps each option that does not select files or show a diff."""
+        for base, start in (
+            (
+                "pre-commit run --show-diff-on-failure --color=always --all-files",
+                "pre-commit run --color=always",
+            ),
+            (
+                "pre-commit run --show-diff-on-failure --hook-stage manual -a --config ci/h.yaml",
+                "pre-commit run --hook-stage manual --config ci/h.yaml",
+            ),
         ):
             with self.subTest(base=base):
-                self.assertEqual(self.command(self.OUTPUT, base), [f"{program} {arguments}"])
+                self.assertEqual(
+                    self.command(self.OUTPUT, base),
+                    [f"{start} shellcheck --files a.sh ci/test.sh"],
+                )
+
+    def test_not_all_files(self):
+        """No command is printed if the script selects files, which conflicts with `--files`."""
+        base = "pre-commit run --show-diff-on-failure --from-ref main --to-ref HEAD"
+        self.assertEqual(self.command(self.OUTPUT, base), [])
 
     def test_indented(self):
         """The output can be indented, as `prek` does if there are nested configuration files."""
         output = "x <workspace>\n" + textwrap.indent(textwrap.dedent(self.OUTPUT), "  ")
         self.assertEqual(self.command(output), ["prek run shellcheck --files a.sh ci/test.sh"])
+
+    def test_nested_project(self):
+        """No command is printed if `shellcheck` reports a problem in a nested project.
+
+        `prek` prints the file's path relative to the nested project, so "a.sh" is not the file
+        "a.sh" in the top-level directory.
+        """
+        workspace = "x <workspace>\n" + textwrap.indent(textwrap.dedent(self.OUTPUT), "  ")
+        nested = "x sub\n  - hook id: shellcheck\n\n    In a.sh line 2:\n"
+        self.assertEqual(self.command(nested), [])
+        self.assertEqual(self.command(nested + workspace), [])
+        other = "x sub\n  - hook id: other\n\n    In a.sh line 2:\n"
+        self.assertEqual(
+            self.command(other + workspace), ["prek run shellcheck --files a.sh ci/test.sh"]
+        )
+
+    def test_long_command(self):
+        """No command is printed if it would be long, because it is part of an argument."""
+        names = tuple(f"scripts/a-script-with-a-long-name-{i}.sh" for i in range(200))
+        output = "- hook id: shellcheck\n" + "".join(f"\n  In {name} line 1:\n" for name in names)
+        self.assertEqual(self.command(output, files=names), [])
 
     def test_color(self):
         """An ANSI escape sequence does not hide a file."""
