@@ -1683,6 +1683,291 @@ class CommaSeparatedTest(unittest.TestCase):
                 self.assertEqual(run_bash(program, lines), expected)
 
 
+COVERAGE_GOALS_FUNCTIONS = (
+    "git_operation_in_progress",
+    "remote_branch_commit",
+    "restore_tracked_files",
+    "set_fix_push_target",
+    "push_fix_commit",
+    "coverage_goals_jobs",
+    "ci_build_jobs",
+    "save_failed_step_logs",
+    "jdk_is_installed",
+    "coverage_goals_undetermined_reason",
+    "update_coverage_goals_from_ci",
+)
+"""The names of update_coverage_goals_from_ci and of each function of fix-ci that it calls."""
+
+COVERAGE_GOALS_FILE = "src/systemTest/resources/test-covgoals/JDKTest.covgoals"
+"""The path of a coverage goals file, relative to the top-level directory."""
+
+COVERAGE_GOALS_JOB = "systemTest-jdk9927"
+"""The name of a CI job that uses a JDK that no machine has."""
+
+CURL_STUB = """
+curl() {
+  case "${*: -1}" in
+    */workflow/*/job) printf '%s' "$JOBS" ;;
+    */output/raw/*/0/105) echo "log of step 105" ;;
+    */project/gh/*) echo '{"steps": [{"actions": [
+      {"index": 0, "step": 104, "status": "success"},
+      {"index": 0, "step": 105, "status": "failed"}]}]}' ;;
+    *) return 22 ;;
+  esac
+}
+"""
+"""A shell function that replaces the program `curl`, for the API of CircleCI.
+
+The environment variable JOBS holds the JSON that lists the jobs of the workflow.
+"""
+
+APPLY_COVERAGE_STUB = """\
+#!/bin/bash
+# Supports --ci-log.
+if [ "$1" != --ci-log ] || [ "$(cat "$2")" != "log of step 105" ]; then exit 1; fi
+if grep -q "exclude9927 #" "$3"; then echo "Not changing commented goals"; exit; fi
+if grep -q exclude9927 "$3"; then echo "m(): changed"; sed -i /exclude9927/d "$3"; fi
+"""
+"""A program that replaces Randoop's scripts/apply-coverage-to-goals.py."""
+
+
+class CoverageGoalsFromCiTest(unittest.TestCase):
+    """Tests of update_coverage_goals_from_ci and of the functions that it calls."""
+
+    def setUp(self) -> None:
+        """Create a repository whose current branch has outdated coverage goals."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name)
+        self.toplevel = self.directory / "repo"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.directory / "remote"), cwd=".")
+        self.git("init", "-q", "-b", "main", str(self.toplevel), cwd=".")
+        write_files(
+            self.toplevel,
+            {
+                COVERAGE_GOALS_FILE: "m() exclude9911\nm() exclude9927",
+                "scripts/apply-coverage-to-goals.py": APPLY_COVERAGE_STUB,
+                "src/main/A.java": "class A {}",
+            },
+        )
+        (self.toplevel / "scripts/apply-coverage-to-goals.py").chmod(0o755)
+        self.commit("Base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        write_files(self.toplevel, {"src/main/A.java": "class A { int i; }"})
+        self.commit("Change the main code")
+        self.git("remote", "add", "origin", str(self.directory / "remote"))
+        self.git("push", "-q", "-u", "origin", "feature")
+        self.jobs = {
+            COVERAGE_GOALS_JOB: "failed",
+            "systemTest-jdk9925": "success",
+            "misc": "failed",
+        }
+
+    def git(self, *args: str, cwd: str | None = None) -> str:
+        """Run a git command and return its output.
+
+        Args:
+            args: the arguments of git
+            cwd: the directory in which to run git, or None for the repository under test
+
+        Returns:
+            the standard output, without the final newline
+        """
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=cwd or self.toplevel,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str) -> None:
+        """Commit every change.
+
+        Args:
+            message: the commit message
+        """
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def report(self, default_branch_suffix: str = "") -> str:
+        """Return output of `rerun-failed-ci` that reports a mismatch of coverage goals.
+
+        Args:
+            default_branch_suffix: text at the end of the line about the default branch
+
+        Returns:
+            the output
+        """
+        head = self.git("rev-parse", "HEAD")
+        return (
+            f"CircleCI workflow build: https://app.circleci.com/x (commit {head[:9]})\n"
+            f"  {COVERAGE_GOALS_JOB}: not transient; Gradle task :systemTest failed: X; "
+            "failed tests: RandoopSystemTest.runJDKTest\n"
+            "    first test failure: RandoopSystemTest > runJDKTest: java.lang.AssertionError: "
+            "Excluded methods that are covered (given lines adjust goals in "
+            f"{COVERAGE_GOALS_FILE}): m() include9927\n"
+            f"    on master, the latest {COVERAGE_GOALS_JOB} succeeded "
+            f"(commit {self.base[:9]}, 2026-12-22){default_branch_suffix}"
+        )
+
+    def run_update(self, report: str | None = None, setup: str = "") -> tuple[int, str]:
+        """Run update_coverage_goals_from_ci.
+
+        Args:
+            report: the output of `rerun-failed-ci`, or None for that of self.report()
+            setup: shell commands to run just before the function
+
+        Returns:
+            the exit status, which is 0 if the function exits and 9 if it returns, and
+            everything that the function prints
+        """
+        steps = self.directory / "failed-steps.json"
+        url = "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/ab-12/jobs/123"
+        steps.write_text(json.dumps([{"job": COVERAGE_GOALS_JOB, "url": url}]), encoding="utf-8")
+        jobs = [{"name": name, "status": status} for name, status in self.jobs.items()]
+        variables = {
+            "JOBS": json.dumps({"items": jobs, "next_page_token": None}),
+            "PR": json.dumps(
+                {"headRefOid": self.git("rev-parse", "HEAD"), "headRefName": "feature"}
+            ),
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "rerun_output": self.report() if report is None else report,
+            "failed_steps_file": str(steps),
+            "tmp_dir": str(self.directory),
+            "covgoals_toplevel": str(self.toplevel),
+            "covgoals_methods": "runJDKTest",
+        }
+        program = "\n".join(
+            [
+                "PROGRAM=fix-ci",
+                *map(variable_definition, ("not_transient_line_re", "CIRCLECI_JOB_URL_RE")),
+                variable_definition("AZURE_JOB_URL_RE"),
+                GH_STUB,
+                CURL_STUB,
+                *map(function_definition, COVERAGE_GOALS_FUNCTIONS),
+                setup,
+                "update_coverage_goals_from_ci",
+                "exit 9",
+            ]
+        )
+        result = subprocess.run(
+            ["bash", "-c", program],
+            check=False,
+            cwd=self.toplevel,
+            env=environment_for_other_repository() | variables,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        )
+        return result.returncode, result.stdout
+
+    def assert_not_updated(self, reason: str, result: tuple[int, str]) -> None:
+        """Assert that update_coverage_goals_from_ci returned without a change.
+
+        Args:
+            reason: text that the function must have printed
+            result: the result of run_update
+        """
+        status, output = result
+        self.assertIn(reason, output)
+        self.assertEqual(9, status, output)
+        self.assertEqual("Change the main code", self.git("log", "-1", "--format=%s"))
+        self.assertIn("exclude9927", (self.toplevel / COVERAGE_GOALS_FILE).read_text())
+
+    def test_updates_and_pushes(self) -> None:
+        """The function commits the goals from the log and pushes the commit."""
+        status, output = self.run_update()
+        self.assertEqual(0, status, output)
+        self.assertEqual("m() exclude9911\n", (self.toplevel / COVERAGE_GOALS_FILE).read_text())
+        self.assertEqual("Update coverage goals for JDK 9927", self.git("log", "-1", "--format=%s"))
+        self.assertEqual("", self.git("status", "--porcelain"))
+        self.assertEqual(
+            self.git("rev-parse", "HEAD"),
+            self.git("rev-parse", "feature", cwd=str(self.directory / "remote")),
+        )
+
+    def test_installed_jdk(self) -> None:
+        """A JDK that is installed can be measured."""
+        result = self.run_update(setup="JAVA9927_HOME=/jdk")
+        self.assert_not_updated("JDK 9927 is installed on this machine", result)
+
+    def test_job_of_other_jdk_did_not_succeed(self) -> None:
+        """The CI results do not say what the goals are for a JDK whose job did not run."""
+        self.jobs["systemTest-jdk9921"] = "not_run"
+        self.assert_not_updated("job systemTest-jdk9921, which runs the same", self.run_update())
+
+    def test_no_job_of_other_jdk(self) -> None:
+        """Some job that runs the same tests must succeed."""
+        del self.jobs["systemTest-jdk9925"]
+        self.assert_not_updated("no job that runs the same tests", self.run_update())
+
+    def test_default_branch_failed_the_same_way(self) -> None:
+        """A mismatch that the default branch had might not come from the current branch."""
+        report = self.report(", but it failed the same way at commit 6acf662bd (2026-12-19)")
+        self.assert_not_updated("succeeds on the default branch", self.run_update(report))
+
+    def test_default_branch_changed_goals(self) -> None:
+        """The current branch should merge corrected goals rather than change them."""
+        self.git("checkout", "-q", "main")
+        write_files(self.toplevel, {COVERAGE_GOALS_FILE: "m() exclude9911"})
+        self.commit("Correct the goals")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "feature")
+        self.assert_not_updated("the default branch changed", self.run_update())
+
+    def test_main_code_unchanged(self) -> None:
+        """A branch that does not change the main code does not explain a mismatch."""
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_not_updated("changes no file in src/main", self.run_update())
+
+    def test_ci_tested_another_commit(self) -> None:
+        """The log of another commit can concern other goals."""
+        report = self.report().replace(self.git("rev-parse", "HEAD")[:9], self.base[:9])
+        self.assert_not_updated("which is not HEAD", self.run_update(report))
+
+    def test_commented_goals(self) -> None:
+        """If the script does not change the goals, because of a comment, neither does this."""
+        write_files(self.toplevel, {COVERAGE_GOALS_FILE: "m() exclude9927 # flaky"})
+        self.git("commit", "-q", "-a", "--amend", "--no-edit")
+        self.git("push", "-q", "--force", "origin", "feature")
+        self.assert_not_updated("did not make", self.run_update())
+
+    def test_push_fails(self) -> None:
+        """If the push fails, the function undoes the commit."""
+        hook = self.directory / "remote/hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.assert_not_updated("so this undid it", self.run_update())
+
+    def test_jobs_of_two_builds(self) -> None:
+        """coverage_goals_jobs prints a line for each job."""
+        report = self.report()
+        program = (
+            variable_definition("not_transient_line_re")
+            + "\n"
+            + function_definition("coverage_goals_jobs")
+            + 'coverage_goals_jobs "$1"'
+        )
+        second = report.replace(COVERAGE_GOALS_JOB, "systemTest_jdk9925")
+        self.assertEqual(
+            [
+                f"{COVERAGE_GOALS_JOB}\t{COVERAGE_GOALS_FILE}\t{self.base[:9]}",
+                f"systemTest_jdk9925\t{COVERAGE_GOALS_FILE}\t{self.base[:9]}",
+            ],
+            run_bash(program, f"{report}\n{second}"),
+        )
+
+
 class PullRequest(NamedTuple):
     """An open pull request other than the one that fix-ci fixes.
 
