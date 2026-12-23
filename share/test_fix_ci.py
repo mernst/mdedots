@@ -8,12 +8,13 @@ import functools
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 FIX_CI = Path(__file__).parent / "fix-ci"
 
@@ -2063,6 +2064,416 @@ class ShellcheckFilesCommandTest(unittest.TestCase):
             with self.subTest(name=name):
                 output = f"- hook id: shellcheck\n\n  In a.sh line 1:\n\n  In {name} line 3:\n"
                 self.assertEqual(self.command(output), [])
+
+
+class RecordRerunHookChangesTest(unittest.TestCase):
+    """Tests of record_rerun_hook_changes."""
+
+    SCRIPT = "prek run --all-files --show-diff-on-failure"
+    """The script of the step that runs every hook."""
+
+    JOB_LINE = (
+        "  prek: not transient; formatting check failed: hook ruff-format modified files;"
+        " failed hooks: ruff-format"
+    )
+    """The line of `rerun-failed-ci` that reports that `ruff-format` failed in job "prek"."""
+
+    OUTPUT = """\
+        ruff check.....................Passed
+        ruff format....................Failed
+        - hook id: ruff-format
+        - files were modified by this hook
+
+          1 file reformatted
+        shellcheck.....................Passed
+        """
+    """The output of a rerun in which only `ruff-format` fails."""
+
+    def record(
+        self, output: str = OUTPUT, rerun_output: str = JOB_LINE, script: str = SCRIPT
+    ) -> list[str]:
+        """Return what record_rerun_hook_changes records for the job "prek".
+
+        Args:
+            output: the output of the rerun of the step, which can be indented
+            rerun_output: the output of `rerun-failed-ci`
+            script: the script of the step
+
+        Returns:
+            the patch, the shell, the hooks, the jobs, and then each line of the script, or an empty
+            list if the function records nothing
+        """
+        program = "".join(
+            variable_assignment(name) for name in ("hook_id_re", "hook_only_formatting_line_re")
+        )
+        program += "".join(
+            function_definition(name)
+            for name in (
+                "strip_ansi",
+                "only_hook_modified_files",
+                "hooks_that_modified_files",
+                "failed_hook_ids",
+                "hook_script",
+                "record_rerun_hook_changes",
+            )
+        )
+        program += """
+            rerun_output=$1
+            record_rerun_hook_changes prek "$2" "bash -e {0}" "$3" step-1.patch || exit 0
+            printf '%s\n' "${hook_change_patches[@]}" "${hook_change_shells[@]}" \
+              "${hook_change_hooks[@]}" "${hook_change_jobs[@]}" "${hook_change_scripts[@]}"
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            output_file = Path(directory) / "step-1.out"
+            output_file.write_text(textwrap.dedent(output), encoding="utf-8")
+            return run_bash(program, rerun_output, script, output_file)
+
+    def test_recorded(self):
+        """The recorded script runs only the hook that failed."""
+        self.assertEqual(
+            self.record(),
+            ["step-1.patch", "bash -e {0}", "ruff-format", "prek", f"{self.SCRIPT} ruff-format"],
+        )
+
+    def test_color(self):
+        """An ANSI escape sequence does not hide a hook."""
+        output = "\x1b[2m- hook id: ruff-format\x1b[0m\n"
+        self.assertEqual(self.record(output)[2:3], ["ruff-format"])
+
+    def test_diff(self):
+        """A line of the diff that prek prints after the hooks' output does not name a hook."""
+        output = textwrap.dedent(self.OUTPUT) + "All changes made by hooks:\n- hook id: shfmt\n"
+        self.assertEqual(self.record(output)[2:3], ["ruff-format"])
+
+    def test_other_hook_fails_on_head(self):
+        """Nothing is recorded if a hook that did not fail in CI fails in the rerun."""
+        output = textwrap.dedent(self.OUTPUT) + "shfmt....Failed\n- hook id: shfmt\n"
+        self.assertEqual(self.record(output), [])
+
+    def test_hook_does_not_fail_on_head(self):
+        """Nothing is recorded if the hook that failed in CI is not the one that fails."""
+        self.assertEqual(self.record("shfmt....Failed\n- hook id: shfmt\n"), [])
+
+    def test_other_failure_in_ci(self):
+        """Nothing is recorded if the job has another failure, which the changes do not fix."""
+        for suffix in (", shellcheck", "; error: a.py:3: bad"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.record(rerun_output=self.JOB_LINE + suffix), [])
+
+
+UPSTREAM_MERGE_PROGRAMS = {
+    "gh": """
+        #!/usr/bin/env bash
+        # Applies the `--jq` filter to JSON about the pull request, or prints the log of a CI job.
+        case "$1 $2" in
+          "pr view")
+            head=$(git ls-remote origin refs/heads/feature | cut -f 1)
+            json='{"headRefOid": "'$head'", "headRefName": "feature", "baseRefName": "main",
+              "statusCheckRollup": [
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]}' ;;
+          "repo view") json='{"url": "'$(git remote get-url origin)'"}' ;;
+          "run view")
+            for file in $CI_DIFF_FILES; do echo "diff --git a/$file b/$file"; done
+            exit ;;
+          *) exit 1 ;;
+        esac
+        while [ "$#" -gt 0 ] && [ "$1" != --jq ]; do shift; done
+        jq -r "${2:-.}" <<< "$json"
+        """,
+    "rerun-failed-ci": """
+        #!/usr/bin/env bash
+        # Reports the failed jobs and steps that environment variables hold.
+        if [ "$1" = --help ]; then
+          echo "--exit-5-if-blocked --failed-steps-file"
+          exit
+        fi
+        while [ "$1" != --failed-steps-file ]; do shift; done
+        printf '%s' "$FAILED_STEPS" > "$2"
+        printf '%s' "$RERUN_OUTPUT"
+        exit 4
+        """,
+    "git-pull-upstream": """
+        #!/usr/bin/env bash
+        git fetch -q origin && git merge -q --no-edit origin/main && git push -q origin feature
+        """,
+    "prek": """
+        #!/usr/bin/env bash
+        # Runs one hook, which replaces "ugly" by "pretty" in each Python file.
+        if ! grep -q ugly ./*.py; then exit; fi
+        sed -i.bak s/ugly/pretty/ ./*.py
+        rm -f ./*.bak
+        echo "- hook id: ruff-format"
+        exit 1
+        """,
+    "compile-project": """
+        #!/usr/bin/env bash
+        # Formats as `prek` does.
+        cd "$2" && { prek || true; }
+        """,
+    "claude": """
+        #!/usr/bin/env bash
+        echo "CLAUDE RUNS"
+        """,
+}
+"""Stubs of the programs that fix-ci runs, indexed by the program's name."""
+
+
+class UpstreamMergeTest(unittest.TestCase):
+    """Tests of the hooks' changes after `git-pull-upstream` changes the pull request's branch.
+
+    Each test runs all of fix-ci, with stubs of the programs that access the network.  In CI, a hook
+    modified files.
+    """
+
+    HOOK_LINE = RecordRerunHookChangesTest.JOB_LINE + "\n"
+    """The line of `rerun-failed-ci` that reports that `ruff-format` failed in job "prek"."""
+
+    BUILD_LINE = "  build: not transient; error: src/A.java:12: error: cannot find symbol\n"
+    """The line of `rerun-failed-ci` that reports that job "build" failed."""
+
+    FILES: ClassVar[dict[str, str]] = {
+        "a.py": "pretty",
+        "b.py": "pretty",
+        "c.py": "pretty\n\n\n\npretty",
+        "build.sh": "grep -q good config.txt",
+        "config.txt": "bad",
+        "prek.toml": "",
+    }
+    """The files on the default branch when the pull request's branch starts."""
+
+    def setUp(self) -> None:
+        """Create an empty repository, its remote, and the stubs."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name).resolve()
+        self.toplevel = self.directory / "repo"
+        self.programs = self.directory / "bin"
+        self.programs.mkdir()
+        for name, text in UPSTREAM_MERGE_PROGRAMS.items():
+            program = self.programs / name
+            program.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
+            program.chmod(0o755)
+        for name in ("bash", "git", "jq"):
+            program_path = shutil.which(name)
+            if program_path is None:
+                self.skipTest(f"{name} is not on the PATH")
+            (self.programs / name).symlink_to(program_path)
+        # The home directory and the PATH hide the configuration and the programs of the user.
+        self.environment = environment_for_other_repository() | {
+            "HOME": str(self.directory),
+            "PATH": f"{self.programs}:/usr/bin:/bin",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        self.git("init", "-q", "--bare", "-b", "main", "remote", cwd=self.directory)
+        self.git("init", "-q", "-b", "main", "repo", cwd=self.directory)
+        self.git("remote", "add", "origin", str(self.directory / "remote"))
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        """Run a git command and return its output.
+
+        Args:
+            args: the arguments of git
+            cwd: the directory in which to run git, or None for the repository under test
+
+        Returns:
+            the standard output, without the final newline
+        """
+        return subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            check=True,
+            cwd=cwd or self.toplevel,
+            env=self.environment,
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def push_commit(self, branch: str, files: dict[str, str]) -> None:
+        """Commit files to the current branch, and push it.
+
+        Args:
+            branch: the name of the current branch
+            files: a map from the path of each file to its new contents
+        """
+        write_files(self.toplevel, files)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"Change {branch}")
+        self.git("push", "-q", "-u", "origin", branch)
+
+    def run_fix_ci(
+        self,
+        base: dict[str, str],
+        feature: dict[str, str],
+        upstream: dict[str, str],
+        ci_diff_files: str,
+        rerun_output: str = HOOK_LINE,
+    ) -> str:
+        """Run fix-ci on a pull request.
+
+        Args:
+            base: the files that differ from FILES where the pull request's branch starts
+            feature: the files that the pull request changes
+            upstream: the files that the default branch changes after the pull request's CI run
+            ci_diff_files: the files that the hook modified in CI, separated by spaces
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            everything that fix-ci prints, which contains "CLAUDE RUNS" if it runs Claude Code
+        """
+        self.push_commit("main", self.FILES | base)
+        self.git("checkout", "-q", "-b", "feature")
+        self.push_commit("feature", feature)
+        self.git("checkout", "-q", "main")
+        self.push_commit("main", upstream)
+        self.git("checkout", "-q", "feature")
+        job_url = "https://github.com/ORG/REPO/actions/runs/1/job"
+        steps = [
+            {
+                "job": "prek",
+                "url": f"{job_url}/2",
+                "step": "Run j178/prek-action@v3.1.2",
+                "shell": None,
+                "script": None,
+            }
+        ]
+        if self.BUILD_LINE in rerun_output:
+            steps.append(
+                {
+                    "job": "build",
+                    "url": f"{job_url}/3",
+                    "step": "Build",
+                    "shell": "bash -e {0}",
+                    "script": "sh ./build.sh",
+                }
+            )
+        return subprocess.run(
+            ["bash", FIX_CI],
+            check=False,
+            cwd=self.toplevel,
+            env=self.environment
+            | {
+                "CI_DIFF_FILES": ci_diff_files,
+                "FAILED_STEPS": json.dumps(steps),
+                "RERUN_OUTPUT": rerun_output,
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        ).stdout
+
+    def pushed_file(self, path: str) -> str:
+        """Return the contents of a file on the pull request's branch in the remote.
+
+        Args:
+            path: the file's path relative to the top-level directory
+
+        Returns:
+            the contents, without the final newline
+        """
+        return self.git("show", f"feature:{path}", cwd=self.directory / "remote")
+
+    def pushed_message(self) -> str:
+        """Return the message of the head commit of the pull request's branch in the remote.
+
+        Returns:
+            the first line of the message
+        """
+        return self.git("log", "-1", "--format=%s", "feature", cwd=self.directory / "remote")
+
+    def assert_fixed(self, output: str) -> None:
+        """Assert that fix-ci pushed the hook's changes and did not run Claude Code.
+
+        Args:
+            output: everything that fix-ci printed
+        """
+        self.assertEqual(self.pushed_message(), "Apply the changes of hook ruff-format", output)
+        self.assertEqual(self.pushed_file("a.py"), "pretty", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+
+    def assert_not_committed(self, output: str) -> None:
+        """Assert that fix-ci did not push the hook's changes and ran Claude Code.
+
+        Args:
+            output: everything that fix-ci printed
+        """
+        self.assertIn("did not commit the changes of hook ruff-format", output)
+        self.assertEqual(self.pushed_file("a.py"), "ugly", output)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_merge_fixes_other_job(self):
+        """Claude Code does not run if the merge fixed each job other than the hook's."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "good"},
+            ci_diff_files="a.py",
+            rerun_output=self.BUILD_LINE + self.HOOK_LINE,
+        )
+        self.assert_fixed(output)
+
+    def test_other_job_still_fails(self):
+        """Claude Code runs if another job's step fails on HEAD."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "still bad"},
+            ci_diff_files="a.py",
+            rerun_output=self.BUILD_LINE + self.HOOK_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_merge_fixes_file(self):
+        """The changes are pushed if the merge changed a file that the hook modified only in CI."""
+        output = self.run_fix_ci(
+            base={"b.py": "ugly"},
+            feature={"a.py": "ugly"},
+            upstream={"b.py": "pretty"},
+            ci_diff_files="a.py b.py",
+        )
+        self.assert_fixed(output)
+
+    def test_unchanged_file_not_modified(self):
+        """Nothing is pushed if the hook leaves alone a file that it modified in CI.
+
+        The merge did not change the file, so the hook's version must differ from that in CI.
+        """
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "good"},
+            ci_diff_files="a.py b.py",
+        )
+        self.assert_not_committed(output)
+        self.assertIn("did not modify on this machine:  b.py", output)
+
+    def test_merge_breaks_file(self):
+        """Nothing is pushed if the hook modifies a file that the pull request does not change."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"b.py": "ugly"},
+            ci_diff_files="a.py",
+        )
+        self.assert_not_committed(output)
+        self.assertEqual(self.pushed_file("b.py"), "ugly")
+
+    def test_merge_breaks_file_of_pull_request(self):
+        """The changes are pushed if the merge broke a file that the pull request changes."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly", "c.py": "new\n\n\n\npretty"},
+            upstream={"c.py": "pretty\n\n\n\nugly"},
+            ci_diff_files="a.py",
+        )
+        self.assert_fixed(output)
+        self.assertEqual(self.pushed_file("c.py"), "new\n\n\n\npretty")
 
 
 class CommaSeparatedTest(unittest.TestCase):
