@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from typing import ClassVar, NamedTuple
 
@@ -1804,7 +1805,7 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
     def run_failed_task_instead(
         self,
         script: str,
-        properties: dict[str, str],
+        properties: Mapping[str, str | None],
         url: str | None = FAILED_STEP["url"],
         urls: dict[str, str] | None = None,
     ) -> list[str]:
@@ -1815,7 +1816,8 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         Args:
             script: the script of the failed step
             properties: the value of the Gradle property "v" in the CI configuration of each job,
-                indexed by the job's name
+                indexed by the job's name; if a value is None, an expression gives the job's whole
+                environment, so fix-ci cannot read it
             url: the URL of each failed step, except those in `urls`
             urls: the URL of the failed step of some of the jobs, indexed by the job's name
 
@@ -1825,7 +1827,12 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         """
         workflow = {
             "jobs": {
-                job: {"env": {"ORG_GRADLE_PROJECT_v": value}, "steps": [{"run": script}]}
+                job: {
+                    "env": "${{ fromJSON(needs.setup.outputs.env) }}"
+                    if value is None
+                    else {"ORG_GRADLE_PROJECT_v": value},
+                    "steps": [{"run": script}],
+                }
                 for job, value in properties.items()
             }
         }
@@ -1912,6 +1919,20 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 )
                 self.assertIn("configuration sets for `a`, so it used those of", self.note)
 
+    def test_partly_unreadable_configuration(self):
+        """run_failed_task_instead does not run the task if it cannot read one job's properties."""
+        for properties in ({"a": None, "b": "17"}, {"b": "17", "a": None}):
+            with self.subTest(properties=properties):
+                self.assertEqual(self.run_failed_task_instead("./gradlew test", properties), [])
+                self.assertIn("configuration sets for `a`, so determine them", self.note)
+
+    def test_partly_unknown_configuration_without_task(self):
+        """If run_failed_task_instead does not run the task, it names each unknown job."""
+        urls = {"a": "https://dev.azure.com/ORG/PROJECT/_build/results"}
+        properties = {"a": "17", "b": "17", "c": "21"}
+        self.assertEqual(self.run_failed_task_instead("./gradlew test", properties, urls=urls), [])
+        self.assertIn("configuration sets for `a`, so determine them", self.note)
+
     def test_undetermined_variable(self):
         """run_failed_task_instead omits an undetermined variable that is not a Gradle property."""
         self.assertEqual(
@@ -1923,13 +1944,18 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
 class DistinctStepsTest(unittest.TestCase):
     """Tests of distinct_jq, which rerun_failed_steps uses to run each distinct script once."""
 
-    def distinct_jobs(self, script: str) -> list[list[str]]:
+    def distinct_jobs(
+        self,
+        script: str,
+        azure_shell: str = "/usr/bin/bash {0}",
+        circleci_shell: str = "/bin/bash -eo pipefail {0}",
+    ) -> list[list[str]]:
         """Return the jobs that share each run of a script that two jobs ran.
 
         Args:
-            script: the script of the failed step of job "azure", whose shell is
-                "/usr/bin/bash {0}", and of job "circleci", whose shell is
-                "/bin/bash -eo pipefail {0}"
+            script: the script of the failed step of job "azure" and of job "circleci"
+            azure_shell: the shell of the failed step of job "azure"
+            circleci_shell: the shell of the failed step of job "circleci"
 
         Returns:
             the names of the jobs that share each run
@@ -1940,10 +1966,7 @@ class DistinctStepsTest(unittest.TestCase):
         assert match is not None
         steps = [
             {"job": job, "url": job, "step": "Run", "shell": shell, "script": script}
-            for job, shell in (
-                ("azure", "/usr/bin/bash {0}"),
-                ("circleci", "/bin/bash -eo pipefail {0}"),
-            )
+            for job, shell in (("azure", azure_shell), ("circleci", circleci_shell))
         ]
         output = subprocess.run(
             ["jq", "-c", "--arg", "tasks", "", match.group(1)],
@@ -1977,6 +2000,27 @@ class DistinctStepsTest(unittest.TestCase):
         ):
             with self.subTest(script=script):
                 self.assertEqual(self.distinct_jobs(script), [["azure"], ["circleci"]])
+
+    def test_startup_files(self):
+        """A shell that reads startup files, which can change PATH, differs from other shells."""
+        other_shell = "/bin/bash -eo pipefail {0}"
+        for script in ("./gradlew build", "export A=1 && ./gradlew build"):
+            for shell in ("bash -l {0}", "bash -el {0}", "bash --login -e {0}", "bash -i {0}"):
+                with self.subTest(script=script, shell=shell):
+                    separate = [["azure"], ["circleci"]]
+                    self.assertEqual(self.distinct_jobs(script, shell, other_shell), separate)
+                    self.assertEqual(self.distinct_jobs(script, other_shell, shell), separate)
+                    self.assertEqual(
+                        self.distinct_jobs(script, shell, f"/bin/{shell}"), [["azure", "circleci"]]
+                    )
+
+    def test_no_startup_files(self):
+        """An option that only resembles `-l` or `-i` does not make a shell differ from others."""
+        for shell in ("bash --noprofile --norc -eo pipefail {0}", "bash -e -o ignoreeof {0}"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.distinct_jobs("./gradlew build", shell), [["azure", "circleci"]]
+                )
 
 
 class GradleCommandTest(unittest.TestCase):
