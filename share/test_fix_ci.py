@@ -3000,7 +3000,7 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
     """A method whose name is longer than the text that `rerun-failed-ci` reports."""
 
     def setUp(self) -> None:
-        """Create a repository in which HEAD corrects the goals of each method but n()."""
+        """Create a repository whose goals file excludes methods m() and n()."""
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
         self.directory = Path(temporary_directory.name)
@@ -3011,9 +3011,7 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         write_files(
             self.toplevel,
             {
-                COVERAGE_GOALS_FILE: (
-                    f"C.m(A, B) exclude17+\n{self.LONG_METHOD} exclude\nC.n() exclude"
-                ),
+                COVERAGE_GOALS_FILE: "C.m() exclude\nC.n() exclude",
                 # JSON is a subset of YAML.
                 CIRCLECI_CONFIG: json.dumps(config),
                 "test.sh": "#!/bin/sh\necho 'test.sh: line 3: xvfb-run: command not found'\nexit 1",
@@ -3024,8 +3022,6 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
             (self.toplevel / program).chmod(0o755)
         self.commit()
         self.tested = self.git("rev-parse", "HEAD")
-        write_files(self.toplevel, {COVERAGE_GOALS_FILE: "C.n() exclude"})
-        self.commit()
 
     def git(self, *args: str) -> str:
         """Run a git command in the repository and return its output.
@@ -3050,7 +3046,7 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
     def commit(self) -> None:
         """Commit every change."""
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", "Commit")
+        self.git("commit", "-q", "--allow-empty", "-m", "Commit")
 
     def report(self, methods: str = "C.m(A, B) include25") -> str:
         """Return output of `rerun-failed-ci` that reports a mismatch in one job of each service.
@@ -3087,21 +3083,20 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         program = (
             variable_assignment("not_transient_line_re")
             + function_definition("coverage_goals_test_methods")
+            + function_definition("coverage_goal")
             + function_definition("coverage_goals_corrected")
             + 'rerun_output=$1; if coverage_goals_corrected "$PWD"; then echo yes; fi'
         )
         return run_bash(program, report, cwd=self.toplevel) == ["yes"]
 
     def test_corrected(self) -> None:
-        """HEAD corrects the goals if it changes the goal of each method."""
+        """HEAD corrects the goals if the goal of each method agrees with the coverage in CI."""
         expected = f"(given lines adjust goals in {COVERAGE_GOALS_FILE}):"
         for methods, result in (
             ("C.m(A, B) include25", True),
             ("C.m(A, B) include25 C.m(A, B) include25", True),
             ("C.n() include25", False),
             ("C.m(A, B) include25 C.n() include25", False),
-            # The goals file has no line about the method.
-            ("C.m(A) include25", False),
             # The list is incomplete.
             ("C.m(A, B) include25 C.k(", False),
             # The list might be incomplete, because the message has 5 lines, which is the most
@@ -3115,11 +3110,47 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
             with self.subTest(methods=methods):
                 self.assertEqual(self.corrected(self.report(methods)), result)
 
-    def test_unknown_commit(self) -> None:
-        """The goals that CI tested must be known."""
-        report = self.report()
-        self.assertFalse(self.corrected(report.replace(f" (commit {self.tested[:9]})", "")))
-        self.assertFalse(self.corrected(report.replace(self.tested[:9], "123456789")))
+    def test_applicable_goal(self) -> None:
+        """The goal that agrees with the coverage must be the one that applies to the CI's JDK."""
+        for goals, coverage, result in (
+            # The default goal is "include".
+            ("", "include25", True),
+            ("", "exclude25", False),
+            ("C.m(A) exclude", "include25", True),
+            ("C.m() exclude", "include25", False),
+            ("C.m() exclude", "exclude25", True),
+            ("C.m() ignore", "include25", True),
+            ("C.m() ignore", "exclude25", True),
+            # A goal for another JDK does not apply.
+            ("C.m() exclude\nC.m() include11", "include25", False),
+            ("C.m() exclude11", "include25", True),
+            ("C.m() exclude25", "include25", False),
+            ("C.m() exclude24-", "include25", True),
+            ("C.m() exclude25-", "include25", False),
+            ("C.m() exclude26-", "include25", False),
+            ("C.m() exclude24+", "include25", False),
+            ("C.m() exclude25+", "include25", False),
+            ("C.m() exclude26+", "include25", True),
+            ("C.m() exclude9+", "include25", False),
+            # The most specific goal takes precedence, regardless of the order of the lines.
+            ("C.m() exclude\nC.m() include17+", "include25", True),
+            ("C.m() include17+\nC.m() exclude", "include25", True),
+            ("C.m() exclude17+\nC.m() include25", "include25", True),
+            ("C.m() include25\nC.m() exclude17+", "include25", True),
+            # A comment is not a goal.
+            ("C.m() exclude # C.m() include25", "include25", False),
+            ("# C.m() exclude", "include25", True),
+        ):
+            with self.subTest(goals=goals, coverage=coverage):
+                write_files(self.toplevel, {COVERAGE_GOALS_FILE: f"{goals}\nC.k() exclude"})
+                self.commit()
+                self.assertEqual(self.corrected(self.report(f"C.m() {coverage}")), result)
+
+    def test_no_goals_file(self) -> None:
+        """HEAD must have the goals file."""
+        self.git("rm", "-q", COVERAGE_GOALS_FILE)
+        self.commit()
+        self.assertFalse(self.corrected(self.report()))
 
     def test_other_failure(self) -> None:
         """Each failure must be a mismatch of coverage goals."""
@@ -3189,7 +3220,7 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         self.assertEqual(0, status, output)
 
     def test_uncorrected_goals(self) -> None:
-        """If the test succeeds but the goals did not change, Claude Code runs."""
+        """If the test succeeds but a goal disagrees with the coverage in CI, Claude Code runs."""
         status, output = self.rerun_failed_steps(self.report("C.n() include25"))
         self.assertIn("runJDKTest` succeeded on HEAD", output)
         self.assertNotIn("does not run Claude", output)
