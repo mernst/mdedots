@@ -173,7 +173,8 @@
 #  * If some script fails, or some job's formatting check failed and this did not run
 #    the Gradle tasks of the formatting checks, this runs Claude Code, unless it pushes
 #    the changes of hooks and they fix every failure (see "Committing the changes of
-#    hooks" below).
+#    hooks" below), or unless the merge corrected Randoop's coverage goals (see "Coverage
+#    goals" below).
 #    It gives Claude Code each script that failed, the end of each one's output, and the
 #    file that holds each one's whole output.  If this ran the Gradle tasks of the
 #    formatting checks and they succeeded, it tells Claude Code that the formatting
@@ -623,6 +624,19 @@
 #    nondeterministic, and new goals could make a job fail that now succeeds.
 # Otherwise, this says on standard error which condition does not hold.  If the push
 # fails, this undoes the commit and tells Claude Code so.
+#
+# If `git-pull-upstream` changed the pull request's branch, the merge might have corrected
+# the goals.  So this exits without running Claude Code, and you can run this command again
+# after the new CI run finishes, if all of the following hold:
+#  * Each failure that `rerun-failed-ci` reports as not transient is such a mismatch.
+#  * `git-pull-upstream` did not fail.
+#  * For each method that `rerun-failed-ci` lists, the lines about the method in the goals
+#    file differ between the commit that CI tested and HEAD.
+#  * Each failed step's script that this reran (see "Rerunning the failed steps" above)
+#    either succeeded on HEAD or stopped because this machine lacks a program, and in the
+#    latter case the failed test, which this ran in place of the script, succeeded.
+# A successful test alone would not show that the merge fixed the failure, because the
+# coverage is not deterministic.
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -5037,6 +5051,8 @@ missing_program_note=""
 # The file that holds the output of the Gradle task that run_failed_task_instead ran, or
 # the empty string if it ran none.
 missing_program_task_output=""
+# True if run_failed_task_instead ran a Gradle task, and the task succeeded.
+missing_program_task_succeeded=false
 
 # Handles a failed step whose script failed on this machine because this machine lacks a
 # program that the CI machine has, as missing_program_line printed it in $2, such as
@@ -5058,15 +5074,17 @@ missing_program_task_output=""
 # under step_runner and in the environment step_env, to which it adds the assignments whose
 # values job_exports determines, which must be the same for every one of those jobs for
 # which job_exports succeeds.
-# It sets missing_program_task_output to file $4, and missing_program_note to text that
-# gives the line $2, the command, and its result.  Otherwise, it sets
-# missing_program_task_output to the empty string, and missing_program_note to text that
+# It sets missing_program_task_output to file $4, missing_program_task_succeeded to true if
+# the task succeeded and false if not, and missing_program_note to text that gives the
+# line $2, the command, and its result.  Otherwise, it sets missing_program_task_output to
+# the empty string, missing_program_task_succeeded to false, and missing_program_note to text that
 # gives the line $2 and tells Claude Code to determine some other way whether the CI
 # failure recurs.  If this shell receives a signal while the Gradle task runs, this exits,
 # as run_step does.
 run_failed_task_instead() {
   local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
   missing_program_task_output=""
+  missing_program_task_succeeded=false
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   local job line arguments all_arguments="" job_step_count other_steps=false
   local job_assignments first_job=true assignments="" exports=()
@@ -5156,6 +5174,7 @@ set.$undetermined_note"
   status=$?
   if [ "$status" -eq 0 ]; then
     result="succeeded on HEAD"
+    missing_program_task_succeeded=true
   else
     if step_timed_out "$status" "$start_seconds"; then
       timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` \
@@ -5222,6 +5241,63 @@ coverage_goals_test_methods() {
     return 1
   fi
   sed '/^$/d' <<< "$methods" | sort -u
+}
+
+# Returns 0 if HEAD has other coverage goals than the commit that CI tested for each method
+# of each mismatch that $rerun_output, the output of `rerun-failed-ci`, reports.  That is,
+# coverage_goals_test_methods returns status 0 for $rerun_output, and for each method that
+# a line "    first test failure: ..." lists, such as "TreeMap.firstKey()" in
+# "... (given lines adjust goals in FILE): TreeMap.firstKey() include25", the lines of FILE
+# that start with the method differ between HEAD and the commit in the line that names the
+# job's build, as in "CircleCI workflow build: https://... (commit c007ef7cc)".  $1 is the
+# top-level directory of the working copy.  Returns 1 otherwise, as when this cannot read
+# the commit or the whole list of methods.
+coverage_goals_corrected() {
+  local line commit="" file rest method old new
+  local build_re='^[^ ].*: https://[^ ]+ \(commit ([0-9a-f]+)\)$'
+  local list_re='^ *(Expected methods not covered|Excluded methods that are covered) \(given lines adjust goals in ([^() ]+)\):(.*)$'
+  local method_re='^ +([^ ()]+\([^()]*\)) (include|exclude)[0-9]+(.*)$'
+  coverage_goals_test_methods "$rerun_output" > /dev/null || return 1
+  while IFS= read -r line; do
+    if [[ $line =~ ^[^\ ] ]]; then
+      commit=""
+      if [[ $line =~ $build_re ]]; then
+        commit=${BASH_REMATCH[1]}
+      fi
+    fi
+    if [[ $line != "    first test failure: "* ]]; then
+      continue
+    fi
+    # `rerun-failed-ci` truncates the text after "    first test failure: " to 1000
+    # characters, so a longer line might omit a method.
+    if [ -z "$commit" ] || [ "${#line}" -ge 1000 ]; then
+      return 1
+    fi
+    file=""
+    rest=${line#*java.lang.AssertionError: }
+    while [ -n "$rest" ]; do
+      # A list of methods that should be covered can precede a list of methods that should
+      # not.
+      if [[ $rest =~ $list_re ]]; then
+        file=${BASH_REMATCH[2]}
+        rest=${BASH_REMATCH[3]}
+        # Each list must name a method.
+        [[ $rest =~ $method_re ]] || return 1
+      elif [ -n "$file" ] && [[ $rest =~ $method_re ]]; then
+        method=${BASH_REMATCH[1]}
+        rest=${BASH_REMATCH[3]}
+        old=$(git -C "$1" show "$commit:$file" 2> /dev/null) || return 1
+        new=$(git -C "$1" show "HEAD:$file" 2> /dev/null) || return 1
+        old=$(METHOD="$method " awk 'index($0, ENVIRON["METHOD"]) == 1' <<< "$old")
+        new=$(METHOD="$method " awk 'index($0, ENVIRON["METHOD"]) == 1' <<< "$new")
+        if [ "$old" = "$new" ]; then
+          return 1
+        fi
+      else
+        return 1
+      fi
+    done
+  done <<< "$rerun_output"
 }
 
 # Text for Claude Code that says that the pull request's branch changed while
@@ -5411,7 +5487,10 @@ rerun_failure_files=()
 # steps it does not rerun passed in the new CI run, or if this cannot learn the failed
 # steps, exits with status 0, because the new CI run will show whether the failures
 # recur; but if `git-pull-upstream` failed (pull_upstream_context is set), sets
-# rerun_steps_context instead, so that Claude Code runs.  If some script fails, if some
+# rerun_steps_context instead, so that Claude Code runs.  It likewise exits with status 0 if
+# coverage_goals_corrected returns 0 and each script that fails does so because this
+# machine lacks a program and the Gradle task that run_failed_task_instead runs succeeds.
+# Otherwise, if some script fails, if some
 # job's formatting check failed and this did not run those Gradle tasks, or if this does
 # not rerun some failed step for another reason, sets rerun_steps_context.  If a script
 # changes the working copy, HEAD, the branch that HEAD names, or the repository's
@@ -5717,6 +5796,9 @@ If no failure recurs, change no code."
   local n=0 step_json state_before
   # The number of scripts that failed whose changes record_rerun_hook_changes recorded.
   local recorded_count=0
+  # The number of scripts that failed because this machine lacks a program, and in place of
+  # which a Gradle task succeeded.
+  local task_succeeded_count=0
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # True if this ran the script of step "formatting check", which runs formatting_tasks.
@@ -5791,6 +5873,7 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
     status=$?
     missing_program_note=""
     missing_program_task_output=""
+    missing_program_task_succeeded=false
     if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
       && missing_line=$(missing_program_line "$step_output_file"); then
       run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
@@ -5843,6 +5926,9 @@ $restored_files
         "$(< "$script_file")" "$shell" "$step_output_file" "$tmp_dir/step-$n.patch"; then
       recorded_count=$((recorded_count + 1))
     fi
+    if [ "$missing_program_task_succeeded" = true ]; then
+      task_succeeded_count=$((task_succeeded_count + 1))
+    fi
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("${missing_program_task_output:-$step_output_file}")
@@ -5860,6 +5946,12 @@ It failed with exit status $status$timeout_note.${hook_note:-  }File $step_outpu
 holds its output.${missing_program_note}")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
+  if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
+    && [ -z "$pull_upstream_context" ] && coverage_goals_corrected "$toplevel"; then
+    echo "$PROGRAM: the only failures that are not transient are mismatches of coverage goals, HEAD has other goals for those methods than the commit that CI tested, and the failed tests succeed on HEAD, so this does not run Claude." >&2
+    echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
+    exit 0
+  fi
   # The scripts that this reran, for Claude Code.  If quick_jobs_note is set, this
   # disregarded the quick jobs, which passed in the new CI run, and reran the failed
   # steps of the other jobs.
