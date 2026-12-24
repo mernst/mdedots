@@ -152,7 +152,9 @@
 # count as the same shell for a script that is one simple command, such as
 # "./checker/bin-devel/test-typecheck-part2.sh", whose words contain only letters,
 # digits, and the characters "_./:=,+@%-" and whose first word is not a command that
-# POSIX shells implement differently, such as `time`, `source`, or `echo`.  Every POSIX
+# POSIX shells implement differently, such as `time`, `source`, or `echo`.  One or more
+# commands `export NAME=VALUE &&` can precede the simple command, as in "export
+# ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh".  Every POSIX
 # shell runs such a script in the same way, whatever its options, such as "-e" and "-o
 # pipefail".  For example, this runs that script only once for a GitHub Actions job
 # that runs it with the shell "sh -e {0}" and a CircleCI job that runs it with the
@@ -209,8 +211,11 @@
 #    configuration sets for the step (if it does so alike for each job).  (If this finds
 #    such a Gradle property but does not determine its value, as when the value comes from
 #    the job's matrix, or when a repository script and the CI configuration give different
-#    values, or if this does not find the step in the CI configuration, as for Azure
-#    Pipelines, then this does not run the task.)  It gives Claude Code the line that shows the
+#    values, then this does not run the task.  Nor does it run the task if it does not
+#    find the step of any of the jobs in the CI configuration, as for Azure Pipelines.  If
+#    it finds the step of only some of the jobs, as when a CircleCI job and an Azure
+#    Pipelines job ran the same script, it runs the task as for those jobs, and it names
+#    the other jobs to Claude Code.)  It gives Claude Code the line that shows the
 #    missing program, the command, its exit status, the end of its output in place of the
 #    end of the script's output, and the file that holds its output.  If this does not run
 #    such a task, it gives Claude Code the line and tells it to determine some other way
@@ -5045,12 +5050,14 @@ missing_program_task_output=""
 # them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
 # has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
 # of a job, not of a step), the command does not match `risky` (which risky_jq defines,
-# as for a script that publishes), job_exports succeeds and determines the value of each
-# Gradle property that it prints (because without a property that CI set, the task can run
-# differently than in CI, as on another JDK), and directory $3 holds an executable `gradlew`, then this runs
+# as for a script that publishes), job_exports succeeds for at least one of those jobs and
+# determines the value of each Gradle property that it prints (because without a property
+# that CI set, the task can run differently than in CI, as on another JDK), and directory $3
+# holds an executable `gradlew`, then this runs
 # `./gradlew` with those arguments in directory $3, as rerun_failed_steps runs a script:
 # under step_runner and in the environment step_env, to which it adds the assignments whose
-# values job_exports determines, which must be the same for every one of those jobs.
+# values job_exports determines, which must be the same for every one of those jobs for
+# which job_exports succeeds.
 # It sets missing_program_task_output to file $4, and missing_program_note to text that
 # gives the line $2, the command, and its result.  Otherwise, it sets
 # missing_program_task_output to the empty string, and missing_program_note to text that
@@ -5063,7 +5070,9 @@ run_failed_task_instead() {
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   local job line arguments all_arguments="" job_step_count other_steps=false
   local job_assignments first_job=true assignments="" exports=()
-  local undetermined undetermined_note="" unknown_configuration=false
+  local undetermined undetermined_note=""
+  # The jobs for which job_exports fails, one per line, and what it prints for one of them.
+  local unknown_jobs="" unknown_assignments="" unknown_jobs_text unknown_jobs_note=""
   while IFS= read -r job; do
     # failed_steps_file is set by the code that runs `rerun-failed-ci`.
     job_step_count=$(jq --arg job "$job" '[.[]? | select(.job == $job)] | length' \
@@ -5071,8 +5080,11 @@ run_failed_task_instead() {
     if [ "$job_step_count" != 1 ]; then
       other_steps=true
     fi
-    job_assignments=$(job_exports "$job") || unknown_configuration=true
-    if [ "$first_job" = true ]; then
+    if ! job_assignments=$(job_exports "$job"); then
+      # Use the assignments of the other jobs, if any.
+      unknown_jobs+="$job"$'\n'
+      unknown_assignments=$job_assignments
+    elif [ "$first_job" = true ]; then
       assignments=$job_assignments
       first_job=false
     elif [ "$job_assignments" != "$assignments" ]; then
@@ -5085,6 +5097,9 @@ run_failed_task_instead() {
       fi
     done <<< "$rerun_output"
   done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
+  if [ "$first_job" = true ]; then
+    assignments=$unknown_assignments
+  fi
   all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u)
   missing_program_note="  The end of its output shows that it failed because this \
 machine lacks a program that the CI machine has:
@@ -5102,10 +5117,16 @@ the tests that failed in CI, and its failure tells nothing about the CI failure.
 which the script or the CI configuration sets, so determine it from the scripts, the CI \
 configuration, and the CI job's log."
   fi
-  if [ "$unknown_configuration" = true ]; then
+  if [ "$first_job" = true ]; then
     undetermined_note+="  \`fix-ci\` could not determine which Gradle properties the CI \
 configuration sets for the script, so determine them from the CI configuration and the CI \
 job's log."
+  elif [ -n "$unknown_jobs" ]; then
+    # shellcheck disable=SC2016 # The backticks are Markdown.
+    unknown_jobs_text=$(sed -e '/^$/d' -e 's/.*/`&`/' <<< "$unknown_jobs" | comma_separated)
+    unknown_jobs_note="  \`fix-ci\` could not determine which Gradle properties the CI \
+configuration sets for $unknown_jobs_text, so it used those of the other jobs that ran the \
+script."
   fi
   local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
@@ -5156,7 +5177,7 @@ That command $result.  File $task_output_file holds its output.  A variable that
 command sets might not have been set in CI, because \`fix-ci\` does not determine \
 whether CI executed each \`export\` command, such as one in an \`if\` statement.  The \
 command might also lack a Gradle property that CI set, because \`fix-ci\` does not find \
-every setting."
+every setting.$unknown_jobs_note"
 }
 
 # Matches the last component of the name of a Gradle formatting task, as in
@@ -5545,8 +5566,9 @@ circleci working_directory .circleci'
   # build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "kind": null,
   # "hook": null}.  Two pairs are the same if their scripts are the same and either their
   # shells are the same except for the directory of the shell's program, as in
-  # "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple command, as
-  # `simple_script` tests, which every POSIX shell runs in the same way.  Of two pairs
+  # "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple command, possibly
+  # after some exports, as `simple_script` tests, which every POSIX shell runs in the same
+  # way.  Of two pairs
   # that are the same, the object has the shell of the first, and its "hook" is true if
   # either pair's "hook" is true.
   local classified_steps_file=$tmp_dir/classified-steps.json
@@ -5566,13 +5588,16 @@ circleci working_directory .circleci'
       # True if the script is one simple command whose first word is not a command that
       # POSIX shells implement differently:  words separated by spaces or tabs, each of
       # only characters that are not special to any POSIX shell, as in "./gradlew build
-      # -PcfNullness" but not "time ./gradlew build".
+      # -PcfNullness" but not "time ./gradlew build".  Commands `export NAME=VALUE &&`
+      # can precede the simple command, as in "export A=1 && ./gradlew build".
       def simple_script:
-        type == "string" and test("^\\s*[A-Za-z0-9_./:=,+@%-]+([ \\t]+[A-Za-z0-9_./:=,+@%-]+)*\\s*$")
-        and (capture("^\\s*(?<command>\\S+)").command
-             | IN("time", "source", ".", "echo", "shopt", "pushd", "popd", "declare",
-                  "typeset", "local", "let", "print")
-             | not);
+        type == "string"
+        and (sub("^\\s*(export[ \\t]+[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:=,+@%-]*[ \\t]*&&\\s*)+"; "")
+             | test("^\\s*[A-Za-z0-9_./:=,+@%-]+([ \\t]+[A-Za-z0-9_./:=,+@%-]+)*\\s*$")
+               and (capture("^\\s*(?<command>\\S+)").command
+                    | IN("time", "source", ".", "echo", "shopt", "pushd", "popd", "declare",
+                         "typeset", "local", "let", "print")
+                    | not));
       (if $tasks == "" then []
        else [.[] | select(.formatting == "failed")] | unique_by([.job, .url])
          | map({job: .job, url: .url, step: "formatting check", shell: "bash -e {0}",

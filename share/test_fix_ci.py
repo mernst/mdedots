@@ -1802,7 +1802,11 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
     """Tests of run_failed_task_instead."""
 
     def run_failed_task_instead(
-        self, script: str, properties: dict[str, str], url: str | None = FAILED_STEP["url"]
+        self,
+        script: str,
+        properties: dict[str, str],
+        url: str | None = FAILED_STEP["url"],
+        urls: dict[str, str] | None = None,
     ) -> list[str]:
         """Return the command that run_failed_task_instead runs for a step that several jobs ran.
 
@@ -1812,7 +1816,8 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             script: the script of the failed step
             properties: the value of the Gradle property "v" in the CI configuration of each job,
                 indexed by the job's name
-            url: the URL of each failed step
+            url: the URL of each failed step, except those in `urls`
+            urls: the URL of the failed step of some of the jobs, indexed by the job's name
 
         Returns:
             a list that contains the command, such as ["ORG_GRADLE_PROJECT_v=1 ./gradlew :test"],
@@ -1825,7 +1830,8 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             }
         }
         failed_steps = [
-            {**FAILED_STEP, "job": job, "script": script, "url": url} for job in properties
+            {**FAILED_STEP, "job": job, "script": script, "url": (urls or {}).get(job, url)}
+            for job in properties
         ]
         rerun_output = "\n".join(
             f"  {job}: not transient; Gradle task :test failed" for job in properties
@@ -1895,12 +1901,82 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         self.assertEqual(self.run_failed_task_instead("./gradlew test", {"a": "17"}, url), [])
         self.assertIn("which Gradle properties the CI configuration sets", self.note)
 
+    def test_partly_unknown_configuration(self):
+        """run_failed_task_instead uses the assignments of the jobs whose configuration is known."""
+        urls = {"a": "https://dev.azure.com/ORG/PROJECT/_build/results"}
+        for properties in ({"a": "17", "b": "17"}, {"b": "17", "a": "17"}):
+            with self.subTest(properties=properties):
+                self.assertEqual(
+                    self.run_failed_task_instead("./gradlew test", properties, urls=urls),
+                    ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test"],
+                )
+                self.assertIn("configuration sets for `a`, so it used those of", self.note)
+
     def test_undetermined_variable(self):
         """run_failed_task_instead omits an undetermined variable that is not a Gradle property."""
         self.assertEqual(
             self.run_failed_task_instead("export A=$B && ./gradlew test", {"a": "17"}),
             ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test"],
         )
+
+
+class DistinctStepsTest(unittest.TestCase):
+    """Tests of distinct_jq, which rerun_failed_steps uses to run each distinct script once."""
+
+    def distinct_jobs(self, script: str) -> list[list[str]]:
+        """Return the jobs that share each run of a script that two jobs ran.
+
+        Args:
+            script: the script of the failed step of job "azure", whose shell is
+                "/usr/bin/bash {0}", and of job "circleci", whose shell is
+                "/bin/bash -eo pipefail {0}"
+
+        Returns:
+            the names of the jobs that share each run
+        """
+        match = re.search(
+            r"^  local distinct_jq='([^']*)'$", FIX_CI.read_text(encoding="utf-8"), re.MULTILINE
+        )
+        assert match is not None
+        steps = [
+            {"job": job, "url": job, "step": "Run", "shell": shell, "script": script}
+            for job, shell in (
+                ("azure", "/usr/bin/bash {0}"),
+                ("circleci", "/bin/bash -eo pipefail {0}"),
+            )
+        ]
+        output = subprocess.run(
+            ["jq", "-c", "--arg", "tasks", "", match.group(1)],
+            capture_output=True,
+            check=True,
+            input=json.dumps(steps),
+            text=True,
+            timeout=30,
+        ).stdout
+        return [json.loads(line)["jobs"] for line in output.splitlines()]
+
+    def test_simple_scripts(self):
+        """Every shell runs a simple command in the same way, even after exports."""
+        for script in (
+            "./gradlew build",
+            "export ORG_GRADLE_PROJECT_v=25 && ./scripts/test-systemTest.sh",
+            "export A=1 && export B= && ./gradlew build -Pc",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.distinct_jobs(script), [["azure", "circleci"]])
+
+    def test_other_scripts(self):
+        """The options of the shell can affect a script that is not a simple command."""
+        for script in (
+            "./a.sh | ./b.sh",
+            "./a.sh && ./b.sh",
+            "export A=1; ./a.sh",
+            "export A=$B && ./a.sh",
+            "export A=1 && time ./a.sh",
+            "export A=1 &&",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.distinct_jobs(script), [["azure"], ["circleci"]])
 
 
 class GradleCommandTest(unittest.TestCase):
