@@ -200,8 +200,9 @@
 #    or "./run.sh: line 3: xvfb-run: command not found" (missing_program_re lists the
 #    forms that this recognizes).  Then the script stopped before the build or the tests
 #    that failed in CI.  So if `rerun-failed-ci` names, for the jobs that ran the
-#    script, a failed Gradle task, with the same arguments for each job (as described
-#    below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`), none of those
+#    script, a failed Gradle task, which is the same for each job (its arguments are
+#    described below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`; if
+#    different tests failed in different jobs, they select all of those tests), none of those
 #    jobs has another failed step (whose task it might be), the task does not publish
 #    (which `fix-ci` would not run, as for a script), and the top-level directory of the
 #    working copy has an executable `gradlew`, then this runs that task on HEAD in
@@ -219,7 +220,10 @@
 #    this does not find the step of any of the jobs in the CI configuration, as for Azure
 #    Pipelines.  If it finds the step of only some of the jobs, as when a CircleCI job and
 #    an Azure Pipelines job ran the same script, it runs the task as for those jobs, and it
-#    names the other jobs to Claude Code.)  It gives Claude Code the line that shows the
+#    names the other jobs to Claude Code.  But it does not run the task if the
+#    configuration files of the CI service of one of the other jobs set such a property for
+#    any job, other than in a script, as with `env: {ORG_GRADLE_PROJECT_jdkTestVersion:
+#    21}`.)  It gives Claude Code the line that shows the
 #    missing program, the command, its exit status, the end of its output in place of the
 #    end of the script's output, and the file that holds its output.  If this does not run
 #    such a task, it gives Claude Code the line and tells it to determine some other way
@@ -4620,6 +4624,35 @@ gradle_task_arguments() {
   printf '%s%s\n' "$task" "$tests"
 }
 
+# Reads lists of arguments of `./gradlew`, one per line, as gradle_task_arguments prints
+# them.  If every line names the same Gradle task, prints one list that runs every test that
+# some line runs, as in ":test --tests ATest.x --tests BTest.y" for the lines ":test --tests
+# ATest.x" and ":test --tests BTest.y".  That list has no `--tests` option if some line has
+# none, because such a line runs every test of the task.  If two lines name different tasks,
+# prints the lines unchanged.  Prints nothing if there are no lines.
+merge_task_arguments() {
+  awk '
+    { lines = lines $0 "\n" }
+    NR == 1 { task = $1 }
+    $1 != task { tasks_differ = 1 }
+    NF == 1 { runs_every_test = 1 }
+    {
+      for (i = 3; i <= NF; i += 2) {
+        if (!($i in seen)) {
+          seen[$i] = 1
+          filters = filters " --tests " $i
+        }
+      }
+    }
+    END {
+      if (tasks_differ) {
+        printf "%s", lines
+      } else if (NR > 0) {
+        print task (runs_every_test ? "" : filters)
+      }
+    }'
+}
+
 # Matches a line of a script's output that shows that the script failed because this
 # machine lacks a program that the CI machine has, as in "/sbin/start-stop-daemon:
 # unable to stat /usr/bin/Xvfb (No such file or directory)", "./run.sh: line 3:
@@ -4879,6 +4912,42 @@ def sets_property_elsewhere(config, job, env_key):
     return "ORG_GRADLE_PROJECT_" in str(parts)
 
 
+# Matches text of a CI configuration file that sets a Gradle property other than in a script:  a
+# YAML key, as in "ORG_GRADLE_PROJECT_v: 25" but not "${ORG_GRADLE_PROJECT_v:-25}"; the name of a
+# variable of Azure Pipelines, as in "name: ORG_GRADLE_PROJECT_v"; or a command of Azure Pipelines
+# that sets a variable for later steps, "##vso[task.setvariable variable=ORG_GRADLE_PROJECT_v]25".
+PROPERTY_SETTING = (
+    r"ORG_GRADLE_PROJECT_[\w.-]*(?:[\"\x27]\s*:|\s*:(?=\s))"
+    r"|\bname[\"\x27]?\s*:\s*[\"\x27]?ORG_GRADLE_PROJECT_"
+    r"|\bvariable=ORG_GRADLE_PROJECT_"
+)
+
+
+def unrecognized_status(patterns):
+    """Return the exit status for a failed step that this program does not recognize.
+
+    The result is 3 if the configuration of the CI service can set a Gradle property for the step,
+    and 1 otherwise.  An assignment in a script, such as "export ORG_GRADLE_PROJECT_v=25", does not
+    count, because it affects only that script, unless its file mentions $GITHUB_ENV or $BASH_ENV.
+
+    `patterns` are glob patterns, relative to `toplevel`, that match the configuration files of the
+    CI service, including the files from which a program such as m4 generates the configuration.
+    """
+    for pattern in patterns:
+        for file in glob.glob(os.path.join(glob.escape(toplevel), pattern), recursive=True):
+            try:
+                with open(file, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                # `file` is a directory, for example.
+                continue
+            if re.search(PROPERTY_SETTING, text) or (
+                "ORG_GRADLE_PROJECT_" in text and re.search("(GITHUB|BASH)_ENV", text)
+            ):
+                return 3
+    return 1
+
+
 def job_match(job_id, job):
     """Return how well a job of the configuration matches `job_name`, the name of a job in CI.
 
@@ -4958,13 +5027,16 @@ for failed_step in failed_steps:
     # A CircleCI URL can contain "github", as in "https://app.circleci.com/pipelines/github/...".
     if "circleci.com/" in url:
         files = [os.path.join(toplevel, ".circleci", "config.yml")]
+        patterns = [".circleci/**"]
         env_key = "environment"
     elif "github.com/" in url:
         workflows = glob.escape(os.path.join(toplevel, ".github", "workflows"))
         files = [f for ext in ("yml", "yaml") for f in glob.glob(f"{workflows}/*.{ext}")]
+        patterns = [".github/**"]
         env_key = "env"
     else:
-        sys.exit(1)
+        # This does not recognize any step of Azure Pipelines.
+        sys.exit(unrecognized_status([".azure*/**", "azure-pipelines*"]))
     # These are empty if unknown.
     failed_name = (failed_step.get("step") or "").strip()
     failed_script = (failed_step.get("script") or "").strip()
@@ -4976,7 +5048,7 @@ for failed_step in failed_steps:
     ]
     best = max((match for match, _ in matches), default=(False, False))
     if not any(best):
-        sys.exit(1)
+        sys.exit(unrecognized_status(patterns))
     envs += [env for match, env in matches if match == best]
 if not envs:
     sys.exit(1)
@@ -5017,10 +5089,13 @@ for name in sorted({name for env in envs for name in env}):
 #    "on" (true) or "3.10" (3.1).
 #  * if the name is not a shell variable name, as in "ORG_GRADLE_PROJECT_jdk.version".
 # Prints nothing and returns a nonzero status if the properties are unknown:
-#  * Returns status 1 if this does not recognize every failed step.  Examples are a step of
-#    Azure Pipelines, a step that runs an action or is within a CircleCI reusable command,
-#    and a step of a job that a CircleCI workflow renames.  This does the same if `python3`
-#    has no module `yaml`.
+#  * If this does not recognize every failed step, returns status 3 if some configuration
+#    file of the CI service of the first step that it does not recognize sets a Gradle
+#    property for any job, other than in a script, and returns status 1 otherwise.  Examples
+#    of a step that this does not recognize are a step of Azure Pipelines, a step that runs
+#    an action or is within a CircleCI reusable command, and a step of a job that a CircleCI
+#    workflow renames.
+#  * Returns status 1 if `python3` has no module `yaml`.
 #  * Returns status 3 if this recognizes every failed step, but cannot read the properties of
 #    one:  an expression gives the whole environment, or the job sets a Gradle property in
 #    another way (in the environment of a Docker image or a CircleCI executor, or in the file
@@ -5038,9 +5113,9 @@ config_exports() {
 # variable.  Such a variable can select how a Gradle task runs, such as the JDK on which it
 # runs the tests.
 # Returns a nonzero status if it does not know which Gradle properties CI sets:
-#  * the status of config_exports if that fails, which is 3 if the configuration sets
-#    properties that config_exports cannot read.  This still prints the variables that the
-#    scripts set.
+#  * the status of config_exports if that fails, which is 3 if the configuration can set
+#    properties for the job that config_exports cannot read.  This still prints the
+#    variables that the scripts set.
 #  * 3 if step_assignments fails.
 #  * 1 if `rerun-failed-ci` did not write the failed steps.
 job_exports() {
@@ -5106,9 +5181,9 @@ missing_program_task_output=""
 # object with the key "jobs", whose value lists the names of the CI jobs that ran the
 # script, such as ["systemTest_jdk25"]; $3 is the top-level directory of the working copy;
 # and $4 is a file to which this writes the output of the Gradle task that it runs.
-# If, for the jobs of step $1, `rerun-failed-ci` names failed Gradle tasks that give
-# exactly one distinct list of arguments of `./gradlew` (as gradle_task_arguments gives
-# them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
+# If, for the jobs of step $1, `rerun-failed-ci` names exactly one distinct failed Gradle
+# task (from which merge_task_arguments makes one list of arguments of `./gradlew`, such as
+# ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
 # has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
 # of a job, not of a step), the command does not match `risky` (which risky_jq defines,
 # as for a script that publishes), job_exports succeeds for at least one of those jobs, does
@@ -5150,8 +5225,8 @@ run_failed_task_instead() {
       unknown_jobs+="$job"$'\n'
       unknown_assignments=$job_assignments
       if [ "$job_status" -eq 3 ]; then
-        # The configuration sets a property for this job, so the task might run differently for
-        # this job than for another.
+        # The configuration can set a property for this job, so the task might run differently
+        # for this job than for another.
         other_steps=true
       fi
     elif [ "$first_job" = true ]; then
@@ -5170,7 +5245,7 @@ run_failed_task_instead() {
   if [ "$first_job" = true ]; then
     assignments=$unknown_assignments
   fi
-  all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u)
+  all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u | merge_task_arguments)
   missing_program_note="  The end of its output shows that it failed because this \
 machine lacks a program that the CI machine has:
 

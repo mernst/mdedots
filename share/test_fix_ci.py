@@ -2118,6 +2118,9 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         properties: Mapping[str, str | None],
         url: str | None = FAILED_STEP["url"],
         urls: dict[str, str] | None = None,
+        failures: dict[str, str] | None = None,
+        files: dict[str, str] | None = None,
+        unrecognized_jobs: tuple[str, ...] = (),
     ) -> list[str]:
         """Return the command that run_failed_task_instead runs for a step that several jobs ran.
 
@@ -2130,6 +2133,13 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 environment, so fix-ci cannot read it
             url: the URL of each failed step, except those in `urls`
             urls: the URL of the failed step of some of the jobs, indexed by the job's name
+            failures: the text that follows "Gradle task " in the line of `rerun-failed-ci` about
+                some of the jobs, such as ":test failed; failed tests: ATest.x", indexed by the
+                job's name; for any other job, the text is ":test failed"
+            files: the text of each additional file of the repository, indexed by its path; a file
+                can replace the workflow that this creates from `properties`
+            unrecognized_jobs: the names of the other jobs that ran the step, which are not in the
+                workflow that this creates from `properties`
 
         Returns:
             a list that contains the command, such as ["ORG_GRADLE_PROJECT_v=1 ./gradlew :test"],
@@ -2146,14 +2156,21 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 for job, value in properties.items()
             }
         }
+        jobs = (*properties, *unrecognized_jobs)
         failed_steps = [
             {**FAILED_STEP, "job": job, "script": script, "url": (urls or {}).get(job, url)}
-            for job in properties
+            for job in jobs
         ]
         rerun_output = "\n".join(
-            f"  {job}: not transient; Gradle task :test failed" for job in properties
+            f"  {job}: not transient; Gradle task {(failures or {}).get(job, ':test failed')}"
+            for job in jobs
         )
-        names = (*JOB_EXPORTS_FUNCTIONS, "comma_separated", "gradle_task_arguments")
+        names = (
+            *JOB_EXPORTS_FUNCTIONS,
+            "comma_separated",
+            "gradle_task_arguments",
+            "merge_task_arguments",
+        )
         program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
         program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in names)
@@ -2170,7 +2187,10 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
             # JSON is a subset of YAML.
-            write_files(toplevel, {GITHUB_WORKFLOW: json.dumps(workflow), "gradlew": ""})
+            write_files(
+                toplevel,
+                {GITHUB_WORKFLOW: json.dumps(workflow), "gradlew": "", **(files or {})},
+            )
             (toplevel / "gradlew").chmod(0o755)
             subprocess.run(
                 ["git", "init", "--quiet", toplevel],
@@ -2179,7 +2199,7 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             )
             steps_file = Path(directory) / "failed-steps.json"
             steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
-            step_json = json.dumps({"jobs": list(properties)})
+            step_json = json.dumps({"jobs": jobs})
             result = run_bash(program, directory, steps_file, rerun_output, step_json, cwd=toplevel)
             self.note = (Path(directory) / "note").read_text(encoding="utf-8")
             return result
@@ -2233,6 +2253,100 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             with self.subTest(properties=properties):
                 self.assertEqual(self.run_failed_task_instead("./gradlew test", properties), [])
                 self.assertIn("configuration sets for `a`, so determine them", self.note)
+
+    def test_unrecognized_job_whose_configuration_sets_property(self):
+        """The task does not run if the configuration can set a property for an unknown job."""
+        url = "https://dev.azure.com/ORG/PROJECT/_build/results"
+        key = "steps: [{bash: ./gradlew test, env: {ORG_GRADLE_PROJECT_v: 21}}]"
+        # A workflow in which only the job that CI calls "b" can have a Gradle property.
+        github_workflow = """\
+            jobs:
+              a:
+                steps: [{run: ./gradlew test}]
+              id:
+                name: ${{ matrix.name }}
+                %s
+            """
+        for path, text, urls in (
+            ("azure-pipelines.yml", key, {"b": url}),
+            (".azure/defs.m4", "env:\n  ORG_GRADLE_PROJECT_v: $2\n", {"b": url}),
+            (
+                ".azure/azure-pipelines.yml",
+                "variables: [{name: ORG_GRADLE_PROJECT_v, value: 21}]",
+                {"b": url},
+            ),
+            (
+                ".azure/azure-pipelines.yml",
+                "- bash: echo '##vso[task.setvariable variable=ORG_GRADLE_PROJECT_v]21'",
+                {"b": url},
+            ),
+            (GITHUB_WORKFLOW, github_workflow % "env: {ORG_GRADLE_PROJECT_v: 21}", {}),
+            (
+                GITHUB_WORKFLOW,
+                github_workflow % "steps: [{run: echo ORG_GRADLE_PROJECT_v=21 >> $GITHUB_ENV}]",
+                {},
+            ),
+        ):
+            with self.subTest(path=path, text=text):
+                self.assertEqual(
+                    self.run_failed_task_instead(
+                        "./gradlew test",
+                        {"a": "17"},
+                        urls=urls,
+                        files={path: text},
+                        unrecognized_jobs=("b",),
+                    ),
+                    [],
+                )
+                self.assertIn("configuration sets for `b`, so determine them", self.note)
+
+    def test_unrecognized_job_whose_scripts_set_property(self):
+        """The task runs if only the scripts in an unknown job's configuration set a property."""
+        script = "export ORG_GRADLE_PROJECT_v=25 && ./gradlew test"
+        text = f"""\
+            steps:
+              - bash: {script}
+              - bash: echo "${{ORG_GRADLE_PROJECT_v:-21}}"
+            """
+        self.assertEqual(
+            self.run_failed_task_instead(
+                script,
+                {"a": "25"},
+                urls={"b": "https://dev.azure.com/ORG/PROJECT/_build/results"},
+                files={".azure/azure-pipelines.yml": text},
+                unrecognized_jobs=("b",),
+            ),
+            ["ORG_GRADLE_PROJECT_v=25 ./gradlew :test"],
+        )
+
+    def test_jobs_with_different_failed_tests(self):
+        """run_failed_task_instead runs the failed tests of every job, in one command."""
+        for failure_a, failure_b, expected in (
+            (
+                ":test failed; failed tests: ATest.x, CTest",
+                ":test failed; failed tests: BTest.y, CTest",
+                [":test --tests ATest.x --tests CTest --tests BTest.y"],
+            ),
+            # `rerun-failed-ci` does not name the failed tests of one job.
+            (":test failed; failed tests: ATest.x", ":test failed", [":test"]),
+            (":test failed", ":test failed; failed tests: ATest.x", [":test"]),
+            # The jobs failed in different tasks.
+            (":test failed", ":systemTest failed", []),
+            (
+                ":test failed; failed tests: ATest.x",
+                ":systemTest failed; failed tests: ATest.x",
+                [],
+            ),
+        ):
+            with self.subTest(failure_a=failure_a, failure_b=failure_b):
+                self.assertEqual(
+                    self.run_failed_task_instead(
+                        "./gradlew test",
+                        {"a": "17", "b": "17"},
+                        failures={"a": failure_a, "b": failure_b},
+                    ),
+                    [f"ORG_GRADLE_PROJECT_v=17 ./gradlew {arguments}" for arguments in expected],
+                )
 
     def test_partly_unknown_configuration_without_task(self):
         """If run_failed_task_instead does not run the task, it names each unknown job."""
