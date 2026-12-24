@@ -2996,8 +2996,11 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
     SCRIPT = "export ORG_GRADLE_PROJECT_v=25 && ./test.sh"
     """The script of the failed step of each job."""
 
+    LONG_METHOD = f"C.m({'A, ' * 400}A)"
+    """A method whose name is longer than the text that `rerun-failed-ci` reports."""
+
     def setUp(self) -> None:
-        """Create a repository in which HEAD corrects the goals of m(A, B) but not of n()."""
+        """Create a repository in which HEAD corrects the goals of each method but n()."""
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
         self.directory = Path(temporary_directory.name)
@@ -3008,7 +3011,9 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         write_files(
             self.toplevel,
             {
-                COVERAGE_GOALS_FILE: "C.m(A, B) exclude17+\nC.n() exclude",
+                COVERAGE_GOALS_FILE: (
+                    f"C.m(A, B) exclude17+\n{self.LONG_METHOD} exclude\nC.n() exclude"
+                ),
                 # JSON is a subset of YAML.
                 CIRCLECI_CONFIG: json.dumps(config),
                 "test.sh": "#!/bin/sh\necho 'test.sh: line 3: xvfb-run: command not found'\nexit 1",
@@ -3093,18 +3098,18 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         for methods, result in (
             ("C.m(A, B) include25", True),
             ("C.m(A, B) include25 C.m(A, B) include25", True),
-            (
-                f"C.m(A, B) include25 Expected methods not covered {expected} C.m(A, B) exclude8",
-                True,
-            ),
             ("C.n() include25", False),
             ("C.m(A, B) include25 C.n() include25", False),
-            (f"C.m(A, B) include25 Expected methods not covered {expected} C.n() exclude8", False),
             # The goals file has no line about the method.
             ("C.m(A) include25", False),
             # The list is incomplete.
             ("C.m(A, B) include25 C.k(", False),
-            ("C.m(A, B) include25 " * 60, False),
+            # The list might be incomplete, because the message has 5 lines, which is the most
+            # that `rerun-failed-ci` reports.
+            ("C.m(A, B) include25 C.m(A, B) include25 C.m(A, B) include25", False),
+            (f"C.m(A, B) include25 Expected methods not covered {expected}", False),
+            # The list might be incomplete, because the message has 1000 characters or more.
+            (f"{self.LONG_METHOD} include25", False),
             ("", False),
         ):
             with self.subTest(methods=methods):

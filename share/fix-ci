@@ -636,6 +636,8 @@
 #  * `git-pull-upstream` did not fail.
 #  * For each method that `rerun-failed-ci` lists, the lines about the method in the goals
 #    file differ between the commit that CI tested and HEAD.
+#  * `rerun-failed-ci` lists at most 2 methods for each failed test.  If it lists more, it
+#    might have omitted some.
 #  * Each failed step's script that this reran (see "Rerunning the failed steps" above)
 #    either succeeded on HEAD or stopped because this machine lacks a program, and in the
 #    latter case the failed test, which this ran in place of the script, succeeded.
@@ -5323,11 +5325,11 @@ coverage_goals_test_methods() {
 # that start with the method differ between HEAD and the commit in the line that names the
 # job's build, as in "CircleCI workflow build: https://... (commit c007ef7cc)".  $1 is the
 # top-level directory of the working copy.  Returns 1 otherwise, as when this cannot read
-# the commit or the whole list of methods.
+# the commit or when a line might omit a method.
 coverage_goals_corrected() {
-  local line commit="" file rest method old new
+  local line commit="" file rest method method_count old new
   local build_re='^[^ ].*: https://[^ ]+ \(commit ([0-9a-f]+)\)$'
-  local list_re='^ *(Expected methods not covered|Excluded methods that are covered) \(given lines adjust goals in ([^() ]+)\):(.*)$'
+  local list_re='java\.lang\.AssertionError: [^()]+ \(given lines adjust goals in ([^() ]+)\):(.*)$'
   local method_re='^ +([^ ()]+\([^()]*\)) (include|exclude)[0-9]+(.*)$'
   coverage_goals_test_methods "$rerun_output" > /dev/null || return 1
   while IFS= read -r line; do
@@ -5342,30 +5344,30 @@ coverage_goals_corrected() {
     fi
     # `rerun-failed-ci` truncates the text after "    first test failure: " to 1000
     # characters, so a longer line might omit a method.
-    if [ -z "$commit" ] || [ "${#line}" -ge 1000 ]; then
+    if [ -z "$commit" ] || [ "${#line}" -ge 1000 ] || ! [[ $line =~ $list_re ]]; then
       return 1
     fi
-    file=""
-    rest=${line#*java.lang.AssertionError: }
-    while [ -n "$rest" ]; do
-      # A list of methods that should be covered can precede a list of methods that should
-      # not.
-      if [[ $rest =~ $list_re ]]; then
-        file=${BASH_REMATCH[2]}
-        rest=${BASH_REMATCH[3]}
-        # Each list must name a method.
-        [[ $rest =~ $method_re ]] || return 1
-      elif [ -n "$file" ] && [[ $rest =~ $method_re ]]; then
-        method=${BASH_REMATCH[1]}
-        rest=${BASH_REMATCH[3]}
-        old=$(git -C "$1" show "$commit:$file" 2> /dev/null) || return 1
-        new=$(git -C "$1" show "HEAD:$file" 2> /dev/null) || return 1
-        old=$(METHOD="$method " awk 'index($0, ENVIRON["METHOD"]) == 1' <<< "$old")
-        new=$(METHOD="$method " awk 'index($0, ENVIRON["METHOD"]) == 1' <<< "$new")
-        if [ "$old" = "$new" ]; then
-          return 1
-        fi
-      else
+    file=${BASH_REMATCH[1]}
+    rest=${BASH_REMATCH[2]}
+    method_count=0
+    # The body runs at least once, so that this returns 1 if the line lists no method.
+    while [ "$method_count" -eq 0 ] || [ -n "$rest" ]; do
+      # `rerun-failed-ci` joins at most the first 5 lines of the test's message, without
+      # saying whether it omitted any.  The text before the first method is 2 lines, and
+      # each method is 1 line, so a line that lists 3 methods might omit a method.  If the
+      # message has both a list of methods that should be covered and a list of methods that
+      # should not, then the text before the second list does not match method_re.
+      if [ "$method_count" -eq 2 ] || ! [[ $rest =~ $method_re ]]; then
+        return 1
+      fi
+      method_count=$((method_count + 1))
+      method=${BASH_REMATCH[1]}
+      rest=${BASH_REMATCH[3]}
+      old=$(git -C "$1" show "$commit:$file" 2> /dev/null) || return 1
+      new=$(git -C "$1" show "HEAD:$file" 2> /dev/null) || return 1
+      old=$(METHOD="$method " awk 'index($0, ENVIRON["METHOD"]) == 1' <<< "$old")
+      new=$(METHOD="$method " awk 'index($0, ENVIRON["METHOD"]) == 1' <<< "$new")
+      if [ "$old" = "$new" ]; then
         return 1
       fi
     done
