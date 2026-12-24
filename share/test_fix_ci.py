@@ -479,6 +479,20 @@ class StepAssignmentsTest(unittest.TestCase):
             with self.subTest(assignment=assignment):
                 self.assertEqual(self.step_assignments(f"export {assignment}"), [f"`{assignment}`"])
 
+    def test_incomplete_value(self):
+        """A variable is undetermined if step_assignments finds only the start of its value."""
+        for assignment, expected in (
+            ('A="\n  foo\n  bar"', '`A="`'),
+            ("A='\n  foo'", "`A='`"),
+            ("A=<(b)", "`A=...`"),
+            ("A=(\n  1\n)", "`A=...`"),
+            ('A=1"$(b\n)"', "`A=1...`"),
+        ):
+            with self.subTest(assignment=assignment):
+                self.assertEqual(self.step_assignments(f"export {assignment}"), [expected])
+        # A quote after the value can end a string that contains the assignment.
+        self.assertEqual(self.step_assignments("bash -c 'export A=1'"), ["A=1"])
+
     def test_default_value(self):
         """A default is undetermined, because the variable might already have a value."""
         for value in ('"${A:-1}"', "${A:-1}", '"${A-1}"', '"${A:=1}"', '"${AB:-1}"'):
@@ -527,6 +541,35 @@ class StepAssignmentsTest(unittest.TestCase):
                 self.assertEqual(
                     self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"]
                 )
+
+    def test_sourced_script_with_other_extension(self):
+        """step_assignments reads a script that a script sources, whatever its extension."""
+        for name in ("env", "env.bashrc", ".env"):
+            for step, command in (
+                ("./ci/a.sh", f'source "$SCRIPT_DIR"/{name}'),
+                ("./ci/a.sh", f'set -e; . "$(dirname "$0")/{name}"'),
+                ("./ci/a.sh", f"source ./{name}"),
+                ("./ci/a.sh", f"if true; then . ci/{name}; fi"),
+                (f"source ./ci/{name} && ./gradlew test", ""),
+            ):
+                with self.subTest(step=step, command=command):
+                    files = {"ci/a.sh": command, f"ci/{name}": "export ORG_GRADLE_PROJECT_a=1"}
+                    self.assertEqual(self.step_assignments(step, files), ["ORG_GRADLE_PROJECT_a=1"])
+
+    def test_script_outside_repository(self):
+        """step_assignments does not mistake a script of the repository for one outside it."""
+        export = "export ORG_GRADLE_PROJECT_a=1"
+        files = {"ci/a.sh": export, "a.sh": export, "ci/env": export}
+        for step in (
+            "/opt/tools/ci/a.sh",
+            "~/ci/a.sh",
+            "../other/ci/a.sh",
+            "other/ci/a.sh",
+            "curl -O https://example.com/ci/a.sh",
+            "source /opt/tools/ci/env",
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(self.step_assignments(step, files), [])
 
     def test_sourced_script_in_other_directory(self):
         """step_assignments uses the directory in the path of a sourced script."""

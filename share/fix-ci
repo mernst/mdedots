@@ -547,8 +547,9 @@
 # runs, as in `ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew :checker:test` for the
 # script `./checker/bin-devel/test-cftests-junit.sh part2`, which sources
 # `clone-related.sh`, which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.
-# The step's script must name the shell script by a path that ends in ".sh" or ".bash" and
-# is relative to the top-level directory of the working copy.  The command also sets each
+# The step's script must name the shell script by a path that is relative to the top-level
+# directory of the working copy and that ends in ".sh" or ".bash", unless the step's script
+# sources the shell script.  The command also sets each
 # Gradle property that `.circleci/config.yml` (with the key `environment`) or a GitHub
 # Actions workflow (with the key `env`) sets for the step, such as
 # `ORG_GRADLE_PROJECT_jdkTestVersion: 25`, if `python3` has the module `yaml`.  The command
@@ -4660,6 +4661,20 @@ VALUE = (
 # The match ends before the value, because the value can contain another assignment.
 ASSIGNMENT = re.compile(r"(?<![\w${./-])([A-Za-z_]\w*)(\+?=)(?=(" + VALUE + "))", re.ASCII)
 
+# Matches the text after a value that ASSIGNMENT captured, if the value is incomplete.  A quote that
+# ends a word is not such text, because it can end a string that contains the assignment.
+REST_OF_VALUE = re.compile(r"[<>(]|[\"\x27`][^\s;&|)]")
+
+# Matches a variable or a command substitution at the start of a path.
+DIRECTORY = re.compile(r"(?:\$\w+|\$\{[^}\n]*\}|\$" + PARENTHESES + r"|`[^`\n]*`)(?=/)")
+
+# Matches the path of a script, which starts with "$" if DIRECTORY matched its start.  The second
+# expression captures the argument of a command `source` or `.`.
+SCRIPT_PATHS = (
+    re.compile(r"\$?[\w./-]+\.(?:sh|bash)\b"),
+    re.compile(r"(?:^|[\s;&|(])(?:source|\.)[ \t]+(\$?[\w./-]+)"),
+)
+
 # Matches the text between the start of a command `export` and one of its arguments.
 EXPORT = r"\bexport\s(?:[^\n;&|()]*\s)?"
 
@@ -4676,18 +4691,18 @@ def read_script(file):
 def mentioned_scripts(file, text):
     """Return the path of each repository script that `text`, the text of `file`, mentions.
 
-    This tries to omit each initial component of a path, as in "$SCRIPT_DIR/test.sh".
+    This omits a variable or a command substitution at the start of a path, as in
+    "$SCRIPT_DIR/test.sh".  It ignores any other absolute path.
     """
     directories = [toplevel] if file == script_file else [os.path.dirname(file), toplevel]
+    text = DIRECTORY.sub("$", re.sub(r"[\"\x27\\]", "", text))
     result = []
-    for path in re.findall(r"[\w./-]+\.(?:sh|bash)\b", re.sub(r"[\"\x27\\]", "", text)):
-        parts = [part for part in path.split("/") if part]
-        paths = [
-            os.path.normpath(os.path.join(directory, *parts[i:]))
-            for i in range(len(parts))
-            for directory in directories
-        ]
-        result += [path for path in paths if os.path.isfile(path)][:1]
+    for path in [path for pattern in SCRIPT_PATHS for path in pattern.findall(text)]:
+        if path.startswith("$"):
+            path = path.partition("/")[2].lstrip("/")
+        if not path.startswith("/"):
+            paths = [os.path.normpath(os.path.join(directory, path)) for directory in directories]
+            result += [path for path in paths if os.path.isfile(path)][:1]
     return result
 
 
@@ -4733,11 +4748,15 @@ for file in files:
             file == script_file and re.search(EXPORT + name + r"\b", text, re.ASCII)
         ):
             continue
-        if value[:1] in ("\"", "\x27") and value[-1:] == value[:1] and is_plain(value[1:-1]):
-            value = value[1:-1]
+        unquoted = re.fullmatch(r"([\"\x27])(.*)\1", value)
+        if unquoted and is_plain(unquoted[2]):
+            value = unquoted[2]
         line_start = text.rfind("\n", 0, match.start()) + 1
         is_exported = re.search(EXPORT + "$", text[line_start : match.start()]) is not None
         is_known = is_exported and operator == "=" and is_plain(value)
+        if REST_OF_VALUE.match(text, match.end() + len(match[3])):
+            value += "..."
+            is_known = False
         add_choice(name, f"`{name}{operator}{value}`", is_known)
 
 for name in choices:
@@ -4781,10 +4800,12 @@ for name, descriptions in choices.items():
 # value.  A variable that has only one possible value is determined even if CI ran a Gradle
 # command without it, as when an `if` statement contains the only assignment, or when the
 # step runs, rather than sources, the script that contains the only assignment.  This treats
-# text that looks like an assignment, as in `echo "export A=1"`, as an assignment.
-# This finds a script whose path ends in ".sh" or ".bash", relative to the directory of the
-# script that mentions it (except for the step's script) or to the top-level directory.  It
-# ignores a variable or a command substitution at the start of the path, as in
+# text that looks like an assignment, as in `echo "export A=1"`, as an assignment, and it
+# reads a script even if no command runs the script, as in `shellcheck ci/test.sh`.
+# This finds a script whose path ends in ".sh" or ".bash", or that is the argument of a
+# command `source` or `.`.  The path is relative to the directory of the script that mentions
+# it (except for the step's script) or to the top-level directory.  This ignores a variable
+# or a command substitution at the start of the path, as in
 # `source "$SCRIPT_DIR"/clone-related.sh` or `. "$(dirname "$0")/../ci/env.sh"`.  It does not
 # account for a `cd` command.
 step_assignments() {
