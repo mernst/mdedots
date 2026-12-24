@@ -2184,8 +2184,12 @@ UPSTREAM_MERGE_PROGRAMS = {
         #!/usr/bin/env bash
         # Reports the failed jobs and steps that environment variables hold.
         if [ "$1" = --help ]; then
-          echo "--exit-5-if-blocked --failed-steps-file"
+          echo "--exit-5-if-blocked --exit-7-if-outage --failed-steps-file"
           exit
+        fi
+        if [[ " $* " == *" --exit-7-if-outage "* && $RERUN_OUTPUT == *"service outage"* ]]; then
+          printf '%s' "$RERUN_OUTPUT"
+          exit 7
         fi
         while [ "$1" != --failed-steps-file ]; do shift; done
         printf '%s' "$FAILED_STEPS" > "$2"
@@ -2406,6 +2410,19 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("did not commit the changes of hook ruff-format", output)
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
+
+    def test_service_outage(self):
+        """Claude Code does not run, and nothing is merged, if a service outage failed the jobs."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "good"},
+            ci_diff_files="",
+            rerun_output="  build: transient, service outage: API temporarily offline\n",
+        )
+        self.assertIn("rerun-failed-ci --after-outage", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
 
     def test_merge_fixes_other_job(self):
         """Claude Code does not run if the merge fixed each job other than the hook's."""
