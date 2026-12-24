@@ -4,7 +4,9 @@
 ! After changing this, you must do something like   xrdb -load $HOME/.Xresources
 ! On a machine where nothing runs xrdb, an X client such as xterm reads
 ! ~/.Xdefaults instead; on CSE machines, that is a symbolic link to
-! dots/.Xdefaults, which is a symbolic link to .Xresources-cse.
+! dots/.Xdefaults, which is a symbolic link to .Xresources-cse.  Until
+! `make -C dots` creates .Xresources-cse, those links point to nothing, and
+! xterm silently uses its built-in defaults.
 
 ! Do not call this .Xdefaults, because sometimes applications read that
 ! directly.  By default, xrdb pipes this through cpp, so you can use / * * /
