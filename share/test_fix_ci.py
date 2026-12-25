@@ -3814,7 +3814,7 @@ class OtherPrsContextTest(unittest.TestCase):
 
     def assert_prerequisites_to_fix(
         self,
-        expected: set[int],
+        expected: list[int],
         *prs: PullRequest,
         rerun_output: str,
         same_errors: dict[int, str],
@@ -3823,7 +3823,7 @@ class OtherPrsContextTest(unittest.TestCase):
         """Assert that set_other_prs_context suggests fixing exactly the expected pull requests.
 
         Args:
-            expected: the numbers of the pull requests to fix
+            expected: the numbers of the pull requests to fix, in the order of the suggestion
             prs: the other open pull requests
             rerun_output: the output of `rerun-failed-ci`
             same_errors: as for other_prs_context
@@ -3839,7 +3839,7 @@ class OtherPrsContextTest(unittest.TestCase):
             )
             for variable in ("prerequisites_to_fix", "other_prs_context")
         )
-        self.assertEqual(sorted(re.findall(r"#(\d+)", numbers)), sorted(map(str, expected)))
+        self.assertEqual(numbers, ", ".join(f"#{number}" for number in expected))
         if expected:
             self.assertIn(f"same error:  {numbers}.", text)
         else:
@@ -3859,11 +3859,11 @@ class OtherPrsContextTest(unittest.TestCase):
         untrusted = PullRequest(7, "first", trusted=False)
         bad = "error: bad"
         for prs, same_errors, expected in [
-            ([unaffected, second, first, last], {1: bad, 3: bad, 7: bad, 9: bad}, {7}),
-            ([unaffected, second, untrusted, last], {1: bad, 3: bad, 9: bad}, set()),
+            ([unaffected, second, first, last], {1: bad, 3: bad, 7: bad, 9: bad}, [7]),
+            ([unaffected, second, untrusted, last], {1: bad, 3: bad, 9: bad}, []),
             # The log of the job in #7 cannot be read.
-            ([unaffected, second, first, last], {1: bad, 3: bad, 9: bad}, set()),
-            ([unaffected, last], {1: bad, 9: bad}, set()),
+            ([unaffected, second, first, last], {1: bad, 3: bad, 9: bad}, []),
+            ([unaffected, last], {1: bad, 9: bad}, []),
         ]:
             with self.subTest(prs=prs, same_errors=same_errors):
                 self.assert_prerequisites_to_fix(
@@ -3876,7 +3876,7 @@ class OtherPrsContextTest(unittest.TestCase):
         commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
         self.create_branch("feature", start="first")
         self.assert_prerequisites_to_fix(
-            {7},
+            [7],
             PullRequest(7, "first"),
             base="first",
             rerun_output=self.rerun_output(
@@ -3899,9 +3899,9 @@ class OtherPrsContextTest(unittest.TestCase):
         )
         bad, worse = "error: bad", "error: worse"
         for same_errors, expected in [
-            ({7: bad, 3: worse}, {7, 3}),
-            ({7: worse, 3: worse}, {3}),
-            ({7: worse, 3: bad}, set()),
+            ({7: bad, 3: worse}, [7, 3]),
+            ({7: worse, 3: worse}, [3]),
+            ({7: worse, 3: bad}, []),
         ]:
             with self.subTest(same_errors=same_errors):
                 self.assert_prerequisites_to_fix(
@@ -3922,13 +3922,15 @@ class OtherPrsContextTest(unittest.TestCase):
         # The head of "origin" is no longer an ancestor of the head of "dependent".
         self.git("checkout", "-q", "origin")
         self.commit("more")
-        self.assert_prerequisites_to_fix(
-            {20, 12},
+        numbers = self.other_prs_context(
             PullRequest(20, "origin"),
             PullRequest(12, "dependent"),
             rerun_output=rerun_output,
             same_errors={20: "error: bad", 12: "error: bad"},
+            variable="prerequisites_to_fix",
         )
+        # The order is arbitrary.
+        self.assertEqual(sorted(numbers.split(", ")), ["#12", "#20"])
 
     def test_failing_line_of_advanced_untrusted_prerequisite(self):
         """The text attributes the line to the commit that it examined, not to the branch."""
@@ -3992,6 +3994,45 @@ class OtherPrsContextTest(unittest.TestCase):
         text = self.other_prs_context(develop, base="develop", rerun_output=output)
         head = self.git("rev-parse", "develop")[:9]
         self.assertIn(f"; commit {head} contains the failing line, src/A.java:2", text)
+
+
+class HasOriginOfErrorTest(unittest.TestCase):
+    """Tests of has_origin_of_error."""
+
+    def test_log_reads(self):
+        """The number of logs that this reads is limited, however many jobs have an error."""
+        jobs = [f"job{i}" for i in range(6)]
+        lines = [f"{job}\tA.java\t12\tCOMMIT\tTESTED\terror: bad" for job in jobs]
+        checks = [
+            {
+                "name": job,
+                "conclusion": "FAILURE",
+                "detailsUrl": f"https://github.com/ORG/REPO/actions/runs/12/job/{i}",
+            }
+            for i, job in enumerate(jobs)
+        ]
+        # Each shell function that this defines replaces a program or a function.
+        program = (
+            """
+            gh() { printf '%s' "$rollup"; }
+            github_job_log() { echo read >> "$log_reads"; printf '%s' "$job_log"; }
+            failed_lines_in_commit() { echo "; commit $1 contains the failing line"; }
+            """
+            + variable_assignment("GITHUB_JOB_URL_RE")
+            + variable_assignment("MAX_COMPARED_JOB_LOGS")
+            + function_definition("job_has_same_error")
+            + function_definition("same_jobs_elsewhere")
+            + function_definition("has_origin_of_error")
+            + "pr_base_url=unused; rollup=$1; job_log=$3; log_reads=$4; "
+            + 'has_origin_of_error 7 HEAD COMMIT "$2"; echo "$?"; grep -c read "$log_reads"'
+        )
+        for log, expected in [("A.java:9: error: bad", ["0", "1"]), ("other", ["1", "3"])]:
+            with self.subTest(log=log), tempfile.TemporaryDirectory() as directory:
+                rollup = json.dumps({"statusCheckRollup": checks})
+                log_reads = Path(directory) / "log-reads"
+                self.assertEqual(
+                    run_bash(program, rollup, "\n".join(lines), log, log_reads), expected
+                )
 
 
 class FailedLinesTest(unittest.TestCase):

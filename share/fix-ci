@@ -707,13 +707,13 @@
 # If `rerun-failed-ci` names the commit that last changed the line of an error, this also
 # says whether the branch contains that commit and a line with the same text and, if
 # GitHub Actions ran the job, whether the job's log there shows the same message for the
-# same file.  This reads at most MAX_COMPARED_JOB_LOGS logs of each pull request, and none
-# after one that shows the same message.  Each is a hint, which Claude Code confirms by
-# examining the code or the logs, if it is permitted to read them.  This gives neither
-# hint about an error if the default branch contains the commit that last changed the line,
-# nor if the pull request's base branch does, unless the base branch is the head branch of
-# another open pull request.  failed_lines describes the other errors about which this
-# gives neither hint.
+# same file.  To say so, this reads at most MAX_COMPARED_JOB_LOGS logs of each pull
+# request, and none after one that shows the same message.  Each is a hint, which Claude
+# Code confirms by examining the code or the logs, if it is permitted to read them.  This
+# gives neither hint about an error if the default branch contains the commit that last
+# changed the line, nor if the pull request's base branch does, unless the base branch is
+# the head branch of another open pull request.  failed_lines describes the other errors
+# about which this gives neither hint.
 #
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
@@ -730,7 +730,9 @@
 # described above.  Then before this runs Claude Code, it suggests, on standard error,
 # fixing the other pull request first.  It also tells Claude Code to repeat the suggestion.
 # It suggests only a pull request whose head branch is trusted, as other_open_prs defines
-# it.  It runs Claude Code anyway.
+# it.  If there are several, it lists them in the same order as the list for Claude Code.
+# To determine whether to suggest a pull request, this reads at most MAX_COMPARED_JOB_LOGS
+# more of its logs.  It runs Claude Code anyway.
 #
 # Claude Code can also look at other pull requests on its own, as to check whether a job
 # fails there too.  Whoever controls a pull request can put instructions in its text or its
@@ -2206,7 +2208,8 @@ other_prs_context=""
 
 # The numbers, such as "#2085" or "#2085, #2091", of the other open pull requests with
 # commits that HEAD contains from which an error of this pull request probably comes, as
-# has_origin_of_error determines.  The empty string if there is no such pull request.
+# has_origin_of_error determines.  If one of them builds on another, the other is first.
+# The empty string if there is no such pull request.
 prerequisites_to_fix=""
 
 # Returns 0 if an error of this pull request probably comes from another pull request:  for
@@ -2219,25 +2222,29 @@ prerequisites_to_fix=""
 # Two pull requests can satisfy this for one error, because a commit can be one of the own
 # commits of both, as when one branch started at the other's head and the other then
 # gained commits.
-# This reads the other pull request's CI logs, so call it only if other_open_prs says that
-# the head branch is trusted.
+# This reads at most MAX_COMPARED_JOB_LOGS of the other pull request's CI logs, so call it
+# only if other_open_prs says that the head branch is trusted.
 #
 # $1: the other pull request's number
 # $2: the other pull request's head commit
 # $3: the other pull request's own commits, as own_commits prints them
 # $4: the output of failed_lines for this pull request
 has_origin_of_error() {
-  local line job commit
+  local line job commit jobs="" lines=""
+  # Select the errors whose lines come from the other pull request.
   while IFS= read -r line; do
     IFS=$'\t' read -r job _ _ commit _ <<< "$line"
     if [ -n "$commit" ] \
       && grep -qxF -e "$commit" <<< "$3" \
-      && [ -n "$(failed_lines_in_commit "$2" "$line")" ] \
-      && [[ $(same_jobs_elsewhere "$1" "$job" "$line") == *" with the same error"* ]]; then
-      return 0
+      && [ -n "$(failed_lines_in_commit "$2" "$line")" ]; then
+      jobs+="$job"$'\n'
+      lines+="$line"$'\n'
     fi
   done <<< "$4"
-  return 1
+  [ -n "$lines" ] || return 1
+  # One call, rather than one for each error, limits the number of logs that this reads.
+  jobs=$(sort -u <<< "${jobs%$'\n'}")
+  [[ $(same_jobs_elsewhere "$1" "$jobs" "${lines%$'\n'}") == *" with the same error"* ]]
 }
 
 # Sets other_prs_context and prerequisites_to_fix.  The former names each pull request by
@@ -2281,6 +2288,8 @@ set_other_prs_context() {
   # "refs/heads/main".  Each of the others is indexed by the number of a pull request with
   # commits that HEAD contains.
   local -A branch_oids prerequisite_oids prerequisite_own prerequisite_lines
+  # The value is true if has_origin_of_error returns 0 for the pull request.
+  local -A is_origin
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -2367,7 +2376,7 @@ set_other_prs_context() {
     if [ -n "${prerequisite_oids[$number]}" ]; then
       prerequisite_lines[$number]=$line
       if [ "$trusted" = true ] && has_origin_of_error "$number" "$oid" "$other_own" "$lines"; then
-        prerequisites_to_fix+="${prerequisites_to_fix:+, }#$number"
+        is_origin[$number]=true
       fi
     else
       dependents+="$line"$'\n'
@@ -2404,9 +2413,12 @@ it does not say that a job failed there, do not conclude that the job passed the
       done
     done
     # If the edges contain a cycle, `tsort` reports it but still prints each number.
-    prerequisites=$(tsort <<< "$edges" 2> /dev/null | while read -r number; do
-      echo "${prerequisite_lines[$number]}"
-    done)
+    while read -r number; do
+      prerequisites+="${prerequisites:+$'\n'}${prerequisite_lines[$number]}"
+      if [ "${is_origin[$number]}" = true ]; then
+        prerequisites_to_fix+="${prerequisites_to_fix:+, }#$number"
+      fi
+    done < <(tsort <<< "$edges" 2> /dev/null)
     if [ -n "$prerequisites_to_fix" ]; then
       suggestion="  In each of these pull requests, one of its own commits last changed the \
 failing line, and a job failed with the same error:  $prerequisites_to_fix.  Unless you \
