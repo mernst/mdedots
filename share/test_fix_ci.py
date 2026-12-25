@@ -3036,6 +3036,7 @@ UPSTREAM_MERGE_PROGRAMS = {
     "claude": """
         #!/usr/bin/env bash
         echo "CLAUDE RUNS"
+        echo "DISABLE_REAP=${CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP-unset}"
         printf '%s\n' "$@"
         """,
 }
@@ -3093,6 +3094,7 @@ class UpstreamMergeTest(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "t@example.com",
         }
         self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        self.environment.pop("CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", None)
         self.git("init", "-q", "--bare", "-b", "main", "remote", cwd=self.directory)
         self.git("init", "-q", "-b", "main", "repo", cwd=self.directory)
         self.git("remote", "add", "origin", str(self.directory / "remote"))
@@ -3238,6 +3240,48 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("did not commit the changes of hook ruff-format", output)
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
+
+    def run_claude(self) -> str:
+        """Run fix-ci on a pull request with a failure that only Claude Code can fix.
+
+        Returns:
+            everything that fix-ci prints, including what the stub of `claude` prints
+        """
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output="  test: not transient; failed tests: ATest\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        return output
+
+    def add_build_slot(self) -> None:
+        """Put on the PATH a stub of `build-slot` that runs its arguments immediately."""
+        build_slot = self.programs / "build-slot"
+        build_slot.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        build_slot.chmod(0o755)
+
+    def test_background_builds_with_build_slot(self):
+        """Claude Code does not stop a background build when memory is low, given `build-slot`."""
+        self.add_build_slot()
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=1\n", output)
+        self.assertIn("as `build-slot COMMAND`", output)
+        self.assertIn("Stop each background process", output)
+
+    def test_background_builds_without_build_slot(self):
+        """Without `build-slot`, Claude Code's own protection against low memory remains."""
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=unset\n", output)
+        self.assertNotIn("as `build-slot COMMAND`", output)
+
+    def test_background_builds_with_user_setting(self):
+        """fix-ci does not override the user's own setting, even an empty one."""
+        self.add_build_slot()
+        self.environment["CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"] = ""
+        self.assertIn("\nDISABLE_REAP=\n", self.run_claude())
 
     def test_worktree_for_each_jdk(self):
         """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
