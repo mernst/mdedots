@@ -1877,6 +1877,10 @@ failed_job_names() {
 #  * the full hash of the commit that last changed the line
 #  * the full hash of the commit that the job built, which the line of the output that
 #    names the job's workflow ends with, as in "... (commit 73354883a)"
+#  * the path of the file, relative to the top-level directory, such as "src/A.java".
+#    `rerun-failed-ci` gives it after the line number, as in "last changed line 12 of
+#    src/A.java", if the error names the file in another way.  If `rerun-failed-ci` does
+#    not give it, this is the same as the second field.
 #  * the error without the file and the line number, such as "error: cannot find symbol"
 # This omits an error if one of the commits $2, $3, ... contains the commit that last
 # changed the line.  It also omits an error if this repository lacks the commit that last
@@ -1887,7 +1891,7 @@ failed_job_names() {
 # merge commit, which the line number is about, but the output of `rerun-failed-ci` names
 # the pull request's head commit, in which that line can have another number.
 failed_lines() {
-  local line tested="" job rest file number message commit clause container
+  local line tested="" job rest file number message commit clause container path
   while IFS= read -r line; do
     if [[ $line =~ ^[^\ ] ]]; then
       tested=""
@@ -1909,8 +1913,10 @@ failed_lines() {
     commit=${BASH_REMATCH[1]} clause=${BASH_REMATCH[2]}
     # The commit's subject can be followed by ", by AUTHOR rather than by the pull request's
     # author," or by ", which the pull request's base branch holds,".  In the latter case,
-    # ", so the pull request does not change that line" follows the line number.
-    [[ $clause =~ \)(,\ (by|which)\ .*)?\ (last\ changed|added)\ line\ $number([,\;]|$) ]] || continue
+    # ", so the pull request does not change that line" follows the line number and the
+    # path, if any.
+    [[ $clause =~ \)(,\ (by|which)\ .*)?\ (last\ changed|added)\ line\ $number(\ of\ ([^,\;]+))?([,\;]|$) ]] || continue
+    path=${BASH_REMATCH[5]:-$file}
     message=${rest%%"; commit $commit ("*}
     message=${message%%"; ci-lint-diff reported it"*}
     commit=$(git rev-parse -q --verify "$commit^{commit}" 2> /dev/null) || continue
@@ -1919,26 +1925,28 @@ failed_lines() {
         continue 2
       fi
     done
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${job#  }" "$file" "$number" "$commit" "$tested" "$message"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${job#  }" "$file" "$number" "$commit" "$tested" "$path" "$message"
   done <<< "$1"
 }
 
 # Prints text, such as "; commit 9f51fe10f contains the failing line, src/A.java:12", that
 # names each line in $2, the output of failed_lines, that is also in commit $1, a full
 # hash:  $1 contains the commit that last changed the line, and the file in $1 has a line
-# with the same text, whatever its line number.  Omits a line whose file's name in $2 is
-# not relative to the top-level directory.  Prints nothing if there is no such line.
+# with the same text, whatever its line number.  Omits a line if $2 does not give its
+# file's path relative to the top-level directory.  Prints nothing if there is no such
+# line.
 failed_lines_in_commit() {
-  local file number commit tested text found=""
-  while IFS=$'\t' read -r _ file number commit tested _; do
+  local path number commit tested text found=""
+  while IFS=$'\t' read -r _ _ number commit tested path _; do
     if [ -z "$commit" ] || ! git merge-base --is-ancestor "$commit" "$1" 2> /dev/null; then
       continue
     fi
-    text=$(git show "$tested:$file" 2> /dev/null | sed -n "${number}p")
+    text=$(git show "$tested:$path" 2> /dev/null | sed -n "${number}p")
     if [ -n "$text" ] \
-      && git show "$1:$file" 2> /dev/null | grep -xF -e "$text" > /dev/null \
-      && [[ "$found and " != *" $file:$number and "* ]]; then
-      found+="${found:+ and} $file:$number"
+      && git show "$1:$path" 2> /dev/null | grep -xF -e "$text" > /dev/null \
+      && [[ "$found and " != *" $path:$number and "* ]]; then
+      found+="${found:+ and} $path:$number"
     fi
   done <<< "$2"
   if [ -n "$found" ]; then
@@ -1966,9 +1974,10 @@ github_job_log() {
 }
 
 # Returns 0 if the log of the GitHub Actions job at URL $2 shows an error that $3, the
-# output of failed_lines, gives for job $1:  a line of the log contains the same file, any
-# line number, and the same message, ignoring trailing whitespace.  If `rerun-failed-ci`
-# truncated the error, the line of the log can continue past the end of the message.
+# output of failed_lines, gives for job $1:  a line of the log contains the same file name,
+# possibly after a directory, any line number, and the same message, ignoring trailing
+# whitespace.  If `rerun-failed-ci` truncated the error, the line of the log can continue
+# past the end of the message.
 # Returns 2, without reading a log, if $3 gives no error for the job or if another CI
 # service ran the job.  Returns 1 otherwise, including if the log cannot be read.
 job_has_same_error() {
@@ -1980,7 +1989,7 @@ job_has_same_error() {
     file = $2
     location = $2 ":" $3 ": "
     # What remains of the line is its last field, which can contain a tab.
-    for (i = 1; i <= 5; i++) { sub(/^[^\t]*\t/, "") }
+    for (i = 1; i <= 6; i++) { sub(/^[^\t]*\t/, "") }
     # `rerun-failed-ci` truncates an error, including its location, to 200 characters.
     truncated = (length(location $0) >= 200)
     sub(/[[:space:]]+$/, "")
@@ -2004,14 +2013,21 @@ job_has_same_error() {
       {
         sub(/[[:space:]]+$/, "")
         for (i = 1; i <= count; i++) {
-          start = index($0, files[i])
-          if (start == 0) { continue }
-          rest = substr($0, start + length(files[i]))
-          if (!match(rest, /^[0-9]+/)) { continue }
-          rest = substr(rest, RLENGTH + 1)
-          if (truncated[i] == 1) { rest = substr(rest, 1, length(messages[i])) }
-          # Appending "" makes this a comparison of strings, not of numbers.
-          if (rest "" == messages[i] "") { found = 1 }
+          # The part of the line that this has not yet examined, and the character before it.
+          line = $0
+          previous = ""
+          while ((start = index(line, files[i])) > 0) {
+            if (start > 1) { previous = substr(line, start - 1, 1) }
+            line = substr(line, start + length(files[i]))
+            # "Node.java" is not the file in "CFGNode.java:12: ...".
+            is_name_end = (previous ~ /[[:alnum:]_$.-]/)
+            previous = ":"
+            if (is_name_end || !match(line, /^[0-9]+/)) { continue }
+            rest = substr(line, RLENGTH + 1)
+            if (truncated[i] == 1) { rest = substr(rest, 1, length(messages[i])) }
+            # Appending "" makes this a comparison of strings, not of numbers.
+            if (rest "" == messages[i] "") { found = 1 }
+          }
         }
       }
       END { exit !found }'
