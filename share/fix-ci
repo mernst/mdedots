@@ -589,7 +589,8 @@
 # code has no error.  So for a failed Gradle task there, this also writes a Gradle init
 # script that raises the time after which a checker reports a `slow.typechecking`
 # warning, and it tells Claude Code to run the task again with that script if such a
-# warning is the only reason that the task fails.
+# warning is the only reason that the task fails and the CI job's log shows that the same
+# task ran to completion without such a warning.
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
@@ -5489,10 +5490,10 @@ slow_typechecking_text() {
 A Gradle task that type-checks the code, such as \`:framework:checkInterning\`, fails if a \
 \`slow.typechecking\` warning is its only diagnostic, because it runs javac with \
 \`-Werror\`.  If such a warning is the only reason that a task fails on this machine, and \
-the CI job's log has no such warning, then the machine is busy.  Run the task again with \
-\`--init-script $2\` added after \`./gradlew\`, which suppresses only that warning; \
-you need not wait until no other build runs.  If the CI job failed because of such a \
-warning, do not use the init script, because it would hide the failure."
+the CI job's log shows that the same task ran to completion without such a warning, then \
+this machine is busy.  Run the task again with \`--init-script $2\` added after \
+\`./gradlew\`, which suppresses only that warning.  Otherwise, do not use the init \
+script, because it could hide a real slowdown."
 }
 
 # Prints the lines of standard input on one line, separated by ", ".
