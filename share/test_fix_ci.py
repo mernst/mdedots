@@ -480,6 +480,20 @@ class StepAssignmentsTest(unittest.TestCase):
             with self.subTest(assignment=assignment):
                 self.assertEqual(self.step_assignments(f"export {assignment}"), [f"`{assignment}`"])
 
+    def test_incomplete_value(self):
+        """A variable is undetermined if step_assignments finds only the start of its value."""
+        for assignment, expected in (
+            ('A="\n  foo\n  bar"', '`A="`'),
+            ("A='\n  foo'", "`A='`"),
+            ("A=<(b)", "`A=...`"),
+            ("A=(\n  1\n)", "`A=...`"),
+            ('A=1"$(b\n)"', "`A=1...`"),
+        ):
+            with self.subTest(assignment=assignment):
+                self.assertEqual(self.step_assignments(f"export {assignment}"), [expected])
+        # A quote after the value can end a string that contains the assignment.
+        self.assertEqual(self.step_assignments("bash -c 'export A=1'"), ["A=1"])
+
     def test_default_value(self):
         """A default is undetermined, because the variable might already have a value."""
         for value in ('"${A:-1}"', "${A:-1}", '"${A-1}"', '"${A:=1}"', '"${AB:-1}"'):
@@ -528,6 +542,35 @@ class StepAssignmentsTest(unittest.TestCase):
                 self.assertEqual(
                     self.step_assignments("./ci/a.sh", files), ["ORG_GRADLE_PROJECT_a=1"]
                 )
+
+    def test_sourced_script_with_other_extension(self):
+        """step_assignments reads a script that a script sources, whatever its extension."""
+        for name in ("env", "env.bashrc", ".env"):
+            for step, command in (
+                ("./ci/a.sh", f'source "$SCRIPT_DIR"/{name}'),
+                ("./ci/a.sh", f'set -e; . "$(dirname "$0")/{name}"'),
+                ("./ci/a.sh", f"source ./{name}"),
+                ("./ci/a.sh", f"if true; then . ci/{name}; fi"),
+                (f"source ./ci/{name} && ./gradlew test", ""),
+            ):
+                with self.subTest(step=step, command=command):
+                    files = {"ci/a.sh": command, f"ci/{name}": "export ORG_GRADLE_PROJECT_a=1"}
+                    self.assertEqual(self.step_assignments(step, files), ["ORG_GRADLE_PROJECT_a=1"])
+
+    def test_script_outside_repository(self):
+        """step_assignments does not mistake a script of the repository for one outside it."""
+        export = "export ORG_GRADLE_PROJECT_a=1"
+        files = {"ci/a.sh": export, "a.sh": export, "ci/env": export}
+        for step in (
+            "/opt/tools/ci/a.sh",
+            "~/ci/a.sh",
+            "../other/ci/a.sh",
+            "other/ci/a.sh",
+            "curl -O https://example.com/ci/a.sh",
+            "source /opt/tools/ci/env",
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(self.step_assignments(step, files), [])
 
     def test_sourced_script_in_other_directory(self):
         """step_assignments uses the directory in the path of a sourced script."""
@@ -2735,8 +2778,13 @@ UPSTREAM_MERGE_PROGRAMS = {
         #!/usr/bin/env bash
         # Reports the failed jobs and steps that environment variables hold.
         if [ "$1" = --help ]; then
-          echo "--exit-5-if-blocked --failed-steps-file"
+          echo "--exit-5-if-blocked --exit-7-if-outage --failed-steps-file"
           exit
+        fi
+        if [[ " $* " == *" --exit-7-if-outage "* && $RERUN_OUTPUT == *"service outage"* \
+          && $RERUN_OUTPUT != *"not transient"* ]]; then
+          printf '%s' "$RERUN_OUTPUT"
+          exit 7
         fi
         while [ "$1" != --failed-steps-file ]; do shift; done
         printf '%s' "$FAILED_STEPS" > "$2"
@@ -2764,6 +2812,7 @@ UPSTREAM_MERGE_PROGRAMS = {
     "claude": """
         #!/usr/bin/env bash
         echo "CLAUDE RUNS"
+        printf '%s\n' "$@"
         """,
 }
 """Stubs of the programs that fix-ci runs, indexed by the program's name."""
@@ -2957,6 +3006,44 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("did not commit the changes of hook ruff-format", output)
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
+
+    def test_service_outage(self):
+        """Claude Code does not run, and nothing is merged, if a service outage failed the jobs."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "good"},
+            ci_diff_files="",
+            rerun_output="  build: transient, service outage: API temporarily offline\n",
+        )
+        self.assertIn("rerun-failed-ci --after-outage", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
+
+    def test_service_outage_and_other_failure(self):
+        """The prompt says to rerun no job that an outage failed, if another job needs a fix."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  lint: transient, service outage: API temporarily offline\n"
+            + self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("Do not rerun a job that a service outage made fail", output)
+
+    def test_no_service_outage(self):
+        """The prompt does not mention a service outage if no job failed because of one."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("service outage", output)
 
     def test_merge_fixes_other_job(self):
         """Claude Code does not run if the merge fixed each job other than the hook's."""

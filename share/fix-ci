@@ -14,10 +14,15 @@
 # pull request is blocked by an open prerequisite, `rerun-failed-ci` reruns no job of it,
 # because `cancel-blocked-ci` deliberately cancels its CI jobs; and if `rerun-failed-ci`
 # examined every failed or cancelled check and found no job that failed for a
-# non-transient reason, this exits too.
+# non-transient reason, this exits too.  Likewise, if a job failed because of the outage of
+# a service, such as Adoptium's API, and no job failed for a non-transient reason, this
+# exits without a rerun, because a rerun would fail too until the outage ends; after it
+# ends, run `rerun-failed-ci --after-outage`.  (With a version of `rerun-failed-ci` that
+# lacks `--exit-7-if-outage`, this runs Claude Code for such a failure.)
 # Otherwise, this runs Claude Code to fix the failure, commit, and push, and gives it the
 # output of `rerun-failed-ci`; for a blocked pull request, this tells Claude Code to
-# rerun no job.  However, if some check is still running, this runs Claude
+# rerun no job; and if a service outage made some job fail, this tells Claude Code not to
+# rerun that job.  However, if some check is still running, this runs Claude
 # Code only if `rerun-failed-ci` reported that some job did not fail transiently, because
 # such a job needs a fix whatever the running checks conclude; otherwise, this exits, so
 # that Claude Code does not act on incomplete CI results, and you can run this command
@@ -561,8 +566,9 @@
 # runs, as in `ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew :checker:test` for the
 # script `./checker/bin-devel/test-cftests-junit.sh part2`, which sources
 # `clone-related.sh`, which contains `export ORG_GRADLE_PROJECT_useJdk21Compiler=true`.
-# The step's script must name the shell script by a path that ends in ".sh" or ".bash" and
-# is relative to the top-level directory of the working copy.  The command also sets each
+# The step's script must name the shell script by a path that is relative to the top-level
+# directory of the working copy and that ends in ".sh" or ".bash", unless the step's script
+# sources the shell script.  The command also sets each
 # Gradle property that `.circleci/config.yml` (with the key `environment`) or a GitHub
 # Actions workflow (with the key `env`) sets for the step, such as
 # `ORG_GRADLE_PROJECT_jdkTestVersion: 25`, if `python3` has the module `yaml`.  The command
@@ -4718,6 +4724,20 @@ VALUE = (
 # The match ends before the value, because the value can contain another assignment.
 ASSIGNMENT = re.compile(r"(?<![\w${./-])([A-Za-z_]\w*)(\+?=)(?=(" + VALUE + "))", re.ASCII)
 
+# Matches the text after a value that ASSIGNMENT captured, if the value is incomplete.  A quote that
+# ends a word is not such text, because it can end a string that contains the assignment.
+REST_OF_VALUE = re.compile(r"[<>(]|[\"\x27`][^\s;&|)]")
+
+# Matches a variable or a command substitution at the start of a path.
+DIRECTORY = re.compile(r"(?:\$\w+|\$\{[^}\n]*\}|\$" + PARENTHESES + r"|`[^`\n]*`)(?=/)")
+
+# Matches the path of a script, which starts with "$" if DIRECTORY matched its start.  The second
+# expression captures the argument of a command `source` or `.`.
+SCRIPT_PATHS = (
+    re.compile(r"\$?[\w./-]+\.(?:sh|bash)\b"),
+    re.compile(r"(?:^|[\s;&|(])(?:source|\.)[ \t]+(\$?[\w./-]+)"),
+)
+
 # Matches the text between the start of a command `export` and one of its arguments.
 EXPORT = r"\bexport\s(?:[^\n;&|()]*\s)?"
 
@@ -4734,18 +4754,18 @@ def read_script(file):
 def mentioned_scripts(file, text):
     """Return the path of each repository script that `text`, the text of `file`, mentions.
 
-    This tries to omit each initial component of a path, as in "$SCRIPT_DIR/test.sh".
+    This omits a variable or a command substitution at the start of a path, as in
+    "$SCRIPT_DIR/test.sh".  It ignores any other absolute path.
     """
     directories = [toplevel] if file == script_file else [os.path.dirname(file), toplevel]
+    text = DIRECTORY.sub("$", re.sub(r"[\"\x27\\]", "", text))
     result = []
-    for path in re.findall(r"[\w./-]+\.(?:sh|bash)\b", re.sub(r"[\"\x27\\]", "", text)):
-        parts = [part for part in path.split("/") if part]
-        paths = [
-            os.path.normpath(os.path.join(directory, *parts[i:]))
-            for i in range(len(parts))
-            for directory in directories
-        ]
-        result += [path for path in paths if os.path.isfile(path)][:1]
+    for path in [path for pattern in SCRIPT_PATHS for path in pattern.findall(text)]:
+        if path.startswith("$"):
+            path = path.partition("/")[2].lstrip("/")
+        if not path.startswith("/"):
+            paths = [os.path.normpath(os.path.join(directory, path)) for directory in directories]
+            result += [path for path in paths if os.path.isfile(path)][:1]
     return result
 
 
@@ -4791,11 +4811,15 @@ for file in files:
             file == script_file and re.search(EXPORT + name + r"\b", text, re.ASCII)
         ):
             continue
-        if value[:1] in ("\"", "\x27") and value[-1:] == value[:1] and is_plain(value[1:-1]):
-            value = value[1:-1]
+        unquoted = re.fullmatch(r"([\"\x27])(.*)\1", value)
+        if unquoted and is_plain(unquoted[2]):
+            value = unquoted[2]
         line_start = text.rfind("\n", 0, match.start()) + 1
         is_exported = re.search(EXPORT + "$", text[line_start : match.start()]) is not None
         is_known = is_exported and operator == "=" and is_plain(value)
+        if REST_OF_VALUE.match(text, match.end() + len(match[3])):
+            value += "..."
+            is_known = False
         add_choice(name, f"`{name}{operator}{value}`", is_known)
 
 for name in choices:
@@ -4839,10 +4863,12 @@ for name, descriptions in choices.items():
 # value.  A variable that has only one possible value is determined even if CI ran a Gradle
 # command without it, as when an `if` statement contains the only assignment, or when the
 # step runs, rather than sources, the script that contains the only assignment.  This treats
-# text that looks like an assignment, as in `echo "export A=1"`, as an assignment.
-# This finds a script whose path ends in ".sh" or ".bash", relative to the directory of the
-# script that mentions it (except for the step's script) or to the top-level directory.  It
-# ignores a variable or a command substitution at the start of the path, as in
+# text that looks like an assignment, as in `echo "export A=1"`, as an assignment, and it
+# reads a script even if no command runs the script, as in `shellcheck ci/test.sh`.
+# This finds a script whose path ends in ".sh" or ".bash", or that is the argument of a
+# command `source` or `.`.  The path is relative to the directory of the script that mentions
+# it (except for the step's script) or to the top-level directory.  This ignores a variable
+# or a command substitution at the start of the path, as in
 # `source "$SCRIPT_DIR"/clone-related.sh` or `. "$(dirname "$0")/../ci/env.sh"`.  It does not
 # account for a `cd` command.
 step_assignments() {
@@ -8495,6 +8521,10 @@ if command -v rerun-failed-ci > /dev/null; then
   if grep -q -e --exit-6-if-no-pr <<< "$rerun_help"; then
     no_pr_option=(--exit-6-if-no-pr)
   fi
+  outage_option=()
+  if grep -q -e --exit-7-if-outage <<< "$rerun_help"; then
+    outage_option=(--exit-7-if-outage)
+  fi
   failed_steps_option=()
   if grep -q -e --failed-steps-file <<< "$rerun_help"; then
     failed_steps_file=$tmp_dir/failed-steps.json
@@ -8505,7 +8535,8 @@ if command -v rerun-failed-ci > /dev/null; then
   # a new CI run, so rerunning the jobs that failed transiently would waste CI time.
   # Show the output as it is printed, and also keep it for Claude.
   rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
-    --exit-5-if-blocked "${no_pr_option[@]}" "${failed_steps_option[@]}" 2>&1 \
+    --exit-5-if-blocked "${no_pr_option[@]}" "${outage_option[@]}" \
+    "${failed_steps_option[@]}" 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -8518,6 +8549,14 @@ if command -v rerun-failed-ci > /dev/null; then
   fi
   if [ "$status" -eq 5 ]; then
     echo "$PROGRAM: the pull request is blocked by an open prerequisite, and rerun-failed-ci found no job that failed for a non-transient reason." >&2
+    if grep -q -x pending <<< "$checks"; then
+      echo "Some CI checks are still running; run $PROGRAM again after the CI finishes." >&2
+    fi
+    exit 0
+  fi
+  if [ "$status" -eq 7 ]; then
+    echo "$PROGRAM: a service outage made some CI job fail, and rerun-failed-ci found no job that failed for a non-transient reason." >&2
+    echo "After the outage ends, run:  rerun-failed-ci --after-outage" >&2
     if grep -q -x pending <<< "$checks"; then
       echo "Some CI checks are still running; run $PROGRAM again after the CI finishes." >&2
     fi
@@ -8553,6 +8592,19 @@ transient."
 The pull request is blocked by an open prerequisite, so \`cancel-blocked-ci\` cancels \
 its CI jobs, and it would cancel any rerun too.  Rerun no job, and do not try to fix a \
 job that was cancelled; fix only the failures that are not transient."
+  fi
+  # Text about the jobs that a service outage made fail, from lines of the output of
+  # `rerun-failed-ci` such as "  build: transient, service outage: <title>Adoptium API
+  # temporarily offline</title>", or the empty string if there is no such line.
+  outage_context=""
+  if grep -q "^  .*: transient, service outage: " "$output_file"; then
+    outage_context="
+
+A service outage made some CI job fail:  \`rerun-failed-ci\` names each such job in a \
+line that contains \"transient, service outage:\".  Do not rerun a job that a service \
+outage made fail, because the rerun would fail too until the outage ends, and do not \
+change code to work around the outage.  When you finish, tell me to run \
+\`rerun-failed-ci --after-outage\` after the outage ends."
   fi
   # Text about the CircleCI jobs that did not run because a job that they require failed,
   # from lines of the output of `rerun-failed-ci` such as "  Not run, because
@@ -8757,7 +8809,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
+to recognize it.${blocked_context}${outage_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""

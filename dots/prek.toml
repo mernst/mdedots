@@ -56,6 +56,8 @@ hooks = [
   { id = "check-merge-conflict" },
   { id = "check-shebang-scripts-are-executable" },
   { id = "check-symlinks", exclude = { glob = [
+    # dots/Makefile generates the target of dots/.Xdefaults, .Xresources-cse.
+    "**/.Xdefaults",
     "**/.ssh/authorized_keys",
     "**/.ssh/config-mahmood",
     "**/.subversion/auth",
