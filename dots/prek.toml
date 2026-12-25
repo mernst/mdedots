@@ -202,6 +202,11 @@ hooks = [
 
   # Run the formatter.
   { id = "ruff-format", types_or = ["python", "pyi"] },
+
+  # The hooks above skip build-slot, because the options of `env` in its first line hide that it is
+  # a Python program.
+  { id = "ruff-check", name = "ruff check build-slot", args = ["--fix"], types_or = ["text"], files = "^share/build-slot$" },
+  { id = "ruff-format", name = "ruff format build-slot", types_or = ["text"], files = "^share/build-slot$" },
 ]
 
 [[repos]]
