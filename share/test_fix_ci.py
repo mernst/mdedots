@@ -976,11 +976,36 @@ class SameJobsElsewhereTest(unittest.TestCase):
             ("src/B.java:12: error: [argument] bad \\n $x", ""),
             ("src/A.java:12: error: [return] bad", ""),
             ("src/A.java: error: [argument] bad \\n $x", ""),
+            ("src/A.java:12: error: [argument] bad \\n $xy", ""),
+            ("src/A.java:12: error: [argument] bad \\n $x \r", " with the same error"),
         ]:
             with self.subTest(line=line):
                 self.assertEqual(
                     self.same_jobs_elsewhere(
                         ["build"], checks, failed_lines, f"{prefix}first\n{prefix}{line}\n"
+                    ),
+                    f"; there, build failed{suffix}",
+                )
+
+    def test_same_error_truncated(self):
+        """A log line can continue past the end of an error that `rerun-failed-ci` truncated."""
+        checks = [
+            {
+                "name": "build",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/ORG/REPO/actions/runs/12/job/34",
+            }
+        ]
+        start = "src/A.java:12: "
+        for length, suffix in [(199, ""), (200, " with the same error")]:
+            with self.subTest(length=length):
+                message = "error: ".ljust(length - len(start), "x")
+                self.assertEqual(
+                    self.same_jobs_elsewhere(
+                        ["build"],
+                        checks,
+                        f"build\tsrc/A.java\t12\tCOMMIT\tTESTED\t{message}",
+                        f"src/A.java:9: {message}yz\n",
                     ),
                     f"; there, build failed{suffix}",
                 )
@@ -3319,11 +3344,27 @@ class OtherPrsContextTest(unittest.TestCase):
         lines = {
             int(line.split()[1][1:]): line for line in text.splitlines() if line.startswith("- #")
         }
-        suffix = "; its branch contains the failing line, src/A.java:2"
         self.assertEqual(sorted(lines), [3, 5, 7, 9])
         self.assertNotIn("failing line", lines[3])
-        for number in (5, 7, 9):
+        for number, branch in [(5, "moved"), (7, "first"), (9, "first")]:
+            head = self.git("rev-parse", branch)[:9]
+            suffix = f"; commit {head} contains the failing line, src/A.java:2"
             self.assertTrue(lines[number].endswith(suffix), lines[number])
+
+    def test_failing_line_of_advanced_untrusted_prerequisite(self):
+        """The text attributes the line to the commit that it examined, not to the branch."""
+        self.create_branch("first")
+        contained = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("feature", merged="first")
+        tested = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "first")
+        later = self.commit_file("a\n  good();\nc", "Fix the line")
+        text = self.other_prs_context(
+            PullRequest(7, "first", trusted=False),
+            rerun_output=self.rerun_output(contained, tested),
+        )
+        self.assertIn(f"; commit {contained[:9]} contains the failing line, src/A.java:2\n", text)
+        self.assertNotIn(later[:9], text)
 
     BASE_HOLDS_CLAUSE = (
         ", which the pull request's base branch holds, last changed line 2, so the pull"
@@ -3355,7 +3396,8 @@ class OtherPrsContextTest(unittest.TestCase):
         self.assertEqual(self.listed(text), [7])
         develop = PullRequest(5, "develop")
         text = self.other_prs_context(develop, base="develop", rerun_output=output)
-        self.assertIn("; its branch contains the failing line, src/A.java:2", text)
+        head = self.git("rev-parse", "develop")[:9]
+        self.assertIn(f"; commit {head} contains the failing line, src/A.java:2", text)
 
 
 class FailedLinesTest(unittest.TestCase):

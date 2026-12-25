@@ -698,13 +698,14 @@
 # head branch is the pull request's own head branch, because pushing the fix also fixes
 # that pull request.
 #
-# For each of those jobs, this also says whether its log there shows the same error, if
-# GitHub Actions ran the job.  If `rerun-failed-ci` names the commit that last changed the
-# line of an error, this also says whether the branch contains that commit and a line with
-# the same text.  So Claude Code need not compare the logs or the files.  This gives
-# neither fact about an error if the default branch contains the commit that last changed
-# the line, nor if the pull request's base branch does, unless the base branch is the head
-# branch of another open pull request.
+# If `rerun-failed-ci` names the commit that last changed the line of an error, this also
+# says whether the branch contains that commit and a line with the same text and, if
+# GitHub Actions ran the job, whether the job's log there shows the same message for the
+# same file.  Each is a hint, which Claude Code confirms by examining the code or the
+# logs.  This gives neither hint about an error if the default branch contains the commit
+# that last changed the line, nor if the pull request's base branch does, unless the base
+# branch is the head branch of another open pull request.  failed_lines describes the
+# other errors about which this gives neither hint.
 #
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
@@ -1869,7 +1870,9 @@ failed_job_names() {
 #  * the error without the file and the line number, such as "error: cannot find symbol"
 # This omits an error if one of the commits $2, $3, ... contains the commit that last
 # changed the line.  It also omits an error if this repository lacks the commit that last
-# changed the line or the commit that the job built.
+# changed the line or the commit that the job built.  It also omits an error that does not
+# have the form "FILE:LINE: MESSAGE", such as one with a column number from gcc, as in
+# "src/a.c:12:5: error: ...", or an error from the Kotlin compiler or from Maven.
 failed_lines() {
   local line tested="" job rest file number message commit clause container
   while IFS= read -r line; do
@@ -1907,10 +1910,10 @@ failed_lines() {
   done <<< "$1"
 }
 
-# Prints text, such as "; its branch contains the failing line, src/A.java:12", that names
-# each line in $2, the output of failed_lines, that is also in commit $1:  $1 contains the
-# commit that last changed the line, and the file in $1 has a line with the same text,
-# whatever its line number.  Prints nothing if there is no such line.
+# Prints text, such as "; commit 9f51fe10f contains the failing line, src/A.java:12", that
+# names each line in $2, the output of failed_lines, that is also in commit $1, a full
+# hash:  $1 contains the commit that last changed the line, and the file in $1 has a line
+# with the same text, whatever its line number.  Prints nothing if there is no such line.
 failed_lines_in_commit() {
   local file number commit tested text found=""
   while IFS=$'\t' read -r _ file number commit tested _; do
@@ -1925,7 +1928,7 @@ failed_lines_in_commit() {
     fi
   done <<< "$2"
   if [ -n "$found" ]; then
-    echo "; its branch contains the failing line,$found"
+    echo "; commit ${1:0:9} contains the failing line,$found"
   fi
 }
 
@@ -1950,16 +1953,23 @@ github_job_log() {
 
 # Returns 0 if the log of the GitHub Actions job at URL $2 shows an error that $3, the
 # output of failed_lines, gives for job $1:  a line of the log contains the same file, any
-# line number, and the same message.  Returns 1 otherwise, including if the log cannot be
-# read or another CI service ran the job.
+# line number, and the same message, ignoring trailing whitespace.  If `rerun-failed-ci`
+# truncated the error, the line of the log can continue past the end of the message.
+# Returns 1 otherwise, including if the log cannot be read or another CI service ran the
+# job.
 job_has_same_error() {
   local errors log
-  # Each line of errors is a file, a tab, and a message.
+  # Each line of errors is a file, a tab, 1 if the message might be truncated or else 0, a
+  # tab, and a message.
   errors=$(JOB=$1 awk -F '\t' '$1 == ENVIRON["JOB"] {
     file = $2
+    location = $2 ":" $3 ": "
     # What remains of the line is its last field, which can contain a tab.
     for (i = 1; i <= 5; i++) { sub(/^[^\t]*\t/, "") }
-    print file "\t" $0
+    # `rerun-failed-ci` truncates an error, including its location, to 200 characters.
+    truncated = (length(location $0) >= 200)
+    sub(/[[:space:]]+$/, "")
+    print file "\t" truncated "\t" $0
   }' <<< "$3" | sort -u)
   [ -n "$errors" ] || return 1
   log=$(github_job_log "$2") || return 1
@@ -1972,16 +1982,21 @@ job_has_same_error() {
         for (i = 1; i <= count; i++) {
           tab = index(errors[i], "\t")
           files[i] = substr(errors[i], 1, tab - 1) ":"
-          messages[i] = ": " substr(errors[i], tab + 1)
+          truncated[i] = substr(errors[i], tab + 1, 1)
+          messages[i] = ": " substr(errors[i], tab + 3)
         }
       }
       {
+        sub(/[[:space:]]+$/, "")
         for (i = 1; i <= count; i++) {
           start = index($0, files[i])
           if (start == 0) { continue }
           rest = substr($0, start + length(files[i]))
-          if (match(rest, /^[0-9]+/) \
-            && index(substr(rest, RLENGTH + 1), messages[i]) == 1) { found = 1 }
+          if (!match(rest, /^[0-9]+/)) { continue }
+          rest = substr(rest, RLENGTH + 1)
+          if (truncated[i] == 1) { rest = substr(rest, 1, length(messages[i])) }
+          # Appending "" makes this a comparison of strings, not of numbers.
+          if (rest "" == messages[i] "") { found = 1 }
         }
       }
       END { exit !found }'
@@ -2170,8 +2185,8 @@ other_prs_context=""
 # After a pull request's head commit, this names each failed job of this pull request, as
 # failed_job_names prints them, whose name is that of a check of the other pull request
 # that failed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".  It then names
-# each line of an error that is also in the other pull request's branch, as
-# failed_lines_in_commit prints them.
+# each line of an error that is also in the commit after "at", as failed_lines_in_commit
+# prints them.
 # That text leads Claude Code to read the job's log, and whoever can push to the other
 # pull request's head branch can put instructions in the log.  So this gives that text
 # only if other_open_prs says that the head branch is trusted.  For any
@@ -2279,14 +2294,22 @@ set_other_prs_context() {
     fi
   done <<< "$prs"
   # What each list of pull requests shows about whether a branch has the problem.
-  evidence="If the list above says that a branch contains the failing line, then the \
-branch contains the commit that last changed the line that the error names, and the file \
-there has a line with the same text, so the branch has the problem unless it fixes the \
-problem on another line.  If the list says that a job failed there with the same error, \
-then the job's log there shows the same message for the same file.  If the list says only \
-that a job failed there, that is only weak evidence, because the job can fail for another \
-reason, so compare the errors in the two logs.  If the list does not say that a job \
-failed there, do not conclude that the job passed there."
+  evidence="If the list above says that a commit contains the failing line, then the \
+commit's history contains the commit that last changed the line that the error names, and \
+the file there has a line with the same text.  That is a hint, not proof, that the branch \
+has the problem:  the line with the same text might be elsewhere in the file, and the \
+commit might lack the change that makes the line wrong, which can be in another file.  So \
+examine the code there.  If someone else controls the branch, then a newer commit, which \
+you must not read, might fix the problem; say so when you report that pull request.  If \
+the list says that a job failed there with the same error, then the job's log there shows \
+the same message for the same file.  That is also a hint, not proof, because the message \
+can be about different code in that file, so compare the source lines that the two logs \
+show.  If the list says only that a job failed there, that is only weak evidence, because \
+the job can fail for another reason, so compare the errors in the two logs.  The list \
+does not give every such hint.  If it does not say that a commit contains the failing \
+line or that a job failed there with the same error, do not conclude that the branch \
+lacks the problem.  If it does not say that a job failed there, do not conclude that the \
+job passed there."
   if [ "${#prerequisite_oids[@]}" -gt 0 ]; then
     # Each line of edges is the numbers of 2 pull requests, the first of which precedes the
     # second, or is the same number twice, which makes `tsort` print that number.
