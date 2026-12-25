@@ -131,7 +131,10 @@
 # and such a variable can hide a failure that occurs only in CI.  The environment also
 # sets GIT_SSH_COMMAND, so that an ssh command that git runs fails rather than prompts
 # for a passphrase or password (see step_env); GIT_SSH_COMMAND keeps the ssh command
-# that git would otherwise run, such as one that core.sshCommand names.  If the shell's program,
+# that git would otherwise run, such as one that core.sshCommand names.  The environment
+# also sets GRADLE_OPTS and MAVEN_OPTS, so that a script that publishes to the local Maven
+# repository, as `./gradlew publishToMavenLocal` does, publishes to a temporary directory
+# rather than to ~/.m2/repository (see isolate_maven_repository).  If the shell's program,
 # such as /usr/bin/bash, does not exist on this machine, this runs the program of the
 # same name on the PATH, such as bash.  It reruns every script, even after one fails, so
 # that Claude Code learns of each failure that recurs.  Therefore, the reruns can take
@@ -4401,6 +4404,25 @@ step_env+=("GIT_SSH_COMMAND=$step_ssh_command")
 step_env_description="only the variables $step_env_names of its own environment, and \
 GIT_SSH_COMMAND=\"$step_ssh_command\""
 unset step_ssh_command
+
+# Adds to step_env the variables GRADLE_OPTS and MAVEN_OPTS, which make each Gradle and
+# Maven build that a rerun script runs use a local Maven repository in directory $1 rather
+# than ~/.m2/repository, and describes them in step_env_description.  Otherwise, a script
+# that runs `./gradlew publishToMavenLocal` would publish the pull request's version of the
+# project, such as 4.5.1-SNAPSHOT, into ~/.m2/repository, where every later build on this
+# machine that uses `mavenLocal()` would find it.  Furthermore, a script would find what
+# earlier builds published there, which a CI machine lacks.
+# Maven, unlike Gradle, keeps its downloads in the local repository, so Maven also reads (but
+# does not write) ~/.m2/repository, if its version is at least 3.9; an older version ignores
+# maven.repo.local.tail and downloads everything again.
+isolate_maven_repository() {
+  local option=-Dmaven.repo.local=$1/m2-repository
+  step_env+=("GRADLE_OPTS=$option"
+    "MAVEN_OPTS=$option -Dmaven.repo.local.tail=$HOME/.m2/repository")
+  step_env_description+=", and values of GRADLE_OPTS and MAVEN_OPTS that make \
+$1/m2-repository, which was empty before \`fix-ci\` ran the first script, the local Maven \
+repository in place of ~/.m2/repository"
+}
 
 # Returns status 0 if `timeout` stopped a command that started with step_runner, because
 # it ran longer than $step_time_limit_seconds seconds, and status 1 otherwise.  $1 is the
@@ -9011,6 +9033,7 @@ only_rewrapped_failures() {
 
 # A directory for temporary files, which the EXIT trap removes.
 tmp_dir=$(mktemp -d) || exit 1
+isolate_maven_repository "$tmp_dir"
 # The directory of the working copy that this command locks, or the empty string before
 # it tries to lock one.
 lock_dir=""

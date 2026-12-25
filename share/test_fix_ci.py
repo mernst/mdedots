@@ -3927,6 +3927,34 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertIn(f"That command {result}.", output)
 
 
+class IsolateMavenRepositoryTest(unittest.TestCase):
+    """Tests of isolate_maven_repository."""
+
+    def test_environment(self) -> None:
+        """A script's Gradle and Maven builds use a local Maven repository in the directory."""
+        program = function_definition("isolate_maven_repository")
+        program += """
+            step_env=(env -i "HOME=/home/me") step_env_description="only HOME"
+            isolate_maven_repository "$1"
+            "${step_env[@]}" /bin/sh -c 'echo "$GRADLE_OPTS"; echo "$MAVEN_OPTS"'
+            echo "$step_env_description"
+            """
+        gradle_opts, maven_opts, description = run_bash(program, "/tmp/x")
+        self.assertEqual("-Dmaven.repo.local=/tmp/x/m2-repository", gradle_opts)
+        self.assertEqual(
+            "-Dmaven.repo.local=/tmp/x/m2-repository"
+            f" -Dmaven.repo.local.tail={Path.home()}/.m2/repository",
+            maven_opts,
+        )
+        self.assertTrue(description.startswith("only HOME, and "), description)
+        self.assertIn("/tmp/x/m2-repository", description)
+
+    def test_every_rerun(self) -> None:
+        """fix-ci calls isolate_maven_repository, before it runs any script."""
+        text = FIX_CI.read_text(encoding="utf-8")
+        self.assertIn('\nisolate_maven_repository "$tmp_dir"\n', text)
+
+
 class CoverageGoalsFromCiTest(unittest.TestCase):
     """Tests of update_coverage_goals_from_ci and of the functions that it calls."""
 
