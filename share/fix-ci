@@ -1,7 +1,11 @@
 #!/bin/bash
 # fix-ci:  make the CI of the current branch's pull request pass.
 #
-# Usage:  fix-ci [CLAUDE-OPTION]...
+# Usage:  fix-ci [--fix-default-branch] [CLAUDE-OPTION]...
+#
+# With `--fix-default-branch`, which must be the first argument, this treats a failure that
+# also occurs on the default branch like any other failure.  Use it for a pull request that
+# is meant to fix the default branch.
 #
 # If another script that locks working copies is working in this working copy, this
 # exits with status 1 and reports nothing about the CI (see the paragraph about
@@ -39,19 +43,26 @@
 # no specific cause, as when only a formatting check or a hook failed.  A fix of such a
 # failure in this pull request would duplicate or conflict with the fix of the default
 # branch.  So if `rerun-failed-ci` says that each job that did not fail transiently
-# "failed the same way" on the default branch, then this exits without running Claude Code
-# or `git-pull-upstream`; after the default branch is fixed, run this command again.  This
-# does not exit for this reason if any of the following holds:
+# "failed the same way" on the default branch, then this runs `git-pull-upstream` (see
+# below), in case the default branch has been fixed, and exits without running Claude Code;
+# after the default branch is fixed, run this command again.  This does not exit for this
+# reason if any of the following holds:
 #  * `rerun-failed-ci` says "possibly in the same way" about some such job.
 #  * `rerun-failed-ci` could not examine some build, job, or check.
+#  * `rerun-failed-ci` reports that a job that has been run the maximum number of times
+#    probably fails on every run.
+#  * `git-pull-upstream` failed, or the pull request's branch changed while it ran, because
+#    then the CI results are out of date.
+#  * `--fix-default-branch` is given.
+#  * `rerun-failed-ci` lacks `--exit-8-if-default-branch-fails`.
 #  * A merge, rebase, cherry-pick, or revert is in progress in the working copy, because
 #    Claude Code can finish it.
 #  * Randoop's coverage goals might need to change (see "Coverage goals" below).
 # `rerun-failed-ci` compares only the errors that it extracts from the logs, so this pull
 # request can cause another failure of such a job, which the CI shows after the default
 # branch is fixed.
-# If this does not exit but `rerun-failed-ci` says either of these about some job, this
-# does the following:
+# If this does not exit but `rerun-failed-ci` says either of these about some job, then,
+# unless `--fix-default-branch` is given, this does the following:
 #  * This tells Claude Code not to fix that failure in this pull request, but to say which
 #    open pull request, if any, fixes it.  Claude Code looks for the fix only in the pull
 #    requests that other_open_prs says are trusted.  For a mismatch with Randoop's coverage
@@ -1131,6 +1142,14 @@
 # with any other status, this exits with status 1.
 
 PROGRAM=fix-ci
+
+# True if this should treat a failure that also occurs on the default branch like any other
+# failure, because the pull request is meant to fix the default branch.
+fix_default_branch=false
+if [ "${1:-}" = --fix-default-branch ]; then
+  fix_default_branch=true
+  shift
+fi
 
 # The directory of the temporary linked worktree in which reformat_and_push reformats,
 # such as /home/me/src/fix-ci-reformat-AbC123, or the empty string if there is none.  The
@@ -4774,9 +4793,12 @@ default_branch_failure_line_re='^    on [^ ]+, the latest .* failed(, possibly i
 # does not fix (a line that not_transient_line_re matches) and that failed the same way, or
 # possibly the same way, on the default branch.  A line that default_branch_failure_line_re
 # matches says so; it is among the lines, each indented by 4 spaces, that follow the job's
-# line.
+# line.  Prints nothing if $fix_default_branch is true.
 default_branch_failures() {
   local line job_line=""
+  if [ "$fix_default_branch" = true ]; then
+    return 0
+  fi
   while IFS= read -r line; do
     if [[ $line =~ $not_transient_line_re ]]; then
       job_line=$line
@@ -4797,36 +4819,21 @@ default_branch_failure_contains() {
   [[ $(default_branch_failures "$rerun_output") == *"$1"* ]]
 }
 
-# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job that
-# a rerun does not fix, says that each such job failed the same way, rather than possibly
-# the same way, on the default branch, and contains no line that reports a build, job, or
-# check that `rerun-failed-ci` could not examine, such as one that starts with
-# "rerun-failed-ci: ".  Returns 1 otherwise.
-only_default_branch_failures() {
-  local failures confirmed
-  if grep -q -E -e "^rerun-failed-ci: |: skipping a check from an unsupported CI service: " \
-    <<< "$rerun_output" \
-    || ! failures=$(grep -E -e "$not_transient_line_re" <<< "$rerun_output"); then
-    return 1
-  fi
-  confirmed=$(default_branch_failures \
-    "$(grep -v -F " failed, possibly in the same way (commit " <<< "$rerun_output")")
-  # Two jobs, such as those of two CI services, can have the same line, and each must have
-  # failed the same way.
-  [ "$confirmed" = "$failures" ]
-}
-
-# If only_default_branch_failures returns 0, then says so on standard error and exits with
-# status 0.  "A failure on the default branch" in the header comment of this file gives the
-# details and the exceptions.
+# If each failure that a rerun does not fix also occurs on the default branch, then says so
+# on standard error and exits with status 0.  "A failure on the default branch" in the
+# header comment of this file gives the details and the exceptions.  Call it only after
+# pull_upstream, which can merge a fix of the default branch.
 stop_if_only_default_branch_failures() {
-  # covgoals_context is set by the code that runs `rerun-failed-ci`.
-  if [ -n "$covgoals_context" ] || ! only_default_branch_failures \
+  # only_default_branch_failures and covgoals_context are set by the code that runs
+  # `rerun-failed-ci`.  pull_upstream sets ci_tested_commit if the pull request's branch
+  # changed, so that the CI results are out of date.
+  if [ "$only_default_branch_failures" = false ] || [ "$fix_default_branch" = true ] \
+    || [ -n "$covgoals_context$pull_upstream_context$ci_tested_commit" ] \
     || git_operation_in_progress; then
     return 0
   fi
   echo "$PROGRAM: each CI job that failed for a non-transient reason failed the same way on the default branch, as rerun-failed-ci's output above shows.  So this pull request probably does not cause the failures, and this does not run Claude." >&2
-  echo "Run $PROGRAM again after the default branch is fixed, to fix any failure that remains." >&2
+  echo "Run $PROGRAM again after the default branch is fixed, to fix any failure that remains.  If this pull request is meant to fix the default branch, run:  $PROGRAM --fix-default-branch" >&2
   # checks is set by the code that reads the pull request's checks.
   if grep -q -x pending <<< "$checks"; then
     echo "Some CI checks are still running; also run $PROGRAM again after the CI finishes." >&2
@@ -4835,12 +4842,22 @@ stop_if_only_default_branch_failures() {
 }
 
 # Text that tells Claude Code not to fix a failure of the default branch in this pull
-# request, or the empty string if `rerun-failed-ci` reports no such failure.
+# request, or, if $fix_default_branch is true, to fix it; or the empty string if
+# `rerun-failed-ci` reports no such failure.
 default_branch_context=""
 
 # Sets default_branch_context.  It relies on readable_prs_context, which follows it in the
 # prompt, to say in which open pull requests Claude Code can look for a fix.
 set_default_branch_context() {
+  if [ "$fix_default_branch" = true ] \
+    && grep -q -E -e "$default_branch_failure_line_re" <<< "$rerun_output"; then
+    default_branch_context="
+
+\`rerun-failed-ci\` says that some job \"failed the same way\" or \"failed, possibly \
+in the same way\" on the repository's default branch.  This pull request is meant to fix \
+the default branch, so fix each such failure in this pull request."
+    return 0
+  fi
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   if [ -z "$(default_branch_failures "$rerun_output")" ]; then
     return 0
@@ -8802,6 +8819,9 @@ failed_steps_file=""
 # "runJDKTest", if coverage_goals_test_methods prints them and Randoop's
 # `scripts/update-coverage-goals.sh` exists, or else the empty string.
 covgoals_methods=""
+# True if some job did not fail transiently, and `rerun-failed-ci` reports, by exit status 8,
+# that each such job failed the same way on the default branch.
+only_default_branch_failures=false
 if command -v rerun-failed-ci > /dev/null; then
   rerun_help=$(rerun-failed-ci --help 2> /dev/null)
   if ! grep -q -e --exit-5-if-blocked <<< "$rerun_help"; then
@@ -8817,6 +8837,10 @@ if command -v rerun-failed-ci > /dev/null; then
   if grep -q -e --exit-7-if-outage <<< "$rerun_help"; then
     outage_option=(--exit-7-if-outage)
   fi
+  default_branch_option=()
+  if grep -q -e --exit-8-if-default-branch-fails <<< "$rerun_help"; then
+    default_branch_option=(--exit-8-if-default-branch-fails)
+  fi
   failed_steps_option=()
   if grep -q -e --failed-steps-file <<< "$rerun_help"; then
     failed_steps_file=$tmp_dir/failed-steps.json
@@ -8828,7 +8852,7 @@ if command -v rerun-failed-ci > /dev/null; then
   # Show the output as it is printed, and also keep it for Claude.
   rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
     --exit-5-if-blocked "${no_pr_option[@]}" "${outage_option[@]}" \
-    "${failed_steps_option[@]}" 2>&1 \
+    "${default_branch_option[@]}" "${failed_steps_option[@]}" 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -8854,11 +8878,14 @@ if command -v rerun-failed-ci > /dev/null; then
     fi
     exit 0
   fi
+  if [ "$status" -eq 8 ]; then
+    only_default_branch_failures=true
+  fi
   pending_context=""
   if grep -q -x pending <<< "$checks"; then
-    # Exit status 4 means that `rerun-failed-ci` examined some job, possibly one of a
+    # Exit status 4 or 8 means that `rerun-failed-ci` examined some job, possibly one of a
     # build that is still running, that did not fail transiently.
-    if [ "$status" -ne 4 ]; then
+    if [ "$status" -ne 4 ] && [ "$status" -ne 8 ]; then
       if [ "$status" -ne 0 ]; then
         echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci failed (exit status $status), so it might have missed a job that failed for a non-transient reason." >&2
         echo "Fix the problem that rerun-failed-ci's output above shows, then run $PROGRAM again." >&2
@@ -9953,9 +9980,9 @@ $fix_push_output"
   exit 0
 }
 
-stop_if_only_default_branch_failures
 fast_forward_to_pr_branch
 pull_upstream
+stop_if_only_default_branch_failures
 update_coverage_goals_from_ci
 reformat_and_push
 if [ "$reformat_pushed_to_current_branch" = true ] \
