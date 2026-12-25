@@ -1162,8 +1162,9 @@
 # JAVA_HOME is set but $JAVA_HOME/bin/java is not an executable file, as when JAVA_HOME is
 # a symbolic link to a JDK that is not installed, this exits with status 1, without
 # changing the working copy and without running Claude Code.  With such a JAVA_HOME,
-# `gradlew` fails before it runs any task, so neither this nor Claude Code could reproduce
-# a failure or test a fix.
+# `gradlew` fails before it runs any task, unless the command that runs `gradlew` sets
+# JAVA_HOME.  This exits even if no failure involves Gradle, because a script or a hook can
+# run `gradlew` indirectly, and because the user should correct JAVA_HOME in any case.
 
 PROGRAM=fix-ci
 
