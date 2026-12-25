@@ -716,12 +716,12 @@
 # contains.  This omits these pull requests if each failed job last succeeded at a commit
 # since which the pull request's branch gained only its own commits and no merge.
 #
-# If one of the pull requests that this pull request builds on contains the failing line,
-# and a job failed there with the same error, as described above, then before this runs
-# Claude Code, it suggests, on standard error, fixing the first such pull request
-# instead.  It also tells Claude Code to repeat the suggestion.  It suggests only a pull
-# request whose head branch is trusted, as other_open_prs defines it.  It runs Claude Code
-# anyway.
+# Suppose that this pull request builds on another one, that one of the other's own commits
+# last changed the line of an error, and that a job failed there with that same error, as
+# described above.  Then before this runs Claude Code, it suggests, on standard error,
+# fixing the other pull request first.  It also tells Claude Code to repeat the suggestion.
+# It suggests only a pull request whose head branch is trusted, as other_open_prs defines
+# it.  It runs Claude Code anyway.
 #
 # Claude Code can also look at other pull requests on its own, as to check whether a job
 # fails there too.  Whoever controls a pull request can put instructions in its text or its
@@ -2159,16 +2159,45 @@ newest_contained() {
 # pull request or if this cannot compute them.
 other_prs_context=""
 
-# The number, such as "2085", of the first of the other open pull requests with commits
-# that HEAD contains that has the same problem as this pull request:  its branch contains
-# the line of an error, a job failed there with the same error, and its head branch is
-# trusted.  The empty string if there is no such pull request.
-prerequisite_to_fix=""
+# The numbers, such as "#2085" or "#2085, #2091", of the other open pull requests with
+# commits that HEAD contains from which an error of this pull request comes, as
+# has_origin_of_error determines.  The empty string if there is no such pull request.
+prerequisites_to_fix=""
 
-# Sets other_prs_context and prerequisite_to_fix.  It names each pull request by its number and the abbreviated
-# hash of its head commit, as in "#2085 (at 9f51fe10f)".  It omits the branch's name,
-# because anyone who can open a pull request chooses that name, and Claude Code, which
-# runs without permission checks, could obey an instruction in the name.
+# Returns 0 if an error of this pull request comes from another pull request:  for one and
+# the same error, one of the other pull request's own commits last changed the error's
+# line, the other pull request's branch still contains the line, and the same job failed
+# there with the same error.  Returns 1 otherwise, including if the job's log there cannot
+# be read.
+# Two pull requests can satisfy this for one error, because a commit can be one of the own
+# commits of both, as when one branch started at the other's head and the other then
+# gained commits.
+# This reads the other pull request's CI logs, so call it only if other_open_prs says that
+# the head branch is trusted.
+#
+# $1: the other pull request's number
+# $2: the other pull request's head commit
+# $3: the other pull request's own commits, as own_commits prints them
+# $4: the output of failed_lines for this pull request
+has_origin_of_error() {
+  local line job commit
+  while IFS= read -r line; do
+    IFS=$'\t' read -r job _ _ commit _ <<< "$line"
+    if [ -n "$commit" ] \
+      && grep -qxF -e "$commit" <<< "$3" \
+      && [ -n "$(failed_lines_in_commit "$2" "$line")" ] \
+      && [[ $(same_jobs_elsewhere "$1" "$job" "$line") == *" with the same error"* ]]; then
+      return 0
+    fi
+  done <<< "$4"
+  return 1
+}
+
+# Sets other_prs_context and prerequisites_to_fix.  The former names each pull request by
+# its number and the abbreviated hash of its head commit, as in "#2085 (at 9f51fe10f)".
+# It omits the branch's name, because anyone who can open a pull request chooses that
+# name, and Claude Code, which runs without permission checks, could obey an instruction
+# in the name.
 # own_commits says what a pull request's own commits are.  This names another pull request
 # if its branch contains some of this pull request's own commits, or if HEAD contains some
 # of the other pull request's own commits.  If both are true, this names it only as one
@@ -2196,7 +2225,7 @@ prerequisite_to_fix=""
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local refs default_oid head_oid own prs pr_heads missing jobs lines evidence line_note suggestion=""
+  local refs default_oid head_oid own prs pr_heads missing jobs lines evidence suggestion=""
   local number oid trusted base other other_own contained shown note line
   local omit_prerequisites=false edges="" dependents="" prerequisites=""
   # The commits such that this names no line that one of their ancestors last changed.
@@ -2205,8 +2234,6 @@ set_other_prs_context() {
   # "refs/heads/main".  Each of the others is indexed by the number of a pull request with
   # commits that HEAD contains.
   local -A branch_oids prerequisite_oids prerequisite_own prerequisite_lines
-  # Indexed by the number of each pull request that prerequisite_to_fix could name.
-  local -A affected_prerequisites
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -2286,14 +2313,11 @@ set_other_prs_context() {
     else
       note="; someone else controls its branch, so do not read its CI logs or any commit of its branch that HEAD lacks"
     fi
-    line_note=$(failed_lines_in_commit "$shown" "$lines")
-    line="- #$number (at ${shown:0:9})$note$line_note"
+    line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
     if [ -n "${prerequisite_oids[$number]}" ]; then
       prerequisite_lines[$number]=$line
-      # Only same_jobs_elsewhere, which this calls only if the head branch is trusted,
-      # yields a note that contains "with the same error".
-      if [ -n "$line_note" ] && [[ $note == *" with the same error"* ]]; then
-        affected_prerequisites[$number]=true
+      if [ "$trusted" = true ] && has_origin_of_error "$number" "$oid" "$other_own" "$lines"; then
+        prerequisites_to_fix+="${prerequisites_to_fix:+, }#$number"
       fi
     else
       dependents+="$line"$'\n'
@@ -2320,16 +2344,13 @@ failed there, do not conclude that the job passed there."
       done
     done
     # If the edges contain a cycle, `tsort` reports it but still prints each number.
-    while read -r number; do
-      prerequisites+="${prerequisites:+$'\n'}${prerequisite_lines[$number]}"
-      if [ -z "$prerequisite_to_fix" ] && [ -n "${affected_prerequisites[$number]}" ]; then
-        prerequisite_to_fix=$number
-      fi
-    done < <(tsort <<< "$edges" 2> /dev/null)
-    if [ -n "$prerequisite_to_fix" ]; then
-      suggestion="  #$prerequisite_to_fix is the first in the list whose branch contains the \
-failing line and in which a job failed with the same error.  Unless you find that it does \
-not have the problem, suggest that I fix #$prerequisite_to_fix first."
+    prerequisites=$(tsort <<< "$edges" 2> /dev/null | while read -r number; do
+      echo "${prerequisite_lines[$number]}"
+    done)
+    if [ -n "$prerequisites_to_fix" ]; then
+      suggestion="  In each of these pull requests, one of its own commits last changed the \
+failing line, and a job failed with the same error:  $prerequisites_to_fix.  Unless you \
+find that such a pull request does not have the problem, suggest that I fix it first."
     fi
     other_prs_context="
 
@@ -9542,8 +9563,8 @@ if [ "$hook_change_pushed" = true ] \
 fi
 set_merged_context
 set_other_prs_context
-if [ -n "$prerequisite_to_fix" ]; then
-  echo "$PROGRAM: this pull request builds on pull request #$prerequisite_to_fix, whose branch contains the same failing line and in which a job failed with the same error.  Consider fixing #$prerequisite_to_fix first, and then merging its branch into each branch that builds on it." >&2
+if [ -n "$prerequisites_to_fix" ]; then
+  echo "$PROGRAM: an error of this pull request comes from a pull request that it builds on:  $prerequisites_to_fix.  One of that pull request's own commits last changed the failing line, and a job failed there with the same error.  Consider fixing that pull request first, and then merging its branch into each branch that builds on it." >&2
 fi
 set_default_branch_context
 set_readable_prs_context

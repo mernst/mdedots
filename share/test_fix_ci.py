@@ -3075,7 +3075,7 @@ class OtherPrsContextTest(unittest.TestCase):
         *prs: PullRequest,
         base: str = "main",
         rerun_output: str = "",
-        same_error: bool = False,
+        same_errors: dict[int, str] | None = None,
         variable: str = "other_prs_context",
     ) -> str:
         """Return the text that set_other_prs_context computes when branch "feature" is checked out.
@@ -3084,7 +3084,9 @@ class OtherPrsContextTest(unittest.TestCase):
             prs: the other open pull requests
             base: the name of the base branch of the pull request whose head branch is "feature"
             rerun_output: the output of `rerun-failed-ci`
-            same_error: true if job "lint" failed with the same error in each other pull request
+            same_errors: the message of the error with which job "lint" failed in another pull
+                request, such as "error: bad", indexed by the pull request's number; the job's
+                log cannot be read in a pull request that is not a key
             variable: the name of a variable that set_other_prs_context sets
 
         Returns:
@@ -3097,24 +3099,34 @@ class OtherPrsContextTest(unittest.TestCase):
             f"{pr.number} {self.git('rev-parse', pr.branch)} {str(pr.trusted).lower()} {pr.base}"
             for pr in prs
         ]
-        suffix = " with the same error" if same_error else ""
+        same_error_cases = "".join(
+            f"""{number}) [[ $3 == *"{message}"* ]] && suffix=" with the same error" ;;\n"""
+            for number, message in (same_errors or {}).items()
+        )
         # Each stub replaces a program or function that reads GitHub.
         script = f"""
             PROGRAM=fix-ci
             rerun_output=$RERUN_OUTPUT
             {variable_assignment("not_transient_line_re")}
-            other_prs_context="" prerequisite_to_fix=""
+            other_prs_context="" prerequisites_to_fix=""
             pr_base_url=file://{self.base_repository}
             pr_base_oid={base_oid}
             set_pr_base() {{ return 0; }}
             failed_job_names() {{ echo lint; }}
-            same_jobs_elsewhere() {{ echo "; there, $2 failed{suffix}"; }}
+            same_jobs_elsewhere() {{
+              local suffix=""
+              case $1 in
+                {same_error_cases}
+              esac
+              echo "; there, $2 failed$suffix"
+            }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
+            {function_definition("has_origin_of_error")}
             {function_definition("set_other_prs_context")}
             set_other_prs_context
             printf '%s' "${variable}"
@@ -3333,8 +3345,41 @@ class OtherPrsContextTest(unittest.TestCase):
         for number in (5, 7, 9):
             self.assertTrue(lines[number].endswith(suffix), lines[number])
 
-    def test_prerequisite_to_fix(self):
-        """The prerequisite to fix is the first one that has the same problem."""
+    def assert_prerequisites_to_fix(
+        self,
+        expected: set[int],
+        *prs: PullRequest,
+        rerun_output: str,
+        same_errors: dict[int, str],
+        base: str = "main",
+    ) -> None:
+        """Assert that set_other_prs_context suggests fixing exactly the expected pull requests.
+
+        Args:
+            expected: the numbers of the pull requests to fix
+            prs: the other open pull requests
+            rerun_output: the output of `rerun-failed-ci`
+            same_errors: as for other_prs_context
+            base: the name of the base branch of the pull request whose head branch is "feature"
+        """
+        numbers, text = (
+            self.other_prs_context(
+                *prs,
+                base=base,
+                rerun_output=rerun_output,
+                same_errors=same_errors,
+                variable=variable,
+            )
+            for variable in ("prerequisites_to_fix", "other_prs_context")
+        )
+        self.assertEqual(sorted(re.findall(r"#(\d+)", numbers)), sorted(map(str, expected)))
+        if expected:
+            self.assertIn(f"same error:  {numbers}.", text)
+        else:
+            self.assertNotIn("suggest that I fix", text)
+
+    def test_prerequisites_to_fix(self):
+        """The prerequisite to fix is the one whose own commit last changed the failing line."""
         self.create_branch("unaffected")
         self.create_branch("first", merged="unaffected")
         commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
@@ -3345,25 +3390,78 @@ class OtherPrsContextTest(unittest.TestCase):
         unaffected, second = PullRequest(1, "unaffected"), PullRequest(3, "second")
         first, last = PullRequest(7, "first"), PullRequest(9, "last")
         untrusted = PullRequest(7, "first", trusted=False)
-        sentence = "suggest that I fix #{} first"
-        for prs, same_error, expected in [
-            ([unaffected, second, first, last], True, "7"),
-            ([unaffected, second, untrusted, last], True, "3"),
-            ([unaffected, second, first, last], False, ""),
-            ([unaffected, last], True, ""),
+        bad = "error: bad"
+        for prs, same_errors, expected in [
+            ([unaffected, second, first, last], {1: bad, 3: bad, 7: bad, 9: bad}, {7}),
+            ([unaffected, second, untrusted, last], {1: bad, 3: bad, 9: bad}, set()),
+            # The log of the job in #7 cannot be read.
+            ([unaffected, second, first, last], {1: bad, 3: bad, 9: bad}, set()),
+            ([unaffected, last], {1: bad, 9: bad}, set()),
         ]:
-            with self.subTest(prs=prs, same_error=same_error):
-                number, text = (
-                    self.other_prs_context(
-                        *prs, rerun_output=rerun_output, same_error=same_error, variable=variable
-                    )
-                    for variable in ("prerequisite_to_fix", "other_prs_context")
+            with self.subTest(prs=prs, same_errors=same_errors):
+                self.assert_prerequisites_to_fix(
+                    expected, *prs, rerun_output=rerun_output, same_errors=same_errors
                 )
-                self.assertEqual(number, expected)
-                if expected:
-                    self.assertIn(sentence.format(expected), text)
-                else:
-                    self.assertNotIn("suggest that I fix", text)
+
+    def test_prerequisite_to_fix_is_base(self):
+        """The prerequisite to fix can be the one whose head branch is the base branch."""
+        self.create_branch("first")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("feature", start="first")
+        self.assert_prerequisites_to_fix(
+            {7},
+            PullRequest(7, "first"),
+            base="first",
+            rerun_output=self.rerun_output(
+                commit, self.git("rev-parse", "HEAD"), self.BASE_HOLDS_CLAUSE
+            ),
+            same_errors={7: "error: bad"},
+        )
+
+    def test_prerequisites_to_fix_two_errors(self):
+        """A prerequisite to fix has the failing line and the message of one and the same error."""
+        self.create_branch("first")
+        first_commit = self.commit_file("a\n  bad();\nc\n", "Edit (a) line")
+        self.create_branch("second", merged="first")
+        second_commit = self.commit_file("a\n  bad();\nc\n  worse();\n", "Add a line")
+        self.create_branch("feature", merged="second")
+        rerun_output = (
+            self.rerun_output(first_commit, self.git("rev-parse", "HEAD"))
+            + "\n  lint: not transient; error: src/A.java:4: error: worse;"
+            + f" commit {second_commit[:10]} (Add a line) added line 4"
+        )
+        bad, worse = "error: bad", "error: worse"
+        for same_errors, expected in [
+            ({7: bad, 3: worse}, {7, 3}),
+            ({7: worse, 3: worse}, {3}),
+            ({7: worse, 3: bad}, set()),
+        ]:
+            with self.subTest(same_errors=same_errors):
+                self.assert_prerequisites_to_fix(
+                    expected,
+                    PullRequest(3, "second"),
+                    PullRequest(7, "first"),
+                    rerun_output=rerun_output,
+                    same_errors=same_errors,
+                )
+
+    def test_prerequisites_to_fix_ambiguous(self):
+        """Two prerequisites are named if git does not show which one the failing line is from."""
+        self.create_branch("origin")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("dependent", start="origin")
+        self.create_branch("feature", merged="dependent")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "HEAD"))
+        # The head of "origin" is no longer an ancestor of the head of "dependent".
+        self.git("checkout", "-q", "origin")
+        self.commit("more")
+        self.assert_prerequisites_to_fix(
+            {20, 12},
+            PullRequest(20, "origin"),
+            PullRequest(12, "dependent"),
+            rerun_output=rerun_output,
+            same_errors={20: "error: bad", 12: "error: bad"},
+        )
 
     BASE_HOLDS_CLAUSE = (
         ", which the pull request's base branch holds, last changed line 2, so the pull"
