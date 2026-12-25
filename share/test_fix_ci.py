@@ -5970,5 +5970,63 @@ class FailingCommitContextTest(unittest.TestCase):
                 self.assertEqual(self.failed_test_scripts(f"FAILED: {name}\n"), scripts)
 
 
+class SlowTypecheckingTextTest(unittest.TestCase):
+    """Tests slow_typechecking_text."""
+
+    SOURCE_CHECKER = (
+        "framework/src/main/java/org/checkerframework/framework/source/SourceChecker.java"
+    )
+    """The path of the source code that declares the option, relative to the top-level directory."""
+
+    def run_function(self, files: dict[str, str]) -> tuple[str, str | None]:
+        """Run slow_typechecking_text in a directory that contains some files.
+
+        Args:
+            files: the contents of each file, indexed by the file's path relative to the directory
+
+        Returns:
+            the text that slow_typechecking_text prints, and the init script that it writes, or
+            None if it writes none
+        """
+        with tempfile.TemporaryDirectory() as name:
+            toplevel = Path(name) / "repo"
+            init_script = Path(name) / "init.gradle"
+            write_files(toplevel, files)
+            lines = run_bash(
+                shell_assignment("slow_typechecking_gradle")
+                + function_definition("slow_typechecking_text")
+                + 'slow_typechecking_text "$1" "$2"',
+                toplevel,
+                init_script,
+            )
+            text = "\n".join(lines).replace(str(init_script), "INIT_SCRIPT")
+            script = init_script.read_text(encoding="utf-8") if init_script.exists() else None
+            return text, script
+
+    def test_checker_framework(self):
+        """In the Checker Framework, the text names the init script, which sets the option."""
+        text, script = self.run_function({self.SOURCE_CHECKER: '"slowTypecheckingSeconds",'})
+        self.assertIn("`--init-script INIT_SCRIPT`", text)
+        self.assertIsNotNone(script)
+        self.assertIn("-AslowTypecheckingSeconds=", script or "")
+
+    def test_compares_with_commit_that_ci_tested(self):
+        """The text requires a run at the commit that CI tested before it permits the init script.
+
+        The CI job's log does not show whether a later change slowed type-checking.
+        """
+        text, _ = self.run_function({self.SOURCE_CHECKER: '"slowTypecheckingSeconds",'})
+        before_init_script, separator, _ = text.partition("`--init-script INIT_SCRIPT`")
+        self.assertTrue(separator)
+        self.assertIn("while no other build runs", before_init_script)
+        self.assertIn("`git worktree add --detach WORKTREE COMMIT`", before_init_script)
+
+    def test_option_not_supported(self):
+        """Without a checker that accepts the option, there is neither text nor init script."""
+        for files in ({}, {self.SOURCE_CHECKER: '"warns",'}):
+            with self.subTest(files=files):
+                self.assertEqual(self.run_function(files), ("", None))
+
+
 if __name__ == "__main__":
     unittest.main()

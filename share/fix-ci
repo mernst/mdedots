@@ -621,6 +621,18 @@
 # configuration and tells Claude Code to determine which Gradle properties the
 # configuration sets.
 #
+# In a working copy of the Checker Framework, a Gradle task that type-checks the Checker
+# Framework's own code, such as `:framework:checkInterning`, runs javac with `-Werror`, so
+# the task fails if type-checking a file is slow because the machine is busy, even if the
+# code has no error.  So for a failed Gradle task there, this also writes a Gradle init
+# script that raises the time after which a checker reports a `slow.typechecking`
+# warning, and it tells Claude Code when to run the task with that script:  only if such a
+# warning is the only reason that the task fails even while no other build runs, the CI
+# job's log shows that the same task ran to completion without such a warning, and the
+# task reports the warning for the same files when it runs on this machine at the commit
+# that CI tested.  The last condition is necessary because the CI job's log does not show
+# whether a change that Claude Code made after that commit slowed type-checking.
+#
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
 # goals (as coverage_goals_test_methods defines it:  a single failed test whose
@@ -5757,6 +5769,55 @@ semicolons if they are to different variables, was in effect in CI job \`$job\`:
   printf '%s\n' "\`$assignments${assignments:+ }${gradle_runner}./gradlew $arguments\`${note:+ (but first $note)}"
 }
 
+# A Gradle init script that makes each checker that a Gradle task runs report no
+# `slow.typechecking` warning.
+#
+# It adds a command-line option only to a compilation task whose arguments name a checker
+# of the Checker Framework, because javac warns about an option that no annotation processor
+# recognizes, and `-Werror` makes that warning fail the task.  It does so in `doFirst`, after
+# the buildfile has set all the task's arguments.
+slow_typechecking_gradle='
+allprojects {
+  tasks.withType(JavaCompile).configureEach {
+    doFirst {
+      int processorIndex = options.compilerArgs.indexOf("-processor")
+      if (processorIndex != -1
+          && options.compilerArgs[processorIndex + 1].toString().contains("org.checkerframework.")) {
+        options.compilerArgs += ["-AslowTypecheckingSeconds=1000000"]
+      }
+    }
+  }
+}
+'
+
+# If $1, the top-level directory of a working copy, holds the Checker Framework, whose
+# checkers accept the command-line option `-AslowTypecheckingSeconds`, then writes the Gradle
+# init script slow_typechecking_gradle to file $2, and prints text that tells Claude Code
+# when to use the init script.  Otherwise, writes no file and prints nothing.
+slow_typechecking_text() {
+  local checker_source=$1/framework/src/main/java/org/checkerframework/framework/source/SourceChecker.java
+  grep -q -s -F '"slowTypecheckingSeconds"' "$checker_source" || return 0
+  printf '%s' "$slow_typechecking_gradle" > "$2" || return 0
+  printf '%s' "
+
+A Gradle task that type-checks the code, such as \`:framework:checkInterning\`, fails if a \
+\`slow.typechecking\` warning is its only diagnostic, because it runs javac with \
+\`-Werror\`.  If such a warning is the only reason that a task fails on this machine, \
+run the task again while no other build runs on this machine (\`ps\` shows other \
+builds).  If the same warning is again the only reason that the task fails, determine \
+whether your changes slowed type-checking:  run the same task, still while no other \
+build runs, in a worktree at the commit that CI tested, which you can make with \`git \
+worktree add --detach WORKTREE COMMIT\`.  (You do not need that run if the working copy \
+is identical to that commit.)  If the task reports the warning at that commit for every \
+file for which it reports the warning in the working copy, and the CI job's log shows \
+that the same task ran to completion without such a warning, then this machine is \
+slower than the CI machine.  In that case only, run the task in the working copy with \
+\`--init-script $2\` added after \`./gradlew\`, which suppresses only that warning.  \
+Otherwise, do not use the init script, because it could hide a real slowdown; treat the \
+warning as a failure to fix.  For a task that type-checks the code, follow this \
+paragraph rather than the instructions below about a test that fails because of such a warning."
+}
+
 # Adds to each failed step in file $1, a JSON list in the format that `rerun-failed-ci
 # --failed-steps-file` writes, two keys that describe the Gradle properties that the CI
 # configuration, rather than a script, sets for the step.  $2 is the top-level directory
@@ -9552,6 +9613,8 @@ working copy are from an earlier run.  When you no longer need the worktree or i
 reports, remove it with \`git worktree remove --force WORKTREE\`.  While the long task \
 runs in the worktree, you are permitted to commit in the working copy even if a commit \
 hook runs a build, but do not start any other build."
+    gradle_context+=$(slow_typechecking_text "$(git rev-parse --show-toplevel)" \
+      "$tmp_dir/no-slow-typechecking.gradle")
   fi
   # Text that tells Claude Code to use a separate worktree for each JDK version, or the
   # empty string if the prompt neither gives a Gradle command nor says to check the fix in
