@@ -33,7 +33,9 @@ build-slot does send them to a COMMAND that has moved itself to a new process gr
 that signal without running COMMAND.  A signal that was ignored when build-slot started, as
 SIGHUP is under `nohup`, stays ignored by build-slot and by COMMAND.  The exceptions are SIGPIPE
 and SIGXFSZ:  Python ignores them when it starts, so build-slot cannot tell whether its caller
-ignored them, and COMMAND gets their default actions.
+ignored them, and COMMAND gets their default actions.  build-slot unblocks SIGINT even if its
+caller blocked it, because the first line of this file blocks SIGINT, so build-slot cannot tell
+whether its caller did.
 
 build-slot does not move COMMAND to a new process group, so that a signal to build-slot's process
 group, even SIGKILL, reaches every process of the build (unless COMMAND moves itself to a new
