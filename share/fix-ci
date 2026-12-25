@@ -769,7 +769,11 @@
 # if the machine becomes critically short of memory while Claude Code waits for them.  Such
 # a command can be a build that has run for an hour, or a `build-slot` that is itself
 # waiting for memory.  While some build runs, `build-slot` starts another one only when the
-# machine has memory for it.
+# machine has memory for it.  The variable affects every background command, including one
+# that does not run under `build-slot`, and `build-slot` does not limit the memory that a
+# command uses after it starts.  So this also tells Claude Code to run each background
+# command that needs much memory under `build-slot`, and to stop each background process
+# that it no longer needs.
 #
 # If the repository has a jtreg test suite, and the `jtreg` on the PATH is so old that it
 # cannot run tests in `-agentvm` mode with JDK 18 or later, this prints a warning, and it
@@ -10481,10 +10485,20 @@ case "$(git rev-parse --show-toplevel 2> /dev/null)" in
 esac
 
 # Do not let Claude Code stop a background build when memory is low, because `build-slot`
-# limits how many builds run at once.  This variable has an effect only if it is set when
-# Claude Code starts, so Claude Code cannot set it.
+# limits how many builds run at once.  This variable also keeps Claude Code from stopping
+# any other background command, even one that does not run under `build-slot`, so the
+# prompt asks Claude Code to limit the memory that such commands use.  The variable has an
+# effect only if it is set when Claude Code starts, so Claude Code cannot set it.
+background_memory_context=""
 if command -v build-slot > /dev/null; then
   export CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP="${CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP-1}"
+  background_memory_context="
+
+Do not rely on Claude Code to stop a background command when this machine is short of \
+memory.  Run each background command that needs much memory, such as a build or a test \
+suite, as \`build-slot COMMAND\`, which waits until the machine has memory for the \
+command, unless the command itself runs \`build-slot\`.  Stop each background process \
+that you started, such as a server, as soon as you no longer need it."
 fi
 
 # The session runs unattended, so it must not stop to ask for permissions.
@@ -10564,6 +10578,7 @@ the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}${failing_commit_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\
+${background_memory_context}\
 ${merged_context}${jtreg_context}${other_prs_context}${default_branch_context}${readable_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \

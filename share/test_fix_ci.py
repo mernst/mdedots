@@ -3266,11 +3266,16 @@ class UpstreamMergeTest(unittest.TestCase):
     def test_background_builds_with_build_slot(self):
         """Claude Code does not stop a background build when memory is low, given `build-slot`."""
         self.add_build_slot()
-        self.assertIn("\nDISABLE_REAP=1\n", self.run_claude())
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=1\n", output)
+        self.assertIn("as `build-slot COMMAND`", output)
+        self.assertIn("Stop each background process", output)
 
     def test_background_builds_without_build_slot(self):
         """Without `build-slot`, Claude Code's own protection against low memory remains."""
-        self.assertIn("\nDISABLE_REAP=unset\n", self.run_claude())
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=unset\n", output)
+        self.assertNotIn("as `build-slot COMMAND`", output)
 
     def test_background_builds_with_user_setting(self):
         """fix-ci does not override the user's own setting, even an empty one."""
