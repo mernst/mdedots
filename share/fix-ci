@@ -1,7 +1,11 @@
 #!/bin/bash
 # fix-ci:  make the CI of the current branch's pull request pass.
 #
-# Usage:  fix-ci [CLAUDE-OPTION]...
+# Usage:  fix-ci [--fix-default-branch] [CLAUDE-OPTION]...
+#
+# With `--fix-default-branch`, which must be the first argument, this treats a failure that
+# also occurs on the default branch like any other failure.  Use it for a pull request that
+# is meant to fix the default branch.
 #
 # If another script that locks working copies is working in this working copy, this
 # exits with status 1 and reports nothing about the CI (see the paragraph about
@@ -38,8 +42,27 @@
 # or "failed, possibly in the same way" if the two failures look the same but the logs show
 # no specific cause, as when only a formatting check or a hook failed.  A fix of such a
 # failure in this pull request would duplicate or conflict with the fix of the default
-# branch.  So if `rerun-failed-ci` says either of these about some job, this does the
-# following:
+# branch.  So if `rerun-failed-ci` says that each job that did not fail transiently
+# "failed the same way" on the default branch, then this runs `git-pull-upstream` (see
+# below), in case the default branch has been fixed, and exits without running Claude Code;
+# after the default branch is fixed, run this command again.  This does not exit for this
+# reason if any of the following holds:
+#  * `rerun-failed-ci` says "possibly in the same way" about some such job.
+#  * `rerun-failed-ci` could not examine some build, job, or check.
+#  * `rerun-failed-ci` reports that a job that has been run the maximum number of times
+#    probably fails on every run.
+#  * `git-pull-upstream` failed, or the pull request's branch changed while it ran, because
+#    then the CI results are out of date.
+#  * `--fix-default-branch` is given.
+#  * `rerun-failed-ci` lacks `--exit-8-if-default-branch-fails`.
+#  * A merge, rebase, cherry-pick, or revert is in progress in the working copy, because
+#    Claude Code can finish it.
+#  * Randoop's coverage goals might need to change (see "Coverage goals" below).
+# `rerun-failed-ci` compares only the errors that it extracts from the logs, so this pull
+# request can cause another failure of such a job, which the CI shows after the default
+# branch is fixed.
+# If this does not exit but `rerun-failed-ci` says either of these about some job, then,
+# unless `--fix-default-branch` is given, this does the following:
 #  * This tells Claude Code not to fix that failure in this pull request, but to say which
 #    open pull request, if any, fixes it.  Claude Code looks for the fix only in the pull
 #    requests that other_open_prs says are trusted.  For a mismatch with Randoop's coverage
@@ -53,8 +76,8 @@
 #  * If `ci-lint-diff` reported an error in such a job, this neither removes a redundant
 #    annotation nor rewrites a call of `equals`.
 # Each of the last three items applies even to a failure of another job, because the other
-# job can report the same violation:  `rerun-failed-ci` does not compare a GitHub Actions
-# job to the default branch.
+# job can report the same violation, and `rerun-failed-ci` might not have compared the
+# other job to the default branch.
 # A version of `rerun-failed-ci` that does not compare a failure to the default branch does
 # not print such a line, and then this does none of that.
 #
@@ -234,6 +257,23 @@
 #    end of the script's output, and the file that holds its output.  If this does not run
 #    such a task, it gives Claude Code the line and tells it to determine some other way
 #    whether the CI failure recurs.
+#  * A script such as `./checker/bin-devel/test-typecheck-part1.sh` can run many Gradle
+#    tasks and take much longer than the one task that failed in CI.  So if
+#    `rerun-failed-ci` names, for the jobs that ran the script, a failed Gradle task that
+#    this can run in place of the script (under the conditions of the previous item, other
+#    than that a program is missing), and for each of those jobs reports a compiler's or
+#    type-checker's error, as in "  build: not transient; error: src/A.java:12: error:
+#    [interning:not.interned] ...; Gradle task :checkInterning failed: ...", and no failed
+#    test, no failed formatting check, and no error that `ci-lint-diff` reported, then this
+#    first runs only that task on HEAD, as in `./gradlew :checkInterning`.  (This does not do
+#    so if the script, or a repository script that it names, runs `ci-lint-diff` or
+#    redirects the output of `./gradlew` to a file.  Such a script reads the warnings of a
+#    task, which Gradle does not print again after the task succeeds.)  If the task fails
+#    and its output reports that error in a file of the same name, on any line, then the CI
+#    failure recurs, so this does not run the script.  It gives Claude Code the command, its
+#    exit status, the end of its output, and the file that holds its output, and tells
+#    Claude Code to determine whether another command of the script fails too.  Otherwise,
+#    this runs the script, because the script can fail for another reason.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -1121,6 +1161,14 @@
 # with any other status, this exits with status 1.
 
 PROGRAM=fix-ci
+
+# True if this should treat a failure that also occurs on the default branch like any other
+# failure, because the pull request is meant to fix the default branch.
+fix_default_branch=false
+if [ "${1:-}" = --fix-default-branch ]; then
+  fix_default_branch=true
+  shift
+fi
 
 # The directory of the temporary linked worktree in which reformat_and_push reformats,
 # such as /home/me/src/fix-ci-reformat-AbC123, or the empty string if there is none.  The
@@ -4764,9 +4812,12 @@ default_branch_failure_line_re='^    on [^ ]+, the latest .* failed(, possibly i
 # does not fix (a line that not_transient_line_re matches) and that failed the same way, or
 # possibly the same way, on the default branch.  A line that default_branch_failure_line_re
 # matches says so; it is among the lines, each indented by 4 spaces, that follow the job's
-# line.
+# line.  Prints nothing if $fix_default_branch is true.
 default_branch_failures() {
   local line job_line=""
+  if [ "$fix_default_branch" = true ]; then
+    return 0
+  fi
   while IFS= read -r line; do
     if [[ $line =~ $not_transient_line_re ]]; then
       job_line=$line
@@ -4787,13 +4838,45 @@ default_branch_failure_contains() {
   [[ $(default_branch_failures "$rerun_output") == *"$1"* ]]
 }
 
+# If each failure that a rerun does not fix also occurs on the default branch, then says so
+# on standard error and exits with status 0.  "A failure on the default branch" in the
+# header comment of this file gives the details and the exceptions.  Call it only after
+# pull_upstream, which can merge a fix of the default branch.
+stop_if_only_default_branch_failures() {
+  # only_default_branch_failures and covgoals_context are set by the code that runs
+  # `rerun-failed-ci`.  pull_upstream sets ci_tested_commit if the pull request's branch
+  # changed, so that the CI results are out of date.
+  if [ "$only_default_branch_failures" = false ] || [ "$fix_default_branch" = true ] \
+    || [ -n "$covgoals_context$pull_upstream_context$ci_tested_commit" ] \
+    || git_operation_in_progress; then
+    return 0
+  fi
+  echo "$PROGRAM: each CI job that failed for a non-transient reason failed the same way on the default branch, as rerun-failed-ci's output above shows.  So this pull request probably does not cause the failures, and this does not run Claude." >&2
+  echo "Run $PROGRAM again after the default branch is fixed, to fix any failure that remains.  If this pull request is meant to fix the default branch, run:  $PROGRAM --fix-default-branch" >&2
+  # checks is set by the code that reads the pull request's checks.
+  if grep -q -x pending <<< "$checks"; then
+    echo "Some CI checks are still running; also run $PROGRAM again after the CI finishes." >&2
+  fi
+  exit 0
+}
+
 # Text that tells Claude Code not to fix a failure of the default branch in this pull
-# request, or the empty string if `rerun-failed-ci` reports no such failure.
+# request, or, if $fix_default_branch is true, to fix it; or the empty string if
+# `rerun-failed-ci` reports no such failure.
 default_branch_context=""
 
 # Sets default_branch_context.  It relies on readable_prs_context, which follows it in the
 # prompt, to say in which open pull requests Claude Code can look for a fix.
 set_default_branch_context() {
+  if [ "$fix_default_branch" = true ] \
+    && grep -q -E -e "$default_branch_failure_line_re" <<< "$rerun_output"; then
+    default_branch_context="
+
+\`rerun-failed-ci\` says that some job \"failed the same way\" or \"failed, possibly \
+in the same way\" on the repository's default branch.  This pull request is meant to fix \
+the default branch, so fix each such failure in this pull request."
+    return 0
+  fi
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   if [ -z "$(default_branch_failures "$rerun_output")" ]; then
     return 0
@@ -4803,8 +4886,8 @@ set_default_branch_context() {
 \`rerun-failed-ci\` says that some job \"failed the same way\" or \"failed, possibly \
 in the same way\" on the repository's default branch.  The rest of these instructions \
 about the default branch apply to each such failure, and to the same failure in another \
-job, such as a GitHub Actions job, which \`rerun-failed-ci\` does not compare to the \
-default branch.  They take precedence over every instruction above to fix a failure, \
+job, which \`rerun-failed-ci\` might not have compared to the default branch.  They take \
+precedence over every instruction above to fix a failure, \
 including a failure that recurs on HEAD.
 
 Verify in the two logs that the failures are the same.  If they are, then the pull \
@@ -4945,18 +5028,80 @@ missing_program_line() {
   printf '%s\n' "$line"
 }
 
-# A Python program that prints what step_assignments prints.  Its arguments are those of
-# step_assignments.  It contains no single quote, because this shell string cannot.
+# The start of a Python program that reads a CI step's script and the scripts of the
+# repository that the step's script mentions.  It defines the function script_texts.  It
+# contains no single quote, because this shell string cannot.
 # shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
-step_assignments_py='
+script_texts_py='
 import os
 import re
 import sys
 
-script_file, toplevel, configuration = sys.argv[1:]
-
 # Matches the parentheses of "$(...)" or "(...)", and what is between them.
 PARENTHESES = r"\((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*\)"
+
+# Matches a variable or a command substitution at the start of a path.
+DIRECTORY = re.compile(r"(?:\$\w+|\$\{[^}\n]*\}|\$" + PARENTHESES + r"|`[^`\n]*`)(?=/)")
+
+# Matches the path of a script, which starts with "$" if DIRECTORY matched its start.  The second
+# expression captures the argument of a command `source` or `.`.
+SCRIPT_PATHS = (
+    re.compile(r"\$?[\w./-]+\.(?:sh|bash)\b"),
+    re.compile(r"(?:^|[\s;&|(])(?:source|\.)[ \t]+(\$?[\w./-]+)"),
+)
+
+
+def read_script(file):
+    """Return the text of a script without its comments, or "" if the script cannot be read."""
+    try:
+        with open(file, encoding="utf-8", errors="replace") as f:
+            return re.sub(r"(^|\s)#.*", r"\1", f.read())
+    except OSError:
+        return ""
+
+
+def mentioned_scripts(text, directories):
+    """Return the path of each script that `text`, the text of a script, mentions.
+
+    Each path is relative to one of `directories`; the earlier ones take precedence.
+    This omits a variable or a command substitution at the start of a path, as in
+    "$SCRIPT_DIR/test.sh".  It ignores any other absolute path.
+    """
+    text = DIRECTORY.sub("$", re.sub(r"[\"\x27\\]", "", text))
+    result = []
+    for path in [path for pattern in SCRIPT_PATHS for path in pattern.findall(text)]:
+        if path.startswith("$"):
+            path = path.partition("/")[2].lstrip("/")
+        if not path.startswith("/"):
+            paths = [os.path.normpath(os.path.join(directory, path)) for directory in directories]
+            result += [path for path in paths if os.path.isfile(path)][:1]
+    return result
+
+
+def script_texts(script_file, toplevel):
+    """Return the text, without comments, of a CI step and of each script that the step mentions.
+
+    The result is a dict from the path of each script to its text.  Its keys are `script_file`,
+    which holds the script of the step, and each script of the repository that `script_file`
+    mentions, directly or indirectly.  `toplevel` is the top-level directory of the repository.
+    """
+    texts = {}
+    files = [script_file]
+    # The loop body adds to `files`.
+    for file in files:
+        if file not in texts:
+            texts[file] = read_script(file)
+            directories = [toplevel] if file == script_file else [os.path.dirname(file), toplevel]
+            files += mentioned_scripts(texts[file], directories)
+    return texts
+'
+
+# The rest of a Python program that prints what step_assignments prints.  It follows
+# script_texts_py.  Its arguments are those of step_assignments.  It contains no single
+# quote, because this shell string cannot.
+# shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
+step_assignments_py='
+script_file, toplevel, configuration = sys.argv[1:]
 
 # Matches the value in an assignment.  The last alternative matches an unmatched quote.
 VALUE = (
@@ -4973,45 +5118,8 @@ ASSIGNMENT = re.compile(r"(?<![\w${./-])([A-Za-z_]\w*)(\+?=)(?=(" + VALUE + "))"
 # ends a word is not such text, because it can end a string that contains the assignment.
 REST_OF_VALUE = re.compile(r"[<>(]|[\"\x27`][^\s;&|)]")
 
-# Matches a variable or a command substitution at the start of a path.
-DIRECTORY = re.compile(r"(?:\$\w+|\$\{[^}\n]*\}|\$" + PARENTHESES + r"|`[^`\n]*`)(?=/)")
-
-# Matches the path of a script, which starts with "$" if DIRECTORY matched its start.  The second
-# expression captures the argument of a command `source` or `.`.
-SCRIPT_PATHS = (
-    re.compile(r"\$?[\w./-]+\.(?:sh|bash)\b"),
-    re.compile(r"(?:^|[\s;&|(])(?:source|\.)[ \t]+(\$?[\w./-]+)"),
-)
-
 # Matches the text between the start of a command `export` and one of its arguments.
 EXPORT = r"\bexport\s(?:[^\n;&|()]*\s)?"
-
-
-def read_script(file):
-    """Return the text of a script without its comments, or "" if the script cannot be read."""
-    try:
-        with open(file, encoding="utf-8", errors="replace") as f:
-            return re.sub(r"(^|\s)#.*", r"\1", f.read())
-    except OSError:
-        return ""
-
-
-def mentioned_scripts(file, text):
-    """Return the path of each repository script that `text`, the text of `file`, mentions.
-
-    This omits a variable or a command substitution at the start of a path, as in
-    "$SCRIPT_DIR/test.sh".  It ignores any other absolute path.
-    """
-    directories = [toplevel] if file == script_file else [os.path.dirname(file), toplevel]
-    text = DIRECTORY.sub("$", re.sub(r"[\"\x27\\]", "", text))
-    result = []
-    for path in [path for pattern in SCRIPT_PATHS for path in pattern.findall(text)]:
-        if path.startswith("$"):
-            path = path.partition("/")[2].lstrip("/")
-        if not path.startswith("/"):
-            paths = [os.path.normpath(os.path.join(directory, path)) for directory in directories]
-            result += [path for path in paths if os.path.isfile(path)][:1]
-    return result
 
 
 def is_plain(value):
@@ -5040,15 +5148,8 @@ for line in configuration.splitlines():
         choice = f"`{line}`" if equals else f"`{name}` as the CI configuration sets it"
         add_choice(name, choice, bool(equals))
 
-# A dict from the path of each script to its text.
-texts = {}
-files = [script_file]
-# The loop body adds to `files`.
-for file in files:
-    if file in texts:
-        continue
-    text = texts[file] = read_script(file)
-    files += mentioned_scripts(file, text)
+texts = script_texts(script_file, toplevel)
+for file, text in texts.items():
     for match in ASSIGNMENT.finditer(text):
         name, operator, value = match.groups()
         is_property = name.startswith("ORG_GRADLE_PROJECT_")
@@ -5117,7 +5218,24 @@ for name, descriptions in choices.items():
 # `source "$SCRIPT_DIR"/clone-related.sh` or `. "$(dirname "$0")/../ci/env.sh"`.  It does not
 # account for a `cd` command.
 step_assignments() {
-  python3 -I -c "$step_assignments_py" "$1" "$2" "$3"
+  python3 -I -c "$script_texts_py$step_assignments_py" "$1" "$2" "$3"
+}
+
+# The rest of a Python program that prints what print_script_texts prints.  It follows
+# script_texts_py.  Its arguments are those of print_script_texts.
+print_script_texts_py='
+for text in script_texts(*sys.argv[1:]).values():
+    # A backslash at the end of a line continues a command onto the next line.
+    print(text.replace("\\\n", " "))
+'
+
+# Prints the text of a CI step's script, which is in file $1, and of each script of the
+# repository that the step's script mentions, directly or indirectly, as step_assignments
+# finds them.  $2 is the top-level directory of the working copy.  The text omits comments,
+# and each command that a backslash continues onto another line is on one line.  Prints
+# nothing and returns a nonzero status if `python3` cannot run.
+print_script_texts() {
+  python3 -I -c "$script_texts_py$print_script_texts_py" "$1" "$2"
 }
 
 # A Python program that prints what config_exports prints.  Its arguments are the CI job's
@@ -5463,50 +5581,56 @@ missing_program_task_output=""
 # True if run_failed_task_instead ran a Gradle task, and the task succeeded.
 missing_program_task_succeeded=false
 
-# Handles a failed step whose script failed on this machine because this machine lacks a
-# program that the CI machine has, as missing_program_line printed it in $2, such as
-# "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)".
-# The script's failure then tells nothing about the CI failure.  $1 is the step, a JSON
+# The Gradle task that failed_task_command found:  the arguments of `./gradlew`, such as
+# (":systemTest" "--tests" "RandoopSystemTest.runJDKTest"), the assignments to environment
+# variables that precede the command, such as ("ORG_GRADLE_PROJECT_jdkTestVersion=25"), and
+# the text of the whole command, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew
+# :systemTest --tests RandoopSystemTest.runJDKTest".
+failed_task_arguments=()
+failed_task_exports=()
+failed_task_text=""
+
+# Text for Claude Code that failed_task_command set, or the empty string:  a sentence, without
+# its final punctuation, that names the jobs for which job_exports fails; and a sentence and
+# a list that give the assignments whose values job_exports does not determine.
+failed_task_unknown_jobs_note=""
+failed_task_undetermined_note=""
+
+# Finds the Gradle task that failed in CI in a failed step.  $1 is the step, a JSON
 # object with the key "jobs", whose value lists the names of the CI jobs that ran the
-# script, such as ["systemTest_jdk25"]; $3 is the top-level directory of the working copy;
-# and $4 is a file to which this writes the output of the Gradle task that it runs.
-# If, for the jobs of step $1, `rerun-failed-ci` names exactly one distinct failed Gradle
+# script, such as ["systemTest_jdk25"]; and $2 is the top-level directory of the working
+# copy.  Sets failed_task_arguments, failed_task_exports, failed_task_text,
+# failed_task_unknown_jobs_note, and failed_task_undetermined_note.
+# Returns 0 if `fix-ci` can run the task in place of the step's script.  That is,
+# for the jobs of step $1, `rerun-failed-ci` names exactly one distinct failed Gradle
 # task (from which merge_task_arguments makes one list of arguments of `./gradlew`, such as
 # ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
 # has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
-# of a job, not of a step), the command does not match `risky` (which risky_jq defines,
+# of a job, not of a step), each failed job that has the name of one of those jobs, as on
+# another CI service, ran the same script in its only failed step, the command does not match `risky` (which risky_jq defines,
 # as for a script that publishes), job_exports succeeds for at least one of those jobs, does
 # not return status 3 for any of them (which means that CI can set properties that
 # job_exports cannot read), and determines the value of each Gradle property that it
 # prints (because without a property that CI set, the task can run differently than in CI,
-# as on another JDK), and directory $3 holds an executable `gradlew`, then this runs
-# `./gradlew` with those arguments in directory $3, as rerun_failed_steps runs a script:
-# under step_runner and in the environment step_env, to which it adds the assignments whose
-# values job_exports determines.  What job_exports prints must be the same for every one of
-# those jobs for which job_exports succeeds.
-# It sets missing_program_task_output to file $4, missing_program_task_succeeded to true if
-# the task succeeded and false if not, and missing_program_note to text that gives the
-# line $2, the command, and its result.  Otherwise, it sets missing_program_task_output to
-# the empty string, missing_program_task_succeeded to false, and missing_program_note to text that
-# gives the line $2 and tells Claude Code to determine some other way whether the CI
-# failure recurs.  Unless the command matches `risky`, the text names each job for which
-# job_exports fails.  If this shell receives a signal while the Gradle task runs, this exits,
-# as run_step does.
-run_failed_task_instead() {
-  local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
-  missing_program_task_output=""
-  missing_program_task_succeeded=false
+# as on another JDK), and directory $2 holds an executable `gradlew`.  What job_exports
+# prints must be the same for every one of those jobs for which job_exports succeeds.
+# Returns 2 if the command matches `risky`, and 1 if another condition does not hold.
+failed_task_command() {
+  local step_json=$1 toplevel=$2
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line arguments all_arguments="" job_step_count other_steps=false job_status
-  local job_assignments first_job=true assignments="" exports=()
-  local undetermined undetermined_note=""
+  local job line arguments all_arguments="" other_steps=false job_status
+  local job_assignments first_job=true assignments="" undetermined
   # The jobs for which job_exports fails, one per line, and what it prints for one of them.
-  local unknown_jobs="" unknown_assignments="" unknown_jobs_text unknown_jobs_note=""
+  local unknown_jobs="" unknown_assignments="" unknown_jobs_text
+  failed_task_unknown_jobs_note=""
+  failed_task_undetermined_note=""
   while IFS= read -r job; do
-    # failed_steps_file is set by the code that runs `rerun-failed-ci`.
-    job_step_count=$(jq --arg job "$job" '[.[]? | select(.job == $job)] | length' \
-      "$failed_steps_file" 2> /dev/null)
-    if [ "$job_step_count" != 1 ]; then
+    # Two jobs can have the same name, as when two CI services run the same jobs, but each
+    # job has its own URL.  failed_steps_file is set by the code that runs `rerun-failed-ci`.
+    if ! jq -e --arg job "$job" '[.[]? | select(.job == $job)]
+        | length > 0 and (map(.url) | length == (unique | length))
+          and (map(.script) | unique | length == 1)' \
+      "$failed_steps_file" > /dev/null 2>&1; then
       other_steps=true
     fi
     job_assignments=$(job_exports "$job")
@@ -5537,17 +5661,10 @@ run_failed_task_instead() {
     assignments=$unknown_assignments
   fi
   all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u | merge_task_arguments)
-  missing_program_note="  The end of its output shows that it failed because this \
-machine lacks a program that the CI machine has:
-
-  $missing_line
-
-So the script stopped before the commands that follow that program, such as the build or \
-the tests that failed in CI, and its failure tells nothing about the CI failure."
-  mapfile -t exports < <(grep '=' <<< "$assignments" | grep -v '^`')
+  mapfile -t failed_task_exports < <(grep '=' <<< "$assignments" | grep -v '^`')
   undetermined=$(grep '^`' <<< "$assignments" | sed -e 's/^/  /')
   if [ -n "$undetermined" ]; then
-    undetermined_note="  \`fix-ci\` did not determine the value in CI of each variable \
+    failed_task_undetermined_note="  \`fix-ci\` did not determine the value in CI of each variable \
 that the script, a repository script that it names, or the CI configuration sets as \
 follows, one variable per line, so determine it from the scripts, the CI configuration, \
 and the CI job's log:
@@ -5557,66 +5674,220 @@ $undetermined"
   if [ -n "$unknown_jobs" ]; then
     # shellcheck disable=SC2016 # The backticks are Markdown.
     unknown_jobs_text=$(sed -e '/^$/d' -e 's/.*/`&`/' <<< "$unknown_jobs" | comma_separated)
-    unknown_jobs_note="  \`fix-ci\` could not determine which Gradle properties the CI \
+    failed_task_unknown_jobs_note="  \`fix-ci\` could not determine which Gradle properties the CI \
 configuration sets for $unknown_jobs_text"
   fi
-  local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
+  read -r -a failed_task_arguments <<< "$all_arguments"
+  failed_task_text="${failed_task_exports[*]}${failed_task_exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
-    && [ "$(jq -n --arg script "$command_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
-    missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
-other way.  Do not run \`$command_text\`, the Gradle task that \`rerun-failed-ci\` \
-reports as failed in CI, because it can publish or change this machine's configuration."
-    return 0
+    && [ "$(jq -n --arg script "$failed_task_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
+    return 2
   fi
   if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
     || [ "$other_steps" = true ] || [ "$first_job" = true ] \
     || [[ $undetermined == *'`ORG_GRADLE_PROJECT_'* ]] || ! [ -x "$toplevel/gradlew" ]; then
+    return 1
+  fi
+}
+
+# The result of the Gradle task that run_failed_task ran for the current failed step:  the
+# file that holds its output, or the empty string if run_failed_task has not run for the
+# step; its exit status; and true if `fix-ci` stopped it because it ran longer than the time
+# limit.
+failed_task_output_file=""
+failed_task_status=0
+failed_task_timed_out=false
+
+# Runs the Gradle task that failed_task_command found in directory $1, as
+# rerun_failed_steps runs a script:  under step_runner and in the environment step_env, to
+# which it adds failed_task_exports.  Writes the task's output to file $2, sets
+# failed_task_output_file, failed_task_status, and failed_task_timed_out, and returns the
+# task's exit status.  If this shell receives a signal while the task runs, this exits, as
+# run_step does.
+run_failed_task() {
+  local start_seconds=$SECONDS
+  failed_task_output_file=$2
+  failed_task_status=0
+  failed_task_timed_out=false
+  run_step "$2" "$1" "${step_runner[@]}" "${step_env[@]}" \
+    "${failed_task_exports[@]}" ./gradlew "${failed_task_arguments[@]}" || failed_task_status=$?
+  if [ "$failed_task_status" -ne 0 ] && step_timed_out "$failed_task_status" "$start_seconds"; then
+    failed_task_timed_out=true
+  fi
+  return "$failed_task_status"
+}
+
+# Text for Claude Code that follows the command of a Gradle task that run_failed_task ran.
+failed_task_environment_text="A variable that the command sets might not have been set in CI, \
+because \`fix-ci\` does not determine whether CI executed each assignment, such as one in an \
+\`if\` statement.  The command might also lack a Gradle property that CI set, because \
+\`fix-ci\` does not find every setting."
+
+# Handles a failed step whose script failed on this machine because this machine lacks a
+# program that the CI machine has, as missing_program_line printed it in $2, such as
+# "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)".
+# The script's failure then tells nothing about the CI failure.  $1 is the step, as for
+# failed_task_command; $3 is the top-level directory of the working copy;
+# and $4 is a file to which this writes the output of the Gradle task that it runs.
+# If failed_task_command returns 0, then this runs the Gradle task, by calling
+# run_failed_task, unless run_failed_task_first already ran the task for this step.
+# It sets missing_program_task_output to the file that holds the task's output,
+# missing_program_task_succeeded to true if the task succeeded and false if not, and
+# missing_program_note to text that gives the line $2, the command, and its result.
+# Otherwise, it sets missing_program_task_output to the empty string,
+# missing_program_task_succeeded to false, and missing_program_note to text that gives the
+# line $2 and tells Claude Code to determine some other way whether the CI failure recurs.
+# Unless the command matches `risky`, the text names each job for which job_exports fails.
+run_failed_task_instead() {
+  local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
+  local status=0 timeout_note="" result
+  missing_program_task_output=""
+  missing_program_task_succeeded=false
+  failed_task_command "$step_json" "$toplevel" || status=$?
+  local unknown_jobs_note=$failed_task_unknown_jobs_note
+  missing_program_note="  The end of its output shows that it failed because this \
+machine lacks a program that the CI machine has:
+
+  $missing_line
+
+So the script stopped before the commands that follow that program, such as the build or \
+the tests that failed in CI, and its failure tells nothing about the CI failure."
+  if [ "$status" -eq 2 ]; then
+    missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
+other way.  Do not run \`$failed_task_text\`, the Gradle task that \`rerun-failed-ci\` \
+reports as failed in CI, because it can publish or change this machine's configuration."
+    return 0
+  fi
+  if [ "$status" -ne 0 ]; then
     if [ -n "$unknown_jobs_note" ]; then
       unknown_jobs_note+=", so determine them from the CI configuration and the CI job's log."
     fi
     missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
 other way, such as by running the Gradle task that failed in CI, if \`rerun-failed-ci\` \
 names one, with the environment variables that the script and the CI configuration \
-set.$unknown_jobs_note$undetermined_note"
+set.$unknown_jobs_note$failed_task_undetermined_note"
     return 0
   fi
   if [ -n "$unknown_jobs_note" ]; then
     unknown_jobs_note+=", so it used those of the other jobs that ran the script."
   fi
-  local task_args=() status start_seconds timeout_note="" result
-  read -r -a task_args <<< "$all_arguments"
   echo "$PROGRAM: the script failed because this machine lacks a program that the CI machine has:" >&2
   echo "  $missing_line" >&2
-  echo "$PROGRAM: so this runs the Gradle task that rerun-failed-ci reports as failed in CI instead:  $command_text" >&2
-  start_seconds=$SECONDS
-  run_step "$task_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" \
-    "${exports[@]}" ./gradlew "${task_args[@]}"
-  status=$?
-  if [ "$status" -eq 0 ]; then
+  if [ -n "$failed_task_output_file" ]; then
+    echo "$PROGRAM: so this uses the result of the Gradle task that this ran before the script:  $failed_task_text" >&2
+  else
+    echo "$PROGRAM: so this runs the Gradle task that rerun-failed-ci reports as failed in CI instead:  $failed_task_text" >&2
+    run_failed_task "$toplevel" "$task_output_file"
+  fi
+  if [ "$failed_task_status" -eq 0 ]; then
     result="succeeded on HEAD"
     missing_program_task_succeeded=true
   else
-    if step_timed_out "$status" "$start_seconds"; then
+    if [ "$failed_task_timed_out" = true ]; then
       timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` \
 stopped it"
     fi
-    result="failed on HEAD with exit status $status$timeout_note"
+    result="failed on HEAD with exit status $failed_task_status$timeout_note"
   fi
-  echo "$PROGRAM: \`$command_text\` $result." >&2
-  missing_program_task_output=$task_output_file
+  echo "$PROGRAM: \`$failed_task_text\` $result." >&2
+  missing_program_task_output=$failed_task_output_file
   missing_program_note+="  Therefore, in place of the script, \`fix-ci\` ran the Gradle task \
 that \`rerun-failed-ci\` reports as failed in CI, in the top-level directory of the \
 working copy, in the same environment as the script, to which it added the variables \
 that the script, or a repository script that it names, sets, and the Gradle \
 properties that the CI configuration sets for it:
 
-  $command_text
+  $failed_task_text
 
-That command $result.  File $task_output_file holds its output.  A variable that the \
-command sets might not have been set in CI, because \`fix-ci\` does not determine \
-whether CI executed each assignment, such as one in an \`if\` statement.  The \
-command might also lack a Gradle property that CI set, because \`fix-ci\` does not find \
-every setting.$unknown_jobs_note$undetermined_note"
+That command $result.  File $failed_task_output_file holds its output.  \
+$failed_task_environment_text$unknown_jobs_note$failed_task_undetermined_note"
+}
+
+# Prints, for each job of $1, a failed step as for failed_task_command, the error that
+# `rerun-failed-ci` reports for the job, and returns status 0, if it reports for each of
+# those jobs an error of a compiler or a type-checker and no other kind of failure than a
+# failed Gradle task.  The output for a job is a line that holds the error's file, without its
+# directory, a tab, and the start of the error's message, as in "A.java<TAB>error:
+# [interning:not.interned] attempting to use a non-@Interned comparison operand" for the
+# line "  build: not transient; error: src/A.java:12: error: [interning:not.interned]
+# attempting to use a non-@Interned comparison operand; Gradle task :checkInterning failed:
+# ...".  Each distinct line appears once.  Returns 1 if, for some job, `rerun-failed-ci`
+# reports no such error, or reports a failed test, a failed formatting check or hook, or an
+# error that `ci-lint-diff` reported, or says that the job ran longer than its time limit.
+compiler_errors_of_step() {
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  local job line job_errors errors=""
+  # The message ends before a semicolon, which can start the next part of the line.
+  local error_re='^not transient; error: ([^:;]*/)?([^/:;]+):[0-9]+:([0-9]+:)? ([^;]+)'
+  while IFS= read -r job; do
+    job_errors=""
+    while IFS= read -r line; do
+      if [[ $line != "  $job: "* ]] || ! [[ $line =~ $not_transient_line_re ]]; then
+        continue
+      fi
+      if ! [[ ${line#"  $job: "} =~ $error_re ]] || [[ $line == *"; failed tests: "* ]] \
+        || [[ $line == *"; ci-lint-diff reported it"* ]]; then
+        return 1
+      fi
+      # `rerun-failed-ci` truncates a long message.
+      job_errors+="${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[4]:0:80}"$'\n'
+    done <<< "$rerun_output"
+    if [ -z "$job_errors" ]; then
+      return 1
+    fi
+    errors+=$job_errors
+  done < <(jq -r '.jobs // [] | .[]' <<< "$1")
+  printf '%s' "$errors" | sort -u
+}
+
+# Returns 0 if some line of file $1, the output of a compiler or a type-checker, reports one
+# of the errors $2, which are in the format that compiler_errors_of_step prints.  The line
+# number does not matter, because a merge can change it.
+output_has_error() {
+  local file message
+  while IFS=$'\t' read -r file message; do
+    if grep -F -e "$message" -- "$1" | grep -q -E -e "(^|/)$(ere_escape "$file"):[0-9]"; then
+      return 0
+    fi
+  done <<< "$2"
+  return 1
+}
+
+# Matches a line of a script that reads the output of Gradle:  one that runs `ci-lint-diff` or
+# `lint-diff.py`, or that redirects the output of `gradlew` to a file, as in "(./gradlew
+# checkNullness > /tmp/warnings.txt 2>&1) || true".  Does not match a line that also shows the
+# output, as in "./gradlew "$@" 2>&1 | tee "$log"".
+reads_gradle_output_re='lint-diff|gradlew([^;|&]|[<>]&)*&?>>?[[:space:]]*[^&>[:space:]]'
+
+# Runs only the Gradle task that failed in CI in a failed step, whose script can take much
+# longer, to learn whether the CI failure recurs.  $1 is the step, as for
+# failed_task_command; $2 is the top-level directory of the working copy; and $3 is a file to
+# which this writes the output of the task.  If compiler_errors_of_step and
+# failed_task_command return 0 for the step, and reads_gradle_output_re matches no line of the
+# step's script or of a repository script that the step's script mentions, then this runs the
+# task, by calling run_failed_task.  Returns 0 if the task fails and its output reports an
+# error that `rerun-failed-ci` reports for the step.
+# Returns 1 otherwise, and then only the script can show whether the step fails on HEAD.
+run_failed_task_first() {
+  local errors script_texts
+  errors=$(compiler_errors_of_step "$1") || return 1
+  # If the task succeeded here, then Gradle would consider the task up to date and would not
+  # print the task's warnings again when the script runs the task.  A script that reads the
+  # warnings would find none, so it could succeed even though it fails in CI.
+  script_texts=$(print_script_texts <(jq -r '.script' <<< "$1") "$2") || return 1
+  if grep -q -E -e "$reads_gradle_output_re" <<< "$script_texts"; then
+    return 1
+  fi
+  failed_task_command "$1" "$2" || return 1
+  echo "$PROGRAM: running first only the Gradle task that rerun-failed-ci reports as failed in CI:  $failed_task_text" >&2
+  if run_failed_task "$2" "$3"; then
+    echo "$PROGRAM: \`$failed_task_text\` succeeded on HEAD, so this runs the whole script." >&2
+    return 1
+  fi
+  if ! output_has_error "$3" "$errors"; then
+    echo "$PROGRAM: \`$failed_task_text\` failed on HEAD (exit status $failed_task_status), but not with the error that CI reported, so this runs the whole script." >&2
+    return 1
+  fi
 }
 
 # Matches the last component of the name of a Gradle formatting task, as in
@@ -5772,7 +6043,7 @@ reran_steps_jobs=""
 skipped_steps_jobs=""
 
 # The names of the CI jobs that have a failed step whose script failed, or changed files,
-# when rerun_failed_steps reran it, one per line, such as "build", or the empty string if
+# when rerun_failed_steps reran it, or whose Gradle task failed in run_failed_task_first, one per line, such as "build", or the empty string if
 # there is none.
 rerun_failed_jobs=""
 
@@ -6253,6 +6524,9 @@ If no failure recurs, change no code."
   # The number of scripts that failed because this machine lacks a program, and in place of
   # which a Gradle task succeeded.
   local task_succeeded_count=0
+  # The number of scripts that this did not run, because the Gradle task that failed in CI
+  # failed on HEAD with the same error.
+  local task_first_count=0
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # True if this ran the script of step "formatting check", which runs formatting_tasks.
@@ -6270,6 +6544,8 @@ If no failure recurs, change no code."
     local kind jobs step shell script_file step_output_file command=() status
     local script_note="" timeout_note="" hook_note="" hook job start_seconds
     local tmpdir_note="" macos_tmpdir lint_diff_note missing_line
+    # What this ran, for messages, and the text for Claude Code if this ran only a task.
+    local ran task_first_text=""
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
       skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
@@ -6297,41 +6573,74 @@ If no failure recurs, change no code."
       script_note=", in which \`fix-ci\` replaced each run of \`gradlew-retry\` (which CI \
 made in an earlier step) by \`./gradlew\`,"
     fi
-    # unrunnable_steps_jq admits no shell that contains a quote or a backslash.
-    set_shell_command "$shell" "$script_file"
-    command=("${shell_command[@]}")
-    if step_ran_on_macos "$step_json"; then
-      macos_tmpdir=${TMPDIR:-/tmp}
-      if [[ $macos_tmpdir != */ ]]; then
-        macos_tmpdir+=/
-      fi
-      command=(env "TMPDIR=$macos_tmpdir" "${command[@]}")
-      tmpdir_note=", and it set the environment variable TMPDIR to \`$macos_tmpdir\`, \
-which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the script ran"
-      echo "$PROGRAM: rerunning failed step \"$step\" of $jobs with TMPDIR=$macos_tmpdir, because a job that ran it ran on macOS:" >&2
-    else
-      echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
-    fi
-    cat "$script_file" >&2
-    echo >&2
-    start_seconds=$SECONDS
-    if [ "$kind" != task ]; then
-      reran_steps_commit=$branch_commit
-      reran_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
-      if [ -z "$rerun_steps_marker" ]; then
-        rerun_steps_marker=$tmp_dir/rerun-steps-marker
-        touch "$rerun_steps_marker"
-      fi
-    fi
-    run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" "${command[@]}"
-    status=$?
+    ran="the script of failed step \"$step\" of $jobs"
     missing_program_note=""
     missing_program_task_output=""
     missing_program_task_succeeded=false
-    if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
-      && missing_line=$(missing_program_line "$step_output_file"); then
-      run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
-        "$tmp_dir/step-$n-task.out"
+    failed_task_output_file=""
+    start_seconds=$SECONDS
+    if [ "$kind" != task ] && [ "$kind" != formatting ] && [ "$hook" != true ] \
+      && [ -z "$lint_diff_note" ] \
+      && run_failed_task_first "$step_json" "$toplevel" "$tmp_dir/step-$n-first-task.out"; then
+      status=$failed_task_status
+      step_output_file=$tmp_dir/step-$n-first-task.out
+      ran="\`$failed_task_text\`, which failed in CI in step \"$step\" of $jobs,"
+      task_first_count=$((task_first_count + 1))
+      # This did not rerun the step.
+      skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
+      if [ -n "$failed_task_unknown_jobs_note" ]; then
+        failed_task_unknown_jobs_note+=", so it used those of the other jobs that ran the script."
+      fi
+      task_first_text="Failed step \"$step\" of these CI jobs ran a Gradle task that failed:  $jobs.  \
+\`fix-ci\` ran only that task, in an environment that holds $step_env_description, to which it \
+added the variables that the step's script, or a repository script that it names, sets, and the \
+Gradle properties that the CI configuration sets for it:
+
+  $failed_task_text
+
+$failed_task_environment_text$failed_task_unknown_jobs_note$failed_task_undetermined_note
+
+The task failed with the error that CI reported, so \`fix-ci\` did not run the step's script, \
+which can take much longer:
+
+$(< "$script_file")
+
+Another command of the script, such as another Gradle task, can fail too.  Determine from the \
+CI job's log whether one failed in CI."
+    else
+      # unrunnable_steps_jq admits no shell that contains a quote or a backslash.
+      set_shell_command "$shell" "$script_file"
+      command=("${shell_command[@]}")
+      if step_ran_on_macos "$step_json"; then
+        macos_tmpdir=${TMPDIR:-/tmp}
+        if [[ $macos_tmpdir != */ ]]; then
+          macos_tmpdir+=/
+        fi
+        command=(env "TMPDIR=$macos_tmpdir" "${command[@]}")
+        tmpdir_note=", and it set the environment variable TMPDIR to \`$macos_tmpdir\`, \
+which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the script ran"
+        echo "$PROGRAM: rerunning failed step \"$step\" of $jobs with TMPDIR=$macos_tmpdir, because a job that ran it ran on macOS:" >&2
+      else
+        echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
+      fi
+      cat "$script_file" >&2
+      echo >&2
+      start_seconds=$SECONDS
+      if [ "$kind" != task ]; then
+        reran_steps_commit=$branch_commit
+        reran_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
+        if [ -z "$rerun_steps_marker" ]; then
+          rerun_steps_marker=$tmp_dir/rerun-steps-marker
+          touch "$rerun_steps_marker"
+        fi
+      fi
+      run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" "${command[@]}"
+      status=$?
+      if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
+        && missing_line=$(missing_program_line "$step_output_file"); then
+        run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
+          "$tmp_dir/step-$n-task.out"
+      fi
     fi
     if [ "$hook" = true ]; then
       while IFS= read -r job; do
@@ -6345,8 +6654,8 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
     fi
     if [ "$hook" = true ] \
       && restore_hook_changes "$state_before" \
-        "the script of failed step \"$step\" of $jobs (exit status $status)"; then
-      echo "$PROGRAM: the script of failed step \"$step\" of $jobs changed these files, which this restored to HEAD:" >&2
+        "$ran (exit status $status)"; then
+      echo "$PROGRAM: $ran changed these files, which this restored to HEAD:" >&2
       echo "$restored_files" >&2
       hook_note="  It also changed these files, which \`fix-ci\` then restored to HEAD:
 
@@ -6355,7 +6664,7 @@ $restored_files
 "
     fi
     if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
-      echo "$PROGRAM: the script of failed step \"$step\" of $jobs (exit status $status) changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
+      echo "$PROGRAM: $ran (exit status $status) changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
       git status --short --branch >&2
       if [ "${#failure_summaries[@]}" -gt 0 ]; then
         echo "Before that, the script of each of these failed steps failed on HEAD:" >&2
@@ -6383,13 +6692,19 @@ $restored_files
     if [ "$missing_program_task_succeeded" = true ]; then
       task_succeeded_count=$((task_succeeded_count + 1))
     fi
-    echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
+    echo "$PROGRAM: $ran failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("${missing_program_task_output:-$step_output_file}")
     rerun_failure_files+=("${missing_program_task_output:-$step_output_file}")
     failure_steps+=("$step")
     rerun_failed_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
+    if [ -n "$task_first_text" ]; then
+      failure_texts+=("$task_first_text
+
+The task's exit status was $status$timeout_note.  File $step_output_file holds its output.")
+      continue
+    fi
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 ${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
 script, in an environment that holds $step_env_description${tmpdir_note}.  The script${script_note} was:
@@ -6537,9 +6852,14 @@ Each other script that \`fix-ci\` reran succeeded on HEAD."
 failed in CI do not fail on HEAD:  do not investigate those failures, and do not \
 reformat any file to fix them."
     fi
+    local task_first_note=""
+    if [ "$task_first_count" -gt 0 ]; then
+      task_first_note="  That includes $task_first_count of them that \`fix-ci\` did not run, \
+because the Gradle task that failed in CI fails on HEAD with the same error."
+    fi
     failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
-failed.${failures}${others}
+failed.${task_first_note}${failures}${others}
 
 A script can depend on the CI service's environment, such as an environment variable or \
 a file that an earlier step of the CI job made, so it can fail on this machine even if \
@@ -8755,6 +9075,9 @@ failed_steps_file=""
 # "runJDKTest", if coverage_goals_test_methods prints them and Randoop's
 # `scripts/update-coverage-goals.sh` exists, or else the empty string.
 covgoals_methods=""
+# True if some job did not fail transiently, and `rerun-failed-ci` reports, by exit status 8,
+# that each such job failed the same way on the default branch.
+only_default_branch_failures=false
 if command -v rerun-failed-ci > /dev/null; then
   rerun_help=$(rerun-failed-ci --help 2> /dev/null)
   if ! grep -q -e --exit-5-if-blocked <<< "$rerun_help"; then
@@ -8770,6 +9093,10 @@ if command -v rerun-failed-ci > /dev/null; then
   if grep -q -e --exit-7-if-outage <<< "$rerun_help"; then
     outage_option=(--exit-7-if-outage)
   fi
+  default_branch_option=()
+  if grep -q -e --exit-8-if-default-branch-fails <<< "$rerun_help"; then
+    default_branch_option=(--exit-8-if-default-branch-fails)
+  fi
   failed_steps_option=()
   if grep -q -e --failed-steps-file <<< "$rerun_help"; then
     failed_steps_file=$tmp_dir/failed-steps.json
@@ -8781,7 +9108,7 @@ if command -v rerun-failed-ci > /dev/null; then
   # Show the output as it is printed, and also keep it for Claude.
   rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
     --exit-5-if-blocked "${no_pr_option[@]}" "${outage_option[@]}" \
-    "${failed_steps_option[@]}" 2>&1 \
+    "${default_branch_option[@]}" "${failed_steps_option[@]}" 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -8807,11 +9134,14 @@ if command -v rerun-failed-ci > /dev/null; then
     fi
     exit 0
   fi
+  if [ "$status" -eq 8 ]; then
+    only_default_branch_failures=true
+  fi
   pending_context=""
   if grep -q -x pending <<< "$checks"; then
-    # Exit status 4 means that `rerun-failed-ci` examined some job, possibly one of a
+    # Exit status 4 or 8 means that `rerun-failed-ci` examined some job, possibly one of a
     # build that is still running, that did not fail transiently.
-    if [ "$status" -ne 4 ]; then
+    if [ "$status" -ne 4 ] && [ "$status" -ne 8 ]; then
       if [ "$status" -ne 0 ]; then
         echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci failed (exit status $status), so it might have missed a job that failed for a non-transient reason." >&2
         echo "Fix the problem that rerun-failed-ci's output above shows, then run $PROGRAM again." >&2
@@ -9916,6 +10246,7 @@ $fix_push_output"
 
 fast_forward_to_pr_branch
 pull_upstream
+stop_if_only_default_branch_failures
 update_coverage_goals_from_ci
 reformat_and_push
 if [ "$reformat_pushed_to_current_branch" = true ] \
