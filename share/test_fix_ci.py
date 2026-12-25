@@ -3278,6 +3278,34 @@ class UpstreamMergeTest(unittest.TestCase):
         self.environment["CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"] = ""
         self.assertIn("\nDISABLE_REAP=\n", self.run_claude())
 
+    def test_worktree_for_each_jdk(self):
+        """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  build: not transient; Gradle task :test failed\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("use a separate worktree for each version", output)
+        # Without this advice, Claude Code could test its fix at the commit before the fix.
+        self.assertIn("run `git -C WORKTREE checkout --detach COMMIT`", output)
+
+    def test_worktree_for_each_jdk_if_job_not_run(self):
+        """The prompt says to use a worktree for each JDK version, if some job did not run."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  test-jdk25: not transient; error: cannot find symbol\n"
+            "  Not run, because test-jdk25 did not succeed: test-jdk17, test-jdk21\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("To reproduce a failure of a Gradle task", output)
+        self.assertIn("use a separate worktree for each version", output)
+
     def test_service_outage(self):
         """Claude Code does not run, and nothing is merged, if a service outage failed the jobs."""
         output = self.run_fix_ci(
@@ -4401,7 +4429,12 @@ class OtherPrsContextTest(unittest.TestCase):
         self.commit(name)
 
     def other_prs_context(
-        self, *prs: PullRequest, base: str = "main", rerun_output: str = ""
+        self,
+        *prs: PullRequest,
+        base: str = "main",
+        rerun_output: str = "",
+        same_errors: dict[int, str] | None = None,
+        variable: str = "other_prs_context",
     ) -> str:
         """Return the text that set_other_prs_context computes when branch "feature" is checked out.
 
@@ -4409,9 +4442,13 @@ class OtherPrsContextTest(unittest.TestCase):
             prs: the other open pull requests
             base: the name of the base branch of the pull request whose head branch is "feature"
             rerun_output: the output of `rerun-failed-ci`
+            same_errors: the message of the error with which job "lint" failed in another pull
+                request, such as "error: bad", indexed by the pull request's number; the job's
+                log cannot be read in a pull request that is not a key
+            variable: the name of a variable that set_other_prs_context sets
 
         Returns:
-            the value of variable other_prs_context
+            the value of `variable`
         """
         self.git("push", "-q", str(self.base_repository), "--all")
         base_oid = self.git("rev-parse", base)
@@ -4420,26 +4457,39 @@ class OtherPrsContextTest(unittest.TestCase):
             f"{pr.number} {self.git('rev-parse', pr.branch)} {str(pr.trusted).lower()} {pr.base}"
             for pr in prs
         ]
+        same_error_cases = "".join(
+            f"""{number}) [[ $3 == *"{message}"* ]] && suffix=" with the same error" ;;\n"""
+            for number, message in (same_errors or {}).items()
+        )
         # Each stub replaces a program or function that reads GitHub.
         script = f"""
             PROGRAM=fix-ci
             rerun_output=$RERUN_OUTPUT
             {variable_assignment("not_transient_line_re")}
-            other_prs_context=""
+            {variable_assignment("default_branch_failure_line_re")}
+            other_prs_context="" prerequisites_to_fix=""
             pr_base_url=file://{self.base_repository}
             pr_base_oid={base_oid}
             set_pr_base() {{ return 0; }}
             failed_job_names() {{ echo lint; }}
-            same_jobs_elsewhere() {{ echo "; there, $2 failed"; }}
+            same_jobs_elsewhere() {{
+              local suffix=""
+              case $1 in
+                {same_error_cases}
+              esac
+              echo "; there, $2 failed$suffix"
+            }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {function_definition("default_branch_failures")}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
+            {function_definition("has_origin_of_error")}
             {function_definition("set_other_prs_context")}
             set_other_prs_context
-            printf '%s' "$other_prs_context"
+            printf '%s' "${variable}"
         """
         result = subprocess.run(
             ["bash", "-c", script],
@@ -4656,6 +4706,157 @@ class OtherPrsContextTest(unittest.TestCase):
             suffix = f"; commit {head} contains the failing line, src/A.java:2"
             self.assertTrue(lines[number].endswith(suffix), lines[number])
 
+    def assert_prerequisites_to_fix(
+        self,
+        expected: list[int],
+        *prs: PullRequest,
+        rerun_output: str,
+        same_errors: dict[int, str],
+        base: str = "main",
+    ) -> None:
+        """Assert that set_other_prs_context suggests fixing exactly the expected pull requests.
+
+        Args:
+            expected: the numbers of the pull requests to fix, in the order of the suggestion
+            prs: the other open pull requests
+            rerun_output: the output of `rerun-failed-ci`
+            same_errors: as for other_prs_context
+            base: the name of the base branch of the pull request whose head branch is "feature"
+        """
+        numbers, text = (
+            self.other_prs_context(
+                *prs,
+                base=base,
+                rerun_output=rerun_output,
+                same_errors=same_errors,
+                variable=variable,
+            )
+            for variable in ("prerequisites_to_fix", "other_prs_context")
+        )
+        self.assertEqual(numbers, ", ".join(f"#{number}" for number in expected))
+        if expected:
+            self.assertIn(f"same error:  {numbers}.", text)
+        else:
+            self.assertNotIn("suggest that I fix", text)
+
+    def test_prerequisites_to_fix(self):
+        """The prerequisite to fix is the one whose own commit last changed the failing line."""
+        self.create_branch("unaffected")
+        self.create_branch("first", merged="unaffected")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        self.create_branch("last", merged="feature")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "feature"))
+        unaffected, second = PullRequest(1, "unaffected"), PullRequest(3, "second")
+        first, last = PullRequest(7, "first"), PullRequest(9, "last")
+        untrusted = PullRequest(7, "first", trusted=False)
+        bad = "error: bad"
+        for prs, same_errors, expected in [
+            ([unaffected, second, first, last], {1: bad, 3: bad, 7: bad, 9: bad}, [7]),
+            ([unaffected, second, untrusted, last], {1: bad, 3: bad, 9: bad}, []),
+            # The log of the job in #7 cannot be read.
+            ([unaffected, second, first, last], {1: bad, 3: bad, 9: bad}, []),
+            ([unaffected, last], {1: bad, 9: bad}, []),
+        ]:
+            with self.subTest(prs=prs, same_errors=same_errors):
+                self.assert_prerequisites_to_fix(
+                    expected, *prs, rerun_output=rerun_output, same_errors=same_errors
+                )
+
+    def test_prerequisite_to_fix_is_base(self):
+        """The prerequisite to fix can be the one whose head branch is the base branch."""
+        self.create_branch("first")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("feature", start="first")
+        self.assert_prerequisites_to_fix(
+            [7],
+            PullRequest(7, "first"),
+            base="first",
+            rerun_output=self.rerun_output(
+                commit, self.git("rev-parse", "HEAD"), self.BASE_HOLDS_CLAUSE
+            ),
+            same_errors={7: "error: bad"},
+        )
+
+    def test_prerequisites_to_fix_two_errors(self):
+        """A prerequisite to fix has the failing line and the message of one and the same error."""
+        self.create_branch("first")
+        first_commit = self.commit_file("a\n  bad();\nc\n", "Edit (a) line")
+        self.create_branch("second", merged="first")
+        second_commit = self.commit_file("a\n  bad();\nc\n  worse();\n", "Add a line")
+        self.create_branch("feature", merged="second")
+        rerun_output = (
+            self.rerun_output(first_commit, self.git("rev-parse", "HEAD"))
+            + "\n  lint: not transient; error: src/A.java:4: error: worse;"
+            + f" commit {second_commit[:10]} (Add a line) added line 4"
+        )
+        bad, worse = "error: bad", "error: worse"
+        for same_errors, expected in [
+            ({7: bad, 3: worse}, [7, 3]),
+            ({7: worse, 3: worse}, [3]),
+            ({7: worse, 3: bad}, []),
+        ]:
+            with self.subTest(same_errors=same_errors):
+                self.assert_prerequisites_to_fix(
+                    expected,
+                    PullRequest(3, "second"),
+                    PullRequest(7, "first"),
+                    rerun_output=rerun_output,
+                    same_errors=same_errors,
+                )
+
+    def test_prerequisites_to_fix_ambiguous(self):
+        """Two prerequisites are named if git does not show which one the failing line is from."""
+        self.create_branch("origin")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("dependent", start="origin")
+        self.create_branch("feature", merged="dependent")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "HEAD"))
+        # The head of "origin" is no longer an ancestor of the head of "dependent".
+        self.git("checkout", "-q", "origin")
+        self.commit("more")
+        numbers = self.other_prs_context(
+            PullRequest(20, "origin"),
+            PullRequest(12, "dependent"),
+            rerun_output=rerun_output,
+            same_errors={20: "error: bad", 12: "error: bad"},
+            variable="prerequisites_to_fix",
+        )
+        # The order is arbitrary.
+        self.assertEqual(sorted(numbers.split(", ")), ["#12", "#20"])
+
+    def test_prerequisites_to_fix_default_branch_failure(self):
+        """No prerequisite is suggested for an error of a job that fails on the default branch."""
+        self.create_branch("landed")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("first", start="landed")
+        self.create_branch("feature", start="first")
+        # The default branch has the line but not the commit, as after a squash-and-merge.
+        self.git("checkout", "-q", "main")
+        self.commit_file("a\n  bad();\nc", "Land the pull request of branch landed")
+        self.git("checkout", "-q", "feature")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "HEAD"))
+        on_main = "\n    on main, the latest lint "
+        end = " (commit 6acf662bd, 2026-12-19)"
+        same_way = f"{on_main}failed the same way{end}"
+        # Job "test" has an error at the same line, and it does not fail on the default branch.
+        other_job = "\n" + rerun_output.splitlines()[1].replace("  lint:", "  test:")
+        for suffix, expected in [
+            (same_way, []),
+            (f"{on_main}failed, possibly in the same way{end}", []),
+            (f"{on_main}failed in a different way{end}", [7]),
+            (f"{on_main}succeeded{end}", [7]),
+            (same_way + other_job, [7]),
+        ]:
+            with self.subTest(suffix=suffix):
+                self.assert_prerequisites_to_fix(
+                    expected,
+                    PullRequest(7, "first"),
+                    rerun_output=rerun_output + suffix,
+                    same_errors={7: "error: bad"},
+                )
+
     def test_failing_line_with_path(self):
         """The path that `rerun-failed-ci` gives, not the name in the error, finds the line."""
         self.create_branch("first")
@@ -4735,6 +4936,45 @@ class OtherPrsContextTest(unittest.TestCase):
         text = self.other_prs_context(develop, base="develop", rerun_output=output)
         head = self.git("rev-parse", "develop")[:9]
         self.assertIn(f"; commit {head} contains the failing line, src/A.java:2", text)
+
+
+class HasOriginOfErrorTest(unittest.TestCase):
+    """Tests of has_origin_of_error."""
+
+    def test_log_reads(self):
+        """The number of logs that this reads is limited, however many jobs have an error."""
+        jobs = [f"job{i}" for i in range(6)]
+        lines = [f"{job}\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad" for job in jobs]
+        checks = [
+            {
+                "name": job,
+                "conclusion": "FAILURE",
+                "detailsUrl": f"https://github.com/ORG/REPO/actions/runs/12/job/{i}",
+            }
+            for i, job in enumerate(jobs)
+        ]
+        # Each shell function that this defines replaces a program or a function.
+        program = (
+            """
+            gh() { printf '%s' "$rollup"; }
+            github_job_log() { echo read >> "$log_reads"; printf '%s' "$job_log"; }
+            failed_lines_in_commit() { echo "; commit $1 contains the failing line"; }
+            """
+            + variable_assignment("GITHUB_JOB_URL_RE")
+            + variable_assignment("MAX_COMPARED_JOB_LOGS")
+            + function_definition("job_has_same_error")
+            + function_definition("same_jobs_elsewhere")
+            + function_definition("has_origin_of_error")
+            + "pr_base_url=unused; rollup=$1; job_log=$3; log_reads=$4; "
+            + 'has_origin_of_error 7 HEAD COMMIT "$2"; echo "$?"; grep -c read "$log_reads"'
+        )
+        for log, expected in [("A.java:9: error: bad", ["0", "1"]), ("other", ["1", "3"])]:
+            with self.subTest(log=log), tempfile.TemporaryDirectory() as directory:
+                rollup = json.dumps({"statusCheckRollup": checks})
+                log_reads = Path(directory) / "log-reads"
+                self.assertEqual(
+                    run_bash(program, rollup, "\n".join(lines), log, log_reads), expected
+                )
 
 
 class FailedLinesTest(unittest.TestCase):

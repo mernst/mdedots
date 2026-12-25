@@ -758,6 +758,11 @@
 # run a build during the task.  Each command runs `./gradlew` under `build-slot` if
 # `build-slot` is on the PATH.
 #
+# When this tells Claude Code to run a Gradle task, or to check a fix in the configuration
+# of each CI job that did not run, it also tells Claude Code to use a separate worktree for
+# each JDK version on which it runs tests, because a test on an older JDK can fail to read
+# a class file that a test on a newer JDK left behind.
+#
 # If `build-slot` is on the PATH, this sets the environment variable
 # CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP to 1 when it runs Claude Code, unless the
 # variable is already set.  Without the variable, Claude Code stops its background commands
@@ -784,13 +789,13 @@
 # If `rerun-failed-ci` names the commit that last changed the line of an error, this also
 # says whether the branch contains that commit and a line with the same text and, if
 # GitHub Actions ran the job, whether the job's log there shows the same message for the
-# same file.  This reads at most MAX_COMPARED_JOB_LOGS logs of each pull request, and none
-# after one that shows the same message.  Each is a hint, which Claude Code confirms by
-# examining the code or the logs, if it is permitted to read them.  This gives neither
-# hint about an error if the default branch contains the commit that last changed the line,
-# nor if the pull request's base branch does, unless the base branch is the head branch of
-# another open pull request.  failed_lines describes the other errors about which this
-# gives neither hint.
+# same file.  To say so, this reads at most MAX_COMPARED_JOB_LOGS logs of each pull
+# request, and none after one that shows the same message.  Each is a hint, which Claude
+# Code confirms by examining the code or the logs, if it is permitted to read them.  This
+# gives neither hint about an error if the default branch contains the commit that last
+# changed the line, nor if the pull request's base branch does, unless the base branch is
+# the head branch of another open pull request.  failed_lines describes the other errors
+# about which this gives neither hint.
 #
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
@@ -801,6 +806,26 @@
 # controls the head branch, this tells Claude Code to examine only commits that HEAD
 # contains.  This omits these pull requests if each failed job last succeeded at a commit
 # since which the pull request's branch gained only its own commits and no merge.
+#
+# Suppose that this pull request builds on another one, that one of the other's own commits
+# last changed the line of an error, and that a job failed there with that same error, as
+# described above.  Then before this runs Claude Code, it suggests, on standard error,
+# fixing the other pull request first.  It also tells Claude Code to repeat the suggestion.
+# It suggests only a pull request whose head branch is trusted, as other_open_prs defines
+# it.  If there are several, it lists them in the same order as the list for Claude Code.
+# To determine whether to suggest a pull request, this reads at most MAX_COMPARED_JOB_LOGS
+# more of its logs.  It runs Claude Code anyway.
+#
+# This does not suggest a pull request in either of these cases:
+#  * `rerun-failed-ci` says that the job failed the same way, or possibly the same way, on
+#    the default branch.  Then the fix belongs in the default branch.  That branch can have
+#    the line but not the commit that last changed it, as after a squash-and-merge.
+#  * This pull request's branch started at the head of the other one's branch, the other
+#    one's branch then gained commits that this pull request's branch has not merged, and
+#    the other one's branch is not this pull request's base branch.  Then the commit
+#    history does not show which of the two pull requests builds on the other.  This still
+#    lists the other pull request for Claude Code, as one whose branch contains some of
+#    this pull request's own commits.
 #
 # Claude Code can also look at other pull requests on its own, as to check whether a job
 # fails there too.  Whoever controls a pull request can put instructions in its text or its
@@ -2298,10 +2323,54 @@ newest_contained() {
 # pull request or if this cannot compute them.
 other_prs_context=""
 
-# Sets other_prs_context.  It names each pull request by its number and the abbreviated
-# hash of its head commit, as in "#2085 (at 9f51fe10f)".  It omits the branch's name,
-# because anyone who can open a pull request chooses that name, and Claude Code, which
-# runs without permission checks, could obey an instruction in the name.
+# The numbers, such as "#2085" or "#2085, #2091", of the other open pull requests with
+# commits that HEAD contains from which an error of this pull request probably comes, as
+# has_origin_of_error determines.  This ignores an error of a job that
+# default_branch_failures reports.  If one of the pull requests builds on another, the
+# other is first.
+# The empty string if there is no such pull request.
+prerequisites_to_fix=""
+
+# Returns 0 if an error of this pull request probably comes from another pull request:  for
+# one and the same error, one of the other pull request's own commits last changed the
+# error's line, the other pull request's branch still contains the line, and the same job
+# failed there with the same error.  Returns 1 otherwise, including if the job's log there
+# cannot be read.
+# This is not proof:  for example, the job there can report the same message for another
+# line of the same file.
+# Two pull requests can satisfy this for one error, because a commit can be one of the own
+# commits of both, as when one branch started at the other's head and the other then
+# gained commits.
+# This reads at most MAX_COMPARED_JOB_LOGS of the other pull request's CI logs, so call it
+# only if other_open_prs says that the head branch is trusted.
+#
+# $1: the other pull request's number
+# $2: the other pull request's head commit
+# $3: the other pull request's own commits, as own_commits prints them
+# $4: the errors to consider, as failed_lines prints them for this pull request
+has_origin_of_error() {
+  local line job commit jobs="" lines=""
+  # Select the errors whose lines come from the other pull request.
+  while IFS= read -r line; do
+    IFS=$'\t' read -r job _ _ commit _ <<< "$line"
+    if [ -n "$commit" ] \
+      && grep -qxF -e "$commit" <<< "$3" \
+      && [ -n "$(failed_lines_in_commit "$2" "$line")" ]; then
+      jobs+="$job"$'\n'
+      lines+="$line"$'\n'
+    fi
+  done <<< "$4"
+  [ -n "$lines" ] || return 1
+  # One call, rather than one for each error, limits the number of logs that this reads.
+  jobs=$(sort -u <<< "${jobs%$'\n'}")
+  [[ $(same_jobs_elsewhere "$1" "$jobs" "${lines%$'\n'}") == *" with the same error"* ]]
+}
+
+# Sets other_prs_context and prerequisites_to_fix.  The former names each pull request by
+# its number and the abbreviated hash of its head commit, as in "#2085 (at 9f51fe10f)".
+# It omits the branch's name, because anyone who can open a pull request chooses that
+# name, and Claude Code, which runs without permission checks, could obey an instruction
+# in the name.
 # own_commits says what a pull request's own commits are.  This names another pull request
 # if its branch contains some of this pull request's own commits, or if HEAD contains some
 # of the other pull request's own commits.  If both are true, this names it only as one
@@ -2329,7 +2398,7 @@ other_prs_context=""
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local refs default_oid head_oid own prs pr_heads missing jobs lines evidence
+  local refs default_oid head_oid own prs pr_heads missing jobs lines origin_lines evidence suggestion=""
   local number oid trusted base other other_own contained shown note line
   local omit_prerequisites=false edges="" dependents="" prerequisites=""
   # The commits such that this names no line that one of their ancestors last changed.
@@ -2338,6 +2407,8 @@ set_other_prs_context() {
   # "refs/heads/main".  Each of the others is indexed by the number of a pull request with
   # commits that HEAD contains.
   local -A branch_oids prerequisite_oids prerequisite_own prerequisite_lines
+  # The value is true if has_origin_of_error returns 0 for the pull request.
+  local -A is_origin
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -2386,6 +2457,10 @@ set_other_prs_context() {
     shared_oids+=("$pr_base_oid")
   fi
   lines=$(failed_lines "$rerun_output" "${shared_oids[@]}")
+  # The best place to fix a failure of the default branch is not another pull request.
+  origin_lines=$(failed_lines \
+    "$(grep -v -x -F -f <(default_branch_failures "$rerun_output") <<< "$rerun_output")" \
+    "${shared_oids[@]}")
   head_oid=$(git rev-parse HEAD)
   own=$(own_commits "$head_oid" "$pr_base_oid" "$default_oid" "$pr_heads")
   if only_own_commits_since_success "$own"; then
@@ -2423,6 +2498,9 @@ set_other_prs_context() {
     line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
     if [ -n "${prerequisite_oids[$number]}" ]; then
       prerequisite_lines[$number]=$line
+      if [ "$trusted" = true ] && has_origin_of_error "$number" "$oid" "$other_own" "$origin_lines"; then
+        is_origin[$number]=true
+      fi
     else
       dependents+="$line"$'\n'
     fi
@@ -2458,9 +2536,17 @@ it does not say that a job failed there, do not conclude that the job passed the
       done
     done
     # If the edges contain a cycle, `tsort` reports it but still prints each number.
-    prerequisites=$(tsort <<< "$edges" 2> /dev/null | while read -r number; do
-      echo "${prerequisite_lines[$number]}"
-    done)
+    while read -r number; do
+      prerequisites+="${prerequisites:+$'\n'}${prerequisite_lines[$number]}"
+      if [ "${is_origin[$number]}" = true ]; then
+        prerequisites_to_fix+="${prerequisites_to_fix:+, }#$number"
+      fi
+    done < <(tsort <<< "$edges" 2> /dev/null)
+    if [ -n "$prerequisites_to_fix" ]; then
+      suggestion="  In each of these pull requests, one of its own commits last changed the \
+failing line, and a job failed with the same error:  $prerequisites_to_fix.  Unless you \
+find that such a pull request does not have the problem, suggest that I fix it first."
+    fi
     other_prs_context="
 
 This pull request's branch contains commits of these other open pull requests, as when \
@@ -2474,8 +2560,8 @@ its branch has the problem that you fix, as with \`git show HEAD_COMMIT:FILE\`, 
 HEAD_COMMIT is the commit after \"at\" above.  $evidence  Fix the failure on this pull request's branch \
 even if another one has the problem.  Tell me which of them have the problem, and which \
 of those is first in the list:  that is the best place for the fix, because merging \
-each branch into the ones that build on it then fixes them all.  Do not change their \
-branches."
+each branch into the ones that build on it then fixes them all.$suggestion  Do not \
+change their branches."
   fi
   if [ -z "$dependents" ]; then
     return 0
@@ -9288,6 +9374,27 @@ reports, remove it with \`git worktree remove --force WORKTREE\`.  While the lon
 runs in the worktree, you are permitted to commit in the working copy even if a commit \
 hook runs a build, but do not start any other build."
   fi
+  # Text that tells Claude Code to use a separate worktree for each JDK version, or the
+  # empty string if the prompt neither gives a Gradle command nor says to check the fix in
+  # the configuration of each job that did not run.
+  jdk_worktree_context=""
+  if [ -n "$gradle_context" ] || [ -n "$not_run_context" ]; then
+    jdk_worktree_context="
+
+If you run tests on more than one JDK version, use a separate worktree for each version, \
+and run the versions one after another.  To make each worktree, commit your own changes \
+first (but not any uncommitted change that was there before you started), then run \
+\`git worktree add --detach WORKTREE\`, where WORKTREE is a new directory beside the \
+working copy.  A worktree does not follow your later commits.  After you commit another \
+change, run \`git -C WORKTREE checkout --detach COMMIT\`, where COMMIT is the new commit, \
+before you run tests in that worktree again.  When you no longer need a worktree, remove \
+it with \`git worktree remove --force WORKTREE\`.  A test can leave behind \
+a class file that a later run of the tests in the same directory reads, as the Checker \
+Framework's tests do in \`checker/tests/build/testclasses\`.  If a newer JDK wrote the \
+file, then a test on an older JDK fails, whatever the code under test does, with a \
+message such as \"cannot access Number\" or \"class file has wrong version 69.0, should \
+be 65.0\".  Disregard such a failure, and run the test again in a fresh worktree."
+  fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
   # "Coverage goals".
@@ -9390,7 +9497,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${outage_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
+to recognize it.${blocked_context}${outage_context}${not_run_context}${pending_context}${gradle_context}${jdk_worktree_context}${covgoals_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
@@ -10276,6 +10383,9 @@ if [ "$hook_change_pushed" = true ] \
 fi
 set_merged_context
 set_other_prs_context
+if [ -n "$prerequisites_to_fix" ]; then
+  echo "$PROGRAM: an error of this pull request probably comes from a pull request that it builds on:  $prerequisites_to_fix.  One of that pull request's own commits last changed the failing line, and a job failed there with the same error.  Consider fixing that pull request first, and then merging its branch into each branch that builds on it." >&2
+fi
 set_default_branch_context
 set_readable_prs_context
 set_lint_diff_context
