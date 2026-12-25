@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S --block-signal=INT python3
 r"""Run a command, such as a Gradle build, when the machine has memory for it.
 
 Usage:  build-slot COMMAND [ARGUMENT ...]
@@ -33,7 +33,9 @@ build-slot does send them to a COMMAND that has moved itself to a new process gr
 that signal without running COMMAND.  A signal that was ignored when build-slot started, as
 SIGHUP is under `nohup`, stays ignored by build-slot and by COMMAND.  The exceptions are SIGPIPE
 and SIGXFSZ:  Python ignores them when it starts, so build-slot cannot tell whether its caller
-ignored them, and COMMAND gets their default actions.
+ignored them, and COMMAND gets their default actions.  build-slot unblocks SIGINT even if its
+caller blocked it, because the first line of this file blocks SIGINT, so build-slot cannot tell
+whether its caller did.
 
 build-slot does not move COMMAND to a new process group, so that a signal to build-slot's process
 group, even SIGKILL, reaches every process of the build (unless COMMAND moves itself to a new
@@ -65,17 +67,22 @@ under cron, or systemd-run cannot create a scope, as under `su`, build-slot runs
 The lock files are in $BUILD_SLOT_LOCK_DIR (default /tmp/build-slots-UID, where UID is the
 current user's numeric id, such as 1000).  It must be an absolute path, and the directory must
 hold nothing but files of the current user.  build-slot makes the directory private (mode 700).
+
+build-slot requires an `env` program that supports --block-signal, such as the one in GNU
+coreutils 8.31 or later.
 """
 
 import signal
 
 # Python's SIGINT handler raises KeyboardInterrupt, which Python discards when it is raised in, for
-# example, a weakref callback during an import.  With the default action, a SIGINT that arrives
-# while build-slot is importing modules kills it.  A SIGINT can still be lost while Python itself
-# starts, before this line runs, as when it interrupts Python's check of whether build-slot is a
-# zip file ("Failed checking if argv[0] is an import path entry").
-if __name__ == "__main__" and signal.getsignal(signal.SIGINT) is signal.default_int_handler:
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+# example, a weakref callback during an import or Python's check of whether build-slot is a zip
+# file.  Both can happen while Python itself starts.  So, the first line of this file starts
+# Python with SIGINT blocked, and this sets the default action before it unblocks SIGINT.  Then a
+# SIGINT that arrives while Python starts or while build-slot imports modules kills build-slot.
+if __name__ == "__main__":
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT])
 
 import contextlib
 import errno

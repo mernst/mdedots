@@ -32,6 +32,9 @@ CIRCLECI_CONFIG = ".circleci/config.yml"
 GITHUB_WORKFLOW = ".github/workflows/test.yml"
 """The path of a GitHub Actions workflow, relative to the top-level directory."""
 
+PROPERTY = "ORG_GRADLE_PROJECT_v"
+"""The environment variable that sets the Gradle property "v"."""
+
 FAILED_STEP: dict[str, str | None] = {
     "job": "test",
     "url": "https://github.com/ORG/REPO/actions/runs/123/job/456",
@@ -414,7 +417,8 @@ class StepAssignmentsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Extract the functions under test."""
-        cls.program = shell_assignment("step_assignments_py")
+        cls.program = shell_assignment("script_texts_py")
+        cls.program += shell_assignment("step_assignments_py")
         cls.program += function_definition("step_assignments")
 
     def step_assignments(
@@ -972,7 +976,7 @@ class DefaultBranchFailureTest(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                f"PROGRAM=fix-ci\nrerun_output=$1\n{definitions}{script}",
+                f"PROGRAM=fix-ci\nfix_default_branch=false\nrerun_output=$1\n{definitions}{script}",
                 "bash",
                 rerun_output,
             ],
@@ -1030,6 +1034,46 @@ class DefaultBranchFailureTest(unittest.TestCase):
         output = self.COMPILE + "  lint: transient; Connection reset by peer\n" + self.SAME_WAY
         self.assertEqual(self.default_branch_failures(output), "")
 
+    def stop(self, setup: str = "") -> str:
+        """Return what stop_if_only_default_branch_failures prints.
+
+        Args:
+            setup: shell commands to run just before the function
+
+        Returns:
+            the messages of the function, and "RETURNED" if it returned rather than exiting
+        """
+        return self.run_shell(
+            ("stop_if_only_default_branch_failures",),
+            "checks=fail\nonly_default_branch_failures=true\ncovgoals_context=\n"
+            "pull_upstream_context=\nci_tested_commit=\n"
+            "git_operation_in_progress() { return 1; }\n"
+            f"{setup}\nstop_if_only_default_branch_failures\necho RETURNED",
+            "",
+        )
+
+    def test_stop(self):
+        """fix-ci stops if every non-transient failure is confirmed to occur on master."""
+        stopped = self.stop()
+        self.assertNotIn("RETURNED", stopped)
+        self.assertIn("failed the same way on the default branch", stopped)
+        self.assertIn("fix-ci --fix-default-branch", stopped)
+        self.assertNotIn("still running", stopped)
+        self.assertIn("Some CI checks are still running", self.stop("checks=$'fail\\npending'"))
+
+    def test_do_not_stop(self):
+        """fix-ci does not stop if a failure needs a fix or Claude Code has other work to do."""
+        for setup in (
+            "only_default_branch_failures=false",
+            "fix_default_branch=true",
+            "covgoals_context='Update the goals.'",
+            "pull_upstream_context='Finish the merge.'",
+            "ci_tested_commit=3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d",
+            "git_operation_in_progress() { return 0; }",
+        ):
+            with self.subTest(setup=setup):
+                self.assertEqual(self.stop(setup), "RETURNED\n")
+
     def reformat(self, rerun_output: str) -> str:
         """Return what reformat_and_push prints when nothing but the failures can stop it.
 
@@ -1054,8 +1098,8 @@ class DefaultBranchFailureTest(unittest.TestCase):
         self.assertIn("REACHED", self.reformat(self.SPOTLESS + self.COMPILE + self.SAME_WAY))
         for output in (
             self.SPOTLESS + self.POSSIBLY_SAME_WAY,
-            # The hook of a GitHub Actions job, which rerun-failed-ci does not compare, can
-            # report the same violation.
+            # The hook of a job that rerun-failed-ci did not compare can report the same
+            # violation.
             self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK,
         ):
             with self.subTest(output=output):
@@ -1090,7 +1134,7 @@ class DefaultBranchFailureTest(unittest.TestCase):
 
     def test_rewrap_long_lines(self):
         """rewrap_long_lines stops only if a hook also fails on the default branch."""
-        # A GitHub Actions job, which rerun-failed-ci does not compare to the default branch.
+        # A job that rerun-failed-ci did not compare to the default branch.
         prek = "  prek: not transient; failed hooks: markdownlint-cli2\n"
         self.assertIn("REACHED", self.rewrap(prek))
         self.assertIn("REACHED", self.rewrap(self.COMPILE + self.SAME_WAY + prek))
@@ -2130,7 +2174,8 @@ class JobExportsTest(unittest.TestCase):
             the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1", "B=2"], and then
             "failed" if it fails
         """
-        program = shell_assignment("config_exports_py") + shell_assignment("step_assignments_py")
+        program = shell_assignment("config_exports_py") + shell_assignment("script_texts_py")
+        program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
@@ -2389,9 +2434,11 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             "merge_task_arguments",
         )
         program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
+        program += shell_assignment("script_texts_py")
         program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in names)
-        program += function_definition("run_failed_task_instead")
+        for name in ("failed_task_command", "run_failed_task", "run_failed_task_instead"):
+            program += function_definition(name)
         # This run_step prints the command, without the output file and the directory.
         program += """
             run_step() { shift 2; echo "$*"; }
@@ -2589,6 +2636,9 @@ class DistinctStepsTest(unittest.TestCase):
         script: str,
         azure_shell: str = "/usr/bin/bash {0}",
         circleci_shell: str = "/bin/bash -eo pipefail {0}",
+        *,
+        hook: bool = False,
+        circleci_properties: list[str] | None = None,
     ) -> list[list[str]]:
         """Return the jobs that share each run of a script that two jobs ran.
 
@@ -2596,6 +2646,9 @@ class DistinctStepsTest(unittest.TestCase):
             script: the script of the failed step of job "azure" and of job "circleci"
             azure_shell: the shell of the failed step of job "azure"
             circleci_shell: the shell of the failed step of job "circleci"
+            hook: true if both failed steps ran the hooks of a git hook framework
+            circleci_properties: the Gradle properties of job "circleci", or None if they are
+                unknown, as those of job "azure" are
 
         Returns:
             the names of the jobs that share each run
@@ -2605,8 +2658,20 @@ class DistinctStepsTest(unittest.TestCase):
         )
         assert match is not None
         steps = [
-            {"job": job, "url": job, "step": "Run", "shell": shell, "script": script}
-            for job, shell in (("azure", azure_shell), ("circleci", circleci_shell))
+            {
+                "job": job,
+                "url": job,
+                "step": "Run",
+                "shell": shell,
+                "script": script,
+                "hook": hook,
+                "properties": properties,
+                "undetermined": [],
+            }
+            for job, shell, properties in (
+                ("azure", azure_shell, None),
+                ("circleci", circleci_shell, circleci_properties),
+            )
         ]
         output = subprocess.run(
             ["jq", "-c", "--arg", "tasks", "", match.group(1)],
@@ -2653,6 +2718,18 @@ class DistinctStepsTest(unittest.TestCase):
                     self.assertEqual(
                         self.distinct_jobs(script, shell, f"/bin/{shell}"), [["azure", "circleci"]]
                     )
+
+    def test_properties(self):
+        """Steps with different Gradle properties differ, unless they run git hooks."""
+        for hook, expected in (
+            (False, [["azure"], ["circleci"]]),
+            (True, [["azure", "circleci"]]),
+        ):
+            with self.subTest(hook=hook):
+                jobs = self.distinct_jobs(
+                    "./gradlew build", hook=hook, circleci_properties=["ORG_GRADLE_PROJECT_v=25"]
+                )
+                self.assertEqual(jobs, expected)
 
     def test_no_startup_files(self):
         """An option that only resembles `-l` or `-i` does not make a shell differ from others."""
@@ -2952,7 +3029,8 @@ UPSTREAM_MERGE_PROGRAMS = {
         #!/usr/bin/env bash
         # Reports the failed jobs and steps that environment variables hold.
         if [ "$1" = --help ]; then
-          echo "--exit-5-if-blocked --exit-7-if-outage --failed-steps-file"
+          echo "--exit-5-if-blocked --exit-7-if-outage --exit-8-if-default-branch-fails"
+          echo "--failed-steps-file"
           exit
         fi
         if [[ " $* " == *" --exit-7-if-outage "* && $RERUN_OUTPUT == *"service outage"* \
@@ -2960,10 +3038,15 @@ UPSTREAM_MERGE_PROGRAMS = {
           printf '%s' "$RERUN_OUTPUT"
           exit 7
         fi
+        status=4
+        if [[ " $* " == *" --exit-8-if-default-branch-fails "* && $ONLY_DEFAULT_BRANCH_FAILURES ]]
+        then
+          status=8
+        fi
         while [ "$1" != --failed-steps-file ]; do shift; done
         printf '%s' "$FAILED_STEPS" > "$2"
         printf '%s' "$RERUN_OUTPUT"
-        exit 4
+        exit "$status"
         """,
     "git-pull-upstream": """
         #!/usr/bin/env bash
@@ -2986,6 +3069,7 @@ UPSTREAM_MERGE_PROGRAMS = {
     "claude": """
         #!/usr/bin/env bash
         echo "CLAUDE RUNS"
+        echo "DISABLE_REAP=${CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP-unset}"
         printf '%s\n' "$@"
         """,
 }
@@ -3043,6 +3127,7 @@ class UpstreamMergeTest(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "t@example.com",
         }
         self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        self.environment.pop("CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", None)
         self.git("init", "-q", "--bare", "-b", "main", "remote", cwd=self.directory)
         self.git("init", "-q", "-b", "main", "repo", cwd=self.directory)
         self.git("remote", "add", "origin", str(self.directory / "remote"))
@@ -3086,15 +3171,21 @@ class UpstreamMergeTest(unittest.TestCase):
         upstream: dict[str, str],
         ci_diff_files: str,
         rerun_output: str = HOOK_LINE,
+        *options: str,
+        only_default_branch_failures: bool = False,
     ) -> str:
         """Run fix-ci on a pull request.
 
         Args:
             base: the files that differ from FILES where the pull request's branch starts
             feature: the files that the pull request changes
-            upstream: the files that the default branch changes after the pull request's CI run
+            upstream: the files that the default branch changes after the pull request's CI run,
+                or an empty map if the default branch does not change
             ci_diff_files: the files that the hook modified in CI, separated by spaces
             rerun_output: the output of `rerun-failed-ci`
+            options: the command-line arguments of fix-ci
+            only_default_branch_failures: True if `rerun-failed-ci` reports, by its exit status,
+                that each failure also occurs on the default branch
 
         Returns:
             everything that fix-ci prints, which contains "CLAUDE RUNS" if it runs Claude Code
@@ -3102,9 +3193,10 @@ class UpstreamMergeTest(unittest.TestCase):
         self.push_commit("main", self.FILES | base)
         self.git("checkout", "-q", "-b", "feature")
         self.push_commit("feature", feature)
-        self.git("checkout", "-q", "main")
-        self.push_commit("main", upstream)
-        self.git("checkout", "-q", "feature")
+        if upstream:
+            self.git("checkout", "-q", "main")
+            self.push_commit("main", upstream)
+            self.git("checkout", "-q", "feature")
         job_url = "https://github.com/ORG/REPO/actions/runs/1/job"
         steps = [
             {
@@ -3126,12 +3218,13 @@ class UpstreamMergeTest(unittest.TestCase):
                 }
             )
         return subprocess.run(
-            ["bash", FIX_CI],
+            ["bash", FIX_CI, *options],
             check=False,
             cwd=self.toplevel,
             env=self.environment
             | {
                 "CI_DIFF_FILES": ci_diff_files,
+                "ONLY_DEFAULT_BRANCH_FAILURES": "true" if only_default_branch_failures else "",
                 "FAILED_STEPS": json.dumps(steps),
                 "RERUN_OUTPUT": rerun_output,
             },
@@ -3181,6 +3274,76 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
 
+    def run_claude(self) -> str:
+        """Run fix-ci on a pull request with a failure that only Claude Code can fix.
+
+        Returns:
+            everything that fix-ci prints, including what the stub of `claude` prints
+        """
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output="  test: not transient; failed tests: ATest\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        return output
+
+    def add_build_slot(self) -> None:
+        """Put on the PATH a stub of `build-slot` that runs its arguments immediately."""
+        build_slot = self.programs / "build-slot"
+        build_slot.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        build_slot.chmod(0o755)
+
+    def test_background_builds_with_build_slot(self):
+        """Claude Code does not stop a background build when memory is low, given `build-slot`."""
+        self.add_build_slot()
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=1\n", output)
+        self.assertIn("as `build-slot COMMAND`", output)
+        self.assertIn("Stop each background process", output)
+
+    def test_background_builds_without_build_slot(self):
+        """Without `build-slot`, Claude Code's own protection against low memory remains."""
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=unset\n", output)
+        self.assertNotIn("as `build-slot COMMAND`", output)
+
+    def test_background_builds_with_user_setting(self):
+        """fix-ci does not override the user's own setting, even an empty one."""
+        self.add_build_slot()
+        self.environment["CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"] = ""
+        self.assertIn("\nDISABLE_REAP=\n", self.run_claude())
+
+    def test_worktree_for_each_jdk(self):
+        """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  build: not transient; Gradle task :test failed\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("use a separate worktree for each version", output)
+        # Without this advice, Claude Code could test its fix at the commit before the fix.
+        self.assertIn("run `git -C WORKTREE checkout --detach COMMIT`", output)
+
+    def test_worktree_for_each_jdk_if_job_not_run(self):
+        """The prompt says to use a worktree for each JDK version, if some job did not run."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  test-jdk25: not transient; error: cannot find symbol\n"
+            "  Not run, because test-jdk25 did not succeed: test-jdk17, test-jdk21\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("To reproduce a failure of a Gradle task", output)
+        self.assertIn("use a separate worktree for each version", output)
+
     def test_service_outage(self):
         """Claude Code does not run, and nothing is merged, if a service outage failed the jobs."""
         output = self.run_fix_ci(
@@ -3218,6 +3381,106 @@ class UpstreamMergeTest(unittest.TestCase):
         )
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("service outage", output)
+
+    def run_with_java_home(self, *, has_gradlew: bool, has_java: bool) -> str:
+        """Run fix-ci, with JAVA_HOME set, on a pull request whose job "build" fails.
+
+        Args:
+            has_gradlew: True if the repository has an executable `gradlew`
+            has_java: True if JAVA_HOME contains an executable `bin/java`
+
+        Returns:
+            everything that fix-ci prints
+        """
+        java_home = self.directory / "jdk"
+        self.environment["JAVA_HOME"] = str(java_home)
+        if has_java:
+            java = java_home / "bin" / "java"
+            java.parent.mkdir(parents=True)
+            java.touch(0o755)
+        if has_gradlew:
+            (self.toplevel / "gradlew").touch(0o755)
+        return self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+
+    def test_java_home_without_java(self):
+        """Claude Code does not run, and nothing is merged, if `gradlew` cannot run `java`."""
+        output = self.run_with_java_home(has_gradlew=True, has_java=False)
+        self.assertIn(f"JAVA_HOME is {self.directory}/jdk, but", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
+
+    def test_java_home_with_java(self):
+        """Claude Code runs if JAVA_HOME contains `java`."""
+        output = self.run_with_java_home(has_gradlew=True, has_java=True)
+        self.assertNotIn("JAVA_HOME is", output)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_java_home_without_gradlew(self):
+        """Claude Code runs, whatever JAVA_HOME is, if the repository has no `gradlew`."""
+        output = self.run_with_java_home(has_gradlew=False, has_java=False)
+        self.assertNotIn("JAVA_HOME is", output)
+        self.assertIn("CLAUDE RUNS", output)
+
+    STOPPED = "failed the same way on the default branch, as rerun-failed-ci's output above shows"
+    """Part of what fix-ci prints when it stops because of failures of the default branch."""
+
+    def run_on_default_branch_failure(self, upstream: dict[str, str], *options: str) -> str:
+        """Run fix-ci on a pull request whose only failure also occurs on the default branch.
+
+        Args:
+            upstream: as for run_fix_ci
+            options: as for run_fix_ci
+
+        Returns:
+            everything that fix-ci prints
+        """
+        return self.run_fix_ci(
+            {},
+            {"d.py": "pretty"},
+            upstream,
+            "",
+            self.BUILD_LINE + DefaultBranchFailureTest.SAME_WAY,
+            *options,
+            only_default_branch_failures=True,
+        )
+
+    def test_default_branch_failure(self):
+        """Claude Code does not run if the default branch is still broken and has not changed."""
+        output = self.run_on_default_branch_failure({})
+        self.assertIn(self.STOPPED, output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
+
+    def test_default_branch_failure_fixed_upstream(self):
+        """A fix that landed on the default branch is merged, whatever its latest CI build says."""
+        output = self.run_on_default_branch_failure({"config.txt": "good"})
+        self.assertNotIn(self.STOPPED, output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_file("config.txt"), "good", output)
+
+    def test_default_branch_failure_recurs_after_merge(self):
+        """Claude Code runs if the default branch changed but the failure recurs on HEAD."""
+        output = self.run_on_default_branch_failure({"c.py": "pretty"})
+        self.assertNotIn(self.STOPPED, output)
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("do not fix it in this pull request", output)
+
+    def test_fix_default_branch(self):
+        """With --fix-default-branch, Claude Code is told to fix the default branch's failure."""
+        output = self.run_on_default_branch_failure({}, "--fix-default-branch", "--verbose")
+        self.assertNotIn(self.STOPPED, output)
+        prompt = output.partition("CLAUDE RUNS")[2]
+        self.assertIn("This pull request is meant to fix the default branch", prompt)
+        self.assertNotIn("do not fix it in this pull request", prompt)
+        # Only the other option is passed to Claude Code.
+        self.assertIn("\n--verbose\n", prompt)
+        self.assertNotIn("--fix-default-branch", prompt)
 
     def test_merge_fixes_other_job(self):
         """Claude Code does not run if the merge fixed each job other than the hook's."""
@@ -3363,6 +3626,58 @@ if grep -q "exclude9927 #" "$goals"; then echo "Not changing commented goals"; e
 if grep -q exclude9927 "$goals"; then echo "m(): changed"; sed -i /exclude9927/d "$goals"; fi
 """
 """A program that replaces Randoop's scripts/apply-coverage-to-goals.py."""
+
+
+def run_rerun_failed_steps(
+    directory: Path, toplevel: Path, steps: list[dict[str, str]], report: str
+) -> tuple[int, str]:
+    """Run rerun_failed_steps in a repository.
+
+    Args:
+        directory: a directory for temporary files, outside `toplevel`
+        toplevel: the top-level directory of the repository
+        steps: the failed steps, in the format of `rerun-failed-ci --failed-steps-file`
+        report: the output of `rerun-failed-ci`
+
+    Returns:
+        the exit status, which is 0 if the function exits and 9 if it returns, and everything
+        that the function prints, followed, if it returns, by its text for Claude Code
+    """
+    (directory / "failed-steps.json").write_text(json.dumps(steps), encoding="utf-8")
+    (directory / "rerun-failed-ci.out").write_text(report, encoding="utf-8")
+    text = FIX_CI.read_text(encoding="utf-8")
+    # The definition of each function, and the assignment of each variable whose name
+    # suggests that it holds a jq program, a Python program, or a regular expression.
+    definitions = re.findall(r"^[a-z_]+\(\) \{\n.*?^\}\n", text, re.DOTALL | re.MULTILINE)
+    programs = re.findall(r"""^[a-z_]+_(?:jq|py)\+?=(?:"[^"]*"|'[^']*')+\n""", text, re.MULTILINE)
+    patterns = re.findall(r"^[a-z_]+_re=.*\n", text, re.MULTILINE)
+    program = "".join([*patterns, *programs, *definitions])
+    program += """
+        PROGRAM=fix-ci
+        tmp_dir=$1
+        failed_steps_file=$tmp_dir/failed-steps.json output_file=$tmp_dir/rerun-failed-ci.out
+        rerun_output=$(< "$output_file")
+        step_runner=() step_env=(env -i "PATH=$PATH") step_env_description="only PATH"
+        step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
+        rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
+        rerun_failed_steps "$(git rev-parse HEAD)"
+        printf '%s\n' "$rerun_steps_context"
+        exit 9
+        """
+    # The program is longer than Linux permits an argument of a command to be.
+    program_file = directory / "program.bash"
+    program_file.write_text(program, encoding="utf-8")
+    result = subprocess.run(
+        ["bash", program_file, directory],
+        check=False,
+        cwd=toplevel,
+        env=environment_for_other_repository(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    return result.returncode, result.stdout
 
 
 class CoverageGoalsCorrectedTest(unittest.TestCase):
@@ -3549,42 +3864,7 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
                 ("systemTest-jdk25", "https://app.circleci.com/x", "/bin/bash -eo pipefail {0}"),
             )
         ]
-        (self.directory / "failed-steps.json").write_text(json.dumps(steps), encoding="utf-8")
-        (self.directory / "rerun-failed-ci.out").write_text(report, encoding="utf-8")
-        text = FIX_CI.read_text(encoding="utf-8")
-        # The definition of each function, and the assignment of each variable whose name
-        # suggests that it holds a jq program, a Python program, or a regular expression.
-        definitions = re.findall(r"^[a-z_]+\(\) \{\n.*?^\}\n", text, re.DOTALL | re.MULTILINE)
-        programs = re.findall(
-            r"""^[a-z_]+_(?:jq|py)\+?=(?:"[^"]*"|'[^']*')+\n""", text, re.MULTILINE
-        )
-        patterns = re.findall(r"^[a-z_]+_re=.*\n", text, re.MULTILINE)
-        program = "".join([*patterns, *programs, *definitions])
-        program += """
-            PROGRAM=fix-ci
-            tmp_dir=$1
-            failed_steps_file=$tmp_dir/failed-steps.json output_file=$tmp_dir/rerun-failed-ci.out
-            rerun_output=$(< "$output_file")
-            step_runner=() step_env=(env -i "PATH=$PATH") step_env_description="only PATH"
-            step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
-            rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
-            rerun_failed_steps "$(git rev-parse HEAD)"
-            exit 9
-            """
-        # The program is longer than Linux permits an argument of a command to be.
-        program_file = self.directory / "program.bash"
-        program_file.write_text(program, encoding="utf-8")
-        result = subprocess.run(
-            ["bash", program_file, self.directory],
-            check=False,
-            cwd=self.toplevel,
-            env=environment_for_other_repository(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=60,
-        )
-        return result.returncode, result.stdout
+        return run_rerun_failed_steps(self.directory, self.toplevel, steps, report)
 
     def test_exits(self) -> None:
         """If the merge corrected the goals and the test succeeds, Claude Code does not run."""
@@ -3609,6 +3889,310 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         self.assertIn("runJDKTest` failed on HEAD", output)
         self.assertNotIn("does not run Claude", output)
         self.assertEqual(9, status, output)
+
+
+class RunFailedTaskFirstTest(unittest.TestCase):
+    """Tests of run_failed_task_first and of how rerun_failed_steps uses it."""
+
+    ERROR = "error: [interning:not.interned] attempting to use a non-@Interned operand"
+    """The error that CI reports, without the file and the line number."""
+
+    REPORT = (
+        f"not transient; error: src/A.java:146: {ERROR}; commit f850db1b5a (Fix a bug) added line"
+        f" 146; Gradle task :checkInterning failed: /r/src/A.java:146: {ERROR}; the compiler"
+        " reported 4 errors"
+    )
+    """The report of `rerun-failed-ci` about a job, without the job's name."""
+
+    def rerun_failed_steps(
+        self,
+        gradlew: str,
+        *reports: str,
+        names: tuple[str, ...] = ("job0", "job1"),
+        test_sh: str = "exit 1",
+        files: dict[str, str] | None = None,
+    ) -> str:
+        """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
+
+        Args:
+            gradlew: the commands of `gradlew`
+            reports: the report of `rerun-failed-ci` about each job, without the job's name
+            names: the names of the jobs, of which this ignores each one that has no report
+            test_sh: the commands of test.sh that follow the one that prints "the script ran"
+            files: the text of each additional file of the repository, indexed by its path
+
+        Returns:
+            everything that the function prints, followed by its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            script = "export ORG_GRADLE_PROJECT_v=25 && ./test.sh"
+            names = names[: len(reports)]
+            write_files(
+                toplevel,
+                {
+                    # JSON is a subset of YAML.
+                    GITHUB_WORKFLOW: json.dumps(
+                        {"jobs": {name: {"steps": [{"run": script}]} for name in names}}
+                    ),
+                    "test.sh": f"#!/bin/sh\necho 'the script ran'\n{test_sh}",
+                    **(files or {}),
+                    "gradlew": f'#!/bin/sh\necho "gradlew $* $ORG_GRADLE_PROJECT_v"\n{gradlew}',
+                },
+            )
+            for program in ("test.sh", "gradlew"):
+                (toplevel / program).chmod(0o755)
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            url = "https://github.com/ORG/REPO/actions/runs/123/job"
+            steps = [
+                {
+                    "job": name,
+                    "url": f"{url}/{i}",
+                    "step": "Run",
+                    "shell": "bash {0}",
+                    "script": script,
+                }
+                for i, name in enumerate(names)
+            ]
+            report = "\n".join(f"  {n}: {r}" for n, r in zip(names, reports, strict=True))
+            status, output = run_rerun_failed_steps(directory, toplevel, steps, report)
+            self.assertEqual(9, status, output)
+            return output
+
+    def test_error_recurs(self) -> None:
+        """If the task fails with the same error, on any line, the script does not run."""
+        gradlew = f"echo '/other/src/A.java:150: {self.ERROR}'; exit 1"
+        for reports in ([self.REPORT], [self.REPORT, self.REPORT]):
+            with self.subTest(jobs=len(reports)):
+                output = self.rerun_failed_steps(gradlew, *reports)
+                self.assertIn("gradlew :checkInterning 25\n", output)
+                self.assertNotIn("the script ran\n", output)
+                self.assertIn("ORG_GRADLE_PROJECT_v=25 ./gradlew :checkInterning\n", output)
+                self.assertIn("so `fix-ci` did not run the step's script", output)
+                self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+
+    def test_jobs_with_same_name(self) -> None:
+        """The task runs first if two CI services each have a failed job of the same name."""
+        gradlew = f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1"
+        output = self.rerun_failed_steps(
+            gradlew, self.REPORT, self.REPORT, names=("build", "build")
+        )
+        self.assertNotIn("the script ran\n", output)
+        self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+
+    def test_error_does_not_recur(self) -> None:
+        """If the task succeeds or fails for another reason, the script runs."""
+        for gradlew in (
+            "exit 0",
+            "echo 'No space left on device'; exit 1",
+            f"echo '/other/src/BA.java:146: {self.ERROR}'; exit 1",
+            "echo '/other/src/A.java:146: error: cannot find symbol'; exit 1",
+        ):
+            with self.subTest(gradlew=gradlew):
+                output = self.rerun_failed_steps(gradlew, self.REPORT)
+                self.assertIn("gradlew :checkInterning 25\n", output)
+                self.assertIn("the script ran\n", output)
+                self.assertNotIn("did not run the step's script", output)
+
+    def test_other_failure(self) -> None:
+        """If CI reports no compiler error, or also another failure, only the script runs."""
+        gradlew = f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1"
+        error = f"not transient; error: src/A.java:146: {self.ERROR}"
+        task = "; Gradle task :checkInterning failed: X"
+        for reports in (
+            [f"not transient{task}"],
+            [error],
+            [f"{error}{task}; failed tests: ATest.x"],
+            [f"{error}; ci-lint-diff reported it, from the diagnostics in /tmp/w.txt{task}"],
+            [f"timed out, {error}{task}"],
+            [self.REPORT, f"not transient{task}"],
+            [self.REPORT, f"{error}; Gradle task :checkNullness failed: X"],
+        ):
+            with self.subTest(reports=reports):
+                output = self.rerun_failed_steps(gradlew, *reports)
+                self.assertNotIn("gradlew :check", output.partition("the script ran\n")[0])
+                self.assertIn("the script ran\n", output)
+
+    def test_script_reads_gradle_output(self) -> None:
+        """If the script reads the output of Gradle, only the script runs.
+
+        If the task ran first and succeeded, then Gradle would not run the task again for the
+        script, so the script would not find the warnings of the task.
+        """
+        ci_script = {"ci/a.sh": "./gradlew checkInterning > /tmp/w.txt"}
+        for command in (
+            ". ci/a.sh",
+            "./gradlew checkInterning > /tmp/w.txt",
+            "(./gradlew checkInterning --continue > /tmp/w.txt 2>&1) || true",
+            "./gradlew checkInterning 2>&1 >> /tmp/w.txt",
+            "./gradlew checkInterning &> /tmp/w.txt",
+            "./gradlew checkInterning \\\n  > /tmp/w.txt",
+            '"$PLUME_SCRIPTS"/ci-lint-diff /tmp/w.txt',
+        ):
+            with self.subTest(command=command):
+                output = self.rerun_failed_steps(
+                    "exit 0", self.REPORT, test_sh=f"exit 1\n{command}", files=ci_script
+                )
+                self.assertNotIn("gradlew :check", output)
+                self.assertIn("the script ran\n", output)
+
+    def test_script_shows_gradle_output(self) -> None:
+        """The task runs first if the script only shows the output of Gradle."""
+        gradlew = f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1"
+        for command in (
+            './gradlew "$@" 2>&1 | tee "$log"',
+            "./gradlew checkInterning >&2",
+            "./gradlew checkInterning || echo failed > /tmp/status.txt",
+            "# ./gradlew checkInterning > /tmp/w.txt",
+        ):
+            with self.subTest(command=command):
+                output = self.rerun_failed_steps(gradlew, self.REPORT, test_sh=f"exit 1\n{command}")
+                self.assertIn("gradlew :checkInterning 25\n", output)
+                self.assertNotIn("the script ran\n", output)
+
+    def test_missing_program(self) -> None:
+        """The task runs once if the script then fails because this machine lacks a program."""
+        # `gradlew` prints how many times it has run.
+        count = 'echo run >> ../runs; echo "run $(grep -c run ../runs)"'
+        for gradlew, result in (
+            ("exit 0", "succeeded on HEAD"),
+            ("echo 'No space left on device'; exit 3", "failed on HEAD with exit status 3"),
+        ):
+            with self.subTest(gradlew=gradlew):
+                output = self.rerun_failed_steps(
+                    f"{count}; {gradlew}",
+                    self.REPORT,
+                    test_sh="echo 'test.sh: line 3: xvfb-run: command not found'; exit 1",
+                )
+                self.assertIn("the script ran\n", output)
+                self.assertIn("run 1\n", output)
+                self.assertNotIn("run 2\n", output)
+                self.assertIn(f"That command {result}.", output)
+
+
+class StepPropertiesTest(unittest.TestCase):
+    """Tests of add_step_properties and of how rerun_failed_steps uses it."""
+
+    CIRCLECI_URL = "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/W/jobs"
+    """The URL of the jobs of a CircleCI workflow, without a job's number."""
+
+    AZURE_URL = "https://dev.azure.com/ORG/PROJECT/_build/results"
+    """The URL of an Azure Pipelines build."""
+
+    def rerun_failed_steps(
+        self, versions: Mapping[str, str | None], steps: list[tuple[str, str]]
+    ) -> str:
+        """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
+
+        Args:
+            versions: the value to which the CircleCI configuration sets the Gradle property "v"
+                in each job, indexed by the job's name, or None if it does not set the property
+            steps: the name and the URL of the job of each failed step
+
+        Returns:
+            everything that the function prints, followed by its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            jobs = {
+                name: {
+                    **({} if version is None else {"environment": {PROPERTY: version}}),
+                    "steps": [{"run": {"name": "Run", "command": "./test.sh"}}],
+                }
+                for name, version in versions.items()
+            }
+            write_files(
+                toplevel,
+                {
+                    # JSON is a subset of YAML.
+                    CIRCLECI_CONFIG: json.dumps({"jobs": jobs}),
+                    # Azure Pipelines sets the property, but fix-ci does not determine its value.
+                    ".azure/jobs.yml": f"{PROPERTY}: 8",
+                    "test.sh": f'#!/bin/sh\necho "v is ${{{PROPERTY}-unset}}"\nexit 1',
+                },
+            )
+            (toplevel / "test.sh").chmod(0o755)
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            failed_steps = [
+                {
+                    "job": job,
+                    "url": f"{url}/{i}",
+                    "step": "Run",
+                    "shell": "bash {0}",
+                    "script": "./test.sh",
+                }
+                for i, (job, url) in enumerate(steps)
+            ]
+            report = "\n".join(f"  {job}: not transient" for job, _ in steps)
+            status, output = run_rerun_failed_steps(directory, toplevel, failed_steps, report)
+            self.assertEqual(9, status, output)
+            return output
+
+    def printed_versions(self, output: str) -> list[str]:
+        """Return the value of the property in each run of the script, in order.
+
+        Args:
+            output: the output of rerun_failed_steps
+
+        Returns:
+            each value, or "unset" for a run without the property
+        """
+        before_text_for_claude = output.partition("Before you started, ")[0]
+        return re.findall(r"^v is (.*)$", before_text_for_claude, re.MULTILINE)
+
+    def test_sets_property(self) -> None:
+        """A rerun has the property that the CI configuration sets for the job."""
+        output = self.rerun_failed_steps({"jdk25": "25"}, [("jdk25", self.CIRCLECI_URL)])
+        self.assertEqual(["25"], self.printed_versions(output))
+        self.assertIn(f"the CI configuration sets for the step, `{PROPERTY}=25`", output)
+
+    def test_different_values(self) -> None:
+        """A script runs once for each value of the property, not once for each job."""
+        output = self.rerun_failed_steps(
+            {"a21": "21", "a25": "25", "b25": "25"},
+            [(job, self.CIRCLECI_URL) for job in ("a21", "a25", "b25")],
+        )
+        self.assertEqual(["21", "25"], self.printed_versions(output))
+        self.assertIn("of these CI jobs failed:  a25, b25.", output)
+
+    def test_no_property(self) -> None:
+        """If CI sets no property, the rerun has none, and the text does not mention any."""
+        output = self.rerun_failed_steps({"a": None}, [("a", self.CIRCLECI_URL)])
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertNotIn("Gradle propert", output)
+
+    def test_same_job_of_other_service(self) -> None:
+        """A job whose properties are unknown has those of the job of the same name."""
+        for urls in ((self.AZURE_URL, self.CIRCLECI_URL), (self.CIRCLECI_URL, self.AZURE_URL)):
+            with self.subTest(urls=urls):
+                output = self.rerun_failed_steps({"jdk25": "25"}, [("jdk25", url) for url in urls])
+                self.assertEqual(["25"], self.printed_versions(output))
+
+    def test_unknown_properties(self) -> None:
+        """If the properties are unknown, the text for Claude Code says so."""
+        output = self.rerun_failed_steps({"jdk25": "25"}, [("jdk21", self.AZURE_URL)])
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn("`fix-ci` could not determine which it sets", output)
+
+    def test_undetermined_value(self) -> None:
+        """If the value of a property is unknown, the text for Claude Code names the property."""
+        output = self.rerun_failed_steps({"a": "<< parameters.v >>"}, [("a", self.CIRCLECI_URL)])
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn(f"`fix-ci` could not determine:  `{PROPERTY}`", output)
 
 
 class CoverageGoalsFromCiTest(unittest.TestCase):
@@ -4046,7 +4630,12 @@ class OtherPrsContextTest(unittest.TestCase):
         self.commit(name)
 
     def other_prs_context(
-        self, *prs: PullRequest, base: str = "main", rerun_output: str = ""
+        self,
+        *prs: PullRequest,
+        base: str = "main",
+        rerun_output: str = "",
+        same_errors: dict[int, str] | None = None,
+        variable: str = "other_prs_context",
     ) -> str:
         """Return the text that set_other_prs_context computes when branch "feature" is checked out.
 
@@ -4054,9 +4643,13 @@ class OtherPrsContextTest(unittest.TestCase):
             prs: the other open pull requests
             base: the name of the base branch of the pull request whose head branch is "feature"
             rerun_output: the output of `rerun-failed-ci`
+            same_errors: the message of the error with which job "lint" failed in another pull
+                request, such as "error: bad", indexed by the pull request's number; the job's
+                log cannot be read in a pull request that is not a key
+            variable: the name of a variable that set_other_prs_context sets
 
         Returns:
-            the value of variable other_prs_context
+            the value of `variable`
         """
         self.git("push", "-q", str(self.base_repository), "--all")
         base_oid = self.git("rev-parse", base)
@@ -4065,26 +4658,39 @@ class OtherPrsContextTest(unittest.TestCase):
             f"{pr.number} {self.git('rev-parse', pr.branch)} {str(pr.trusted).lower()} {pr.base}"
             for pr in prs
         ]
+        same_error_cases = "".join(
+            f"""{number}) [[ $3 == *"{message}"* ]] && suffix=" with the same error" ;;\n"""
+            for number, message in (same_errors or {}).items()
+        )
         # Each stub replaces a program or function that reads GitHub.
         script = f"""
             PROGRAM=fix-ci
             rerun_output=$RERUN_OUTPUT
             {variable_assignment("not_transient_line_re")}
-            other_prs_context=""
+            {variable_assignment("default_branch_failure_line_re")}
+            other_prs_context="" prerequisites_to_fix=""
             pr_base_url=file://{self.base_repository}
             pr_base_oid={base_oid}
             set_pr_base() {{ return 0; }}
             failed_job_names() {{ echo lint; }}
-            same_jobs_elsewhere() {{ echo "; there, $2 failed"; }}
+            same_jobs_elsewhere() {{
+              local suffix=""
+              case $1 in
+                {same_error_cases}
+              esac
+              echo "; there, $2 failed$suffix"
+            }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {function_definition("default_branch_failures")}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
+            {function_definition("has_origin_of_error")}
             {function_definition("set_other_prs_context")}
             set_other_prs_context
-            printf '%s' "$other_prs_context"
+            printf '%s' "${variable}"
         """
         result = subprocess.run(
             ["bash", "-c", script],
@@ -4301,6 +4907,157 @@ class OtherPrsContextTest(unittest.TestCase):
             suffix = f"; commit {head} contains the failing line, src/A.java:2"
             self.assertTrue(lines[number].endswith(suffix), lines[number])
 
+    def assert_prerequisites_to_fix(
+        self,
+        expected: list[int],
+        *prs: PullRequest,
+        rerun_output: str,
+        same_errors: dict[int, str],
+        base: str = "main",
+    ) -> None:
+        """Assert that set_other_prs_context suggests fixing exactly the expected pull requests.
+
+        Args:
+            expected: the numbers of the pull requests to fix, in the order of the suggestion
+            prs: the other open pull requests
+            rerun_output: the output of `rerun-failed-ci`
+            same_errors: as for other_prs_context
+            base: the name of the base branch of the pull request whose head branch is "feature"
+        """
+        numbers, text = (
+            self.other_prs_context(
+                *prs,
+                base=base,
+                rerun_output=rerun_output,
+                same_errors=same_errors,
+                variable=variable,
+            )
+            for variable in ("prerequisites_to_fix", "other_prs_context")
+        )
+        self.assertEqual(numbers, ", ".join(f"#{number}" for number in expected))
+        if expected:
+            self.assertIn(f"same error:  {numbers}.", text)
+        else:
+            self.assertNotIn("suggest that I fix", text)
+
+    def test_prerequisites_to_fix(self):
+        """The prerequisite to fix is the one whose own commit last changed the failing line."""
+        self.create_branch("unaffected")
+        self.create_branch("first", merged="unaffected")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        self.create_branch("last", merged="feature")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "feature"))
+        unaffected, second = PullRequest(1, "unaffected"), PullRequest(3, "second")
+        first, last = PullRequest(7, "first"), PullRequest(9, "last")
+        untrusted = PullRequest(7, "first", trusted=False)
+        bad = "error: bad"
+        for prs, same_errors, expected in [
+            ([unaffected, second, first, last], {1: bad, 3: bad, 7: bad, 9: bad}, [7]),
+            ([unaffected, second, untrusted, last], {1: bad, 3: bad, 9: bad}, []),
+            # The log of the job in #7 cannot be read.
+            ([unaffected, second, first, last], {1: bad, 3: bad, 9: bad}, []),
+            ([unaffected, last], {1: bad, 9: bad}, []),
+        ]:
+            with self.subTest(prs=prs, same_errors=same_errors):
+                self.assert_prerequisites_to_fix(
+                    expected, *prs, rerun_output=rerun_output, same_errors=same_errors
+                )
+
+    def test_prerequisite_to_fix_is_base(self):
+        """The prerequisite to fix can be the one whose head branch is the base branch."""
+        self.create_branch("first")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("feature", start="first")
+        self.assert_prerequisites_to_fix(
+            [7],
+            PullRequest(7, "first"),
+            base="first",
+            rerun_output=self.rerun_output(
+                commit, self.git("rev-parse", "HEAD"), self.BASE_HOLDS_CLAUSE
+            ),
+            same_errors={7: "error: bad"},
+        )
+
+    def test_prerequisites_to_fix_two_errors(self):
+        """A prerequisite to fix has the failing line and the message of one and the same error."""
+        self.create_branch("first")
+        first_commit = self.commit_file("a\n  bad();\nc\n", "Edit (a) line")
+        self.create_branch("second", merged="first")
+        second_commit = self.commit_file("a\n  bad();\nc\n  worse();\n", "Add a line")
+        self.create_branch("feature", merged="second")
+        rerun_output = (
+            self.rerun_output(first_commit, self.git("rev-parse", "HEAD"))
+            + "\n  lint: not transient; error: src/A.java:4: error: worse;"
+            + f" commit {second_commit[:10]} (Add a line) added line 4"
+        )
+        bad, worse = "error: bad", "error: worse"
+        for same_errors, expected in [
+            ({7: bad, 3: worse}, [7, 3]),
+            ({7: worse, 3: worse}, [3]),
+            ({7: worse, 3: bad}, []),
+        ]:
+            with self.subTest(same_errors=same_errors):
+                self.assert_prerequisites_to_fix(
+                    expected,
+                    PullRequest(3, "second"),
+                    PullRequest(7, "first"),
+                    rerun_output=rerun_output,
+                    same_errors=same_errors,
+                )
+
+    def test_prerequisites_to_fix_ambiguous(self):
+        """Two prerequisites are named if git does not show which one the failing line is from."""
+        self.create_branch("origin")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("dependent", start="origin")
+        self.create_branch("feature", merged="dependent")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "HEAD"))
+        # The head of "origin" is no longer an ancestor of the head of "dependent".
+        self.git("checkout", "-q", "origin")
+        self.commit("more")
+        numbers = self.other_prs_context(
+            PullRequest(20, "origin"),
+            PullRequest(12, "dependent"),
+            rerun_output=rerun_output,
+            same_errors={20: "error: bad", 12: "error: bad"},
+            variable="prerequisites_to_fix",
+        )
+        # The order is arbitrary.
+        self.assertEqual(sorted(numbers.split(", ")), ["#12", "#20"])
+
+    def test_prerequisites_to_fix_default_branch_failure(self):
+        """No prerequisite is suggested for an error of a job that fails on the default branch."""
+        self.create_branch("landed")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("first", start="landed")
+        self.create_branch("feature", start="first")
+        # The default branch has the line but not the commit, as after a squash-and-merge.
+        self.git("checkout", "-q", "main")
+        self.commit_file("a\n  bad();\nc", "Land the pull request of branch landed")
+        self.git("checkout", "-q", "feature")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "HEAD"))
+        on_main = "\n    on main, the latest lint "
+        end = " (commit 6acf662bd, 2026-12-19)"
+        same_way = f"{on_main}failed the same way{end}"
+        # Job "test" has an error at the same line, and it does not fail on the default branch.
+        other_job = "\n" + rerun_output.splitlines()[1].replace("  lint:", "  test:")
+        for suffix, expected in [
+            (same_way, []),
+            (f"{on_main}failed, possibly in the same way{end}", []),
+            (f"{on_main}failed in a different way{end}", [7]),
+            (f"{on_main}succeeded{end}", [7]),
+            (same_way + other_job, [7]),
+        ]:
+            with self.subTest(suffix=suffix):
+                self.assert_prerequisites_to_fix(
+                    expected,
+                    PullRequest(7, "first"),
+                    rerun_output=rerun_output + suffix,
+                    same_errors={7: "error: bad"},
+                )
+
     def test_failing_line_with_path(self):
         """The path that `rerun-failed-ci` gives, not the name in the error, finds the line."""
         self.create_branch("first")
@@ -4380,6 +5137,45 @@ class OtherPrsContextTest(unittest.TestCase):
         text = self.other_prs_context(develop, base="develop", rerun_output=output)
         head = self.git("rev-parse", "develop")[:9]
         self.assertIn(f"; commit {head} contains the failing line, src/A.java:2", text)
+
+
+class HasOriginOfErrorTest(unittest.TestCase):
+    """Tests of has_origin_of_error."""
+
+    def test_log_reads(self):
+        """The number of logs that this reads is limited, however many jobs have an error."""
+        jobs = [f"job{i}" for i in range(6)]
+        lines = [f"{job}\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad" for job in jobs]
+        checks = [
+            {
+                "name": job,
+                "conclusion": "FAILURE",
+                "detailsUrl": f"https://github.com/ORG/REPO/actions/runs/12/job/{i}",
+            }
+            for i, job in enumerate(jobs)
+        ]
+        # Each shell function that this defines replaces a program or a function.
+        program = (
+            """
+            gh() { printf '%s' "$rollup"; }
+            github_job_log() { echo read >> "$log_reads"; printf '%s' "$job_log"; }
+            failed_lines_in_commit() { echo "; commit $1 contains the failing line"; }
+            """
+            + variable_assignment("GITHUB_JOB_URL_RE")
+            + variable_assignment("MAX_COMPARED_JOB_LOGS")
+            + function_definition("job_has_same_error")
+            + function_definition("same_jobs_elsewhere")
+            + function_definition("has_origin_of_error")
+            + "pr_base_url=unused; rollup=$1; job_log=$3; log_reads=$4; "
+            + 'has_origin_of_error 7 HEAD COMMIT "$2"; echo "$?"; grep -c read "$log_reads"'
+        )
+        for log, expected in [("A.java:9: error: bad", ["0", "1"]), ("other", ["1", "3"])]:
+            with self.subTest(log=log), tempfile.TemporaryDirectory() as directory:
+                rollup = json.dumps({"statusCheckRollup": checks})
+                log_reads = Path(directory) / "log-reads"
+                self.assertEqual(
+                    run_bash(program, rollup, "\n".join(lines), log, log_reads), expected
+                )
 
 
 class FailedLinesTest(unittest.TestCase):
