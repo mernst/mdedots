@@ -414,7 +414,8 @@ class StepAssignmentsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Extract the functions under test."""
-        cls.program = shell_assignment("step_assignments_py")
+        cls.program = shell_assignment("script_texts_py")
+        cls.program += shell_assignment("step_assignments_py")
         cls.program += function_definition("step_assignments")
 
     def step_assignments(
@@ -2130,7 +2131,8 @@ class JobExportsTest(unittest.TestCase):
             the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1", "B=2"], and then
             "failed" if it fails
         """
-        program = shell_assignment("config_exports_py") + shell_assignment("step_assignments_py")
+        program = shell_assignment("config_exports_py") + shell_assignment("script_texts_py")
+        program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
@@ -2389,6 +2391,7 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             "merge_task_arguments",
         )
         program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
+        program += shell_assignment("script_texts_py")
         program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in names)
         for name in ("failed_task_command", "run_failed_task", "run_failed_task_instead"):
@@ -3643,7 +3646,12 @@ class RunFailedTaskFirstTest(unittest.TestCase):
     """The report of `rerun-failed-ci` about a job, without the job's name."""
 
     def rerun_failed_steps(
-        self, gradlew: str, *reports: str, names: tuple[str, ...] = ("job0", "job1")
+        self,
+        gradlew: str,
+        *reports: str,
+        names: tuple[str, ...] = ("job0", "job1"),
+        test_sh: str = "exit 1",
+        files: dict[str, str] | None = None,
     ) -> str:
         """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
 
@@ -3651,6 +3659,8 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             gradlew: the commands of `gradlew`
             reports: the report of `rerun-failed-ci` about each job, without the job's name
             names: the names of the jobs, of which this ignores each one that has no report
+            test_sh: the commands of test.sh that follow the one that prints "the script ran"
+            files: the text of each additional file of the repository, indexed by its path
 
         Returns:
             everything that the function prints, followed by its text for Claude Code
@@ -3667,7 +3677,8 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                     GITHUB_WORKFLOW: json.dumps(
                         {"jobs": {name: {"steps": [{"run": script}]} for name in names}}
                     ),
-                    "test.sh": "#!/bin/sh\necho 'the script ran'\nexit 1",
+                    "test.sh": f"#!/bin/sh\necho 'the script ran'\n{test_sh}",
+                    **(files or {}),
                     "gradlew": f'#!/bin/sh\necho "gradlew $* $ORG_GRADLE_PROJECT_v"\n{gradlew}',
                 },
             )
@@ -3749,6 +3760,62 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 output = self.rerun_failed_steps(gradlew, *reports)
                 self.assertNotIn("gradlew :check", output.partition("the script ran\n")[0])
                 self.assertIn("the script ran\n", output)
+
+    def test_script_reads_gradle_output(self) -> None:
+        """If the script reads the output of Gradle, only the script runs.
+
+        If the task ran first and succeeded, then Gradle would not run the task again for the
+        script, so the script would not find the warnings of the task.
+        """
+        ci_script = {"ci/a.sh": "./gradlew checkInterning > /tmp/w.txt"}
+        for command in (
+            ". ci/a.sh",
+            "./gradlew checkInterning > /tmp/w.txt",
+            "(./gradlew checkInterning --continue > /tmp/w.txt 2>&1) || true",
+            "./gradlew checkInterning 2>&1 >> /tmp/w.txt",
+            "./gradlew checkInterning &> /tmp/w.txt",
+            "./gradlew checkInterning \\\n  > /tmp/w.txt",
+            '"$PLUME_SCRIPTS"/ci-lint-diff /tmp/w.txt',
+        ):
+            with self.subTest(command=command):
+                output = self.rerun_failed_steps(
+                    "exit 0", self.REPORT, test_sh=f"exit 1\n{command}", files=ci_script
+                )
+                self.assertNotIn("gradlew :check", output)
+                self.assertIn("the script ran\n", output)
+
+    def test_script_shows_gradle_output(self) -> None:
+        """The task runs first if the script only shows the output of Gradle."""
+        gradlew = f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1"
+        for command in (
+            './gradlew "$@" 2>&1 | tee "$log"',
+            "./gradlew checkInterning >&2",
+            "./gradlew checkInterning || echo failed > /tmp/status.txt",
+            "# ./gradlew checkInterning > /tmp/w.txt",
+        ):
+            with self.subTest(command=command):
+                output = self.rerun_failed_steps(gradlew, self.REPORT, test_sh=f"exit 1\n{command}")
+                self.assertIn("gradlew :checkInterning 25\n", output)
+                self.assertNotIn("the script ran\n", output)
+
+    def test_missing_program(self) -> None:
+        """The task runs once if the script then fails because this machine lacks a program."""
+        # `gradlew` prints how many times it has run.
+        count = 'echo run >> ../runs; echo "run $(grep -c run ../runs)"'
+        for gradlew, result in (
+            ("exit 0", "succeeded on HEAD"),
+            ("echo 'No space left on device'; exit 3", "failed on HEAD with exit status 3"),
+        ):
+            with self.subTest(gradlew=gradlew):
+                output = self.rerun_failed_steps(
+                    f"{count}; {gradlew}",
+                    self.REPORT,
+                    test_sh="echo 'test.sh: line 3: xvfb-run: command not found'; exit 1",
+                )
+                self.assertIn("the script ran\n", output)
+                self.assertIn("run 1\n", output)
+                self.assertNotIn("run 2\n", output)
+                self.assertIn(f"That command {result}.", output)
 
 
 class CoverageGoalsFromCiTest(unittest.TestCase):

@@ -242,7 +242,10 @@
 #    type-checker's error, as in "  build: not transient; error: src/A.java:12: error:
 #    [interning:not.interned] ...; Gradle task :checkInterning failed: ...", and no failed
 #    test, no failed formatting check, and no error that `ci-lint-diff` reported, then this
-#    first runs only that task on HEAD, as in `./gradlew :checkInterning`.  If the task fails
+#    first runs only that task on HEAD, as in `./gradlew :checkInterning`.  (This does not do
+#    so if the script, or a repository script that it names, runs `ci-lint-diff` or
+#    redirects the output of `./gradlew` to a file.  Such a script reads the warnings of a
+#    task, which Gradle does not print again after the task succeeds.)  If the task fails
 #    and its output reports that error in a file of the same name, on any line, then the CI
 #    failure recurs, so this does not run the script.  It gives Claude Code the command, its
 #    exit status, the end of its output, and the file that holds its output, and tells
@@ -4957,18 +4960,80 @@ missing_program_line() {
   printf '%s\n' "$line"
 }
 
-# A Python program that prints what step_assignments prints.  Its arguments are those of
-# step_assignments.  It contains no single quote, because this shell string cannot.
+# The start of a Python program that reads a CI step's script and the scripts of the
+# repository that the step's script mentions.  It defines the function script_texts.  It
+# contains no single quote, because this shell string cannot.
 # shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
-step_assignments_py='
+script_texts_py='
 import os
 import re
 import sys
 
-script_file, toplevel, configuration = sys.argv[1:]
-
 # Matches the parentheses of "$(...)" or "(...)", and what is between them.
 PARENTHESES = r"\((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*\)"
+
+# Matches a variable or a command substitution at the start of a path.
+DIRECTORY = re.compile(r"(?:\$\w+|\$\{[^}\n]*\}|\$" + PARENTHESES + r"|`[^`\n]*`)(?=/)")
+
+# Matches the path of a script, which starts with "$" if DIRECTORY matched its start.  The second
+# expression captures the argument of a command `source` or `.`.
+SCRIPT_PATHS = (
+    re.compile(r"\$?[\w./-]+\.(?:sh|bash)\b"),
+    re.compile(r"(?:^|[\s;&|(])(?:source|\.)[ \t]+(\$?[\w./-]+)"),
+)
+
+
+def read_script(file):
+    """Return the text of a script without its comments, or "" if the script cannot be read."""
+    try:
+        with open(file, encoding="utf-8", errors="replace") as f:
+            return re.sub(r"(^|\s)#.*", r"\1", f.read())
+    except OSError:
+        return ""
+
+
+def mentioned_scripts(text, directories):
+    """Return the path of each script that `text`, the text of a script, mentions.
+
+    Each path is relative to one of `directories`; the earlier ones take precedence.
+    This omits a variable or a command substitution at the start of a path, as in
+    "$SCRIPT_DIR/test.sh".  It ignores any other absolute path.
+    """
+    text = DIRECTORY.sub("$", re.sub(r"[\"\x27\\]", "", text))
+    result = []
+    for path in [path for pattern in SCRIPT_PATHS for path in pattern.findall(text)]:
+        if path.startswith("$"):
+            path = path.partition("/")[2].lstrip("/")
+        if not path.startswith("/"):
+            paths = [os.path.normpath(os.path.join(directory, path)) for directory in directories]
+            result += [path for path in paths if os.path.isfile(path)][:1]
+    return result
+
+
+def script_texts(script_file, toplevel):
+    """Return the text, without comments, of a CI step and of each script that the step mentions.
+
+    The result is a dict from the path of each script to its text.  Its keys are `script_file`,
+    which holds the script of the step, and each script of the repository that `script_file`
+    mentions, directly or indirectly.  `toplevel` is the top-level directory of the repository.
+    """
+    texts = {}
+    files = [script_file]
+    # The loop body adds to `files`.
+    for file in files:
+        if file not in texts:
+            texts[file] = read_script(file)
+            directories = [toplevel] if file == script_file else [os.path.dirname(file), toplevel]
+            files += mentioned_scripts(texts[file], directories)
+    return texts
+'
+
+# The rest of a Python program that prints what step_assignments prints.  It follows
+# script_texts_py.  Its arguments are those of step_assignments.  It contains no single
+# quote, because this shell string cannot.
+# shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
+step_assignments_py='
+script_file, toplevel, configuration = sys.argv[1:]
 
 # Matches the value in an assignment.  The last alternative matches an unmatched quote.
 VALUE = (
@@ -4985,45 +5050,8 @@ ASSIGNMENT = re.compile(r"(?<![\w${./-])([A-Za-z_]\w*)(\+?=)(?=(" + VALUE + "))"
 # ends a word is not such text, because it can end a string that contains the assignment.
 REST_OF_VALUE = re.compile(r"[<>(]|[\"\x27`][^\s;&|)]")
 
-# Matches a variable or a command substitution at the start of a path.
-DIRECTORY = re.compile(r"(?:\$\w+|\$\{[^}\n]*\}|\$" + PARENTHESES + r"|`[^`\n]*`)(?=/)")
-
-# Matches the path of a script, which starts with "$" if DIRECTORY matched its start.  The second
-# expression captures the argument of a command `source` or `.`.
-SCRIPT_PATHS = (
-    re.compile(r"\$?[\w./-]+\.(?:sh|bash)\b"),
-    re.compile(r"(?:^|[\s;&|(])(?:source|\.)[ \t]+(\$?[\w./-]+)"),
-)
-
 # Matches the text between the start of a command `export` and one of its arguments.
 EXPORT = r"\bexport\s(?:[^\n;&|()]*\s)?"
-
-
-def read_script(file):
-    """Return the text of a script without its comments, or "" if the script cannot be read."""
-    try:
-        with open(file, encoding="utf-8", errors="replace") as f:
-            return re.sub(r"(^|\s)#.*", r"\1", f.read())
-    except OSError:
-        return ""
-
-
-def mentioned_scripts(file, text):
-    """Return the path of each repository script that `text`, the text of `file`, mentions.
-
-    This omits a variable or a command substitution at the start of a path, as in
-    "$SCRIPT_DIR/test.sh".  It ignores any other absolute path.
-    """
-    directories = [toplevel] if file == script_file else [os.path.dirname(file), toplevel]
-    text = DIRECTORY.sub("$", re.sub(r"[\"\x27\\]", "", text))
-    result = []
-    for path in [path for pattern in SCRIPT_PATHS for path in pattern.findall(text)]:
-        if path.startswith("$"):
-            path = path.partition("/")[2].lstrip("/")
-        if not path.startswith("/"):
-            paths = [os.path.normpath(os.path.join(directory, path)) for directory in directories]
-            result += [path for path in paths if os.path.isfile(path)][:1]
-    return result
 
 
 def is_plain(value):
@@ -5052,15 +5080,8 @@ for line in configuration.splitlines():
         choice = f"`{line}`" if equals else f"`{name}` as the CI configuration sets it"
         add_choice(name, choice, bool(equals))
 
-# A dict from the path of each script to its text.
-texts = {}
-files = [script_file]
-# The loop body adds to `files`.
-for file in files:
-    if file in texts:
-        continue
-    text = texts[file] = read_script(file)
-    files += mentioned_scripts(file, text)
+texts = script_texts(script_file, toplevel)
+for file, text in texts.items():
     for match in ASSIGNMENT.finditer(text):
         name, operator, value = match.groups()
         is_property = name.startswith("ORG_GRADLE_PROJECT_")
@@ -5129,7 +5150,24 @@ for name, descriptions in choices.items():
 # `source "$SCRIPT_DIR"/clone-related.sh` or `. "$(dirname "$0")/../ci/env.sh"`.  It does not
 # account for a `cd` command.
 step_assignments() {
-  python3 -I -c "$step_assignments_py" "$1" "$2" "$3"
+  python3 -I -c "$script_texts_py$step_assignments_py" "$1" "$2" "$3"
+}
+
+# The rest of a Python program that prints what print_script_texts prints.  It follows
+# script_texts_py.  Its arguments are those of print_script_texts.
+print_script_texts_py='
+for text in script_texts(*sys.argv[1:]).values():
+    # A backslash at the end of a line continues a command onto the next line.
+    print(text.replace("\\\n", " "))
+'
+
+# Prints the text of a CI step's script, which is in file $1, and of each script of the
+# repository that the step's script mentions, directly or indirectly, as step_assignments
+# finds them.  $2 is the top-level directory of the working copy.  The text omits comments,
+# and each command that a backslash continues onto another line is on one line.  Prints
+# nothing and returns a nonzero status if `python3` cannot run.
+print_script_texts() {
+  python3 -I -c "$script_texts_py$print_script_texts_py" "$1" "$2"
 }
 
 # A Python program that prints what config_exports prints.  Its arguments are the CI job's
@@ -5584,14 +5622,31 @@ configuration sets for $unknown_jobs_text"
   fi
 }
 
+# The result of the Gradle task that run_failed_task ran for the current failed step:  the
+# file that holds its output, or the empty string if run_failed_task has not run for the
+# step; its exit status; and true if `fix-ci` stopped it because it ran longer than the time
+# limit.
+failed_task_output_file=""
+failed_task_status=0
+failed_task_timed_out=false
+
 # Runs the Gradle task that failed_task_command found in directory $1, as
 # rerun_failed_steps runs a script:  under step_runner and in the environment step_env, to
-# which it adds failed_task_exports.  Writes the task's output to file $2, and returns the
+# which it adds failed_task_exports.  Writes the task's output to file $2, sets
+# failed_task_output_file, failed_task_status, and failed_task_timed_out, and returns the
 # task's exit status.  If this shell receives a signal while the task runs, this exits, as
 # run_step does.
 run_failed_task() {
+  local start_seconds=$SECONDS
+  failed_task_output_file=$2
+  failed_task_status=0
+  failed_task_timed_out=false
   run_step "$2" "$1" "${step_runner[@]}" "${step_env[@]}" \
-    "${failed_task_exports[@]}" ./gradlew "${failed_task_arguments[@]}"
+    "${failed_task_exports[@]}" ./gradlew "${failed_task_arguments[@]}" || failed_task_status=$?
+  if [ "$failed_task_status" -ne 0 ] && step_timed_out "$failed_task_status" "$start_seconds"; then
+    failed_task_timed_out=true
+  fi
+  return "$failed_task_status"
 }
 
 # Text for Claude Code that follows the command of a Gradle task that run_failed_task ran.
@@ -5607,17 +5662,17 @@ because \`fix-ci\` does not determine whether CI executed each assignment, such 
 # failed_task_command; $3 is the top-level directory of the working copy;
 # and $4 is a file to which this writes the output of the Gradle task that it runs.
 # If failed_task_command returns 0, then this runs the Gradle task, by calling
-# run_failed_task.
-# It sets missing_program_task_output to file $4, missing_program_task_succeeded to true if
-# the task succeeded and false if not, and missing_program_note to text that gives the
-# line $2, the command, and its result.  Otherwise, it sets missing_program_task_output to
-# the empty string, missing_program_task_succeeded to false, and missing_program_note to text that
-# gives the line $2 and tells Claude Code to determine some other way whether the CI
-# failure recurs.  Unless the command matches `risky`, the text names each job for which
-# job_exports fails.
+# run_failed_task, unless run_failed_task_first already ran the task for this step.
+# It sets missing_program_task_output to the file that holds the task's output,
+# missing_program_task_succeeded to true if the task succeeded and false if not, and
+# missing_program_note to text that gives the line $2, the command, and its result.
+# Otherwise, it sets missing_program_task_output to the empty string,
+# missing_program_task_succeeded to false, and missing_program_note to text that gives the
+# line $2 and tells Claude Code to determine some other way whether the CI failure recurs.
+# Unless the command matches `risky`, the text names each job for which job_exports fails.
 run_failed_task_instead() {
   local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
-  local status=0 start_seconds timeout_note="" result
+  local status=0 timeout_note="" result
   missing_program_task_output=""
   missing_program_task_succeeded=false
   failed_task_command "$step_json" "$toplevel" || status=$?
@@ -5650,22 +5705,24 @@ set.$unknown_jobs_note$failed_task_undetermined_note"
   fi
   echo "$PROGRAM: the script failed because this machine lacks a program that the CI machine has:" >&2
   echo "  $missing_line" >&2
-  echo "$PROGRAM: so this runs the Gradle task that rerun-failed-ci reports as failed in CI instead:  $failed_task_text" >&2
-  start_seconds=$SECONDS
-  run_failed_task "$toplevel" "$task_output_file"
-  status=$?
-  if [ "$status" -eq 0 ]; then
+  if [ -n "$failed_task_output_file" ]; then
+    echo "$PROGRAM: so this uses the result of the Gradle task that this ran before the script:  $failed_task_text" >&2
+  else
+    echo "$PROGRAM: so this runs the Gradle task that rerun-failed-ci reports as failed in CI instead:  $failed_task_text" >&2
+    run_failed_task "$toplevel" "$task_output_file"
+  fi
+  if [ "$failed_task_status" -eq 0 ]; then
     result="succeeded on HEAD"
     missing_program_task_succeeded=true
   else
-    if step_timed_out "$status" "$start_seconds"; then
+    if [ "$failed_task_timed_out" = true ]; then
       timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` \
 stopped it"
     fi
-    result="failed on HEAD with exit status $status$timeout_note"
+    result="failed on HEAD with exit status $failed_task_status$timeout_note"
   fi
   echo "$PROGRAM: \`$failed_task_text\` $result." >&2
-  missing_program_task_output=$task_output_file
+  missing_program_task_output=$failed_task_output_file
   missing_program_note+="  Therefore, in place of the script, \`fix-ci\` ran the Gradle task \
 that \`rerun-failed-ci\` reports as failed in CI, in the top-level directory of the \
 working copy, in the same environment as the script, to which it added the variables \
@@ -5674,7 +5731,7 @@ properties that the CI configuration sets for it:
 
   $failed_task_text
 
-That command $result.  File $task_output_file holds its output.  \
+That command $result.  File $failed_task_output_file holds its output.  \
 $failed_task_environment_text$unknown_jobs_note$failed_task_undetermined_note"
 }
 
@@ -5728,27 +5785,36 @@ output_has_error() {
   return 1
 }
 
-# The exit status of the Gradle task that run_failed_task_first ran, if it returned 0.
-failed_task_status=0
+# Matches a line of a script that reads the output of Gradle:  one that runs `ci-lint-diff` or
+# `lint-diff.py`, or that redirects the output of `gradlew` to a file, as in "(./gradlew
+# checkNullness > /tmp/warnings.txt 2>&1) || true".  Does not match a line that also shows the
+# output, as in "./gradlew "$@" 2>&1 | tee "$log"".
+reads_gradle_output_re='lint-diff|gradlew([^;|&]|[<>]&)*&?>>?[[:space:]]*[^&>[:space:]]'
 
 # Runs only the Gradle task that failed in CI in a failed step, whose script can take much
 # longer, to learn whether the CI failure recurs.  $1 is the step, as for
 # failed_task_command; $2 is the top-level directory of the working copy; and $3 is a file to
 # which this writes the output of the task.  If compiler_errors_of_step and
-# failed_task_command return 0 for the step, then this runs the task, by calling
-# run_failed_task.  Returns 0 and sets failed_task_status to the task's exit status if the
-# task fails and its output reports an error that `rerun-failed-ci` reports for the step.
+# failed_task_command return 0 for the step, and reads_gradle_output_re matches no line of the
+# step's script or of a repository script that the step's script mentions, then this runs the
+# task, by calling run_failed_task.  Returns 0 if the task fails and its output reports an
+# error that `rerun-failed-ci` reports for the step.
 # Returns 1 otherwise, and then only the script can show whether the step fails on HEAD.
 run_failed_task_first() {
-  local errors
+  local errors script_texts
   errors=$(compiler_errors_of_step "$1") || return 1
+  # If the task succeeded here, then Gradle would consider the task up to date and would not
+  # print the task's warnings again when the script runs the task.  A script that reads the
+  # warnings would find none, so it could succeed even though it fails in CI.
+  script_texts=$(print_script_texts <(jq -r '.script' <<< "$1") "$2") || return 1
+  if grep -q -E -e "$reads_gradle_output_re" <<< "$script_texts"; then
+    return 1
+  fi
   failed_task_command "$1" "$2" || return 1
   echo "$PROGRAM: running first only the Gradle task that rerun-failed-ci reports as failed in CI:  $failed_task_text" >&2
   if run_failed_task "$2" "$3"; then
     echo "$PROGRAM: \`$failed_task_text\` succeeded on HEAD, so this runs the whole script." >&2
     return 1
-  else
-    failed_task_status=$?
   fi
   if ! output_has_error "$3" "$errors"; then
     echo "$PROGRAM: \`$failed_task_text\` failed on HEAD (exit status $failed_task_status), but not with the error that CI reported, so this runs the whole script." >&2
@@ -6443,6 +6509,7 @@ made in an earlier step) by \`./gradlew\`,"
     missing_program_note=""
     missing_program_task_output=""
     missing_program_task_succeeded=false
+    failed_task_output_file=""
     start_seconds=$SECONDS
     if [ "$kind" != task ] && [ "$kind" != formatting ] && [ "$hook" != true ] \
       && [ -z "$lint_diff_note" ] \
