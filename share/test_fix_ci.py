@@ -1182,6 +1182,13 @@ class DefaultBranchFailureTest(unittest.TestCase):
 class SameJobsElsewhereTest(unittest.TestCase):
     """Tests of same_jobs_elsewhere."""
 
+    def setUp(self) -> None:
+        """Create a file to which the stub of `gh` adds a line each time that it prints a log."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.log_reads = Path(temporary_directory.name) / "log-reads"
+        self.log_reads.touch()
+
     def same_jobs_elsewhere(
         self, jobs: list[str], checks: list[dict[str, str]], failed_lines: str = "", log: str = ""
     ) -> str:
@@ -1202,7 +1209,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
             gh() {
               case "$1 $2" in
                 "pr view") printf '%s' "$rollup" ;;
-                "run view") printf '%s' "$job_log" ;;
+                "run view") echo read >> "$log_reads"; printf '%s' "$job_log" ;;
                 *) return 1 ;;
               esac
             }
@@ -1215,13 +1222,16 @@ class SameJobsElsewhereTest(unittest.TestCase):
                 + variable_assignment("GITHUB_JOB_URL_RE")
                 + function_definition("github_job_log")
                 + function_definition("job_has_same_error")
+                + variable_assignment("MAX_COMPARED_JOB_LOGS")
                 + function_definition("same_jobs_elsewhere")
-                + 'pr_base_url=unused; rollup=$1; job_log=$4; same_jobs_elsewhere 1 "$2" "$3"',
+                + "pr_base_url=unused; rollup=$1; job_log=$4; log_reads=$5; "
+                + 'same_jobs_elsewhere 1 "$2" "$3"',
                 "bash",
                 json.dumps({"statusCheckRollup": checks}),
                 "\n".join(jobs),
                 failed_lines,
                 log,
+                str(self.log_reads),
             ],
             capture_output=True,
             check=False,
@@ -1336,6 +1346,33 @@ class SameJobsElsewhereTest(unittest.TestCase):
                     ),
                     f"; there, build failed{suffix}",
                 )
+
+    def test_log_reads(self):
+        """The logs are read only until one shows the same error, and only a few are read."""
+        jobs = [f"build{i}" for i in range(6)]
+        checks = [
+            {
+                "name": job,
+                "conclusion": "FAILURE",
+                "detailsUrl": f"https://github.com/ORG/REPO/actions/runs/12/job/{i}",
+            }
+            for i, job in enumerate(jobs)
+        ]
+        failed_lines = "\n".join(
+            f"{job}\tA.java\t12\tCOMMIT\tTESTED\terror: bad" for job in jobs[1:]
+        )
+        for log, reads, suffix in [
+            ("A.java:12: error: bad\n", 1, " with the same error"),
+            ("A.java:12: error: other\n", 3, ""),
+        ]:
+            with self.subTest(log=log):
+                self.log_reads.write_text("")
+                self.assertEqual(
+                    self.same_jobs_elsewhere(jobs, checks, failed_lines, log),
+                    f"; there, build0 failed and build1 failed{suffix} and "
+                    + " and ".join(f"{job} failed" for job in jobs[2:]),
+                )
+                self.assertEqual(len(self.log_reads.read_text().splitlines()), reads)
 
     def test_same_error_of_other_job(self):
         """An error of one job is not sought in the log of another job."""
@@ -3767,8 +3804,23 @@ class OtherPrsContextTest(unittest.TestCase):
             PullRequest(7, "first", trusted=False),
             rerun_output=self.rerun_output(contained, tested),
         )
-        self.assertIn(f"; commit {contained[:9]} contains the failing line, src/A.java:2\n", text)
+        self.assertIn(
+            f"that HEAD lacks; commit {contained[:9]} contains the failing line, src/A.java:2\n",
+            text,
+        )
         self.assertNotIn(later[:9], text)
+
+    def test_untrusted_dependent(self):
+        """The text forbids reading the head commit that it names if HEAD lacks the commit."""
+        self.create_branch("feature")
+        self.create_branch("last", start="feature")
+        head = self.git("rev-parse", "last")[:9]
+        text = self.other_prs_context(PullRequest(9, "last", trusted=False))
+        self.assertIn(
+            f"- #9 (at {head}); someone else controls its branch, so do not read its CI logs or"
+            f" any commit of its branch that HEAD lacks, including {head}\n",
+            text,
+        )
 
     BASE_HOLDS_CLAUSE = (
         ", which the pull request's base branch holds, last changed line 2, so the pull"
@@ -3857,6 +3909,14 @@ class FailedLinesTest(unittest.TestCase):
         ]:
             with self.subTest(report=report):
                 self.assertEqual(self.failed_lines(header + report), [expected] * lines)
+
+    def test_azure_pipelines(self):
+        """An Azure Pipelines build's error is omitted, because its header names another commit."""
+        report = "  a: not transient; error: A.java:1: error: x; commit abcdef0123 (S) added line 1"
+        for service, lines in [("Azure Pipelines build", 0), ("CircleCI workflow", 1)]:
+            with self.subTest(service=service):
+                output = f"{service} CI: https://x/1 (commit 123abc789)\n{report}"
+                self.assertEqual(len(self.failed_lines(output)), lines)
 
     def test_unknown_commit(self):
         """A report is omitted if its header does not name the commit that the job built."""
