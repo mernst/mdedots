@@ -588,9 +588,12 @@
 # the task fails if type-checking a file is slow because the machine is busy, even if the
 # code has no error.  So for a failed Gradle task there, this also writes a Gradle init
 # script that raises the time after which a checker reports a `slow.typechecking`
-# warning, and it tells Claude Code to run the task again with that script if such a
-# warning is the only reason that the task fails and the CI job's log shows that the same
-# task ran to completion without such a warning.
+# warning, and it tells Claude Code when to run the task with that script:  only if such a
+# warning is the only reason that the task fails even while no other build runs, the CI
+# job's log shows that the same task ran to completion without such a warning, and the
+# task reports the warning for the same files when it runs on this machine at the commit
+# that CI tested.  The last condition is necessary because the CI job's log does not show
+# whether a change that Claude Code made after that commit slowed type-checking.
 #
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
@@ -5489,11 +5492,20 @@ slow_typechecking_text() {
 
 A Gradle task that type-checks the code, such as \`:framework:checkInterning\`, fails if a \
 \`slow.typechecking\` warning is its only diagnostic, because it runs javac with \
-\`-Werror\`.  If such a warning is the only reason that a task fails on this machine, and \
-the CI job's log shows that the same task ran to completion without such a warning, then \
-this machine is busy.  Run the task again with \`--init-script $2\` added after \
-\`./gradlew\`, which suppresses only that warning.  Otherwise, do not use the init \
-script, because it could hide a real slowdown."
+\`-Werror\`.  If such a warning is the only reason that a task fails on this machine, \
+run the task again while no other build runs on this machine (\`ps\` shows other \
+builds).  If the same warning is again the only reason that the task fails, determine \
+whether your changes slowed type-checking:  run the same task, still while no other \
+build runs, in a worktree at the commit that CI tested, which you can make with \`git \
+worktree add --detach WORKTREE COMMIT\`.  (You do not need that run if the working copy \
+is identical to that commit.)  If the task reports the warning at that commit for every \
+file for which it reports the warning in the working copy, and the CI job's log shows \
+that the same task ran to completion without such a warning, then this machine is \
+slower than the CI machine.  In that case only, run the task in the working copy with \
+\`--init-script $2\` added after \`./gradlew\`, which suppresses only that warning.  \
+Otherwise, do not use the init script, because it could hide a real slowdown; treat the \
+warning as a failure to fix.  For a task that type-checks the code, follow this \
+paragraph rather than the instructions below about a test that fails because of such a warning."
 }
 
 # Prints the lines of standard input on one line, separated by ", ".

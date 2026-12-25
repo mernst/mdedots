@@ -4893,6 +4893,17 @@ class SlowTypecheckingTextTest(unittest.TestCase):
         self.assertIsNotNone(script)
         self.assertIn("-AslowTypecheckingSeconds=", script or "")
 
+    def test_compares_with_commit_that_ci_tested(self):
+        """The text requires a run at the commit that CI tested before it permits the init script.
+
+        The CI job's log does not show whether a later change slowed type-checking.
+        """
+        text, _ = self.run_function({self.SOURCE_CHECKER: '"slowTypecheckingSeconds",'})
+        before_init_script, separator, _ = text.partition("`--init-script INIT_SCRIPT`")
+        self.assertTrue(separator)
+        self.assertIn("while no other build runs", before_init_script)
+        self.assertIn("`git worktree add --detach WORKTREE COMMIT`", before_init_script)
+
     def test_option_not_supported(self):
         """Without a checker that accepts the option, there is neither text nor init script."""
         for files in ({}, {self.SOURCE_CHECKER: '"warns",'}):
