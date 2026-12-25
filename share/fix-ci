@@ -733,11 +733,23 @@
 # head branch is the pull request's own head branch, because pushing the fix also fixes
 # that pull request.
 #
+# If `rerun-failed-ci` names the commit that last changed the line of an error, this also
+# says whether the branch contains that commit and a line with the same text and, if
+# GitHub Actions ran the job, whether the job's log there shows the same message for the
+# same file.  This reads at most MAX_COMPARED_JOB_LOGS logs of each pull request, and none
+# after one that shows the same message.  Each is a hint, which Claude Code confirms by
+# examining the code or the logs, if it is permitted to read them.  This gives neither
+# hint about an error if the default branch contains the commit that last changed the line,
+# nor if the pull request's base branch does, unless the base branch is the head branch of
+# another open pull request.  failed_lines describes the other errors about which this
+# gives neither hint.
+#
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
-# their jobs.  The failure can come from the code of such a pull request, so this tells
-# Claude Code to report the first one that has the problem:  a fix there reaches each pull
-# request that builds on it, when its branch is merged into theirs.  If someone else
+# their jobs and their branches.  The failure can come from the code of such a pull
+# request, so this tells Claude Code to report the first one that has the problem:  a fix
+# there reaches each pull request that builds on it, when its branch is merged into
+# theirs.  If someone else
 # controls the head branch, this tells Claude Code to examine only commits that HEAD
 # contains.  This omits these pull requests if each failed job last succeeded at a commit
 # since which the pull request's branch gained only its own commits and no merge.
@@ -1881,9 +1893,187 @@ failed_job_names() {
     | sed -E -e 's/: (timed out, )?not transient.*$//' -e 's/^  //' | sort -u
 }
 
-# Prints text, such as "; there, junit_jdk25 failed and lint failed", that says which of
-# the CI jobs $2 (names, one per line) are checks that failed at the head commit of pull
-# request number $1.  Prints nothing if there is no such check, or if the checks cannot be
+# Prints a line for each CI job that $1, the output of `rerun-failed-ci`, reports as failed
+# for a reason that is not transient, with an error on a line whose last change
+# `rerun-failed-ci` attributes to a commit, as in "  build: not transient; error:
+# src/A.java:12: error: cannot find symbol; commit d3cf9464bf (Fix a bug) last changed
+# line 12".  The line that this prints has these fields, separated by tabs:
+#  * the job's name, such as "build"
+#  * the file, as `rerun-failed-ci` names it:  usually relative to the top-level
+#    directory, as in "src/A.java", but possibly a bare name or an absolute name, as in
+#    "A.java" or "/checkout/src/A.java"
+#  * the line number, such as "12"
+#  * the full hash of the commit that last changed the line
+#  * the full hash of the commit that the job built, which the line of the output that
+#    names the job's workflow ends with, as in "... (commit 73354883a)"
+#  * the path of the file, relative to the top-level directory, such as "src/A.java".
+#    `rerun-failed-ci` gives it after the line number, as in "last changed line 12 of
+#    src/A.java", if the error names the file in another way.  If `rerun-failed-ci` does
+#    not give it, this is the same as the second field.
+#  * the error without the file and the line number, such as "error: cannot find symbol"
+# This omits an error if one of the commits $2, $3, ... contains the commit that last
+# changed the line.  It also omits an error if this repository lacks the commit that last
+# changed the line or the commit that the job built.  It also omits an error that does not
+# have the form "FILE:LINE: MESSAGE", such as one with a column number from gcc, as in
+# "src/a.c:12:5: error: ...", or an error from the Kotlin compiler or from Maven.  It also
+# omits an error of an Azure Pipelines build.  Such a build of a pull request builds a
+# merge commit, which the line number is about, but the output of `rerun-failed-ci` names
+# the pull request's head commit, in which that line can have another number.
+failed_lines() {
+  local line tested="" job rest file number message commit clause container path
+  while IFS= read -r line; do
+    if [[ $line =~ ^[^\ ] ]]; then
+      tested=""
+      if [[ $line != "Azure Pipelines build "* && $line =~ \ \(commit\ ([0-9a-f]+)\)$ ]]; then
+        tested=$(git rev-parse -q --verify "${BASH_REMATCH[1]}^{commit}" 2> /dev/null)
+      fi
+    fi
+    if [ -z "$tested" ] || ! [[ $line =~ $not_transient_line_re ]]; then
+      continue
+    fi
+    # The rest of the line can contain "not transient" too, so each of these uses the first
+    # occurrence.
+    rest=${line#*not transient}
+    job=${line%%: not transient*}
+    job=${job%%: timed out, not transient*}
+    [[ $rest =~ \;\ error:\ ([^:[:space:]]+):([0-9]+):\ (.*)$ ]] || continue
+    file=${BASH_REMATCH[1]} number=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+    [[ $rest =~ \;\ commit\ ([0-9a-f]{10})\ \((.*)$ ]] || continue
+    commit=${BASH_REMATCH[1]} clause=${BASH_REMATCH[2]}
+    # The commit's subject can be followed by ", by AUTHOR rather than by the pull request's
+    # author," or by ", which the pull request's base branch holds,".  In the latter case,
+    # ", so the pull request does not change that line" follows the line number and the
+    # path, if any.
+    [[ $clause =~ \)(,\ (by|which)\ .*)?\ (last\ changed|added)\ line\ $number(\ of\ ([^,\;]+))?([,\;]|$) ]] || continue
+    path=${BASH_REMATCH[5]:-$file}
+    message=${rest%%"; commit $commit ("*}
+    message=${message%%"; ci-lint-diff reported it"*}
+    commit=$(git rev-parse -q --verify "$commit^{commit}" 2> /dev/null) || continue
+    for container in "${@:2}"; do
+      if git merge-base --is-ancestor "$commit" "$container" 2> /dev/null; then
+        continue 2
+      fi
+    done
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${job#  }" "$file" "$number" "$commit" "$tested" "$path" "$message"
+  done <<< "$1"
+}
+
+# Prints text, such as "; commit 9f51fe10f contains the failing line, src/A.java:12", that
+# names each line in $2, the output of failed_lines, that is also in commit $1, a full
+# hash:  $1 contains the commit that last changed the line, and the file in $1 has a line
+# with the same text, whatever its line number.  Omits a line if $2 does not give its
+# file's path relative to the top-level directory.  Prints nothing if there is no such
+# line.
+failed_lines_in_commit() {
+  local path number commit tested text found=""
+  while IFS=$'\t' read -r _ _ number commit tested path _; do
+    if [ -z "$commit" ] || ! git merge-base --is-ancestor "$commit" "$1" 2> /dev/null; then
+      continue
+    fi
+    text=$(git show "$tested:$path" 2> /dev/null | sed -n "${number}p")
+    if [ -n "$text" ] \
+      && git show "$1:$path" 2> /dev/null | grep -xF -e "$text" > /dev/null \
+      && [[ "$found and " != *" $path:$number and "* ]]; then
+      found+="${found:+ and} $path:$number"
+    fi
+  done <<< "$2"
+  if [ -n "$found" ]; then
+    echo "; commit ${1:0:9} contains the failing line,$found"
+  fi
+}
+
+# Prints the log of the failed steps of the GitHub Actions job at URL $1, such as
+# https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 , or the job's
+# whole log if `gh run view` does not print that log, as when the job's run is still in
+# progress.  Returns a nonzero status if $1 is not such a URL or if `gh` cannot read the
+# log.
+github_job_log() {
+  local slug job_id log
+  [[ $1 =~ $GITHUB_JOB_URL_RE ]] || return 1
+  slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[3]}
+  log=$(gh run view --repo "$slug" --log-failed --job "$job_id" 2> /dev/null)
+  if [ -z "$log" ]; then
+    # `gh api` refuses to print a log that holds terminal escape sequences, such as the
+    # color codes that Gradle writes, without --allow-escape-sequences.
+    log=$(gh api --allow-escape-sequences "repos/$slug/actions/jobs/$job_id/logs" 2> /dev/null) \
+      || return 1
+  fi
+  printf '%s\n' "$log"
+}
+
+# Returns 0 if the log of the GitHub Actions job at URL $2 shows an error that $3, the
+# output of failed_lines, gives for job $1:  a line of the log contains the same file name,
+# possibly after a directory, any line number, and the same message, ignoring trailing
+# whitespace.  If `rerun-failed-ci` truncated the error, the line of the log can continue
+# past the end of the message.
+# Returns 2, without reading a log, if $3 gives no error for the job or if another CI
+# service ran the job.  Returns 1 otherwise, including if the log cannot be read.
+job_has_same_error() {
+  local errors log
+  [[ $2 =~ $GITHUB_JOB_URL_RE ]] || return 2
+  # Each line of errors is a file, a tab, 1 if the message might be truncated or else 0, a
+  # tab, and a message.
+  errors=$(JOB=$1 awk -F '\t' '$1 == ENVIRON["JOB"] {
+    file = $2
+    location = $2 ":" $3 ": "
+    # What remains of the line is its last field, which can contain a tab.
+    for (i = 1; i <= 6; i++) { sub(/^[^\t]*\t/, "") }
+    # `rerun-failed-ci` truncates an error, including its location, to 200 characters.
+    truncated = (length(location $0) >= 200)
+    sub(/[[:space:]]+$/, "")
+    print file "\t" truncated "\t" $0
+  }' <<< "$3" | sort -u)
+  [ -n "$errors" ] || return 2
+  log=$(github_job_log "$2") || return 1
+  # The sed command removes color codes, whose first character `gh run view --log-failed`
+  # prints as the two characters "^[".
+  sed -E 's/(\x1b|\^\[)\[[0-9;]*m//g' <<< "$log" \
+    | ERRORS=$errors awk '
+      BEGIN {
+        count = split(ENVIRON["ERRORS"], errors, "\n")
+        for (i = 1; i <= count; i++) {
+          tab = index(errors[i], "\t")
+          files[i] = substr(errors[i], 1, tab - 1) ":"
+          truncated[i] = substr(errors[i], tab + 1, 1)
+          messages[i] = ": " substr(errors[i], tab + 3)
+        }
+      }
+      {
+        sub(/[[:space:]]+$/, "")
+        for (i = 1; i <= count; i++) {
+          # The part of the line that this has not yet examined, and the character before it.
+          line = $0
+          previous = ""
+          while ((start = index(line, files[i])) > 0) {
+            if (start > 1) { previous = substr(line, start - 1, 1) }
+            line = substr(line, start + length(files[i]))
+            # "Node.java" is not the file in "CFGNode.java:12: ...".
+            is_name_end = (previous ~ /[[:alnum:]_$.-]/)
+            previous = ":"
+            if (is_name_end || !match(line, /^[0-9]+/)) { continue }
+            rest = substr(line, RLENGTH + 1)
+            if (truncated[i] == 1) { rest = substr(rest, 1, length(messages[i])) }
+            # Appending "" makes this a comparison of strings, not of numbers.
+            if (rest "" == messages[i] "") { found = 1 }
+          }
+        }
+      }
+      END { exit !found }'
+}
+
+# The maximum number of job logs that same_jobs_elsewhere reads for each pull request.
+# Reading a log can take several seconds.
+MAX_COMPARED_JOB_LOGS=3
+
+# Prints text, such as "; there, junit_jdk25 failed and lint failed with the same error",
+# that says which of the CI jobs $2 (names, one per line) are checks that failed at the
+# head commit of pull request number $1.  "with the same error" means that
+# job_has_same_error found an error of $3, the output of failed_lines, in the job's log;
+# its absence does not mean that the errors differ.  This says so of at most one job,
+# because it reads no log after one that shows the same error:  one error often makes many
+# jobs fail.  This reads at most MAX_COMPARED_JOB_LOGS logs.
+# Prints nothing if there is no such check, or if the checks cannot be
 # read.  This does not say that a job passed, because the check that passed might not be
 # the same job, as explained below.  It also prints nothing about a cancelled job, even
 # one that a CI service cancelled because the job exceeded its time limit.
@@ -1901,25 +2091,51 @@ failed_job_names() {
 # for a "push" event failed and its later run for a "pull_request" event passed.  If
 # several of the remaining checks match a job, the job failed if any of them failed.
 same_jobs_elsewhere() {
-  local number=$1 jobs=$2
+  local number=$1 jobs=$2 lines=$3 job url result="" status
+  # The number of logs that this can still read.
+  local remaining=$MAX_COMPARED_JOB_LOGS
+  local -a failed=()
+  # Indexed by the name of a job in failed.
+  local -A suffixes=()
   [ -n "$jobs" ] || return 0
   # The names that this prints come from $2, not from the other pull request, whose
   # author can choose the names of its checks.
-  gh pr view "$number" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
+  while IFS=$'\t' read -r job url; do
+    if [ -z "${suffixes[$job]+set}" ]; then
+      failed+=("$job")
+      suffixes[$job]=""
+    fi
+    if [ "$remaining" -gt 0 ]; then
+      status=0
+      job_has_same_error "$job" "$url" "$lines" || status=$?
+      if [ "$status" -eq 0 ]; then
+        suffixes[$job]=" with the same error"
+        remaining=0
+      elif [ "$status" -eq 1 ]; then
+        remaining=$((remaining - 1))
+      fi
+    fi
+  done < <(gh pr view "$number" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
     | jq -r --arg jobs "$jobs" '
       ([.statusCheckRollup[]
         | select((.detailsUrl // "") | startswith("https://app.circleci.com/workflow/") | not)
         | {name: (.name // .context), workflow: (.workflowName // ""),
+          url: (.detailsUrl // .targetUrl // ""),
           started: (.startedAt // ""), result: (.conclusion // .state),
           is_azure: ((.detailsUrl // "") | startswith("https://dev.azure.com/"))}]
         | group_by([.name, .workflow]) | map(max_by(.started))) as $checks
-      | [$jobs | split("\n")[] as $job
-          | select(any($checks[];
-              (.name == $job or .name == "ci/circleci: \($job)"
-                or (.is_azure and (.name | endswith(" (\($job))"))))
-              and (.result | IN("FAILURE", "ERROR", "TIMED_OUT"))))
-          | "\($job) failed"]
-      | if length == 0 then empty else "; there, " + join(" and ") end' 2> /dev/null
+      | $jobs | split("\n")[] as $job
+      | $checks[]
+      | select((.name == $job or .name == "ci/circleci: \($job)"
+            or (.is_azure and (.name | endswith(" (\($job))"))))
+          and (.result | IN("FAILURE", "ERROR", "TIMED_OUT")))
+      | "\($job)\t\(.url)"' 2> /dev/null)
+  for job in "${failed[@]}"; do
+    result+="${result:+ and }$job failed${suffixes[$job]}"
+  done
+  if [ -n "$result" ]; then
+    echo "; there, $result"
+  fi
 }
 
 # Prints a line for each open pull request of the base repository, $pr_base_url, with a
@@ -2043,7 +2259,9 @@ other_prs_context=""
 # other's branch contains some of its own commits.
 # After a pull request's head commit, this names each failed job of this pull request, as
 # failed_job_names prints them, whose name is that of a check of the other pull request
-# that failed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".
+# that failed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".  It then names
+# each line of an error that is also in the commit after "at", as failed_lines_in_commit
+# prints them.
 # That text leads Claude Code to read the job's log, and whoever can push to the other
 # pull request's head branch can put instructions in the log.  So this gives that text
 # only if other_open_prs says that the head branch is trusted.  For any
@@ -2055,9 +2273,11 @@ other_prs_context=""
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local refs default_oid head_oid own prs pr_heads missing jobs
+  local refs default_oid head_oid own prs pr_heads missing jobs lines evidence
   local number oid trusted base other other_own contained shown note line
   local omit_prerequisites=false edges="" dependents="" prerequisites=""
+  # The commits such that this names no line that one of their ancestors last changed.
+  local -a shared_oids
   # The first is indexed by the full name of a branch of the base repository, such as
   # "refs/heads/main".  Each of the others is indexed by the number of a pull request with
   # commits that HEAD contains.
@@ -2102,6 +2322,14 @@ set_other_prs_context() {
   fi
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   jobs=$(failed_job_names "$rerun_output")
+  # An ordinary commit of the default branch, or of a base branch such as "release", is in
+  # many unrelated pull requests.  But if the base branch is the head branch of another
+  # pull request, then the failing line can come from that pull request.
+  shared_oids=("$default_oid")
+  if ! grep -qxF -e "$pr_base_oid" <<< "$pr_heads"; then
+    shared_oids+=("$pr_base_oid")
+  fi
+  lines=$(failed_lines "$rerun_output" "${shared_oids[@]}")
   head_oid=$(git rev-parse HEAD)
   own=$(own_commits "$head_oid" "$pr_base_oid" "$default_oid" "$pr_heads")
   if only_own_commits_since_success "$own"; then
@@ -2129,17 +2357,39 @@ set_other_prs_context() {
       fi
     fi
     if [ "$trusted" = true ]; then
-      note=$(same_jobs_elsewhere "$number" "$jobs")
+      note=$(same_jobs_elsewhere "$number" "$jobs" "$lines")
     else
       note="; someone else controls its branch, so do not read its CI logs or any commit of its branch that HEAD lacks"
+      if ! git merge-base --is-ancestor "$shown" "$head_oid" 2> /dev/null; then
+        note+=", including ${shown:0:9}"
+      fi
     fi
-    line="- #$number (at ${shown:0:9})$note"
+    line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
     if [ -n "${prerequisite_oids[$number]}" ]; then
       prerequisite_lines[$number]=$line
     else
       dependents+="$line"$'\n'
     fi
   done <<< "$prs"
+  # What each list of pull requests shows about whether a branch has the problem.
+  evidence="If the list above says that a commit contains the failing line, then the \
+commit's history contains the commit that last changed the line that the error names, and \
+the file there has a line with the same text.  That is a hint, not proof, that the branch \
+has the problem:  the line with the same text might be elsewhere in the file, and the \
+commit might lack the change that makes the line wrong, which can be in another file.  So \
+examine the code there, unless the list says not to read that commit:  then do not read \
+it, and tell me that you could not confirm the hint.  If someone else controls the branch, \
+then a commit that you must not read might fix the problem; say so when you report that \
+pull request.  If the list says that a job failed there with the same error, then the \
+job's log there shows the same message for the same file.  That is also a hint, not \
+proof, because the message can be about different code in that file, so compare the source \
+lines that the two logs show.  The list says this of at most one job of each pull request, \
+even if the same error made other jobs fail there.  If the list says only that jobs of a \
+pull request failed there, that is only weak evidence, because a job can fail for another \
+reason, so compare the errors in the two logs of a job.  The list does not give every \
+such hint.  If it does not say that a commit contains the failing line or that a job \
+failed there with the same error, do not conclude that the branch lacks the problem.  If \
+it does not say that a job failed there, do not conclude that the job passed there."
   if [ "${#prerequisite_oids[@]}" -gt 0 ]; then
     # Each line of edges is the numbers of 2 pull requests, the first of which precedes the
     # second, or is the same number twice, which makes `tsort` print that number.
@@ -2165,10 +2415,7 @@ $prerequisites
 
 So the failure might come from the code of one of them.  For each one, check whether \
 its branch has the problem that you fix, as with \`git show HEAD_COMMIT:FILE\`, where \
-HEAD_COMMIT is the commit after \"at\" above.  If the list above says that a job also \
-failed there, that is only weak evidence, because the job can fail for another reason, \
-so compare the errors in the two logs.  If the list does not say that a job failed \
-there, do not conclude that the job passed there.  Fix the failure on this pull request's branch \
+HEAD_COMMIT is the commit after \"at\" above.  $evidence  Fix the failure on this pull request's branch \
 even if another one has the problem.  Tell me which of them have the problem, and which \
 of those is first in the list:  that is the best place for the fix, because merging \
 each branch into the ones that build on it then fixes them all.  Do not change their \
@@ -2187,11 +2434,7 @@ ${dependents%$'\n'}
 If you fix code that this pull request's own commits added, then for each of these pull \
 requests, check whether its branch contains that code too, as with \`git merge-base \
 --is-ancestor COMMIT HEAD_COMMIT\`, where COMMIT is the commit that added the code and \
-HEAD_COMMIT is the commit after \"at\" above.  If the list \
-above says that a job also failed there, that is only weak evidence that the branch \
-contains the code, because the job can fail for another reason, so compare the errors in \
-the two logs.  If the list does not say that a job failed there, do not conclude that \
-the job passed there.  Tell me which of these pull requests need the \
+HEAD_COMMIT is the commit after \"at\" above.  $evidence  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
 }
 
@@ -8941,16 +9184,8 @@ hook_only_formatting_line_re='^  ([^ ].*): not transient; formatting check faile
 # File.java", for git's quoted path of a non-ASCII file name, such as "diff --git
 # \"a/\303\251.java\" \"b/\303\251.java\"", and for a renamed file.
 ci_log_diff_files() {
-  local slug job_id log diff_lines
-  [[ $1 =~ ^https://github\.com/([^/]+/[^/]+)/actions/runs/[0-9]+/job/([0-9]+) ]] || return 1
-  slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[2]}
-  log=$(gh run view --repo "$slug" --log-failed --job "$job_id" 2> /dev/null)
-  if [ -z "$log" ]; then
-    # `gh api` refuses to print a log that holds terminal escape sequences, such as the
-    # color codes that Gradle writes, without --allow-escape-sequences.
-    log=$(gh api --allow-escape-sequences "repos/$slug/actions/jobs/$job_id/logs" 2> /dev/null) \
-      || return 1
-  fi
+  local log diff_lines
+  log=$(github_job_log "$1") || return 1
   # The sed command removes the color codes of a colored diff and trailing whitespace.
   # A color code starts with an escape character, as in the output of `gh api`, or with
   # the two characters "^[", as in the output of `gh run view --log-failed`, which
