@@ -3104,6 +3104,252 @@ if grep -q exclude9927 "$goals"; then echo "m(): changed"; sed -i /exclude9927/d
 """A program that replaces Randoop's scripts/apply-coverage-to-goals.py."""
 
 
+class CoverageGoalsCorrectedTest(unittest.TestCase):
+    """Tests of coverage_goals_corrected and of how rerun_failed_steps uses it."""
+
+    SCRIPT = "export ORG_GRADLE_PROJECT_v=25 && ./test.sh"
+    """The script of the failed step of each job."""
+
+    LONG_METHOD = f"C.m({'A, ' * 400}A)"
+    """A method whose name is longer than the text that `rerun-failed-ci` reports."""
+
+    def setUp(self) -> None:
+        """Create a repository whose goals file excludes methods m() and n()."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name)
+        self.toplevel = self.directory / "repo"
+        self.toplevel.mkdir()
+        self.git("init", "-q", "-b", "main")
+        config = {"jobs": {"systemTest-jdk25": {"steps": [{"run": {"command": self.SCRIPT}}]}}}
+        write_files(
+            self.toplevel,
+            {
+                COVERAGE_GOALS_FILE: "C.m() exclude\nC.n() exclude",
+                # JSON is a subset of YAML.
+                CIRCLECI_CONFIG: json.dumps(config),
+                "test.sh": "#!/bin/sh\necho 'test.sh: line 3: xvfb-run: command not found'\nexit 1",
+                "gradlew": '#!/bin/sh\necho "gradlew $* $ORG_GRADLE_PROJECT_v"',
+            },
+        )
+        for program in ("test.sh", "gradlew"):
+            (self.toplevel / program).chmod(0o755)
+        self.commit()
+        self.tested = self.git("rev-parse", "HEAD")
+
+    def git(self, *args: str) -> str:
+        """Run a git command in the repository and return its output.
+
+        Args:
+            args: the arguments of git
+
+        Returns:
+            the standard output, without the final newline
+        """
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=self.toplevel,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self) -> None:
+        """Commit every change."""
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "Commit")
+
+    def report(self, methods: str = "C.m(A, B) include25") -> str:
+        """Return output of `rerun-failed-ci` that reports a mismatch in one job of each service.
+
+        Args:
+            methods: the methods in the message of the failed test
+
+        Returns:
+            the output
+        """
+        return "\n".join(
+            f"{build} (commit {self.tested[:9]})\n"
+            f"  {job}: not transient; Gradle task :systemTest failed: X; "
+            "failed tests: RandoopSystemTest.runJDKTest\n"
+            "    first test failure: RandoopSystemTest > runJDKTest: java.lang.AssertionError: "
+            "Excluded methods that are covered (given lines adjust goals in "
+            f"{COVERAGE_GOALS_FILE}): {methods}\n"
+            f"    on master, the latest {job} succeeded (commit 24d80b3b4, 2026-12-24)"
+            for build, job in (
+                ("Azure Pipelines build p: https://dev.azure.com/x", "systemTest_jdk25"),
+                ("CircleCI workflow build: https://app.circleci.com/x", "systemTest-jdk25"),
+            )
+        )
+
+    def corrected(self, report: str) -> bool:
+        """Return true if coverage_goals_corrected returns 0.
+
+        Args:
+            report: the output of `rerun-failed-ci`
+
+        Returns:
+            true if coverage_goals_corrected returns 0
+        """
+        program = (
+            variable_assignment("not_transient_line_re")
+            + function_definition("coverage_goals_test_methods")
+            + function_definition("coverage_goal")
+            + function_definition("coverage_goals_corrected")
+            + 'rerun_output=$1; if coverage_goals_corrected "$PWD"; then echo yes; fi'
+        )
+        return run_bash(program, report, cwd=self.toplevel) == ["yes"]
+
+    def test_corrected(self) -> None:
+        """HEAD corrects the goals if the goal of each method agrees with the coverage in CI."""
+        expected = f"(given lines adjust goals in {COVERAGE_GOALS_FILE}):"
+        for methods, result in (
+            ("C.m(A, B) include25", True),
+            ("C.m(A, B) include25 C.m(A, B) include25", True),
+            ("C.n() include25", False),
+            ("C.m(A, B) include25 C.n() include25", False),
+            # The list is incomplete.
+            ("C.m(A, B) include25 C.k(", False),
+            # The list might be incomplete, because the message has 5 lines, which is the most
+            # that `rerun-failed-ci` reports.
+            ("C.m(A, B) include25 C.m(A, B) include25 C.m(A, B) include25", False),
+            (f"C.m(A, B) include25 Expected methods not covered {expected}", False),
+            # The list might be incomplete, because the message has 1000 characters or more.
+            (f"{self.LONG_METHOD} include25", False),
+            ("", False),
+        ):
+            with self.subTest(methods=methods):
+                self.assertEqual(self.corrected(self.report(methods)), result)
+
+    def test_applicable_goal(self) -> None:
+        """The goal that agrees with the coverage must be the one that applies to the CI's JDK."""
+        for goals, coverage, result in (
+            # The default goal is "include".
+            ("", "include25", True),
+            ("", "exclude25", False),
+            ("C.m(A) exclude", "include25", True),
+            ("C.m() exclude", "include25", False),
+            ("C.m() exclude", "exclude25", True),
+            ("C.m() ignore", "include25", True),
+            ("C.m() ignore", "exclude25", True),
+            # A goal for another JDK does not apply.
+            ("C.m() exclude\nC.m() include11", "include25", False),
+            ("C.m() exclude11", "include25", True),
+            ("C.m() exclude25", "include25", False),
+            ("C.m() exclude24-", "include25", True),
+            ("C.m() exclude25-", "include25", False),
+            ("C.m() exclude26-", "include25", False),
+            ("C.m() exclude24+", "include25", False),
+            ("C.m() exclude25+", "include25", False),
+            ("C.m() exclude26+", "include25", True),
+            ("C.m() exclude9+", "include25", False),
+            # The most specific goal takes precedence, regardless of the order of the lines.
+            ("C.m() exclude\nC.m() include17+", "include25", True),
+            ("C.m() include17+\nC.m() exclude", "include25", True),
+            ("C.m() exclude17+\nC.m() include25", "include25", True),
+            ("C.m() include25\nC.m() exclude17+", "include25", True),
+            # A comment is not a goal.
+            ("C.m() exclude # C.m() include25", "include25", False),
+            ("# C.m() exclude", "include25", True),
+        ):
+            with self.subTest(goals=goals, coverage=coverage):
+                write_files(self.toplevel, {COVERAGE_GOALS_FILE: f"{goals}\nC.k() exclude"})
+                self.commit()
+                self.assertEqual(self.corrected(self.report(f"C.m() {coverage}")), result)
+
+    def test_no_goals_file(self) -> None:
+        """HEAD must have the goals file."""
+        self.git("rm", "-q", COVERAGE_GOALS_FILE)
+        self.commit()
+        self.assertFalse(self.corrected(self.report()))
+
+    def test_other_failure(self) -> None:
+        """Each failure must be a mismatch of coverage goals."""
+        report = f"{self.report()}\n  misc: not transient; error: A.java:1: error: X"
+        self.assertFalse(self.corrected(report))
+
+    def rerun_failed_steps(self, report: str) -> tuple[int, str]:
+        """Run rerun_failed_steps for a job of Azure Pipelines and a job of CircleCI.
+
+        Args:
+            report: the output of `rerun-failed-ci`
+
+        Returns:
+            the exit status, which is 0 if the function exits and 9 if it returns, and
+            everything that the function prints
+        """
+        steps = [
+            {"job": job, "url": url, "step": "Run", "shell": shell, "script": self.SCRIPT}
+            for job, url, shell in (
+                ("systemTest_jdk25", "https://dev.azure.com/x", "/usr/bin/bash {0}"),
+                ("systemTest-jdk25", "https://app.circleci.com/x", "/bin/bash -eo pipefail {0}"),
+            )
+        ]
+        (self.directory / "failed-steps.json").write_text(json.dumps(steps), encoding="utf-8")
+        (self.directory / "rerun-failed-ci.out").write_text(report, encoding="utf-8")
+        text = FIX_CI.read_text(encoding="utf-8")
+        # The definition of each function, and the assignment of each variable whose name
+        # suggests that it holds a jq program, a Python program, or a regular expression.
+        definitions = re.findall(r"^[a-z_]+\(\) \{\n.*?^\}\n", text, re.DOTALL | re.MULTILINE)
+        programs = re.findall(
+            r"""^[a-z_]+_(?:jq|py)\+?=(?:"[^"]*"|'[^']*')+\n""", text, re.MULTILINE
+        )
+        patterns = re.findall(r"^[a-z_]+_re=.*\n", text, re.MULTILINE)
+        program = "".join([*patterns, *programs, *definitions])
+        program += """
+            PROGRAM=fix-ci
+            tmp_dir=$1
+            failed_steps_file=$tmp_dir/failed-steps.json output_file=$tmp_dir/rerun-failed-ci.out
+            rerun_output=$(< "$output_file")
+            step_runner=() step_env=(env -i "PATH=$PATH") step_env_description="only PATH"
+            step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
+            rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
+            rerun_failed_steps "$(git rev-parse HEAD)"
+            exit 9
+            """
+        # The program is longer than Linux permits an argument of a command to be.
+        program_file = self.directory / "program.bash"
+        program_file.write_text(program, encoding="utf-8")
+        result = subprocess.run(
+            ["bash", program_file, self.directory],
+            check=False,
+            cwd=self.toplevel,
+            env=environment_for_other_repository(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        )
+        return result.returncode, result.stdout
+
+    def test_exits(self) -> None:
+        """If the merge corrected the goals and the test succeeds, Claude Code does not run."""
+        status, output = self.rerun_failed_steps(self.report())
+        self.assertIn("gradlew :systemTest --tests RandoopSystemTest.runJDKTest 25", output)
+        self.assertEqual(1, output.count("rerunning failed step"), output)
+        self.assertIn("so this does not run Claude", output)
+        self.assertEqual(0, status, output)
+
+    def test_uncorrected_goals(self) -> None:
+        """If the test succeeds but a goal disagrees with the coverage in CI, Claude Code runs."""
+        status, output = self.rerun_failed_steps(self.report("C.n() include25"))
+        self.assertIn("runJDKTest` succeeded on HEAD", output)
+        self.assertNotIn("does not run Claude", output)
+        self.assertEqual(9, status, output)
+
+    def test_test_fails(self) -> None:
+        """If the test fails on HEAD, Claude Code runs."""
+        write_files(self.toplevel, {"gradlew": "#!/bin/sh\nexit 1"})
+        self.commit()
+        status, output = self.rerun_failed_steps(self.report())
+        self.assertIn("runJDKTest` failed on HEAD", output)
+        self.assertNotIn("does not run Claude", output)
+        self.assertEqual(9, status, output)
+
+
 class CoverageGoalsFromCiTest(unittest.TestCase):
     """Tests of update_coverage_goals_from_ci and of the functions that it calls."""
 
