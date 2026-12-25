@@ -1221,6 +1221,102 @@ class DefaultBranchFailureTest(unittest.TestCase):
         )
 
 
+class OnlyRunnerFailuresTest(unittest.TestCase):
+    """Tests of only_runner_failures."""
+
+    HEADER = (
+        "GitHub Actions workflow run Tests: https://github.com/ORG/REPO/actions/runs/1"
+        " (commit 2bc0f16c9)\n"
+    )
+    """The line that rerun-failed-ci prints before the lines about the jobs of a workflow run."""
+
+    LOST = (
+        "transient: The job was not acquired by Runner of type hosted even after multiple attempts"
+        " (not counted, because the runner failed)\n"
+    )
+    """The end of the line about a run of a job that no runner picked up."""
+
+    TOO_FEW = "  This command counted too few runs of a (x) to tell whether its failure recurs.\n"
+    """The conclusion about a job of whose runs at most one had a runner that did not fail."""
+
+    JOB = "  a (x): transient\n  Not rerunning a (x):  it has already been run 2 times.\n"
+    """The lines about a job that has been run the maximum number of times."""
+
+    GITHUB = f"{HEADER}{JOB}  Runs of a (x):\n    run 1: {LOST}    run 2: {LOST}{TOO_FEW}"
+    """The output about a GitHub Actions job that no runner picked up."""
+
+    RECURS = (
+        f"{HEADER}{JOB}  Runs of a (x):\n"
+        "    run 1: transient: Connection reset by peer\n"
+        "    run 2: transient: Connection reset by peer\n"
+        "  Each of the 2 counted runs of a (x) failed in the same way, so the failure probably"
+        " recurs on every run and is not transient.\n"
+    )
+    """The output about a job whose failure probably recurs."""
+
+    CIRCLECI = (
+        "CircleCI workflow build: https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/2\n"
+        "  a (x): transient\n"
+        "  b: transient: CircleCI infrastructure failure\n"
+        "  Not rerunning:  the workflow has already been run 2 times.\n"
+        f"  Runs of a (x):\n    run 1: not transient\n    run 2: {LOST}{TOO_FEW}"
+        f"  Runs of b:\n    run 1: {LOST}    run 2: {LOST}{TOO_FEW}"
+    )
+    """The output about two CircleCI jobs whose runners failed."""
+
+    def only_runner_failures(self, rerun_output: str) -> bool:
+        """Return True if only_runner_failures succeeds.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+
+        Returns:
+            True if the exit status of only_runner_failures is 0
+        """
+        definition = function_definition("only_runner_failures")
+        return (
+            subprocess.run(
+                ["bash", "-c", f'{definition}only_runner_failures "$1"', "bash", rerun_output],
+                check=False,
+                timeout=30,
+            ).returncode
+            == 0
+        )
+
+    def test_only_runner_failures(self):
+        """The runner of the latest run of every failed job failed."""
+        for output in (
+            self.GITHUB,
+            self.CIRCLECI,
+            self.GITHUB + self.CIRCLECI,
+            f"{self.GITHUB}Rerunning no job:  job a (x) has already been run 2 times.\n",
+        ):
+            with self.subTest(output=output):
+                self.assertTrue(self.only_runner_failures(output))
+
+    def test_other_failures(self):
+        """Some job failed for another reason, or rerun-failed-ci reports something else."""
+        for output in (
+            "",
+            self.HEADER,
+            self.RECURS,
+            self.GITHUB + self.RECURS,
+            # The latest run of the job had a runner that did not fail.
+            (
+                f"{self.HEADER}{self.JOB}  Runs of a (x):\n    run 1: {self.LOST}"
+                f"    run 2: transient: Read timed out\n{self.TOO_FEW}"
+            ),
+            # rerun-failed-ci does not say why another job failed.
+            f"{self.GITHUB}  b: transient\n",
+            f"{self.GITHUB}  b: cancelled, not rerun\n",
+            f"{self.GITHUB}  b: transient, service outage: Adoptium API temporarily offline\n",
+            f"{self.GITHUB}  b: not transient; error: src/A.java:12: error: cannot find symbol\n",
+            f"{self.GITHUB}lint: skipping a check from an unsupported CI service: https://ci.org\n",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(self.only_runner_failures(output))
+
+
 class SameJobsElsewhereTest(unittest.TestCase):
     """Tests of same_jobs_elsewhere."""
 
@@ -3010,6 +3106,9 @@ UPSTREAM_MERGE_PROGRAMS = {
         then
           status=8
         fi
+        if [[ $ONLY_TRANSIENT_FAILURES ]]; then
+          status=0
+        fi
         while [ "$1" != --failed-steps-file ]; do shift; done
         printf '%s' "$FAILED_STEPS" > "$2"
         printf '%s' "$RERUN_OUTPUT"
@@ -3138,6 +3237,7 @@ class UpstreamMergeTest(unittest.TestCase):
         rerun_output: str = HOOK_LINE,
         *options: str,
         only_default_branch_failures: bool = False,
+        only_transient_failures: bool = False,
     ) -> str:
         """Run fix-ci on a pull request.
 
@@ -3151,6 +3251,8 @@ class UpstreamMergeTest(unittest.TestCase):
             options: the command-line arguments of fix-ci
             only_default_branch_failures: True if `rerun-failed-ci` reports, by its exit status,
                 that each failure also occurs on the default branch
+            only_transient_failures: True if `rerun-failed-ci` reports, by its exit status and by
+                the lack of failed steps, that no job failed for a non-transient reason
 
         Returns:
             everything that fix-ci prints, which contains "CLAUDE RUNS" if it runs Claude Code
@@ -3182,6 +3284,8 @@ class UpstreamMergeTest(unittest.TestCase):
                     "script": "sh ./build.sh",
                 }
             )
+        if only_transient_failures:
+            steps = []
         return subprocess.run(
             ["bash", FIX_CI, *options],
             check=False,
@@ -3190,6 +3294,7 @@ class UpstreamMergeTest(unittest.TestCase):
             | {
                 "CI_DIFF_FILES": ci_diff_files,
                 "ONLY_DEFAULT_BRANCH_FAILURES": "true" if only_default_branch_failures else "",
+                "ONLY_TRANSIENT_FAILURES": "true" if only_transient_failures else "",
                 "FAILED_STEPS": json.dumps(steps),
                 "RERUN_OUTPUT": rerun_output,
             },
@@ -3304,6 +3409,37 @@ class UpstreamMergeTest(unittest.TestCase):
         )
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("service outage", output)
+
+    def run_on_runner_failure(self, upstream: dict[str, str], rerun_output: str) -> str:
+        """Run fix-ci on a pull request whose every failed job failed transiently.
+
+        Args:
+            upstream: as for run_fix_ci
+            rerun_output: as for run_fix_ci
+
+        Returns:
+            everything that fix-ci prints
+        """
+        return self.run_fix_ci(
+            {}, {"d.py": "pretty"}, upstream, "", rerun_output, only_transient_failures=True
+        )
+
+    def test_runner_failure(self):
+        """Claude Code does not run if only runners failed and a push started a new CI run."""
+        output = self.run_on_runner_failure({"c.py": "pretty"}, OnlyRunnerFailuresTest.GITHUB)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertIn("only because its runner failed", output)
+        self.assertEqual(self.pushed_file("c.py"), "pretty", output)
+
+    def test_runner_failure_without_new_run(self):
+        """Claude Code runs if only runners failed but no push started a new CI run."""
+        output = self.run_on_runner_failure({}, OnlyRunnerFailuresTest.GITHUB)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_transient_failure_that_recurs(self):
+        """Claude Code runs if a transient failure, not of a runner, reached the limit on runs."""
+        output = self.run_on_runner_failure({"c.py": "pretty"}, OnlyRunnerFailuresTest.RECURS)
+        self.assertIn("CLAUDE RUNS", output)
 
     STOPPED = "failed the same way on the default branch, as rerun-failed-ci's output above shows"
     """Part of what fix-ci prints when it stops because of failures of the default branch."""
