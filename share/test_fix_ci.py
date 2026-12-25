@@ -3305,6 +3305,51 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("service outage", output)
 
+    def run_with_java_home(self, *, has_gradlew: bool, has_java: bool) -> str:
+        """Run fix-ci, with JAVA_HOME set, on a pull request whose job "build" fails.
+
+        Args:
+            has_gradlew: True if the repository has an executable `gradlew`
+            has_java: True if JAVA_HOME contains an executable `bin/java`
+
+        Returns:
+            everything that fix-ci prints
+        """
+        java_home = self.directory / "jdk"
+        self.environment["JAVA_HOME"] = str(java_home)
+        if has_java:
+            java = java_home / "bin" / "java"
+            java.parent.mkdir(parents=True)
+            java.touch(0o755)
+        if has_gradlew:
+            (self.toplevel / "gradlew").touch(0o755)
+        return self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+
+    def test_java_home_without_java(self):
+        """Claude Code does not run, and nothing is merged, if `gradlew` cannot run `java`."""
+        output = self.run_with_java_home(has_gradlew=True, has_java=False)
+        self.assertIn(f"JAVA_HOME is {self.directory}/jdk, but", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
+
+    def test_java_home_with_java(self):
+        """Claude Code runs if JAVA_HOME contains `java`."""
+        output = self.run_with_java_home(has_gradlew=True, has_java=True)
+        self.assertNotIn("JAVA_HOME is", output)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_java_home_without_gradlew(self):
+        """Claude Code runs, whatever JAVA_HOME is, if the repository has no `gradlew`."""
+        output = self.run_with_java_home(has_gradlew=False, has_java=False)
+        self.assertNotIn("JAVA_HOME is", output)
+        self.assertIn("CLAUDE RUNS", output)
+
     STOPPED = "failed the same way on the default branch, as rerun-failed-ci's output above shows"
     """Part of what fix-ci prints when it stops because of failures of the default branch."""
 

@@ -1182,6 +1182,14 @@
 # without starting an agent.  If it is not on the PATH, if it cannot tell at all, or if
 # the working copy is not a git working tree, this runs Claude Code anyway.  If it fails
 # with any other status, this exits with status 1.
+#
+# Then, if the top-level directory of the working copy has an executable `gradlew`, and
+# JAVA_HOME is set but $JAVA_HOME/bin/java is not an executable file, as when JAVA_HOME is
+# a symbolic link to a JDK that is not installed, this exits with status 1, without
+# changing the working copy and without running Claude Code.  With such a JAVA_HOME,
+# `gradlew` fails before it runs any task, unless the command that runs `gradlew` sets
+# JAVA_HOME.  This exits even if no failure involves Gradle, because a script or a hook can
+# run `gradlew` indirectly, and because the user should correct JAVA_HOME in any case.
 
 PROGRAM=fix-ci
 
@@ -9526,6 +9534,15 @@ if command -v is-agent-working > /dev/null; then
   esac
 else
   echo "$PROGRAM: is-agent-working is not on the PATH, so this does not check whether an AI agent is working in $PWD." >&2
+fi
+
+# Do nothing if `gradlew` would fail because of JAVA_HOME (see the comment at the top).
+if [ -n "${JAVA_HOME:-}" ] \
+  && ! { [ -f "$JAVA_HOME/bin/java" ] && [ -x "$JAVA_HOME/bin/java" ]; } \
+  && [ -x "$(git rev-parse --show-toplevel 2> /dev/null)/gradlew" ]; then
+  echo "$PROGRAM: not running Claude Code, because \`gradlew\` would fail:  JAVA_HOME is $JAVA_HOME, but $JAVA_HOME/bin/java is not an executable file." >&2
+  echo "Correct JAVA_HOME, or the symbolic link that it names, then run $PROGRAM again." >&2
+  exit 1
 fi
 
 # Returns 0 if LINE, a line of the output of `rerun-failed-ci` that not_transient_line_re
