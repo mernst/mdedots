@@ -4570,6 +4570,142 @@ class PullRequest(NamedTuple):
     trusted: bool = True
 
 
+class TestFilesAmongTest(unittest.TestCase):
+    """Tests of test_files_among."""
+
+    def test_paths(self):
+        """Only the path of a test file is printed."""
+        for path, is_test_file in [
+            ("framework/tests/all-systems/A.java", True),
+            ("tests/run.sh", True),
+            ("src/test/resources/a.txt", True),
+            ("share/diff-simplify-tests/a.diff", True),
+            ("a/FooTest.java", True),
+            ("a/FooTests.kt", True),
+            ("a/test_foo.py", True),
+            ("foo_test.py", True),
+            ("src/main/java/A.java", False),
+            ("framework-test/src/main/java/org/test/A.java", False),
+            ("src/main/java/org/FooTest.java", False),
+            ("checker/bin-devel/test-misc.sh", False),
+            ("latest/a.txt", False),
+            ("a/Test.java", False),
+            ("a/Contest.java", False),
+            ("docs/CHANGELOG.md", False),
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    run_bash(
+                        function_definition("test_files_among") + 'test_files_among <<< "$1"', path
+                    ),
+                    [path] if is_test_file else [],
+                )
+
+
+class TestOnlyContextTest(unittest.TestCase):
+    """Tests of set_test_only_context."""
+
+    TEST_FILE = "tests/a/LambdaThrows.java"
+    """The path of a test file."""
+
+    FAILURE = "  junit: not transient; error: LambdaThrows.java:19: error: [crash] x"
+    """A line of the output of `rerun-failed-ci` that names TEST_FILE."""
+
+    def failed_files(self, files: list[str], rerun_output: str, deleted: str = "") -> list[str]:
+        """Return the files that the text that set_test_only_context computes lists.
+
+        Args:
+            files: the path of each file that the pull request adds
+            rerun_output: the output of `rerun-failed-ci`
+            deleted: the path of a file that the pull request deletes, or the empty string
+
+        Returns:
+            the path of each file that the text lists, or an empty list if there is no text
+        """
+        script = f"""
+            exec 2>&1
+            g() {{ git -c user.name=Test -c user.email=test@example.com "$@"; }}
+            git init -q -b main
+            deleted=$2
+            if [ -n "$deleted" ]; then
+              mkdir -p "$(dirname "$deleted")"
+              echo > "$deleted"
+              git add .
+            fi
+            g commit -q --allow-empty -m base
+            pr_base_oid=$(git rev-parse HEAD)
+            if [ -n "$deleted" ]; then git rm -q "$deleted"; fi
+            for file in "${{@:3}}"; do
+              mkdir -p "$(dirname "$file")"
+              echo "$file" > "$file"
+            done
+            git add .
+            g commit -q -m change
+            mkdir -p subdirectory
+            cd subdirectory
+            rerun_output=$1
+            {variable_assignment("not_transient_line_re")}
+            test_only_context=""
+            set_pr_base() {{ return 0; }}
+            {function_definition("ere_escape")}
+            {function_definition("failed_test_files")}
+            {function_definition("test_files_among")}
+            {function_definition("set_test_only_context")}
+            set_test_only_context
+            printf '%s\\n' "$test_only_context"
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            lines = run_bash(script, rerun_output, deleted, *files, cwd=Path(directory))
+        listed = [line.removeprefix("- ") for line in lines if line.startswith("- ")]
+        if not listed:
+            self.assertEqual(lines, [""])
+        return listed
+
+    def test_failed_test_file(self):
+        """The text lists only the test files that `rerun-failed-ci` names."""
+        self.assertEqual(
+            self.failed_files([self.TEST_FILE, "tests/a/B.java"], self.FAILURE), [self.TEST_FILE]
+        )
+
+    def test_name_on_later_line(self):
+        """The file's name can be in a line that follows the job's line."""
+        report = f"  junit: not transient; x\n    first test failure: at /r/{self.TEST_FILE}: y"
+        self.assertEqual(self.failed_files([self.TEST_FILE], report), [self.TEST_FILE])
+
+    def test_failed_test_class(self):
+        """The text lists the source file of a failed test, which is named by its class."""
+        file = "src/test/java/p/FooTest.java"
+        report = "  junit: not transient; error: x; failed tests: FooTest.testBar"
+        self.assertEqual(self.failed_files([file], report), [file])
+
+    def test_other_file_changed(self):
+        """There is no text if the pull request changes a file that is not a test file."""
+        self.assertEqual(self.failed_files([self.TEST_FILE, "src/A.java"], self.FAILURE), [])
+        self.assertEqual(
+            self.failed_files([self.TEST_FILE], self.FAILURE, deleted="src/A.java"), []
+        )
+
+    def test_file_not_named(self):
+        """There is no text if no failure that a rerun does not fix names a test file."""
+        for report in [
+            "",
+            "  junit: not transient; error: Other.java:1: error: x",
+            "  junit: not transient; error: MyLambdaThrows.java:1: error: x",
+            "  junit: transient; LambdaThrows.java:19: timed out",
+            "  junit: transient; x\n    run 1: not transient; LambdaThrows.java:19: x",
+            "  junit: not transient; x\n    run 1: not transient; LambdaThrows.java:19: x",
+            "  a: not transient; x\n  b: transient; LambdaThrows.java:19: timed out",
+        ]:
+            with self.subTest(report=report):
+                self.assertEqual(self.failed_files([self.TEST_FILE], report), [])
+
+    def test_deleted_test_file(self):
+        """The text does not list a test file that the pull request deletes."""
+        self.assertEqual(
+            self.failed_files(["tests/a/B.java"], self.FAILURE, deleted=self.TEST_FILE), []
+        )
+
+
 class OtherPrsContextTest(unittest.TestCase):
     """Tests of set_other_prs_context."""
 

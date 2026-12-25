@@ -755,6 +755,14 @@
 # can rely on behavior that the pull request changes.  failed_test_files says how this
 # finds the source file of a test.
 #
+# If every file that the pull request changes is a test file, and `rerun-failed-ci` names
+# such a file in its report of a job that a rerun does not fix, then this tells Claude
+# Code so near the beginning of its instructions.  Such a pull request typically adds a
+# test that demonstrates a bug, and its CI fails until someone fixes the bug.  Claude Code
+# is to fix the code under test, unless the test is wrong, and not to weaken the test.
+# test_files_among says which files are test files.  Let BASE be as described above; the
+# files that the pull request changes are those of `git diff --name-only BASE...HEAD`.
+#
 # When this tells Claude Code to run a Gradle task, it also tells Claude Code not to start
 # another build in any directory while the task runs, and not to edit files or commit in
 # the directory where the task runs, because each of these can make the task's tests fail.
@@ -1978,6 +1986,72 @@ request changes no file in the test's directory:
 
 $(head -n 20 <<< "$test_related")"
   fi
+}
+
+# Prints each line of standard input that is the path of a test file, relative to the
+# top-level directory.  A test file is one of these:
+#  * A file under a directory whose name is "test" or "tests" or ends with "-tests", as in
+#    "framework/tests/flow/A.java" or "src/test/resources/a.txt", unless the file is also
+#    under a directory "src/main".
+#  * A file whose name follows a convention for tests:  "FooTest.java" or "FooTests.java"
+#    (or a .groovy, .kt, or .scala file), "test_foo.py", or "foo_test.py".
+test_files_among() {
+  grep -vE '(^|/)src/main/' \
+    | grep -E -e '(^|/)([^/]*-)?tests/' -e '(^|/)test/' \
+      -e '[A-Za-z0-9_]Tests?\.(groovy|java|kt|scala)$' \
+      -e '(^|/)(test_[^/]*|[^/]*_test)\.py$'
+}
+
+# Text for Claude Code that says that the pull request changes only test files and that
+# names those whose tests fail, as the header comment of this file describes, or the
+# empty string if the pull request changes another file, if `rerun-failed-ci` names none
+# of the files, or if the files that the pull request changes cannot be computed.
+test_only_context=""
+
+# Sets test_only_context.
+set_test_only_context() {
+  local toplevel pr_files line in_job=false reports="" file name failed_files=""
+  # set_merged_context reports a failure of set_pr_base.
+  set_pr_base || return 0
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  # `--no-renames` lists the old path of a file that the pull request moves, so a pull
+  # request that moves a file into a test directory does not change only test files.
+  pr_files=$(git -c core.quotePath=false diff --name-only --no-renames "$pr_base_oid...HEAD")
+  if [ -z "$pr_files" ] || [ "$(test_files_among <<< "$pr_files")" != "$pr_files" ]; then
+    return 0
+  fi
+  # The lines about each job that a rerun does not fix, without the job's run history.
+  while IFS= read -r line; do
+    if [[ $line =~ $not_transient_line_re ]]; then
+      in_job=true
+    elif [[ $line != "    "* ]]; then
+      in_job=false
+    fi
+    if [ "$in_job" = true ] && ! [[ $line =~ ^\ +run\ [0-9]+: ]]; then
+      reports+="$line"$'\n'
+    fi
+  done <<< "${rerun_output:-}"
+  while IFS= read -r file; do
+    # The pull request can delete a file.
+    [ -e "$toplevel/$file" ] || continue
+    name=$(ere_escape "${file##*/}")
+    if grep -qE "(^|[^A-Za-z0-9_.-])$name([^A-Za-z0-9_]|\$)" <<< "$reports" \
+      || failed_test_files | grep -qxF -e "$file"; then
+      failed_files+="- $file"$'\n'
+    fi
+  done <<< "$pr_files"
+  if [ -z "$failed_files" ]; then
+    return 0
+  fi
+  test_only_context="
+
+This pull request changes only test files, and \`rerun-failed-ci\` names these of them \
+in its report of the failures:
+${failed_files}
+So the pull request probably adds a test that demonstrates a bug, and does not fix the \
+bug.  Determine whether each such test is correct.  If it is, then fix the bug in the \
+code under test, in this pull request, rather than weakening, disabling, or deleting \
+the test."
 }
 
 # Prints, one per line and each once, the name of each CI job that $1, the output of
@@ -10487,6 +10561,7 @@ if [ "$hook_change_pushed" = true ] \
   exit 0
 fi
 set_merged_context
+set_test_only_context
 set_other_prs_context
 if [ -n "$prerequisites_to_fix" ]; then
   echo "$PROGRAM: an error of this pull request probably comes from a pull request that it builds on:  $prerequisites_to_fix.  One of that pull request's own commits last changed the failing line, and a job failed there with the same error.  Consider fixing that pull request first, and then merging its branch into each branch that builds on it." >&2
@@ -10603,7 +10678,7 @@ that you started, such as a server, as soon as you no longer need it."
 fi
 
 # The session runs unattended, so it must not stop to ask for permissions.
-claude --model opus --dangerously-skip-permissions "${setting_sources[@]}" "$@" "Examine the CI failures.
+claude --model opus --dangerously-skip-permissions "${setting_sources[@]}" "$@" "Examine the CI failures.${test_only_context}
 
 If some failure is not transient, fix all non-transient failures, commit, and push, \
 and do not rerun any job, not even one that failed \
