@@ -2160,15 +2160,17 @@ newest_contained() {
 other_prs_context=""
 
 # The numbers, such as "#2085" or "#2085, #2091", of the other open pull requests with
-# commits that HEAD contains from which an error of this pull request comes, as
+# commits that HEAD contains from which an error of this pull request probably comes, as
 # has_origin_of_error determines.  The empty string if there is no such pull request.
 prerequisites_to_fix=""
 
-# Returns 0 if an error of this pull request comes from another pull request:  for one and
-# the same error, one of the other pull request's own commits last changed the error's
-# line, the other pull request's branch still contains the line, and the same job failed
-# there with the same error.  Returns 1 otherwise, including if the job's log there cannot
-# be read.
+# Returns 0 if an error of this pull request probably comes from another pull request:  for
+# one and the same error, one of the other pull request's own commits last changed the
+# error's line, the other pull request's branch still contains the line, and the same job
+# failed there with the same error.  Returns 1 otherwise, including if the job's log there
+# cannot be read.
+# This is not proof:  for example, the job there can report the same message for another
+# line of the same file.
 # Two pull requests can satisfy this for one error, because a commit can be one of the own
 # commits of both, as when one branch started at the other's head and the other then
 # gained commits.
@@ -9564,7 +9566,7 @@ fi
 set_merged_context
 set_other_prs_context
 if [ -n "$prerequisites_to_fix" ]; then
-  echo "$PROGRAM: an error of this pull request comes from a pull request that it builds on:  $prerequisites_to_fix.  One of that pull request's own commits last changed the failing line, and a job failed there with the same error.  Consider fixing that pull request first, and then merging its branch into each branch that builds on it." >&2
+  echo "$PROGRAM: an error of this pull request probably comes from a pull request that it builds on:  $prerequisites_to_fix.  One of that pull request's own commits last changed the failing line, and a job failed there with the same error.  Consider fixing that pull request first, and then merging its branch into each branch that builds on it." >&2
 fi
 set_default_branch_context
 set_readable_prs_context
