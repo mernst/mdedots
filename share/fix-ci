@@ -583,6 +583,14 @@
 # configuration and tells Claude Code to determine which Gradle properties the
 # configuration sets.
 #
+# In a working copy of the Checker Framework, a Gradle task that type-checks the Checker
+# Framework's own code, such as `:framework:checkInterning`, runs javac with `-Werror`, so
+# the task fails if type-checking a file is slow because the machine is busy, even if the
+# code has no error.  So for a failed Gradle task there, this also writes a Gradle init
+# script that raises the time after which a checker reports a `slow.typechecking`
+# warning, and it tells Claude Code to run the task again with that script if such a
+# warning is the only reason that the task fails.
+#
 # Coverage goals:  If each failure that `rerun-failed-ci` reports as not transient is a
 # mismatch between the methods that a Randoop system test covers and the test's coverage
 # goals (as coverage_goals_test_methods defines it:  a single failed test whose
@@ -5447,6 +5455,46 @@ semicolons if they are to different variables, was in effect in CI job \`$job\`:
   printf '%s\n' "\`$assignments${assignments:+ }${gradle_runner}./gradlew $arguments\`${note:+ (but first $note)}"
 }
 
+# A Gradle init script that makes each checker that a Gradle task runs report no
+# `slow.typechecking` warning.
+#
+# It adds a command-line option only to a compilation task whose arguments name a checker
+# of the Checker Framework, because javac warns about an option that no annotation processor
+# recognizes, and `-Werror` makes that warning fail the task.  It does so in `doFirst`, after
+# the buildfile has set all the task's arguments.
+slow_typechecking_gradle='
+allprojects {
+  tasks.withType(JavaCompile).configureEach {
+    doFirst {
+      int processorIndex = options.compilerArgs.indexOf("-processor")
+      if (processorIndex != -1
+          && options.compilerArgs[processorIndex + 1].toString().contains("org.checkerframework.")) {
+        options.compilerArgs += ["-AslowTypecheckingSeconds=1000000"]
+      }
+    }
+  }
+}
+'
+
+# If $1, the top-level directory of a working copy, holds the Checker Framework, whose
+# checkers accept the command-line option `-AslowTypecheckingSeconds`, then writes the Gradle
+# init script slow_typechecking_gradle to file $2, and prints text that tells Claude Code
+# when to use the init script.  Otherwise, writes no file and prints nothing.
+slow_typechecking_text() {
+  local checker_source=$1/framework/src/main/java/org/checkerframework/framework/source/SourceChecker.java
+  grep -q -s -F '"slowTypecheckingSeconds"' "$checker_source" || return 0
+  printf '%s' "$slow_typechecking_gradle" > "$2" || return 0
+  printf '%s' "
+
+A Gradle task that type-checks the code, such as \`:framework:checkInterning\`, fails if a \
+\`slow.typechecking\` warning is its only diagnostic, because it runs javac with \
+\`-Werror\`.  If such a warning is the only reason that a task fails on this machine, and \
+the CI job's log has no such warning, then the machine is busy.  Run the task again with \
+\`--init-script $2\` added after \`./gradlew\`, which suppresses only that warning; \
+you need not wait until no other build runs.  If the CI job failed because of such a \
+warning, do not use the init script, because it would hide the failure."
+}
+
 # Prints the lines of standard input on one line, separated by ", ".
 comma_separated() {
   awk '{ printf "%s%s", separator, $0; separator = ", " } END { if (NR > 0) { print "" } }'
@@ -8949,6 +8997,8 @@ working copy are from an earlier run.  When you no longer need the worktree or i
 reports, remove it with \`git worktree remove --force WORKTREE\`.  While the long task \
 runs in the worktree, you are permitted to commit in the working copy even if a commit \
 hook runs a build, but do not start any other build."
+    gradle_context+=$(slow_typechecking_text "$(git rev-parse --show-toplevel)" \
+      "$tmp_dir/no-slow-typechecking.gradle")
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
