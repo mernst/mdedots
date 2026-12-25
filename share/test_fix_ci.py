@@ -2789,6 +2789,124 @@ class DistinctStepsTest(unittest.TestCase):
                 )
 
 
+class GradleFailedBeforeTaskTest(unittest.TestCase):
+    """Tests of gradle_failed_before_task and of its use by append_lint_diff_selection."""
+
+    COMMAND = "(./gradlew javadoc > /tmp/w.txt 2>&1) || true"
+    """A command that runs Gradle."""
+
+    BAD_JAVA_HOME = "\nERROR: JAVA_HOME is set to an invalid directory: /jdk\n"
+    """The output of `gradlew` when JAVA_HOME is not a JDK."""
+
+    BUILD_SCRIPT_FAILURE = "\nFAILURE: Build failed with an exception.\n\nBUILD FAILED in 1s\n"
+    """The end of Gradle's output when a build script fails."""
+
+    WRAPPER_CRASH = (
+        'Exception in thread "main" java.net.UnknownHostException: services.gradle.org\n'
+        "\tat java.base/java.net.Socket.connect(Socket.java:751)\n"
+    )
+    """The output of `gradlew` when it cannot download Gradle."""
+
+    def select(self, command: str, output: str, log: str = "", selected: str = "") -> list[str]:
+        """Return the lines that append_lint_diff_selection appends for Claude Code.
+
+        Args:
+            command: the command that wrote the diagnostics
+            output: the contents of the file of diagnostics
+            log: the rest of the command's output
+            selected: the lines that `lint-diff.py` selects, or the empty string if it selects none
+
+        Returns:
+            the lines, preceded by a line "status=STATUS" that gives the function's exit status
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            output_file = Path(directory) / "output.txt"
+            output_file.write_text(output, encoding="utf-8")
+            log_file = Path(directory) / "output.log"
+            log_file.write_text(log, encoding="utf-8")
+            program = f"""
+                PROGRAM=fix-ci
+                {function_definition("strip_ansi")}
+                {function_definition("gradle_failed_before_task")}
+                {function_definition("append_lint_diff_selection")}
+                lint-diff.py() {{ if [ -n "$selected" ]; then echo "$selected"; return 1; fi; }}
+                selected=$4
+                append_lint_diff_selection 0123456789abcdef /dev/null "$2" /dev/null "$1" "$3" \\
+                  2> /dev/null
+                echo "status=$?"
+                echo "$lint_diff_run_context"
+            """
+            return run_bash(program, command, output_file, log_file, selected)
+
+    def test_failed_before_task(self):
+        """The text gives the end of the output, not that the failure might not recur."""
+        for output, log, error in (
+            (self.BAD_JAVA_HOME, "build-slot: got slot 1 of 6\n", self.BAD_JAVA_HOME),
+            ("", self.BAD_JAVA_HOME, self.BAD_JAVA_HOME),
+            ("> Configure project :", self.BUILD_SCRIPT_FAILURE, self.BUILD_SCRIPT_FAILURE),
+            (
+                "> Task :buildSrc:compileJava\n" + self.BUILD_SCRIPT_FAILURE,
+                "",
+                self.BUILD_SCRIPT_FAILURE,
+            ),
+        ):
+            with self.subTest(output=output, log=log):
+                status, *lines = self.select(self.COMMAND, output, log)
+                text = "\n".join(lines)
+                self.assertEqual(status, "status=1")
+                self.assertIn("Gradle seems to have failed before it ran any task", text)
+                self.assertIn(error.strip(), text)
+                self.assertNotIn("the failure might not recur on HEAD", text)
+
+    def test_wrapper_crash(self):
+        """The text does not call a stack trace of `gradlew` a diagnostic on a changed line."""
+        status, *lines = self.select(
+            self.COMMAND, self.WRAPPER_CRASH, selected=self.WRAPPER_CRASH.strip()
+        )
+        text = "\n".join(lines)
+        self.assertEqual(status, "status=1")
+        self.assertIn("Gradle seems to have failed before it ran any task", text)
+        self.assertIn("java.net.UnknownHostException", text)
+        self.assertNotIn("which report diagnostics on lines", text)
+
+    def test_task_ran_or_unknown(self):
+        """The text says that the failure might not recur if Gradle ran a task or might have."""
+        for command, output in (
+            (self.COMMAND, "> Task :javadoc FAILED\nBUILD FAILED in 1s\n"),
+            (self.COMMAND, "\x1b[1m> Task :javadoc\x1b[m\nBUILD FAILED in 1s\n"),
+            (self.COMMAND, "BUILD SUCCESSFUL in 1s\n"),
+            # `fix-ci` stopped the command before its first task.
+            (self.COMMAND, "Downloading https://services.gradle.org/distributions/gradle.zip\n"),
+            ("./gradlew -q javadoc > /tmp/w.txt", self.BUILD_SCRIPT_FAILURE),
+            ("./gradlew -w javadoc > /tmp/w.txt", ""),
+            ("./gradlew --warn javadoc > /tmp/w.txt", self.BUILD_SCRIPT_FAILURE),
+            ("make javadoc > /tmp/w.txt", ""),
+            ("make -C gradle lint > /tmp/w.txt", "ok, 0 problems\n"),
+            ("", ""),
+        ):
+            with self.subTest(command=command, output=output):
+                status, *lines = self.select(command, output)
+                text = "\n".join(lines)
+                self.assertEqual(status, "status=0")
+                self.assertIn("So the failure might not recur on HEAD", text)
+                self.assertNotIn("Gradle seems", text)
+
+    def test_selected_diagnostic_in_build_src(self):
+        """The text gives a diagnostic in `buildSrc`, although Gradle then ran no other task."""
+        diagnostic = "buildSrc/src/main/java/A.java:1: error: ';' expected"
+        output = f"> Task :buildSrc:compileJava FAILED\n{diagnostic}\n{self.BUILD_SCRIPT_FAILURE}"
+        status, *lines = self.select(self.COMMAND, output, selected=diagnostic)
+        self.assertEqual(status, "status=0")
+        self.assertEqual(lines[-1], diagnostic)
+
+    def test_selected_diagnostic(self):
+        """The text gives the diagnostics that `lint-diff.py` selects."""
+        diagnostic = "A.java:1: warning: no @param for x"
+        status, *lines = self.select(self.COMMAND, diagnostic + "\n", selected=diagnostic)
+        self.assertEqual(status, "status=0")
+        self.assertEqual(lines[-1], diagnostic)
+
+
 class GradleCommandTest(unittest.TestCase):
     """Tests of gradle_command."""
 
@@ -3598,6 +3716,35 @@ class UpstreamMergeTest(unittest.TestCase):
         )
         self.assert_fixed(output)
         self.assertEqual(self.pushed_file("c.py"), "new\n\n\n\npretty")
+
+    def run_with_job_not_run(self, build_script: str) -> str:
+        """Run fix-ci on a pull request for which CI job "test_jdk17" did not run.
+
+        Args:
+            build_script: the contents of `build.gradle`
+
+        Returns:
+            everything that fix-ci prints
+        """
+        return self.run_fix_ci(
+            base={"build.gradle": build_script},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE + "  Not run, because build did not succeed: test_jdk17\n",
+        )
+
+    def test_not_run_job_with_jdk_test_version(self):
+        """The prompt says how to select the JDK if a build script mentions `jdkTestVersion`."""
+        output = self.run_with_job_not_run('providers.gradleProperty("jdkTestVersion")')
+        self.assertIn("Some CI jobs did not run", output)
+        self.assertIn("run Gradle with `-PjdkTestVersion=17`, and do not set JAVA_HOME", output)
+
+    def test_not_run_job_without_jdk_test_version(self):
+        """The prompt does not mention `jdkTestVersion` if no build script does."""
+        output = self.run_with_job_not_run("apply plugin: 'java'")
+        self.assertIn("Some CI jobs did not run", output)
+        self.assertNotIn("jdkTestVersion", output)
 
 
 class CommaSeparatedTest(unittest.TestCase):

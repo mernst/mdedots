@@ -778,6 +778,12 @@
 # tells Claude Code which `jtreg` options avoid the problem.  Without those options, the
 # tests fail on this machine, whatever the code under test does.
 #
+# If some CI jobs did not run, because a job that they require failed, this tells Claude
+# Code to check a fix in the configuration of each such job, such as each JDK version.  If
+# a Gradle build script of the repository mentions the Gradle property `jdkTestVersion`,
+# this also tells Claude Code to select the JDK that runs the tests with that property
+# rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
+#
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
 # builds on another.  The code that Claude Code fixes can be in such a branch too, so this
@@ -915,7 +921,11 @@
 # output, and it gives Claude Code the command, its exit status, the file that holds its
 # output, the file that holds the rest of what it printed, and the first 50 lines that
 # `lint-diff.py` selected, such as a diagnostic and the source line that it quotes.  If `lint-diff.py` fails, this tells Claude Code
-# so, and gives it the end of the error output of `lint-diff.py`.  If the command
+# so, and gives it the end of the error output of `lint-diff.py`.  If `lint-diff.py`
+# selected nothing, or only the stack trace of a crash of `gradlew`, and Gradle seems to
+# have failed before it ran any task of the command, as when JAVA_HOME is not a JDK, this
+# tells Claude Code so, rather than that the failure might not recur or that the stack
+# trace is a diagnostic, and gives it the end of the command's output.  If the command
 # changes the working copy, the temporary worktree, HEAD, the branch that HEAD names, or
 # the repository's configuration file, this leaves the change in place (except in the
 # temporary worktree, which it removes) and exits with a failure status, without running
@@ -2877,7 +2887,7 @@ head of the pull request's base branch"
 lint_diff_run_context=""
 
 # The lines that the most recent call of append_lint_diff_selection selected, or the
-# empty string if it selected none or if `lint-diff.py` failed.
+# empty string if it selected none or returned status 1.
 lint_diff_selected=""
 
 # Prints the faster version of command $1, as the header comment of this file describes,
@@ -2998,6 +3008,35 @@ task that compiles or documents the sources of several projects.  In that case, 
 a fix with the original command instead."
 }
 
+# Returns status 0 if command $1 runs Gradle, and its output reports that Gradle failed but
+# does not show that Gradle ran any task of the command, as when `gradlew` finds no JDK or
+# a build script fails.  $1 is a shell command, such as "./gradlew javadoc >
+# /tmp/warnings.txt 2>&1"; the other arguments are the files that hold the command's
+# output.  Returns status 1 if the output reports no failure, as when `fix-ci` stopped the
+# command.  Also returns status 1 if $1 is the empty string or contains Gradle's option
+# `-q`, `--quiet`, `-w`, or `--warn`, with which Gradle does not print the tasks that it
+# runs.
+gradle_failed_before_task() {
+  local command=$1 file
+  local gradle_re='(^|[(/[:space:]])gradlew?[[:space:]]'
+  local quiet_re='[[:space:]](-q|--quiet|-w|--warn)[[:space:]]'
+  shift
+  if ! [[ $command =~ $gradle_re ]] || [[ $command =~ $quiet_re ]]; then
+    return 1
+  fi
+  # Gradle runs the tasks of the `buildSrc` directory before it evaluates the build
+  # scripts, so such a task is not a task of the command.  A line that starts with
+  # "Error: " is from the `java` program, as when the JDK is too old to run Gradle.  The
+  # `echo` ends the last line of a file that does not end with a newline.
+  for file in "$@"; do
+    strip_ansi "$file"
+    echo
+  done | awk '
+    /^BUILD SUCCESSFUL/ || (/^> Task / && !/^> Task :buildSrc:/) { ran = 1 }
+    /^(BUILD FAILED|FAILURE: |ERROR: JAVA_HOME |Error: |Exception in thread "main" )/ { failed = 1 }
+    END { exit !(failed && !ran) }'
+}
+
 # Uses `lint-diff.py` to select the diagnostics in $3 on lines that the pull request
 # changes, sets lint_diff_selected to the selected lines, and appends to
 # lint_diff_run_context the first 50 selected lines, or says that `lint-diff.py` selected
@@ -3005,11 +3044,18 @@ a fix with the original command instead."
 # diagnostics, such as a copy of "/tmp/warnings.txt"; $1 is the head commit of the pull
 # request's base branch, such as "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d"; $2 is a file
 # that holds the output of `git diff --merge-base $1`; and $4 is the file to which this
-# writes the error output of `lint-diff.py`.  Returns status 1 if `lint-diff.py` failed,
-# and 0 otherwise.
+# writes the error output of `lint-diff.py`.  $5 is the command that wrote $3, such as
+# "./gradlew javadoc > /tmp/warnings.txt 2>&1", or the empty string if it is unknown, and
+# $6, if present, is a file that holds the rest of the command's output.  If `lint-diff.py`
+# selected no line, or selected the stack trace of a crash of `gradlew`, and
+# gradle_failed_before_task returns status 0 for $5, this instead sets lint_diff_selected
+# to the empty string, says that Gradle failed, and gives the end of each file of the
+# command's output.  Returns status 1 if `lint-diff.py` or Gradle failed in one of these
+# ways, and 0 otherwise.
 append_lint_diff_selection() {
-  local base=$1 diff_file=$2 diagnostics_file=$3 errors_file=$4 selected_status
-  local selected_count
+  local base=$1 diff_file=$2 diagnostics_file=$3 errors_file=$4 command=$5 selected_status
+  local selected_count file output_end
+  local command_output_files=("$diagnostics_file" "${@:6}")
   # lint-diff.py exits with status 0 if it selects no line, 1 if it selects some, and 2
   # on an error; an uncaught Python exception also makes it exit with status 1.
   lint_diff_selected=$(lint-diff.py --guess-strip "$diff_file" "$diagnostics_file" 2> "$errors_file")
@@ -3031,6 +3077,32 @@ $(tail -n 20 "$errors_file")"
     else
       lint_diff_run_context+=", which is empty."
     fi
+    return 1
+  fi
+  # `lint-diff.py` selects every line of a Java stack trace that starts with "Exception in
+  # thread", whatever the pull request changes.  Any other selected line is a diagnostic,
+  # even if Gradle ran no task of the command, as when a file of `buildSrc` does not
+  # compile.
+  if { [ "$selected_count" -eq 0 ] || [[ $lint_diff_selected == 'Exception in thread "main" '* ]]; } \
+    && gradle_failed_before_task "$command" "${command_output_files[@]}"; then
+    lint_diff_selected=""
+    echo "$PROGRAM: Gradle seems to have failed before it ran any task of the command, so the diagnostics in $diagnostics_file are incomplete." >&2
+    lint_diff_run_context+="Gradle seems to have failed before it ran any task of the \
+command, because the command's output reports a failure but names no task that Gradle ran, \
+other than any task of the \`buildSrc\` directory.  So the command did not test HEAD, and \
+the lack of diagnostics does not suggest that the failure might not recur.  Correct the \
+problem that stopped Gradle, such as a JAVA_HOME that is not a JDK or an error in a build \
+script, or tell me about it if you cannot, and then run the command again."
+    for file in "${command_output_files[@]}"; do
+      output_end=$(tail -n 20 "$file")
+      if [ -n "$output_end" ]; then
+        lint_diff_run_context+="
+
+File $file ends with:
+
+$output_end"
+      fi
+    done
     return 1
   fi
   if [ "$selected_count" -eq 0 ]; then
@@ -3070,7 +3142,7 @@ $(head -n 50 <<< "$lint_diff_selected")"
 # commit of the pull request's base branch, such as
 # "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d".
 report_rerun_lint_diff_files() {
-  local base=$1 path original_path written copy errors_file toplevel foreign n=0
+  local base=$1 path original_path written copy errors_file toplevel foreign command n=0
   local diff_file=$tmp_dir/lint-diff-rerun.diff
   toplevel=$(git rev-parse --show-toplevel) || return 0
   if ! git diff --merge-base "$base" > "$diff_file"; then
@@ -3119,10 +3191,13 @@ copied it to $copy.  "
 The rerun of the failed steps on HEAD wrote the diagnostics of \`$path\` to $written \
 on this machine, and \`fix-ci\` copied it to $copy.  "
     fi
-    if append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file" \
-      && [ -n "$lint_diff_selected" ] \
-      && lint_diff_writer_command "$toplevel" "$original_path"; then
-      append_narrowed_gradle_command "$writer_run_text" "$tmp_dir/lint-diff-check-rerun-$n.txt" \
+    command=""
+    if lint_diff_writer_command "$toplevel" "$original_path"; then
+      command=$writer_run_text
+    fi
+    if append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file" "$command" \
+      && [ -n "$lint_diff_selected" ] && [ -n "$command" ]; then
+      append_narrowed_gradle_command "$command" "$tmp_dir/lint-diff-check-rerun-$n.txt" \
         "$original_path" "$lint_diff_selected" "$toplevel"
     fi
   done <<< "$lint_diff_paths"
@@ -3370,8 +3445,8 @@ worktree, in the command's output, to the same path in the working copy"
   local ran_texts=() ran_paths=()
   # Each line that `lint-diff.py` selected from the output of any command.
   local all_selected=""
-  # True if every command finished within the time limit, and `lint-diff.py` succeeded on
-  # the output of every command.
+  # True if every command finished within the time limit, and append_lint_diff_selection
+  # returned status 0 for every command.
   local all_selected_ok=true
   state_before=$(repository_state)
   while IFS= read -r path; do
@@ -3432,7 +3507,8 @@ to $output_file.  "
       perl -pi -e 'BEGIN { ($from, $to) = splice(@ARGV, 0, 2) } s/\Q$from\E/$to/g' \
         "$run_dir/" "$toplevel/" "$output_file" "$log_file"
     fi
-    if ! append_lint_diff_selection "$base" "$diff_file" "$output_file" "$errors_file"; then
+    if ! append_lint_diff_selection "$base" "$diff_file" "$output_file" "$errors_file" \
+      "$text" "$log_file"; then
       all_selected_ok=false
     elif [ -n "$lint_diff_selected" ]; then
       all_selected+=$lint_diff_selected$'\n'
@@ -9379,6 +9455,17 @@ CI."
       not_run_context="${not_run_context}  Because \`cancel-blocked-ci\` cancelled some \
 jobs, check only the jobs of a \"Not run, because\" line that names a job that failed \
 for a non-transient reason; ignore a line that names only jobs that were cancelled."
+    fi
+    if git grep -q -F jdkTestVersion -- ':(top)*.gradle' ':(top)*.gradle.kts' 2> /dev/null; then
+      not_run_context+="
+
+In this repository, the Gradle property \`jdkTestVersion\` selects the JDK that runs the \
+tests.  To check a job that runs tests on JDK 17, for example, run Gradle with \
+\`-PjdkTestVersion=17\`, and do not set JAVA_HOME to JDK 17:  the build can require a newer \
+JDK than the tests do, and then Gradle fails before it runs any task, with a message such \
+as \"must be built with Java 21+\".  Also pass each other Gradle property that the job's \
+scripts set, such as \`-PuseJdk21Compiler=true\` for \
+\`export ORG_GRADLE_PROJECT_useJdk21Compiler=true\`."
     fi
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
