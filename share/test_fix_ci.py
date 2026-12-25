@@ -3071,7 +3071,12 @@ class OtherPrsContextTest(unittest.TestCase):
         self.commit(name)
 
     def other_prs_context(
-        self, *prs: PullRequest, base: str = "main", rerun_output: str = ""
+        self,
+        *prs: PullRequest,
+        base: str = "main",
+        rerun_output: str = "",
+        same_error: bool = False,
+        variable: str = "other_prs_context",
     ) -> str:
         """Return the text that set_other_prs_context computes when branch "feature" is checked out.
 
@@ -3079,9 +3084,11 @@ class OtherPrsContextTest(unittest.TestCase):
             prs: the other open pull requests
             base: the name of the base branch of the pull request whose head branch is "feature"
             rerun_output: the output of `rerun-failed-ci`
+            same_error: true if job "lint" failed with the same error in each other pull request
+            variable: the name of a variable that set_other_prs_context sets
 
         Returns:
-            the value of variable other_prs_context
+            the value of `variable`
         """
         self.git("push", "-q", str(self.base_repository), "--all")
         base_oid = self.git("rev-parse", base)
@@ -3090,17 +3097,18 @@ class OtherPrsContextTest(unittest.TestCase):
             f"{pr.number} {self.git('rev-parse', pr.branch)} {str(pr.trusted).lower()} {pr.base}"
             for pr in prs
         ]
+        suffix = " with the same error" if same_error else ""
         # Each stub replaces a program or function that reads GitHub.
         script = f"""
             PROGRAM=fix-ci
             rerun_output=$RERUN_OUTPUT
             {variable_assignment("not_transient_line_re")}
-            other_prs_context=""
+            other_prs_context="" prerequisite_to_fix=""
             pr_base_url=file://{self.base_repository}
             pr_base_oid={base_oid}
             set_pr_base() {{ return 0; }}
             failed_job_names() {{ echo lint; }}
-            same_jobs_elsewhere() {{ echo "; there, $2 failed"; }}
+            same_jobs_elsewhere() {{ echo "; there, $2 failed{suffix}"; }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
@@ -3109,7 +3117,7 @@ class OtherPrsContextTest(unittest.TestCase):
             {function_definition("newest_contained")}
             {function_definition("set_other_prs_context")}
             set_other_prs_context
-            printf '%s' "$other_prs_context"
+            printf '%s' "${variable}"
         """
         result = subprocess.run(
             ["bash", "-c", script],
@@ -3324,6 +3332,38 @@ class OtherPrsContextTest(unittest.TestCase):
         self.assertNotIn("failing line", lines[3])
         for number in (5, 7, 9):
             self.assertTrue(lines[number].endswith(suffix), lines[number])
+
+    def test_prerequisite_to_fix(self):
+        """The prerequisite to fix is the first one that has the same problem."""
+        self.create_branch("unaffected")
+        self.create_branch("first", merged="unaffected")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        self.create_branch("last", merged="feature")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "feature"))
+        unaffected, second = PullRequest(1, "unaffected"), PullRequest(3, "second")
+        first, last = PullRequest(7, "first"), PullRequest(9, "last")
+        untrusted = PullRequest(7, "first", trusted=False)
+        sentence = "suggest that I fix #{} first"
+        for prs, same_error, expected in [
+            ([unaffected, second, first, last], True, "7"),
+            ([unaffected, second, untrusted, last], True, "3"),
+            ([unaffected, second, first, last], False, ""),
+            ([unaffected, last], True, ""),
+        ]:
+            with self.subTest(prs=prs, same_error=same_error):
+                number, text = (
+                    self.other_prs_context(
+                        *prs, rerun_output=rerun_output, same_error=same_error, variable=variable
+                    )
+                    for variable in ("prerequisite_to_fix", "other_prs_context")
+                )
+                self.assertEqual(number, expected)
+                if expected:
+                    self.assertIn(sentence.format(expected), text)
+                else:
+                    self.assertNotIn("suggest that I fix", text)
 
     def test_failing_line_of_base_branch(self):
         """The text names no line if the base branch holds the commit that last changed it."""
