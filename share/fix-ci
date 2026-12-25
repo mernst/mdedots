@@ -5569,8 +5569,11 @@ semicolons if they are to different variables, was in effect in CI job \`$job\`:
 # their tasks and tests, as in "`A=1 ./gradlew --continue :a:test --tests ATest.x :b:test`"
 # for "`A=1 ./gradlew :a:test --tests ATest.x`" and "`A=1 ./gradlew :b:test`".  One command
 # waits for `build-slot` and configures the build only once.  Because of `--continue`, the
-# failure of one task does not prevent Gradle from running an independent task.  A command
-# that a note follows remains unchanged, because the note is about a single CI job.
+# failure of one task does not prevent Gradle from running an independent task.  However,
+# Gradle runs no task at all if it rejects the command line, as when one task does not exist
+# or does not support `--tests`; the prompt tells Claude Code to run each task separately in
+# that case.  A command that a note follows remains unchanged, because the note is about a
+# single CI job.
 combine_gradle_commands() {
   local line key option keys=() tasks=()
   # For each command without its tasks, such as "`A=1 ./gradlew", its lists of tasks and
@@ -9262,8 +9265,13 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
     if [[ $gradle_commands == *"./gradlew --continue "* ]]; then
       continue_context="A command with \`--continue\` runs several tasks that failed in \
 CI.  It runs each task even if another one fails, except a task that depends on one that \
-failed.  To investigate the failure of one task, run only that task, with the same \
-variable assignments and with the \`--tests\` options that follow the task.  "
+failed.  However, Gradle runs none of the tasks if it rejects the command line, as when it \
+reports \"Cannot locate tasks\" or \"Unknown command-line option '--tests'\" for one of the \
+tasks.  If that happens, run each task by its own command, with the same variable \
+assignments and with the \`--tests\` options that follow the task, but omit those options if \
+Gradle rejects them for that task.  To investigate the failure of one task, run only \
+that task, with the same variable assignments and with the \`--tests\` options that \
+follow the task.  "
     fi
     gradle_context="
 
