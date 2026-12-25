@@ -131,8 +131,11 @@
 # and such a variable can hide a failure that occurs only in CI.  The environment also
 # sets GIT_SSH_COMMAND, so that an ssh command that git runs fails rather than prompts
 # for a passphrase or password (see step_env); GIT_SSH_COMMAND keeps the ssh command
-# that git would otherwise run, such as one that core.sshCommand names.  If the shell's program,
-# such as /usr/bin/bash, does not exist on this machine, this runs the program of the
+# that git would otherwise run, such as one that core.sshCommand names.  The environment
+# also sets each Gradle property that the CI configuration sets for the step, such as
+# ORG_GRADLE_PROJECT_jdkTestVersion=25, if this determines its value (see
+# add_step_properties); otherwise, this tells Claude Code that the property is not set.
+# If the shell's program, such as /usr/bin/bash, does not exist on this machine, this runs the program of the
 # same name on the PATH, such as bash.  It reruns every script, even after one fails, so
 # that Claude Code learns of each failure that recurs.  Therefore, the reruns can take
 # as long as 2 hours for each script.  If this receives SIGINT (as on Ctrl-C), SIGTERM,
@@ -174,7 +177,9 @@
 # `gradlew-retry` (from https://github.com/plume-lib/plume-scripts ), which runs
 # `./gradlew` and retries a build whose dependency resolution failed transiently, in an
 # earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.  This
-# runs each distinct pair of a shell and a script only once.  Two shells that differ
+# runs each distinct pair of a shell and a script only once for each distinct set of Gradle
+# properties that the CI configuration sets, so if a job tests on JDK 21 and another job runs
+# the same script to test on JDK 25, this runs the script on each.  Two shells that differ
 # only in the directory of their program, such as "/usr/bin/bash -e {0}" and the shell
 # "bash -e {0}" of step "formatting check", count as the same shell.  Any two shells,
 # neither of which is a login shell or an interactive shell (as `bash -l {0}` and `bash -i
@@ -5671,6 +5676,56 @@ semicolons if they are to different variables, was in effect in CI job \`$job\`:
   printf '%s\n' "\`$assignments${assignments:+ }${gradle_runner}./gradlew $arguments\`${note:+ (but first $note)}"
 }
 
+# Adds to each failed step in file $1, a JSON list in the format that `rerun-failed-ci
+# --failed-steps-file` writes, two keys that describe the Gradle properties that the CI
+# configuration, rather than a script, sets for the step.  $2 is the top-level directory
+# of the working copy.
+#  * "properties" is the assignments whose values config_exports determines, such as
+#    ["ORG_GRADLE_PROJECT_jdkTestVersion=25"], or null if the properties are unknown.
+#  * "undetermined" is the names of the other properties, such as
+#    ["ORG_GRADLE_PROJECT_jdkTestVersion"] for the value "${{ matrix.jdk }}".
+# If the properties of a step are unknown, as for every step of Azure Pipelines in a
+# repository whose CI configuration sets a Gradle property, then the step gets the
+# properties of the failed steps that ran the same script in a job of the same name, such
+# as a job of CircleCI, if there are such steps and they all have the same properties.
+# Each step has the properties that its own CI service sets, even if another CI service has
+# a job of the same name.
+# Returns a nonzero status, and leaves the file unchanged, if `jq` cannot read the file.
+add_step_properties() {
+  local file=$1 toplevel=$2 count i job lines status described="" can_read_yaml=true
+  # config_exports reads the failed step from this file.
+  local failed_steps_file=$tmp_dir/step-properties-step.json
+  count=$(jq 'length' "$file") || return 1
+  # Without the module `yaml`, config_exports returns the same status as when the CI
+  # configuration sets no property.
+  python3 -I -c 'import yaml' 2> /dev/null || can_read_yaml=false
+  for ((i = 0; i < count; i++)); do
+    jq --argjson i "$i" '[.[$i]]' "$file" > "$failed_steps_file" || return 1
+    job=$(jq -r '.[0].job // ""' "$failed_steps_file")
+    status=0
+    lines=$(config_exports "$job" "$toplevel") || status=$?
+    if [ "$status" -eq 1 ] && [ "$can_read_yaml" = true ]; then
+      # No configuration file of the CI service sets a property other than in a script.
+      status=0
+    fi
+    described+=$(jq -n -c --arg lines "$lines" --argjson known "$((status == 0))" '
+      ($lines | split("\n") | map(select(. != ""))) as $all
+      | {properties: (if $known == 1 then [$all[] | select(contains("="))] else null end),
+         undetermined: [$all[] | select(contains("=") | not)]}')$'\n'
+  done
+  jq --slurpfile described <(printf '%s' "$described") '
+    [., $described] | transpose | map(.[0] + .[1])
+    | . as $steps
+    | map(. as $s
+          | if .properties != null then .
+            else ([$steps[]
+                   | select(.job == $s.job and .script == $s.script and .properties != null)
+                   | {properties, undetermined}] | unique) as $same
+              | if ($same | length) == 1 then . + $same[0] else . end
+            end)' "$file" > "$file.properties" \
+    && mv -f "$file.properties" "$file"
+}
+
 # Prints the lines of standard input on one line, separated by ", ".
 comma_separated() {
   awk '{ printf "%s%s", separator, $0; separator = ", " } END { if (NR > 0) { print "" } }'
@@ -6471,7 +6526,11 @@ circleci working_directory .circleci'
   # `reads_startup_files` tests, and the script is one simple command, possibly after some
   # exports, as `simple_script` tests, which every other POSIX shell runs in the same way.
   # Of two pairs that are the same, the object has the shell of the first, and its "hook" is
-  # true if either pair's "hook" is true.
+  # true if either pair's "hook" is true.  Two steps whose "properties" or "undetermined"
+  # (which add_step_properties adds) differ are distinct even if the pairs are the same, as
+  # when one job tests on JDK 21 and another job runs the same script to test on JDK 25,
+  # unless one is the script of step "formatting check", or the "hook" of both is true.
+  # The object has the keys "properties" and "undetermined" of the first of its steps.
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
@@ -6507,17 +6566,20 @@ circleci working_directory .circleci'
       (if $tasks == "" then []
        else [.[] | select(.formatting == "failed")] | unique_by([.job, .url])
          | map({job: .job, url: .url, step: "formatting check", shell: "bash -e {0}",
-                script: ("./gradlew " + $tasks), kind: "task"})
+                script: ("./gradlew " + $tasks), kind: "task",
+                properties: [], undetermined: []})
        end)
       + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
       | reduce .[] as $s ([];
         (map(.script == $s.script
+             and (.kind == "task" or (.hook == true and $s.hook == true)
+                  or (.properties == $s.properties and .undetermined == $s.undetermined))
              and ((.shell | shell_key) == ($s.shell | shell_key)
                   or (($s.script | simple_script)
                       and ([.shell, $s.shell] | any(reads_startup_files) | not))))
          | index(true)) as $i
         | if $i == null
-          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook, lint_diff_note: $s.lint_diff_note}]
+          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook, lint_diff_note: $s.lint_diff_note, properties: $s.properties, undetermined: $s.undetermined}]
           else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
                               elif . == "formatting" and $s.kind == "formatting" then "formatting"
                               else null end)
@@ -6557,6 +6619,7 @@ because a script could change those files."
     || ! jq --arg tasks "$formatting_tasks" \
       'map(select(.formatting != "failed" or $tasks != ""))' \
       "$classified_steps_file" > "$rerun_steps_file" \
+    || ! add_step_properties "$rerun_steps_file" "$toplevel" \
     || ! unknown_steps=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
       "$unrunnable_steps_jq" "$rerun_steps_file") \
     || ! unknown_urls=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
@@ -6650,6 +6713,9 @@ If no failure recurs, change no code."
     local tmpdir_note="" macos_tmpdir lint_diff_note missing_line
     # What this ran, for messages, and the text for Claude Code if this ran only a task.
     local ran task_first_text=""
+    # The Gradle properties that this sets, such as
+    # ("ORG_GRADLE_PROJECT_jdkTestVersion=25"), and text for Claude Code about them.
+    local properties=() properties_note="" undetermined
     kind=$(jq -r '.kind // ""' <<< "$step_json")
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
       skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
@@ -6727,6 +6793,23 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
       else
         echo "$PROGRAM: rerunning failed step \"$step\" of $jobs:" >&2
       fi
+      if [ "$hook" != true ]; then
+        mapfile -t properties < <(jq -r '.properties // [] | .[]' <<< "$step_json")
+        undetermined=$(jq -r '.undetermined | map("`\(.)`") | join(", ")' <<< "$step_json")
+        if [ "${#properties[@]}" -gt 0 ]; then
+          properties_note=", to which it added the Gradle properties that the CI configuration \
+sets for the step, \`${properties[*]}\`"
+          echo "$PROGRAM: this sets ${properties[*]}, as the CI configuration does:" >&2
+        fi
+        if [ -n "$undetermined" ]; then
+          properties_note+=", but without these Gradle properties, whose values in CI \
+\`fix-ci\` could not determine:  $undetermined"
+        elif jq -e '.properties == null' <<< "$step_json" > /dev/null; then
+          properties_note+=", but without any Gradle property that the CI configuration sets, \
+such as the version of the JDK that runs the tests, because \`fix-ci\` could not determine \
+which it sets"
+        fi
+      fi
       cat "$script_file" >&2
       echo >&2
       start_seconds=$SECONDS
@@ -6738,7 +6821,8 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
           touch "$rerun_steps_marker"
         fi
       fi
-      run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" "${command[@]}"
+      run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" \
+        "${properties[@]}" "${command[@]}"
       status=$?
       if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
         && missing_line=$(missing_program_line "$step_output_file"); then
@@ -6811,7 +6895,7 @@ The task's exit status was $status$timeout_note.  File $step_output_file holds i
     fi
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 ${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
-script, in an environment that holds $step_env_description${tmpdir_note}.  The script${script_note} was:
+script, in an environment that holds $step_env_description${properties_note}${tmpdir_note}.  The script${script_note} was:
 
 $(< "$script_file")
 
