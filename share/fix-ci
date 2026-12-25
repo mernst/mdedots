@@ -763,6 +763,17 @@
 # To determine whether to suggest a pull request, this reads at most MAX_COMPARED_JOB_LOGS
 # more of its logs.  It runs Claude Code anyway.
 #
+# This does not suggest a pull request in either of these cases:
+#  * `rerun-failed-ci` says that the job failed the same way, or possibly the same way, on
+#    the default branch.  Then the fix belongs in the default branch.  That branch can have
+#    the line but not the commit that last changed it, as after a squash-and-merge.
+#  * This pull request's branch started at the head of the other one's branch, the other
+#    one's branch then gained commits that this pull request's branch has not merged, and
+#    the other one's branch is not this pull request's base branch.  Then the commit
+#    history does not show which of the two pull requests builds on the other.  This still
+#    lists the other pull request for Claude Code, as one whose branch contains some of
+#    this pull request's own commits.
+#
 # Claude Code can also look at other pull requests on its own, as to check whether a job
 # fails there too.  Whoever controls a pull request can put instructions in its text or its
 # CI logs, and Claude Code runs without permission checks.  So this tells Claude Code which
@@ -2253,7 +2264,9 @@ other_prs_context=""
 
 # The numbers, such as "#2085" or "#2085, #2091", of the other open pull requests with
 # commits that HEAD contains from which an error of this pull request probably comes, as
-# has_origin_of_error determines.  If one of them builds on another, the other is first.
+# has_origin_of_error determines.  This ignores an error of a job that
+# default_branch_failures reports.  If one of the pull requests builds on another, the
+# other is first.
 # The empty string if there is no such pull request.
 prerequisites_to_fix=""
 
@@ -2273,7 +2286,7 @@ prerequisites_to_fix=""
 # $1: the other pull request's number
 # $2: the other pull request's head commit
 # $3: the other pull request's own commits, as own_commits prints them
-# $4: the output of failed_lines for this pull request
+# $4: the errors to consider, as failed_lines prints them for this pull request
 has_origin_of_error() {
   local line job commit jobs="" lines=""
   # Select the errors whose lines come from the other pull request.
@@ -2324,7 +2337,7 @@ has_origin_of_error() {
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local refs default_oid head_oid own prs pr_heads missing jobs lines evidence suggestion=""
+  local refs default_oid head_oid own prs pr_heads missing jobs lines origin_lines evidence suggestion=""
   local number oid trusted base other other_own contained shown note line
   local omit_prerequisites=false edges="" dependents="" prerequisites=""
   # The commits such that this names no line that one of their ancestors last changed.
@@ -2383,6 +2396,10 @@ set_other_prs_context() {
     shared_oids+=("$pr_base_oid")
   fi
   lines=$(failed_lines "$rerun_output" "${shared_oids[@]}")
+  # The best place to fix a failure of the default branch is not another pull request.
+  origin_lines=$(failed_lines \
+    "$(grep -v -x -F -f <(default_branch_failures "$rerun_output") <<< "$rerun_output")" \
+    "${shared_oids[@]}")
   head_oid=$(git rev-parse HEAD)
   own=$(own_commits "$head_oid" "$pr_base_oid" "$default_oid" "$pr_heads")
   if only_own_commits_since_success "$own"; then
@@ -2420,7 +2437,7 @@ set_other_prs_context() {
     line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
     if [ -n "${prerequisite_oids[$number]}" ]; then
       prerequisite_lines[$number]=$line
-      if [ "$trusted" = true ] && has_origin_of_error "$number" "$oid" "$other_own" "$lines"; then
+      if [ "$trusted" = true ] && has_origin_of_error "$number" "$oid" "$other_own" "$origin_lines"; then
         is_origin[$number]=true
       fi
     else

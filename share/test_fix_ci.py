@@ -4083,6 +4083,7 @@ class OtherPrsContextTest(unittest.TestCase):
             PROGRAM=fix-ci
             rerun_output=$RERUN_OUTPUT
             {variable_assignment("not_transient_line_re")}
+            {variable_assignment("default_branch_failure_line_re")}
             other_prs_context="" prerequisites_to_fix=""
             pr_base_url=file://{self.base_repository}
             pr_base_oid={base_oid}
@@ -4096,6 +4097,7 @@ class OtherPrsContextTest(unittest.TestCase):
               echo "; there, $2 failed$suffix"
             }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {function_definition("default_branch_failures")}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
             {function_definition("only_own_commits_since_success")}
@@ -4440,6 +4442,37 @@ class OtherPrsContextTest(unittest.TestCase):
         )
         # The order is arbitrary.
         self.assertEqual(sorted(numbers.split(", ")), ["#12", "#20"])
+
+    def test_prerequisites_to_fix_default_branch_failure(self):
+        """No prerequisite is suggested for an error of a job that fails on the default branch."""
+        self.create_branch("landed")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("first", start="landed")
+        self.create_branch("feature", start="first")
+        # The default branch has the line but not the commit, as after a squash-and-merge.
+        self.git("checkout", "-q", "main")
+        self.commit_file("a\n  bad();\nc", "Land the pull request of branch landed")
+        self.git("checkout", "-q", "feature")
+        rerun_output = self.rerun_output(commit, self.git("rev-parse", "HEAD"))
+        on_main = "\n    on main, the latest lint "
+        end = " (commit 6acf662bd, 2026-12-19)"
+        same_way = f"{on_main}failed the same way{end}"
+        # Job "test" has an error at the same line, and it does not fail on the default branch.
+        other_job = "\n" + rerun_output.splitlines()[1].replace("  lint:", "  test:")
+        for suffix, expected in [
+            (same_way, []),
+            (f"{on_main}failed, possibly in the same way{end}", []),
+            (f"{on_main}failed in a different way{end}", [7]),
+            (f"{on_main}succeeded{end}", [7]),
+            (same_way + other_job, [7]),
+        ]:
+            with self.subTest(suffix=suffix):
+                self.assert_prerequisites_to_fix(
+                    expected,
+                    PullRequest(7, "first"),
+                    rerun_output=rerun_output + suffix,
+                    same_errors={7: "error: bad"},
+                )
 
     def test_failing_line_with_path(self):
         """The path that `rerun-failed-ci` gives, not the name in the error, finds the line."""
