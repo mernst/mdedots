@@ -32,6 +32,9 @@ CIRCLECI_CONFIG = ".circleci/config.yml"
 GITHUB_WORKFLOW = ".github/workflows/test.yml"
 """The path of a GitHub Actions workflow, relative to the top-level directory."""
 
+PROPERTY = "ORG_GRADLE_PROJECT_v"
+"""The environment variable that sets the Gradle property "v"."""
+
 FAILED_STEP: dict[str, str | None] = {
     "job": "test",
     "url": "https://github.com/ORG/REPO/actions/runs/123/job/456",
@@ -2729,6 +2732,9 @@ class DistinctStepsTest(unittest.TestCase):
         script: str,
         azure_shell: str = "/usr/bin/bash {0}",
         circleci_shell: str = "/bin/bash -eo pipefail {0}",
+        *,
+        hook: bool = False,
+        circleci_properties: list[str] | None = None,
     ) -> list[list[str]]:
         """Return the jobs that share each run of a script that two jobs ran.
 
@@ -2736,6 +2742,9 @@ class DistinctStepsTest(unittest.TestCase):
             script: the script of the failed step of job "azure" and of job "circleci"
             azure_shell: the shell of the failed step of job "azure"
             circleci_shell: the shell of the failed step of job "circleci"
+            hook: true if both failed steps ran the hooks of a git hook framework
+            circleci_properties: the Gradle properties of job "circleci", or None if they are
+                unknown, as those of job "azure" are
 
         Returns:
             the names of the jobs that share each run
@@ -2745,8 +2754,20 @@ class DistinctStepsTest(unittest.TestCase):
         )
         assert match is not None
         steps = [
-            {"job": job, "url": job, "step": "Run", "shell": shell, "script": script}
-            for job, shell in (("azure", azure_shell), ("circleci", circleci_shell))
+            {
+                "job": job,
+                "url": job,
+                "step": "Run",
+                "shell": shell,
+                "script": script,
+                "hook": hook,
+                "properties": properties,
+                "undetermined": [],
+            }
+            for job, shell, properties in (
+                ("azure", azure_shell, None),
+                ("circleci", circleci_shell, circleci_properties),
+            )
         ]
         output = subprocess.run(
             ["jq", "-c", "--arg", "tasks", "", match.group(1)],
@@ -2793,6 +2814,18 @@ class DistinctStepsTest(unittest.TestCase):
                     self.assertEqual(
                         self.distinct_jobs(script, shell, f"/bin/{shell}"), [["azure", "circleci"]]
                     )
+
+    def test_properties(self):
+        """Steps with different Gradle properties differ, unless they run git hooks."""
+        for hook, expected in (
+            (False, [["azure"], ["circleci"]]),
+            (True, [["azure", "circleci"]]),
+        ):
+            with self.subTest(hook=hook):
+                jobs = self.distinct_jobs(
+                    "./gradlew build", hook=hook, circleci_properties=["ORG_GRADLE_PROJECT_v=25"]
+                )
+                self.assertEqual(jobs, expected)
 
     def test_no_startup_files(self):
         """An option that only resembles `-l` or `-i` does not make a shell differ from others."""
@@ -3135,6 +3168,7 @@ UPSTREAM_MERGE_PROGRAMS = {
     "claude": """
         #!/usr/bin/env bash
         echo "CLAUDE RUNS"
+        echo "DISABLE_REAP=${CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP-unset}"
         printf '%s\n' "$@"
         """,
 }
@@ -3192,6 +3226,7 @@ class UpstreamMergeTest(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "t@example.com",
         }
         self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        self.environment.pop("CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", None)
         self.git("init", "-q", "--bare", "-b", "main", "remote", cwd=self.directory)
         self.git("init", "-q", "-b", "main", "repo", cwd=self.directory)
         self.git("remote", "add", "origin", str(self.directory / "remote"))
@@ -3344,6 +3379,48 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
 
+    def run_claude(self) -> str:
+        """Run fix-ci on a pull request with a failure that only Claude Code can fix.
+
+        Returns:
+            everything that fix-ci prints, including what the stub of `claude` prints
+        """
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output="  test: not transient; failed tests: ATest\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        return output
+
+    def add_build_slot(self) -> None:
+        """Put on the PATH a stub of `build-slot` that runs its arguments immediately."""
+        build_slot = self.programs / "build-slot"
+        build_slot.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        build_slot.chmod(0o755)
+
+    def test_background_builds_with_build_slot(self):
+        """Claude Code does not stop a background build when memory is low, given `build-slot`."""
+        self.add_build_slot()
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=1\n", output)
+        self.assertIn("as `build-slot COMMAND`", output)
+        self.assertIn("Stop each background process", output)
+
+    def test_background_builds_without_build_slot(self):
+        """Without `build-slot`, Claude Code's own protection against low memory remains."""
+        output = self.run_claude()
+        self.assertIn("\nDISABLE_REAP=unset\n", output)
+        self.assertNotIn("as `build-slot COMMAND`", output)
+
+    def test_background_builds_with_user_setting(self):
+        """fix-ci does not override the user's own setting, even an empty one."""
+        self.add_build_slot()
+        self.environment["CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"] = ""
+        self.assertIn("\nDISABLE_REAP=\n", self.run_claude())
+
     def test_worktree_for_each_jdk(self):
         """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
         output = self.run_fix_ci(
@@ -3439,6 +3516,51 @@ class UpstreamMergeTest(unittest.TestCase):
     def test_transient_failure_that_recurs(self):
         """Claude Code runs if a transient failure, not of a runner, reached the limit on runs."""
         output = self.run_on_runner_failure({"c.py": "pretty"}, OnlyRunnerFailuresTest.RECURS)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def run_with_java_home(self, *, has_gradlew: bool, has_java: bool) -> str:
+        """Run fix-ci, with JAVA_HOME set, on a pull request whose job "build" fails.
+
+        Args:
+            has_gradlew: True if the repository has an executable `gradlew`
+            has_java: True if JAVA_HOME contains an executable `bin/java`
+
+        Returns:
+            everything that fix-ci prints
+        """
+        java_home = self.directory / "jdk"
+        self.environment["JAVA_HOME"] = str(java_home)
+        if has_java:
+            java = java_home / "bin" / "java"
+            java.parent.mkdir(parents=True)
+            java.touch(0o755)
+        if has_gradlew:
+            (self.toplevel / "gradlew").touch(0o755)
+        return self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+
+    def test_java_home_without_java(self):
+        """Claude Code does not run, and nothing is merged, if `gradlew` cannot run `java`."""
+        output = self.run_with_java_home(has_gradlew=True, has_java=False)
+        self.assertIn(f"JAVA_HOME is {self.directory}/jdk, but", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
+
+    def test_java_home_with_java(self):
+        """Claude Code runs if JAVA_HOME contains `java`."""
+        output = self.run_with_java_home(has_gradlew=True, has_java=True)
+        self.assertNotIn("JAVA_HOME is", output)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_java_home_without_gradlew(self):
+        """Claude Code runs, whatever JAVA_HOME is, if the repository has no `gradlew`."""
+        output = self.run_with_java_home(has_gradlew=False, has_java=False)
+        self.assertNotIn("JAVA_HOME is", output)
         self.assertIn("CLAUDE RUNS", output)
 
     STOPPED = "failed the same way on the default branch, as rerun-failed-ci's output above shows"
@@ -4089,6 +4211,124 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertIn("run 1\n", output)
                 self.assertNotIn("run 2\n", output)
                 self.assertIn(f"That command {result}.", output)
+
+
+class StepPropertiesTest(unittest.TestCase):
+    """Tests of add_step_properties and of how rerun_failed_steps uses it."""
+
+    CIRCLECI_URL = "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/W/jobs"
+    """The URL of the jobs of a CircleCI workflow, without a job's number."""
+
+    AZURE_URL = "https://dev.azure.com/ORG/PROJECT/_build/results"
+    """The URL of an Azure Pipelines build."""
+
+    def rerun_failed_steps(
+        self, versions: Mapping[str, str | None], steps: list[tuple[str, str]]
+    ) -> str:
+        """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
+
+        Args:
+            versions: the value to which the CircleCI configuration sets the Gradle property "v"
+                in each job, indexed by the job's name, or None if it does not set the property
+            steps: the name and the URL of the job of each failed step
+
+        Returns:
+            everything that the function prints, followed by its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            jobs = {
+                name: {
+                    **({} if version is None else {"environment": {PROPERTY: version}}),
+                    "steps": [{"run": {"name": "Run", "command": "./test.sh"}}],
+                }
+                for name, version in versions.items()
+            }
+            write_files(
+                toplevel,
+                {
+                    # JSON is a subset of YAML.
+                    CIRCLECI_CONFIG: json.dumps({"jobs": jobs}),
+                    # Azure Pipelines sets the property, but fix-ci does not determine its value.
+                    ".azure/jobs.yml": f"{PROPERTY}: 8",
+                    "test.sh": f'#!/bin/sh\necho "v is ${{{PROPERTY}-unset}}"\nexit 1',
+                },
+            )
+            (toplevel / "test.sh").chmod(0o755)
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            failed_steps = [
+                {
+                    "job": job,
+                    "url": f"{url}/{i}",
+                    "step": "Run",
+                    "shell": "bash {0}",
+                    "script": "./test.sh",
+                }
+                for i, (job, url) in enumerate(steps)
+            ]
+            report = "\n".join(f"  {job}: not transient" for job, _ in steps)
+            status, output = run_rerun_failed_steps(directory, toplevel, failed_steps, report)
+            self.assertEqual(9, status, output)
+            return output
+
+    def printed_versions(self, output: str) -> list[str]:
+        """Return the value of the property in each run of the script, in order.
+
+        Args:
+            output: the output of rerun_failed_steps
+
+        Returns:
+            each value, or "unset" for a run without the property
+        """
+        before_text_for_claude = output.partition("Before you started, ")[0]
+        return re.findall(r"^v is (.*)$", before_text_for_claude, re.MULTILINE)
+
+    def test_sets_property(self) -> None:
+        """A rerun has the property that the CI configuration sets for the job."""
+        output = self.rerun_failed_steps({"jdk25": "25"}, [("jdk25", self.CIRCLECI_URL)])
+        self.assertEqual(["25"], self.printed_versions(output))
+        self.assertIn(f"the CI configuration sets for the step, `{PROPERTY}=25`", output)
+
+    def test_different_values(self) -> None:
+        """A script runs once for each value of the property, not once for each job."""
+        output = self.rerun_failed_steps(
+            {"a21": "21", "a25": "25", "b25": "25"},
+            [(job, self.CIRCLECI_URL) for job in ("a21", "a25", "b25")],
+        )
+        self.assertEqual(["21", "25"], self.printed_versions(output))
+        self.assertIn("of these CI jobs failed:  a25, b25.", output)
+
+    def test_no_property(self) -> None:
+        """If CI sets no property, the rerun has none, and the text does not mention any."""
+        output = self.rerun_failed_steps({"a": None}, [("a", self.CIRCLECI_URL)])
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertNotIn("Gradle propert", output)
+
+    def test_same_job_of_other_service(self) -> None:
+        """A job whose properties are unknown has those of the job of the same name."""
+        for urls in ((self.AZURE_URL, self.CIRCLECI_URL), (self.CIRCLECI_URL, self.AZURE_URL)):
+            with self.subTest(urls=urls):
+                output = self.rerun_failed_steps({"jdk25": "25"}, [("jdk25", url) for url in urls])
+                self.assertEqual(["25"], self.printed_versions(output))
+
+    def test_unknown_properties(self) -> None:
+        """If the properties are unknown, the text for Claude Code says so."""
+        output = self.rerun_failed_steps({"jdk25": "25"}, [("jdk21", self.AZURE_URL)])
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn("`fix-ci` could not determine which it sets", output)
+
+    def test_undetermined_value(self) -> None:
+        """If the value of a property is unknown, the text for Claude Code names the property."""
+        output = self.rerun_failed_steps({"a": "<< parameters.v >>"}, [("a", self.CIRCLECI_URL)])
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn(f"`fix-ci` could not determine:  `{PROPERTY}`", output)
 
 
 class CoverageGoalsFromCiTest(unittest.TestCase):
