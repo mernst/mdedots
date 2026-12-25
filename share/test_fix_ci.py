@@ -3239,6 +3239,34 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
 
+    def test_worktree_for_each_jdk(self):
+        """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  build: not transient; Gradle task :test failed\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("use a separate worktree for each version", output)
+        # Without this advice, Claude Code could test its fix at the commit before the fix.
+        self.assertIn("run `git -C WORKTREE checkout --detach COMMIT`", output)
+
+    def test_worktree_for_each_jdk_if_job_not_run(self):
+        """The prompt says to use a worktree for each JDK version, if some job did not run."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  test-jdk25: not transient; error: cannot find symbol\n"
+            "  Not run, because test-jdk25 did not succeed: test-jdk17, test-jdk21\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("To reproduce a failure of a Gradle task", output)
+        self.assertIn("use a separate worktree for each version", output)
+
     def test_service_outage(self):
         """Claude Code does not run, and nothing is merged, if a service outage failed the jobs."""
         output = self.run_fix_ci(
