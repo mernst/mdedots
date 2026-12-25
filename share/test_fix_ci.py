@@ -2544,8 +2544,13 @@ UPSTREAM_MERGE_PROGRAMS = {
         #!/usr/bin/env bash
         # Reports the failed jobs and steps that environment variables hold.
         if [ "$1" = --help ]; then
-          echo "--exit-5-if-blocked --failed-steps-file"
+          echo "--exit-5-if-blocked --exit-7-if-outage --failed-steps-file"
           exit
+        fi
+        if [[ " $* " == *" --exit-7-if-outage "* && $RERUN_OUTPUT == *"service outage"* \
+          && $RERUN_OUTPUT != *"not transient"* ]]; then
+          printf '%s' "$RERUN_OUTPUT"
+          exit 7
         fi
         while [ "$1" != --failed-steps-file ]; do shift; done
         printf '%s' "$FAILED_STEPS" > "$2"
@@ -2573,6 +2578,7 @@ UPSTREAM_MERGE_PROGRAMS = {
     "claude": """
         #!/usr/bin/env bash
         echo "CLAUDE RUNS"
+        printf '%s\n' "$@"
         """,
 }
 """Stubs of the programs that fix-ci runs, indexed by the program's name."""
@@ -2766,6 +2772,44 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("did not commit the changes of hook ruff-format", output)
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
+
+    def test_service_outage(self):
+        """Claude Code does not run, and nothing is merged, if a service outage failed the jobs."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"config.txt": "good"},
+            ci_diff_files="",
+            rerun_output="  build: transient, service outage: API temporarily offline\n",
+        )
+        self.assertIn("rerun-failed-ci --after-outage", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
+
+    def test_service_outage_and_other_failure(self):
+        """The prompt says to rerun no job that an outage failed, if another job needs a fix."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  lint: transient, service outage: API temporarily offline\n"
+            + self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("Do not rerun a job that a service outage made fail", output)
+
+    def test_no_service_outage(self):
+        """The prompt does not mention a service outage if no job failed because of one."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("service outage", output)
 
     def test_merge_fixes_other_job(self):
         """Claude Code does not run if the merge fixed each job other than the hook's."""

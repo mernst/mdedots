@@ -14,10 +14,15 @@
 # pull request is blocked by an open prerequisite, `rerun-failed-ci` reruns no job of it,
 # because `cancel-blocked-ci` deliberately cancels its CI jobs; and if `rerun-failed-ci`
 # examined every failed or cancelled check and found no job that failed for a
-# non-transient reason, this exits too.
+# non-transient reason, this exits too.  Likewise, if a job failed because of the outage of
+# a service, such as Adoptium's API, and no job failed for a non-transient reason, this
+# exits without a rerun, because a rerun would fail too until the outage ends; after it
+# ends, run `rerun-failed-ci --after-outage`.  (With a version of `rerun-failed-ci` that
+# lacks `--exit-7-if-outage`, this runs Claude Code for such a failure.)
 # Otherwise, this runs Claude Code to fix the failure, commit, and push, and gives it the
 # output of `rerun-failed-ci`; for a blocked pull request, this tells Claude Code to
-# rerun no job.  However, if some check is still running, this runs Claude
+# rerun no job; and if a service outage made some job fail, this tells Claude Code not to
+# rerun that job.  However, if some check is still running, this runs Claude
 # Code only if `rerun-failed-ci` reported that some job did not fail transiently, because
 # such a job needs a fix whatever the running checks conclude; otherwise, this exits, so
 # that Claude Code does not act on incomplete CI results, and you can run this command
@@ -8268,6 +8273,10 @@ if command -v rerun-failed-ci > /dev/null; then
   if grep -q -e --exit-6-if-no-pr <<< "$rerun_help"; then
     no_pr_option=(--exit-6-if-no-pr)
   fi
+  outage_option=()
+  if grep -q -e --exit-7-if-outage <<< "$rerun_help"; then
+    outage_option=(--exit-7-if-outage)
+  fi
   failed_steps_option=()
   if grep -q -e --failed-steps-file <<< "$rerun_help"; then
     failed_steps_file=$tmp_dir/failed-steps.json
@@ -8278,7 +8287,8 @@ if command -v rerun-failed-ci > /dev/null; then
   # a new CI run, so rerunning the jobs that failed transiently would waste CI time.
   # Show the output as it is printed, and also keep it for Claude.
   rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
-    --exit-5-if-blocked "${no_pr_option[@]}" "${failed_steps_option[@]}" 2>&1 \
+    --exit-5-if-blocked "${no_pr_option[@]}" "${outage_option[@]}" \
+    "${failed_steps_option[@]}" 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -8291,6 +8301,14 @@ if command -v rerun-failed-ci > /dev/null; then
   fi
   if [ "$status" -eq 5 ]; then
     echo "$PROGRAM: the pull request is blocked by an open prerequisite, and rerun-failed-ci found no job that failed for a non-transient reason." >&2
+    if grep -q -x pending <<< "$checks"; then
+      echo "Some CI checks are still running; run $PROGRAM again after the CI finishes." >&2
+    fi
+    exit 0
+  fi
+  if [ "$status" -eq 7 ]; then
+    echo "$PROGRAM: a service outage made some CI job fail, and rerun-failed-ci found no job that failed for a non-transient reason." >&2
+    echo "After the outage ends, run:  rerun-failed-ci --after-outage" >&2
     if grep -q -x pending <<< "$checks"; then
       echo "Some CI checks are still running; run $PROGRAM again after the CI finishes." >&2
     fi
@@ -8326,6 +8344,19 @@ transient."
 The pull request is blocked by an open prerequisite, so \`cancel-blocked-ci\` cancels \
 its CI jobs, and it would cancel any rerun too.  Rerun no job, and do not try to fix a \
 job that was cancelled; fix only the failures that are not transient."
+  fi
+  # Text about the jobs that a service outage made fail, from lines of the output of
+  # `rerun-failed-ci` such as "  build: transient, service outage: <title>Adoptium API
+  # temporarily offline</title>", or the empty string if there is no such line.
+  outage_context=""
+  if grep -q "^  .*: transient, service outage: " "$output_file"; then
+    outage_context="
+
+A service outage made some CI job fail:  \`rerun-failed-ci\` names each such job in a \
+line that contains \"transient, service outage:\".  Do not rerun a job that a service \
+outage made fail, because the rerun would fail too until the outage ends, and do not \
+change code to work around the outage.  When you finish, tell me to run \
+\`rerun-failed-ci --after-outage\` after the outage ends."
   fi
   # Text about the CircleCI jobs that did not run because a job that they require failed,
   # from lines of the output of `rerun-failed-ci` such as "  Not run, because
@@ -8530,7 +8561,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
+to recognize it.${blocked_context}${outage_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
