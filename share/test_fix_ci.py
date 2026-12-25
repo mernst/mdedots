@@ -972,7 +972,7 @@ class DefaultBranchFailureTest(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                f"PROGRAM=fix-ci\nrerun_output=$1\n{definitions}{script}",
+                f"PROGRAM=fix-ci\nfix_default_branch=false\nrerun_output=$1\n{definitions}{script}",
                 "bash",
                 rerun_output,
             ],
@@ -1030,6 +1030,46 @@ class DefaultBranchFailureTest(unittest.TestCase):
         output = self.COMPILE + "  lint: transient; Connection reset by peer\n" + self.SAME_WAY
         self.assertEqual(self.default_branch_failures(output), "")
 
+    def stop(self, setup: str = "") -> str:
+        """Return what stop_if_only_default_branch_failures prints.
+
+        Args:
+            setup: shell commands to run just before the function
+
+        Returns:
+            the messages of the function, and "RETURNED" if it returned rather than exiting
+        """
+        return self.run_shell(
+            ("stop_if_only_default_branch_failures",),
+            "checks=fail\nonly_default_branch_failures=true\ncovgoals_context=\n"
+            "pull_upstream_context=\nci_tested_commit=\n"
+            "git_operation_in_progress() { return 1; }\n"
+            f"{setup}\nstop_if_only_default_branch_failures\necho RETURNED",
+            "",
+        )
+
+    def test_stop(self):
+        """fix-ci stops if every non-transient failure is confirmed to occur on master."""
+        stopped = self.stop()
+        self.assertNotIn("RETURNED", stopped)
+        self.assertIn("failed the same way on the default branch", stopped)
+        self.assertIn("fix-ci --fix-default-branch", stopped)
+        self.assertNotIn("still running", stopped)
+        self.assertIn("Some CI checks are still running", self.stop("checks=$'fail\\npending'"))
+
+    def test_do_not_stop(self):
+        """fix-ci does not stop if a failure needs a fix or Claude Code has other work to do."""
+        for setup in (
+            "only_default_branch_failures=false",
+            "fix_default_branch=true",
+            "covgoals_context='Update the goals.'",
+            "pull_upstream_context='Finish the merge.'",
+            "ci_tested_commit=3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d",
+            "git_operation_in_progress() { return 0; }",
+        ):
+            with self.subTest(setup=setup):
+                self.assertEqual(self.stop(setup), "RETURNED\n")
+
     def reformat(self, rerun_output: str) -> str:
         """Return what reformat_and_push prints when nothing but the failures can stop it.
 
@@ -1054,8 +1094,8 @@ class DefaultBranchFailureTest(unittest.TestCase):
         self.assertIn("REACHED", self.reformat(self.SPOTLESS + self.COMPILE + self.SAME_WAY))
         for output in (
             self.SPOTLESS + self.POSSIBLY_SAME_WAY,
-            # The hook of a GitHub Actions job, which rerun-failed-ci does not compare, can
-            # report the same violation.
+            # The hook of a job that rerun-failed-ci did not compare can report the same
+            # violation.
             self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK,
         ):
             with self.subTest(output=output):
@@ -1090,7 +1130,7 @@ class DefaultBranchFailureTest(unittest.TestCase):
 
     def test_rewrap_long_lines(self):
         """rewrap_long_lines stops only if a hook also fails on the default branch."""
-        # A GitHub Actions job, which rerun-failed-ci does not compare to the default branch.
+        # A job that rerun-failed-ci did not compare to the default branch.
         prek = "  prek: not transient; failed hooks: markdownlint-cli2\n"
         self.assertIn("REACHED", self.rewrap(prek))
         self.assertIn("REACHED", self.rewrap(self.COMPILE + self.SAME_WAY + prek))
@@ -2952,7 +2992,8 @@ UPSTREAM_MERGE_PROGRAMS = {
         #!/usr/bin/env bash
         # Reports the failed jobs and steps that environment variables hold.
         if [ "$1" = --help ]; then
-          echo "--exit-5-if-blocked --exit-7-if-outage --failed-steps-file"
+          echo "--exit-5-if-blocked --exit-7-if-outage --exit-8-if-default-branch-fails"
+          echo "--failed-steps-file"
           exit
         fi
         if [[ " $* " == *" --exit-7-if-outage "* && $RERUN_OUTPUT == *"service outage"* \
@@ -2960,10 +3001,15 @@ UPSTREAM_MERGE_PROGRAMS = {
           printf '%s' "$RERUN_OUTPUT"
           exit 7
         fi
+        status=4
+        if [[ " $* " == *" --exit-8-if-default-branch-fails "* && $ONLY_DEFAULT_BRANCH_FAILURES ]]
+        then
+          status=8
+        fi
         while [ "$1" != --failed-steps-file ]; do shift; done
         printf '%s' "$FAILED_STEPS" > "$2"
         printf '%s' "$RERUN_OUTPUT"
-        exit 4
+        exit "$status"
         """,
     "git-pull-upstream": """
         #!/usr/bin/env bash
@@ -3086,15 +3132,21 @@ class UpstreamMergeTest(unittest.TestCase):
         upstream: dict[str, str],
         ci_diff_files: str,
         rerun_output: str = HOOK_LINE,
+        *options: str,
+        only_default_branch_failures: bool = False,
     ) -> str:
         """Run fix-ci on a pull request.
 
         Args:
             base: the files that differ from FILES where the pull request's branch starts
             feature: the files that the pull request changes
-            upstream: the files that the default branch changes after the pull request's CI run
+            upstream: the files that the default branch changes after the pull request's CI run,
+                or an empty map if the default branch does not change
             ci_diff_files: the files that the hook modified in CI, separated by spaces
             rerun_output: the output of `rerun-failed-ci`
+            options: the command-line arguments of fix-ci
+            only_default_branch_failures: True if `rerun-failed-ci` reports, by its exit status,
+                that each failure also occurs on the default branch
 
         Returns:
             everything that fix-ci prints, which contains "CLAUDE RUNS" if it runs Claude Code
@@ -3102,9 +3154,10 @@ class UpstreamMergeTest(unittest.TestCase):
         self.push_commit("main", self.FILES | base)
         self.git("checkout", "-q", "-b", "feature")
         self.push_commit("feature", feature)
-        self.git("checkout", "-q", "main")
-        self.push_commit("main", upstream)
-        self.git("checkout", "-q", "feature")
+        if upstream:
+            self.git("checkout", "-q", "main")
+            self.push_commit("main", upstream)
+            self.git("checkout", "-q", "feature")
         job_url = "https://github.com/ORG/REPO/actions/runs/1/job"
         steps = [
             {
@@ -3126,12 +3179,13 @@ class UpstreamMergeTest(unittest.TestCase):
                 }
             )
         return subprocess.run(
-            ["bash", FIX_CI],
+            ["bash", FIX_CI, *options],
             check=False,
             cwd=self.toplevel,
             env=self.environment
             | {
                 "CI_DIFF_FILES": ci_diff_files,
+                "ONLY_DEFAULT_BRANCH_FAILURES": "true" if only_default_branch_failures else "",
                 "FAILED_STEPS": json.dumps(steps),
                 "RERUN_OUTPUT": rerun_output,
             },
@@ -3218,6 +3272,61 @@ class UpstreamMergeTest(unittest.TestCase):
         )
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("service outage", output)
+
+    STOPPED = "failed the same way on the default branch, as rerun-failed-ci's output above shows"
+    """Part of what fix-ci prints when it stops because of failures of the default branch."""
+
+    def run_on_default_branch_failure(self, upstream: dict[str, str], *options: str) -> str:
+        """Run fix-ci on a pull request whose only failure also occurs on the default branch.
+
+        Args:
+            upstream: as for run_fix_ci
+            options: as for run_fix_ci
+
+        Returns:
+            everything that fix-ci prints
+        """
+        return self.run_fix_ci(
+            {},
+            {"d.py": "pretty"},
+            upstream,
+            "",
+            self.BUILD_LINE + DefaultBranchFailureTest.SAME_WAY,
+            *options,
+            only_default_branch_failures=True,
+        )
+
+    def test_default_branch_failure(self):
+        """Claude Code does not run if the default branch is still broken and has not changed."""
+        output = self.run_on_default_branch_failure({})
+        self.assertIn(self.STOPPED, output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_message(), "Change feature", output)
+
+    def test_default_branch_failure_fixed_upstream(self):
+        """A fix that landed on the default branch is merged, whatever its latest CI build says."""
+        output = self.run_on_default_branch_failure({"config.txt": "good"})
+        self.assertNotIn(self.STOPPED, output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual(self.pushed_file("config.txt"), "good", output)
+
+    def test_default_branch_failure_recurs_after_merge(self):
+        """Claude Code runs if the default branch changed but the failure recurs on HEAD."""
+        output = self.run_on_default_branch_failure({"c.py": "pretty"})
+        self.assertNotIn(self.STOPPED, output)
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("do not fix it in this pull request", output)
+
+    def test_fix_default_branch(self):
+        """With --fix-default-branch, Claude Code is told to fix the default branch's failure."""
+        output = self.run_on_default_branch_failure({}, "--fix-default-branch", "--verbose")
+        self.assertNotIn(self.STOPPED, output)
+        prompt = output.partition("CLAUDE RUNS")[2]
+        self.assertIn("This pull request is meant to fix the default branch", prompt)
+        self.assertNotIn("do not fix it in this pull request", prompt)
+        # Only the other option is passed to Claude Code.
+        self.assertIn("\n--verbose\n", prompt)
+        self.assertNotIn("--fix-default-branch", prompt)
 
     def test_merge_fixes_other_job(self):
         """Claude Code does not run if the merge fixed each job other than the hook's."""
