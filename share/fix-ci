@@ -755,10 +755,13 @@
 # the directory where the task runs, because each of these can make the task's tests fail.
 # To edit files or commit during a long task, Claude Code is to run the task in a separate
 # worktree and to read the task's test reports there.  A commit hook is then permitted to
-# run a build during the task.  Claude Code is also to use a separate worktree for each JDK
-# version on which it runs tests, because a test on an older JDK can fail to read a class
-# file that a test on a newer JDK left behind.  Each command runs `./gradlew` under
-# `build-slot` if `build-slot` is on the PATH.
+# run a build during the task.  Each command runs `./gradlew` under `build-slot` if
+# `build-slot` is on the PATH.
+#
+# When this tells Claude Code to run a Gradle task, or to check a fix in the configuration
+# of each CI job that did not run, it also tells Claude Code to use a separate worktree for
+# each JDK version on which it runs tests, because a test on an older JDK can fail to read
+# a class file that a test on a newer JDK left behind.
 #
 # If the repository has a jtreg test suite, and the `jtreg` on the PATH is so old that it
 # cannot run tests in `-agentvm` mode with JDK 18 or later, this prints a warning, and it
@@ -9280,15 +9283,28 @@ Gradle writes the test reports of that run under WORKTREE, as in \
 working copy are from an earlier run.  When you no longer need the worktree or its test \
 reports, remove it with \`git worktree remove --force WORKTREE\`.  While the long task \
 runs in the worktree, you are permitted to commit in the working copy even if a commit \
-hook runs a build, but do not start any other build.
+hook runs a build, but do not start any other build."
+  fi
+  # Text that tells Claude Code to use a separate worktree for each JDK version, or the
+  # empty string if the prompt neither gives a Gradle command nor says to check the fix in
+  # the configuration of each job that did not run.
+  jdk_worktree_context=""
+  if [ -n "$gradle_context" ] || [ -n "$not_run_context" ]; then
+    jdk_worktree_context="
 
-If you run tests on more than one JDK version, use a separate worktree, made in the same \
-way, for each version, and run the versions one after another.  A test can leave behind \
+If you run tests on more than one JDK version, use a separate worktree for each version, \
+and run the versions one after another.  To make each worktree, commit your own changes \
+first (but not any uncommitted change that was there before you started), then run \
+\`git worktree add --detach WORKTREE\`, where WORKTREE is a new directory beside the \
+working copy.  A worktree does not follow your later commits.  After you commit another \
+change, run \`git -C WORKTREE checkout --detach COMMIT\`, where COMMIT is the new commit, \
+before you run tests in that worktree again.  When you no longer need a worktree, remove \
+it with \`git worktree remove --force WORKTREE\`.  A test can leave behind \
 a class file that a later run of the tests in the same directory reads, as the Checker \
 Framework's tests do in \`checker/tests/build/testclasses\`.  If a newer JDK wrote the \
 file, then a test on an older JDK fails, whatever the code under test does, with a \
-message such as \"class file has wrong version 69.0, should be 65.0\".  Disregard such a \
-failure, and run the test again in a fresh worktree."
+message such as \"cannot access Number\" or \"class file has wrong version 69.0, should \
+be 65.0\".  Disregard such a failure, and run the test again in a fresh worktree."
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under
@@ -9392,7 +9408,7 @@ already been run the maximum number of times, then rerun no job and change no co
 tell me which job has been run the maximum number of times.  For each failure that is \
 transient but that \`rerun-failed-ci\` did not recognize as transient, tell me the log \
 line that shows that the failure is transient, so that \`rerun-failed-ci\` can learn \
-to recognize it.${blocked_context}${outage_context}${not_run_context}${pending_context}${gradle_context}${covgoals_context}"
+to recognize it.${blocked_context}${outage_context}${not_run_context}${pending_context}${gradle_context}${jdk_worktree_context}${covgoals_context}"
 else
   echo "$PROGRAM: rerun-failed-ci is not on the PATH." >&2
   rerun_output=""
