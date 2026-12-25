@@ -245,19 +245,12 @@
 #    reruns a script, plus each variable that the script exports with a command `export
 #    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`, and each Gradle
 #    property that a repository script that it names sets, or that the CI configuration
-#    sets for the step (if it does so alike for each job).  (If this finds such a Gradle
-#    property but does not determine its value, as when the value comes from the job's
-#    matrix, or when two scripts, or a script and the CI configuration, give different
-#    values, then this does not run the task.  Nor does it run the task if the CI
-#    configuration sets such a property for one of the jobs in a way that this cannot read,
-#    as when an earlier step writes the property to the file that $GITHUB_ENV names, or if
-#    this does not find the step of any of the jobs in the CI configuration, as for Azure
-#    Pipelines.  If it finds the step of only some of the jobs, as when a CircleCI job and
-#    an Azure Pipelines job ran the same script, it runs the task as for those jobs, and it
-#    names the other jobs to Claude Code.  But it does not run the task if the
-#    configuration files of the CI service of one of the other jobs set such a property for
-#    any job, other than in a script, as with `env: {ORG_GRADLE_PROJECT_jdkTestVersion:
-#    21}`.)  It gives Claude Code the line that shows the
+#    sets for the step.  (If this finds such a Gradle property but does not determine its
+#    value, as when the value comes from the job's matrix, or when two scripts, or a script and the CI configuration, give different
+#    values, then this does not run the task.  Nor does it run the task if it does not
+#    know which properties the CI configuration sets for the step (see
+#    add_step_properties), as when an earlier step writes a property to the file that
+#    $GITHUB_ENV names.)  It gives Claude Code the line that shows the
 #    missing program, the command, its exit status, the end of its output in place of the
 #    end of the script's output, and the file that holds its output.  If this does not run
 #    such a task, it gives Claude Code the line and tells it to determine some other way
@@ -393,9 +386,9 @@
 # with "test", in the output of the scripts that failed when this reran the failed
 # steps, or if it reran none of them, in the logs of the failed GitHub Actions jobs.
 # For each such test script that the pull request's base branch also has, this runs the
-# script by itself, in the environment of a rerun of a failed step, in a temporary
-# linked worktree beside the working copy, at HEAD and then at the head of the base
-# branch.  If it fails at HEAD but not on the base branch, this runs it at the commit at
+# script by itself, in the environment of the rerun of the failed step that reported the
+# failure, including its Gradle properties, in a temporary linked worktree beside the
+# working copy, at HEAD and then at the head of the base branch.  If it fails at HEAD but not on the base branch, this runs it at the commit at
 # which the pull request starts and then does a binary search among the pull request's
 # own commits, including its merge commits, for a commit at which the script fails but
 # at whose first parent it does not.  This tells Claude Code which commit that is, or
@@ -5550,7 +5543,11 @@ for failed_step in failed_steps:
         env_key = "env"
     else:
         # This does not recognize any step of Azure Pipelines.
-        sys.exit(unrecognized_status([".azure*/**", "azure-pipelines*"]))
+        patterns = [".azure*/**", "azure-pipelines*"]
+        if not re.match(r"https://(dev\.azure\.com|[^/]+\.visualstudio\.com)/", url):
+            # The CI service is unknown, as when the URL is null.
+            patterns += [".circleci/**", ".github/**"]
+        sys.exit(unrecognized_status(patterns))
     # These are empty if unknown.
     failed_name = (failed_step.get("step") or "").strip()
     failed_script = (failed_step.get("script") or "").strip()
@@ -5606,7 +5603,8 @@ for name in sorted({name for env in envs for name in env}):
 #  * If this does not recognize every failed step, returns status 3 if some configuration
 #    file of the CI service of the first step that it does not recognize sets a Gradle
 #    property for any job, other than in a script, and returns status 1 otherwise.  Examples
-#    of a step that this does not recognize are a step of Azure Pipelines, a step that runs
+#    of a step that this does not recognize are a step of Azure Pipelines, a step whose URL
+#    is null (for which this examines the files of every CI service), a step that runs
 #    an action or is within a CircleCI reusable command, and a step of a job that a CircleCI
 #    workflow renames.
 #  * Returns status 1 if `python3` has no module `yaml`.
@@ -5690,6 +5688,9 @@ semicolons if they are to different variables, was in effect in CI job \`$job\`:
 # as a job of CircleCI, if there are such steps and they all have the same properties.
 # Each step has the properties that its own CI service sets, even if another CI service has
 # a job of the same name.
+# The script of each step must be the one that `rerun-failed-ci` wrote, because
+# config_exports can recognize a step that has no name in the CI configuration only by its
+# script.
 # Returns a nonzero status, and leaves the file unchanged, if `jq` cannot read the file.
 add_step_properties() {
   local file=$1 toplevel=$2 count i job lines status described="" can_read_yaml=true
@@ -5749,39 +5750,33 @@ failed_task_arguments=()
 failed_task_exports=()
 failed_task_text=""
 
-# Text for Claude Code that failed_task_command set, or the empty string:  a sentence, without
-# its final punctuation, that names the jobs for which job_exports fails; and a sentence and
-# a list that give the assignments whose values job_exports does not determine.
-failed_task_unknown_jobs_note=""
+# Text for Claude Code that failed_task_command set, or the empty string:  a sentence and
+# a list that give the assignments whose values step_assignments does not determine.
 failed_task_undetermined_note=""
 
 # Finds the Gradle task that failed in CI in a failed step.  $1 is the step, a JSON
 # object with the key "jobs", whose value lists the names of the CI jobs that ran the
-# script, such as ["systemTest_jdk25"]; and $2 is the top-level directory of the working
-# copy.  Sets failed_task_arguments, failed_task_exports, failed_task_text,
-# failed_task_unknown_jobs_note, and failed_task_undetermined_note.
+# script, such as ["systemTest_jdk25"]; the key "script"; and the keys "properties" and
+# "undetermined", which add_step_properties describes.  $2 is the top-level directory of
+# the working copy.  Sets failed_task_arguments, failed_task_exports, failed_task_text, and
+# failed_task_undetermined_note.
 # Returns 0 if `fix-ci` can run the task in place of the step's script.  That is,
 # for the jobs of step $1, `rerun-failed-ci` names exactly one distinct failed Gradle
 # task (from which merge_task_arguments makes one list of arguments of `./gradlew`, such as
 # ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
 # has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
 # of a job, not of a step), each failed job that has the name of one of those jobs, as on
-# another CI service, ran the same script in its only failed step, the command does not match `risky` (which risky_jq defines,
-# as for a script that publishes), job_exports succeeds for at least one of those jobs, does
-# not return status 3 for any of them (which means that CI can set properties that
-# job_exports cannot read), and determines the value of each Gradle property that it
-# prints (because without a property that CI set, the task can run differently than in CI,
-# as on another JDK), and directory $2 holds an executable `gradlew`.  What job_exports
-# prints must be the same for every one of those jobs for which job_exports succeeds.
+# another CI service, ran the same script in its only failed step, the command does not match
+# `risky` (which risky_jq defines, as for a script that publishes), the "properties" of step
+# $1 are known, step_assignments determines the value of each Gradle property that it prints
+# (because without a property that CI set, the task can run differently than in CI, as on
+# another JDK), and directory $2 holds an executable `gradlew`.
 # Returns 2 if the command matches `risky`, and 1 if another condition does not hold.
 failed_task_command() {
   local step_json=$1 toplevel=$2
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line arguments all_arguments="" other_steps=false job_status
-  local job_assignments first_job=true assignments="" undetermined
-  # The jobs for which job_exports fails, one per line, and what it prints for one of them.
-  local unknown_jobs="" unknown_assignments="" unknown_jobs_text
-  failed_task_unknown_jobs_note=""
+  local job line arguments all_arguments="" other_steps=false
+  local configuration assignments assignments_known=true undetermined
   failed_task_undetermined_note=""
   while IFS= read -r job; do
     # Two jobs can have the same name, as when two CI services run the same jobs, but each
@@ -5792,33 +5787,16 @@ failed_task_command() {
       "$failed_steps_file" > /dev/null 2>&1; then
       other_steps=true
     fi
-    job_assignments=$(job_exports "$job")
-    job_status=$?
-    if [ "$job_status" -ne 0 ]; then
-      # Use the assignments of the other jobs, if any.
-      unknown_jobs+="$job"$'\n'
-      unknown_assignments=$job_assignments
-      if [ "$job_status" -eq 3 ]; then
-        # The configuration can set a property for this job, so the task might run differently
-        # for this job than for another.
-        other_steps=true
-      fi
-    elif [ "$first_job" = true ]; then
-      assignments=$job_assignments
-      first_job=false
-    elif [ "$job_assignments" != "$assignments" ]; then
-      # The task would run differently for one job than for another, as on another JDK.
-      other_steps=true
-    fi
     while IFS= read -r line; do
       if [[ $line == "  $job: "* ]] && arguments=$(gradle_task_arguments "$line"); then
         all_arguments+="$arguments"$'\n'
       fi
     done <<< "$rerun_output"
   done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
-  if [ "$first_job" = true ]; then
-    assignments=$unknown_assignments
-  fi
+  jq -e '.properties != null' <<< "$step_json" > /dev/null || assignments_known=false
+  configuration=$(jq -r '(.properties // []) + (.undetermined // []) | .[]' <<< "$step_json")
+  assignments=$(step_assignments <(jq -r '.script' <<< "$step_json") "$toplevel" \
+    "$configuration") || assignments_known=false
   all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u | merge_task_arguments)
   mapfile -t failed_task_exports < <(grep '=' <<< "$assignments" | grep -v '^`')
   undetermined=$(grep '^`' <<< "$assignments" | sed -e 's/^/  /')
@@ -5830,12 +5808,6 @@ and the CI job's log:
 
 $undetermined"
   fi
-  if [ -n "$unknown_jobs" ]; then
-    # shellcheck disable=SC2016 # The backticks are Markdown.
-    unknown_jobs_text=$(sed -e '/^$/d' -e 's/.*/`&`/' <<< "$unknown_jobs" | comma_separated)
-    failed_task_unknown_jobs_note="  \`fix-ci\` could not determine which Gradle properties the CI \
-configuration sets for $unknown_jobs_text"
-  fi
   read -r -a failed_task_arguments <<< "$all_arguments"
   failed_task_text="${failed_task_exports[*]}${failed_task_exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
@@ -5843,7 +5815,7 @@ configuration sets for $unknown_jobs_text"
     return 2
   fi
   if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
-    || [ "$other_steps" = true ] || [ "$first_job" = true ] \
+    || [ "$other_steps" = true ] || [ "$assignments_known" = false ] \
     || [[ $undetermined == *'`ORG_GRADLE_PROJECT_'* ]] || ! [ -x "$toplevel/gradlew" ]; then
     return 1
   fi
@@ -5896,14 +5868,12 @@ because \`fix-ci\` does not determine whether CI executed each assignment, such 
 # Otherwise, it sets missing_program_task_output to the empty string,
 # missing_program_task_succeeded to false, and missing_program_note to text that gives the
 # line $2 and tells Claude Code to determine some other way whether the CI failure recurs.
-# Unless the command matches `risky`, the text names each job for which job_exports fails.
 run_failed_task_instead() {
   local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
   local status=0 timeout_note="" result
   missing_program_task_output=""
   missing_program_task_succeeded=false
   failed_task_command "$step_json" "$toplevel" || status=$?
-  local unknown_jobs_note=$failed_task_unknown_jobs_note
   missing_program_note="  The end of its output shows that it failed because this \
 machine lacks a program that the CI machine has:
 
@@ -5918,17 +5888,11 @@ reports as failed in CI, because it can publish or change this machine's configu
     return 0
   fi
   if [ "$status" -ne 0 ]; then
-    if [ -n "$unknown_jobs_note" ]; then
-      unknown_jobs_note+=", so determine them from the CI configuration and the CI job's log."
-    fi
     missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
 other way, such as by running the Gradle task that failed in CI, if \`rerun-failed-ci\` \
 names one, with the environment variables that the script and the CI configuration \
-set.$unknown_jobs_note$failed_task_undetermined_note"
+set.$failed_task_undetermined_note"
     return 0
-  fi
-  if [ -n "$unknown_jobs_note" ]; then
-    unknown_jobs_note+=", so it used those of the other jobs that ran the script."
   fi
   echo "$PROGRAM: the script failed because this machine lacks a program that the CI machine has:" >&2
   echo "  $missing_line" >&2
@@ -5959,7 +5923,7 @@ properties that the CI configuration sets for it:
   $failed_task_text
 
 That command $result.  File $failed_task_output_file holds its output.  \
-$failed_task_environment_text$unknown_jobs_note$failed_task_undetermined_note"
+$failed_task_environment_text$failed_task_undetermined_note"
 }
 
 # Prints, for each job of $1, a failed step as for failed_task_command, the error that
@@ -6347,6 +6311,10 @@ if the command fails."
 
 # The files that hold the output of each script that rerun_failed_steps ran and that failed.
 rerun_failure_files=()
+# For each file in rerun_failure_files, the Gradle properties of the CI configuration with
+# which rerun_failed_steps ran the script, separated by spaces, such as
+# "ORG_GRADLE_PROJECT_jdkTestVersion=25", or the empty string if there are none.
+declare -A rerun_failure_properties=()
 
 # Reruns on HEAD the script of each failed step that `rerun-failed-ci` wrote to
 # $failed_steps_file (a JSON list of objects with keys "job", "url", "step", "shell", and
@@ -6529,7 +6497,9 @@ circleci working_directory .circleci'
   # true if either pair's "hook" is true.  Two steps whose "properties" or "undetermined"
   # (which add_step_properties adds) differ are distinct even if the pairs are the same, as
   # when one job tests on JDK 21 and another job runs the same script to test on JDK 25,
-  # unless one is the script of step "formatting check", or the "hook" of both is true.
+  # unless one is the script of step "formatting check", or the "hook" of some step that has
+  # the same script is true.  A script that runs hooks must run only as a hook, because this
+  # restores the files that the script changes only if "hook" is true.
   # The object has the keys "properties" and "undetermined" of the first of its steps.
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
@@ -6570,9 +6540,10 @@ circleci working_directory .circleci'
                 properties: [], undetermined: []})
        end)
       + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
+      | [.[] | select(.hook == true) | .script] as $hook_scripts
       | reduce .[] as $s ([];
         (map(.script == $s.script
-             and (.kind == "task" or (.hook == true and $s.hook == true)
+             and (.kind == "task" or (.script | IN($hook_scripts[]))
                   or (.properties == $s.properties and .undetermined == $s.undetermined))
              and ((.shell | shell_key) == ($s.shell | shell_key)
                   or (($s.script | simple_script)
@@ -6609,6 +6580,7 @@ because a script could change those files."
   elif ! jq --rawfile rerun_output "$output_file" --argjson hook_runners "$runners" \
     "($formatting_jq) | ($hook_steps_jq) | ($hook_formatting_jq)" "$failed_steps_file" \
     > "$classified_steps_file" \
+    || ! add_step_properties "$classified_steps_file" "$toplevel" \
     || ! substitute_lint_diff_scripts "$classified_steps_file" "$toplevel" \
     || ! formatting_steps=$(jq -r \
       '.[] | select(.formatting == "failed") | "\(.job): \(.step // "unnamed step")"' \
@@ -6619,7 +6591,6 @@ because a script could change those files."
     || ! jq --arg tasks "$formatting_tasks" \
       'map(select(.formatting != "failed" or $tasks != ""))' \
       "$classified_steps_file" > "$rerun_steps_file" \
-    || ! add_step_properties "$rerun_steps_file" "$toplevel" \
     || ! unknown_steps=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
       "$unrunnable_steps_jq" "$rerun_steps_file") \
     || ! unknown_urls=$(jq -r --argjson working_directory_keys "$working_directory_keys" \
@@ -6758,9 +6729,6 @@ made in an earlier step) by \`./gradlew\`,"
       task_first_count=$((task_first_count + 1))
       # This did not rerun the step.
       skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
-      if [ -n "$failed_task_unknown_jobs_note" ]; then
-        failed_task_unknown_jobs_note+=", so it used those of the other jobs that ran the script."
-      fi
       task_first_text="Failed step \"$step\" of these CI jobs ran a Gradle task that failed:  $jobs.  \
 \`fix-ci\` ran only that task, in an environment that holds $step_env_description, to which it \
 added the variables that the step's script, or a repository script that it names, sets, and the \
@@ -6768,7 +6736,7 @@ Gradle properties that the CI configuration sets for it:
 
   $failed_task_text
 
-$failed_task_environment_text$failed_task_unknown_jobs_note$failed_task_undetermined_note
+$failed_task_environment_text$failed_task_undetermined_note
 
 The task failed with the error that CI reported, so \`fix-ci\` did not run the step's script, \
 which can take much longer:
@@ -6884,6 +6852,7 @@ $restored_files
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("${missing_program_task_output:-$step_output_file}")
     rerun_failure_files+=("${missing_program_task_output:-$step_output_file}")
+    rerun_failure_properties[${missing_program_task_output:-$step_output_file}]="${properties[*]}"
     failure_steps+=("$step")
     rerun_failed_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
@@ -7165,12 +7134,17 @@ failed_test_scripts() {
 # "/tmp/tmp.AbC123/tests-test-foo.sh-31627429c.out".
 test_script_output=""
 
+# The Gradle properties with which run_test_script_at runs a test script, such as
+# ("ORG_GRADLE_PROJECT_jdkTestVersion=25").
+test_script_properties=()
+
 # If the latest run of run_test_script_at returned 3, a clause that says why, such as "it did
 # not finish within 10 minutes".
 test_script_problem=""
 
 # Runs test script $1, such as "tests/test-foo.sh", at commit $2, in the top-level
-# directory of the temporary worktree $test_worktree, and sets test_script_output.
+# directory of the temporary worktree $test_worktree, in the environment step_env, to which
+# it adds test_script_properties, and sets test_script_output.
 # Returns 0 if the script succeeds, 1 if it fails, and 2 if the commit lacks it.
 # Returns 3 and sets test_script_problem if `timeout` stopped the script, if the commit
 # could not be checked out, or if the script's text matches `risky`, which risky_jq
@@ -7210,7 +7184,8 @@ could change this machine or a remote repository, so \`fix-ci\` did not run it"
   echo "$PROGRAM: running $script at commit $short in a temporary worktree, $test_worktree:" >&2
   state_before=$(repository_state && git status --porcelain && git diff --no-ext-diff --binary | sha256sum)
   start_seconds=$SECONDS
-  run_step "$test_script_output" "$test_worktree" "${test_script_runner[@]}" "${step_env[@]}" "${command[@]}"
+  run_step "$test_script_output" "$test_worktree" "${test_script_runner[@]}" "${step_env[@]}" \
+    "${test_script_properties[@]}" "${command[@]}"
   status=$?
   if [ "$(repository_state && git status --porcelain && git diff --no-ext-diff --binary | sha256sum)" \
     != "$state_before" ]; then
@@ -7350,10 +7325,14 @@ failing_commit_context=""
 # For each test script that files $1... report as failed, as failed_test_scripts finds
 # it, and that the pull request's base branch also has, runs the script at several
 # commits, by calling find_failing_commit, and sets failing_commit_context to say which
-# commit makes it fail.  Does nothing during a rebase.  "Finding the commit that makes a
-# test fail" in the header comment of this file gives the details.
+# commit makes it fail.  Runs the script with the Gradle properties that
+# rerun_failure_properties gives for the first file that reports the script as failed.  Does
+# nothing during a rebase.  "Finding the commit that makes a test fail" in the header
+# comment of this file gives the details.
 set_failing_commit_context() {
-  local all_scripts script scripts=() omitted=()
+  local all_scripts file script scripts=() omitted=()
+  # The Gradle properties with which to run each script, separated by spaces.
+  local -A script_properties=()
   if [ "${#test_script_runner[@]}" -eq 0 ] || [ "$#" -eq 0 ]; then
     return 0
   fi
@@ -7379,6 +7358,11 @@ set_failing_commit_context() {
       omitted+=("$script")
     fi
   done <<< "$all_scripts"
+  for file in "$@"; do
+    while IFS= read -r script; do
+      script_properties[$script]=${script_properties[$script]-${rerun_failure_properties[$file]-}}
+    done < <(failed_test_scripts "$file")
+  done
   local commits fork_point toplevel
   mapfile -t commits < <(git rev-list --first-parent --reverse HEAD "^$pr_base_oid")
   if [ "${#scripts[@]}" -eq 0 ] || [ "${#commits[@]}" -eq 0 ] \
@@ -7404,7 +7388,12 @@ set_failing_commit_context() {
       omitted+=("$script")
       continue
     fi
+    read -r -a test_script_properties <<< "${script_properties[$script]}"
     find_failing_commit "$script" "$pr_base_oid" "$deadline" "$fork_point" "${commits[@]}"
+    if [ "${#test_script_properties[@]}" -gt 0 ]; then
+      failing_commit_text+="  \`fix-ci\` ran it with the Gradle properties that the CI \
+configuration sets for the failed step, \`${test_script_properties[*]}\`."
+    fi
     echo "$PROGRAM: $failing_commit_text" >&2
     texts+="
 

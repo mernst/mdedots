@@ -106,6 +106,19 @@ def shell_assignment(name: str) -> str:
     return match.group()
 
 
+def distinct_steps_program() -> str:
+    """Return the jq program distinct_jq, which prints each distinct step of a list of steps.
+
+    Returns:
+        the text of the program, whose input is a JSON list of failed steps
+    """
+    match = re.search(
+        r"^  local distinct_jq='([^']*)'$", FIX_CI.read_text(encoding="utf-8"), re.MULTILINE
+    )
+    assert match is not None
+    return match.group(1)
+
+
 def write_files(toplevel: Path, files: dict[str, str]) -> None:
     """Write files, creating each directory that does not exist.
 
@@ -2384,9 +2397,11 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         files: dict[str, str] | None = None,
         unrecognized_jobs: tuple[str, ...] = (),
     ) -> list[str]:
-        """Return the command that run_failed_task_instead runs for a step that several jobs ran.
+        """Return the commands that run_failed_task_instead runs for a script that several jobs ran.
 
-        This also sets `self.note` to the text for Claude Code that run_failed_task_instead sets.
+        This calls run_failed_task_instead once for each distinct step, as rerun_failed_steps does:
+        two jobs whose Gradle properties differ have distinct steps.  This also sets `self.note` to
+        the text for Claude Code that the calls set.
 
         Args:
             script: the script of the failed step
@@ -2404,8 +2419,8 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 workflow that this creates from `properties`
 
         Returns:
-            a list that contains the command, such as ["ORG_GRADLE_PROJECT_v=1 ./gradlew :test"],
-            or an empty list if run_failed_task_instead runs no command
+            the commands, in the order of the jobs, such as
+            ["ORG_GRADLE_PROJECT_v=1 ./gradlew :test"]
         """
         workflow = {
             "jobs": {
@@ -2420,7 +2435,14 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         }
         jobs = (*properties, *unrecognized_jobs)
         failed_steps = [
-            {**FAILED_STEP, "job": job, "script": script, "url": (urls or {}).get(job, url)}
+            {
+                **FAILED_STEP,
+                "job": job,
+                "shell": "bash {0}",
+                "script": script,
+                # Each job has its own URL.
+                "url": f"{(urls or {}).get(job, url)}/{job}",
+            }
             for job in jobs
         ]
         rerun_output = "\n".join(
@@ -2429,7 +2451,7 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         )
         names = (
             *JOB_EXPORTS_FUNCTIONS,
-            "comma_separated",
+            "add_step_properties",
             "gradle_task_arguments",
             "merge_task_arguments",
         )
@@ -2444,9 +2466,14 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             run_step() { shift 2; echo "$*"; }
             step_runner=() step_env=()
             tmp_dir=$1 failed_steps_file=$2 rerun_output=$3
-            run_failed_task_instead "$4" "xvfb-run: not found" "$PWD" "$tmp_dir/task.out" \\
-              2> /dev/null
-            printf '%s' "$missing_program_note" > "$tmp_dir/note"
+            cp "$failed_steps_file" "$tmp_dir/steps.json"
+            add_step_properties "$tmp_dir/steps.json" "$PWD"
+            while IFS= read -r step_json; do
+              failed_task_output_file=""
+              run_failed_task_instead "$step_json" "xvfb-run: not found" "$PWD" \\
+                "$tmp_dir/task.out" 2> /dev/null
+              printf '%s\n' "$missing_program_note" >> "$tmp_dir/note"
+            done < <(jq -c --arg tasks "" "$4" "$tmp_dir/steps.json")
             """
         with tempfile.TemporaryDirectory() as directory:
             toplevel = Path(directory) / "repository"
@@ -2463,8 +2490,9 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             )
             steps_file = Path(directory) / "failed-steps.json"
             steps_file.write_text(json.dumps(failed_steps), encoding="utf-8")
-            step_json = json.dumps({"jobs": jobs})
-            result = run_bash(program, directory, steps_file, rerun_output, step_json, cwd=toplevel)
+            result = run_bash(
+                program, directory, steps_file, rerun_output, distinct_steps_program(), cwd=toplevel
+            )
             self.note = (Path(directory) / "note").read_text(encoding="utf-8")
             return result
 
@@ -2478,8 +2506,11 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 )
 
     def test_jobs_with_different_assignments(self):
-        """run_failed_task_instead does not run the task if the assignments of two jobs differ."""
-        self.assertEqual(self.run_failed_task_instead("./gradlew test", {"a": "17", "b": "21"}), [])
+        """The task runs once for each distinct value of a property."""
+        self.assertEqual(
+            self.run_failed_task_instead("./gradlew test", {"a": "17", "b": "21", "c": "17"}),
+            ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test", "ORG_GRADLE_PROJECT_v=21 ./gradlew :test"],
+        )
 
     def test_undetermined_property(self):
         """run_failed_task_instead does not run the task if a Gradle property is undetermined."""
@@ -2494,32 +2525,27 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 self.assertEqual(self.run_failed_task_instead(script, properties), [])
                 self.assertRegex(self.note, r"(?m)^  `ORG_GRADLE_PROJECT_v\b")
 
-    def test_unknown_configuration(self):
-        """run_failed_task_instead does not run the task if the configuration is unknown."""
-        url = "https://dev.azure.com/ORG/PROJECT/_build/results"
-        self.assertEqual(self.run_failed_task_instead("./gradlew test", {"a": "17"}, url), [])
-        self.assertIn("which Gradle properties the CI configuration sets", self.note)
-
-    def test_partly_unknown_configuration(self):
-        """run_failed_task_instead uses the assignments of the jobs whose configuration is known."""
-        urls = {"a": "https://dev.azure.com/ORG/PROJECT/_build/results"}
-        for properties in ({"a": "17", "b": "17"}, {"b": "17", "a": "17"}):
-            with self.subTest(properties=properties):
-                self.assertEqual(
-                    self.run_failed_task_instead("./gradlew test", properties, urls=urls),
-                    ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test"],
-                )
-                self.assertIn("configuration sets for `a`, so it used those of", self.note)
+    def test_no_property(self):
+        """The task runs without a property if the CI service's configuration files set none."""
+        azure_url = "https://dev.azure.com/ORG/PROJECT/_build/results"
+        self.assertEqual(
+            self.run_failed_task_instead(
+                "./gradlew test", {"a": "17"}, urls={"b": azure_url}, unrecognized_jobs=("b",)
+            ),
+            ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test", "./gradlew :test"],
+        )
 
     def test_partly_unreadable_configuration(self):
-        """run_failed_task_instead does not run the task if it cannot read one job's properties."""
+        """The task runs only for each job whose properties fix-ci can read."""
         for properties in ({"a": None, "b": "17"}, {"b": "17", "a": None}):
             with self.subTest(properties=properties):
-                self.assertEqual(self.run_failed_task_instead("./gradlew test", properties), [])
-                self.assertIn("configuration sets for `a`, so determine them", self.note)
+                self.assertEqual(
+                    self.run_failed_task_instead("./gradlew test", properties),
+                    ["ORG_GRADLE_PROJECT_v=17 ./gradlew :test"],
+                )
 
     def test_unrecognized_job_whose_configuration_sets_property(self):
-        """The task does not run if the configuration can set a property for an unknown job."""
+        """The task does not run for an unknown job if the configuration can set its property."""
         url = "https://dev.azure.com/ORG/PROJECT/_build/results"
         key = "steps: [{bash: ./gradlew test, env: {ORG_GRADLE_PROJECT_v: 21}}]"
         # A workflow in which only the job that CI calls "b" can have a Gradle property.
@@ -2560,9 +2586,13 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                         files={path: text},
                         unrecognized_jobs=("b",),
                     ),
-                    [],
+                    # This is the command for job "a".
+                    [
+                        "./gradlew :test"
+                        if path == GITHUB_WORKFLOW
+                        else f"{PROPERTY}=17 ./gradlew :test"
+                    ],
                 )
-                self.assertIn("configuration sets for `b`, so determine them", self.note)
 
     def test_unrecognized_job_whose_scripts_set_property(self):
         """The task runs if only the scripts in an unknown job's configuration set a property."""
@@ -2580,7 +2610,8 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                 files={".azure/azure-pipelines.yml": text},
                 unrecognized_jobs=("b",),
             ),
-            ["ORG_GRADLE_PROJECT_v=25 ./gradlew :test"],
+            # The first command is for job "a", and the second is for job "b".
+            ["ORG_GRADLE_PROJECT_v=25 ./gradlew :test"] * 2,
         )
 
     def test_jobs_with_different_failed_tests(self):
@@ -2612,13 +2643,6 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
                     [f"ORG_GRADLE_PROJECT_v=17 ./gradlew {arguments}" for arguments in expected],
                 )
 
-    def test_partly_unknown_configuration_without_task(self):
-        """If run_failed_task_instead does not run the task, it names each unknown job."""
-        urls = {"a": "https://dev.azure.com/ORG/PROJECT/_build/results"}
-        properties = {"a": "17", "b": "17", "c": "21"}
-        self.assertEqual(self.run_failed_task_instead("./gradlew test", properties, urls=urls), [])
-        self.assertIn("configuration sets for `a`, so determine them", self.note)
-
     def test_undetermined_variable(self):
         """run_failed_task_instead omits an undetermined variable that is not a Gradle property."""
         self.assertEqual(
@@ -2637,7 +2661,6 @@ class DistinctStepsTest(unittest.TestCase):
         azure_shell: str = "/usr/bin/bash {0}",
         circleci_shell: str = "/bin/bash -eo pipefail {0}",
         *,
-        hook: bool = False,
         circleci_properties: list[str] | None = None,
     ) -> list[list[str]]:
         """Return the jobs that share each run of a script that two jobs ran.
@@ -2646,17 +2669,12 @@ class DistinctStepsTest(unittest.TestCase):
             script: the script of the failed step of job "azure" and of job "circleci"
             azure_shell: the shell of the failed step of job "azure"
             circleci_shell: the shell of the failed step of job "circleci"
-            hook: true if both failed steps ran the hooks of a git hook framework
             circleci_properties: the Gradle properties of job "circleci", or None if they are
                 unknown, as those of job "azure" are
 
         Returns:
             the names of the jobs that share each run
         """
-        match = re.search(
-            r"^  local distinct_jq='([^']*)'$", FIX_CI.read_text(encoding="utf-8"), re.MULTILINE
-        )
-        assert match is not None
         steps = [
             {
                 "job": job,
@@ -2664,7 +2682,7 @@ class DistinctStepsTest(unittest.TestCase):
                 "step": "Run",
                 "shell": shell,
                 "script": script,
-                "hook": hook,
+                "hook": None,
                 "properties": properties,
                 "undetermined": [],
             }
@@ -2673,15 +2691,26 @@ class DistinctStepsTest(unittest.TestCase):
                 ("circleci", circleci_shell, circleci_properties),
             )
         ]
+        return [step["jobs"] for step in self.distinct_steps(steps)]
+
+    def distinct_steps(self, steps: list[dict]) -> list[dict]:
+        """Return the objects that distinct_jq prints.
+
+        Args:
+            steps: the failed steps, with the keys that add_step_properties adds
+
+        Returns:
+            each distinct step, as a dict with keys such as "jobs" and "hook"
+        """
         output = subprocess.run(
-            ["jq", "-c", "--arg", "tasks", "", match.group(1)],
+            ["jq", "-c", "--arg", "tasks", "", distinct_steps_program()],
             capture_output=True,
             check=True,
             input=json.dumps(steps),
             text=True,
             timeout=30,
         ).stdout
-        return [json.loads(line)["jobs"] for line in output.splitlines()]
+        return [json.loads(line) for line in output.splitlines()]
 
     def test_simple_scripts(self):
         """Every shell runs a simple command in the same way, even after exports."""
@@ -2720,16 +2749,36 @@ class DistinctStepsTest(unittest.TestCase):
                     )
 
     def test_properties(self):
-        """Steps with different Gradle properties differ, unless they run git hooks."""
-        for hook, expected in (
-            (False, [["azure"], ["circleci"]]),
-            (True, [["azure", "circleci"]]),
-        ):
-            with self.subTest(hook=hook):
-                jobs = self.distinct_jobs(
-                    "./gradlew build", hook=hook, circleci_properties=["ORG_GRADLE_PROJECT_v=25"]
-                )
-                self.assertEqual(jobs, expected)
+        """Steps with different Gradle properties differ."""
+        self.assertEqual(
+            self.distinct_jobs("./gradlew build", circleci_properties=[f"{PROPERTY}=25"]),
+            [["azure"], ["circleci"]],
+        )
+
+    def test_properties_of_hooks(self):
+        """Steps that run the same git hooks share a run, even if only one is known to do so."""
+        for hook_jobs in ({"a"}, {"b"}, {"c"}, {"a", "b", "c"}):
+            with self.subTest(hook_jobs=hook_jobs):
+                steps = [
+                    {
+                        "job": job,
+                        "url": job,
+                        "step": "Run",
+                        "shell": "bash {0}",
+                        "script": "prek run --all-files",
+                        "hook": True if job in hook_jobs else None,
+                        "properties": properties,
+                        "undetermined": [],
+                    }
+                    for job, properties in (
+                        ("a", [f"{PROPERTY}=21"]),
+                        ("b", [f"{PROPERTY}=25"]),
+                        ("c", None),
+                    )
+                ]
+                (step,) = self.distinct_steps(steps)
+                self.assertEqual(["a", "b", "c"], step["jobs"])
+                self.assertIs(True, step["hook"])
 
     def test_no_startup_files(self):
         """An option that only resembles `-l` or `-i` does not make a shell differ from others."""
@@ -3629,7 +3678,7 @@ if grep -q exclude9927 "$goals"; then echo "m(): changed"; sed -i /exclude9927/d
 
 
 def run_rerun_failed_steps(
-    directory: Path, toplevel: Path, steps: list[dict[str, str]], report: str
+    directory: Path, toplevel: Path, steps: list[dict[str, str]], report: str, setup: str = ""
 ) -> tuple[int, str]:
     """Run rerun_failed_steps in a repository.
 
@@ -3638,6 +3687,8 @@ def run_rerun_failed_steps(
         toplevel: the top-level directory of the repository
         steps: the failed steps, in the format of `rerun-failed-ci --failed-steps-file`
         report: the output of `rerun-failed-ci`
+        setup: shell commands to run before rerun_failed_steps, such as the definition of a
+            function that replaces one of fix-ci
 
     Returns:
         the exit status, which is 0 if the function exits and 9 if it returns, and everything
@@ -3660,6 +3711,10 @@ def run_rerun_failed_steps(
         step_runner=() step_env=(env -i "PATH=$PATH") step_env_description="only PATH"
         step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
         rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
+        declare -A rerun_failure_properties=()
+        """
+    program += setup
+    program += """
         rerun_failed_steps "$(git rev-parse HEAD)"
         printf '%s\n' "$rerun_steps_context"
         exit 9
@@ -4087,7 +4142,15 @@ class StepPropertiesTest(unittest.TestCase):
     """The URL of an Azure Pipelines build."""
 
     def rerun_failed_steps(
-        self, versions: Mapping[str, str | None], steps: list[tuple[str, str]]
+        self,
+        versions: Mapping[str, str | None],
+        steps: list[tuple[str, str]],
+        *,
+        step_name: str = "Run",
+        result: str = "",
+        test_sh: str = "exit 1",
+        files: Mapping[str, str] | None = None,
+        setup: str = "",
     ) -> str:
         """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
 
@@ -4095,6 +4158,12 @@ class StepPropertiesTest(unittest.TestCase):
             versions: the value to which the CircleCI configuration sets the Gradle property "v"
                 in each job, indexed by the job's name, or None if it does not set the property
             steps: the name and the URL of the job of each failed step
+            step_name: the name of each failed step
+            result: the text that follows "not transient" in the report of `rerun-failed-ci`
+                about each job
+            test_sh: the commands of test.sh that follow the one that prints the property
+            files: the text of each additional file of the repository, indexed by its path
+            setup: shell commands to run before rerun_failed_steps
 
         Returns:
             everything that the function prints, followed by its text for Claude Code
@@ -4116,10 +4185,13 @@ class StepPropertiesTest(unittest.TestCase):
                     CIRCLECI_CONFIG: json.dumps({"jobs": jobs}),
                     # Azure Pipelines sets the property, but fix-ci does not determine its value.
                     ".azure/jobs.yml": f"{PROPERTY}: 8",
-                    "test.sh": f'#!/bin/sh\necho "v is ${{{PROPERTY}-unset}}"\nexit 1',
+                    "test.sh": f'#!/bin/sh\necho "v is ${{{PROPERTY}-unset}}"\n{test_sh}',
+                    "gradlew": f'#!/bin/sh\necho "gradlew $*, v is ${{{PROPERTY}-unset}}"',
+                    **(files or {}),
                 },
             )
-            (toplevel / "test.sh").chmod(0o755)
+            for program in ("test.sh", "gradlew"):
+                (toplevel / program).chmod(0o755)
             for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
                 subprocess.run(
                     ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
@@ -4131,14 +4203,16 @@ class StepPropertiesTest(unittest.TestCase):
                 {
                     "job": job,
                     "url": f"{url}/{i}",
-                    "step": "Run",
+                    "step": step_name,
                     "shell": "bash {0}",
                     "script": "./test.sh",
                 }
                 for i, (job, url) in enumerate(steps)
             ]
-            report = "\n".join(f"  {job}: not transient" for job, _ in steps)
-            status, output = run_rerun_failed_steps(directory, toplevel, failed_steps, report)
+            report = "\n".join(f"  {job}: not transient{result}" for job, _ in steps)
+            status, output = run_rerun_failed_steps(
+                directory, toplevel, failed_steps, report, setup
+            )
             self.assertEqual(9, status, output)
             return output
 
@@ -4188,11 +4262,77 @@ class StepPropertiesTest(unittest.TestCase):
         self.assertEqual(["unset"], self.printed_versions(output))
         self.assertIn("`fix-ci` could not determine which it sets", output)
 
+    def test_unrecognized_url(self) -> None:
+        """If the CI service is unknown, the properties are unknown if any service sets one."""
+        for version, is_unknown in (("25", True), (None, False)):
+            with self.subTest(version=version):
+                output = self.rerun_failed_steps(
+                    {"a": version},
+                    [("a", "https://ci.example.com/ORG/REPO")],
+                    files={".azure/jobs.yml": ""},
+                )
+                self.assertEqual(["unset"], self.printed_versions(output))
+                message = "`fix-ci` could not determine which it sets"
+                self.assertEqual(is_unknown, message in output, output)
+
     def test_undetermined_value(self) -> None:
         """If the value of a property is unknown, the text for Claude Code names the property."""
         output = self.rerun_failed_steps({"a": "<< parameters.v >>"}, [("a", self.CIRCLECI_URL)])
         self.assertEqual(["unset"], self.printed_versions(output))
         self.assertIn(f"`fix-ci` could not determine:  `{PROPERTY}`", output)
+
+    def test_replaced_script(self) -> None:
+        """A script that replaces the script of an unnamed step has the step's property."""
+        workflow = {"jobs": {"a": {"env": {PROPERTY: "25"}, "steps": [{"run": "./test.sh"}]}}}
+        output = self.rerun_failed_steps(
+            {},
+            [("a", "https://github.com/ORG/REPO/actions/runs/123/job")],
+            step_name="Run ./test.sh",
+            files={GITHUB_WORKFLOW: json.dumps(workflow)},
+            setup="""
+                substitute_lint_diff_scripts() {
+                  jq 'map(.script = "./test.sh lint")' "$1" > "$1.lint" && mv "$1.lint" "$1"
+                }
+                """,
+        )
+        self.assertEqual(["25"], self.printed_versions(output))
+
+    def test_missing_program(self) -> None:
+        """The task that runs in place of each job's script has the properties of that job."""
+        missing_program = "echo 'test.sh: line 3: xvfb-run: command not found'; exit 1"
+        for azure_configuration, expected in (
+            # Azure Pipelines sets no property.
+            ("", ["25", "unset"]),
+            # Azure Pipelines sets the property, but fix-ci does not determine its value.
+            (f"{PROPERTY}: 8", ["25"]),
+        ):
+            with self.subTest(azure_configuration=azure_configuration):
+                output = self.rerun_failed_steps(
+                    {"c": "25"},
+                    [("c", self.CIRCLECI_URL), ("a", self.AZURE_URL)],
+                    result="; Gradle task :test failed",
+                    test_sh=missing_program,
+                    files={".azure/jobs.yml": azure_configuration},
+                )
+                self.assertEqual(["25", "unset"], self.printed_versions(output))
+                versions = re.findall(r"^gradlew :test, v is (.*)$", output, re.MULTILINE)
+                self.assertEqual(expected, list(dict.fromkeys(versions)))
+
+    def test_records_properties_of_failures(self) -> None:
+        """rerun_failed_steps records the properties with which it ran each script that failed."""
+        output = self.rerun_failed_steps(
+            {"a21": "21", "a25": "25"},
+            [(job, self.CIRCLECI_URL) for job in ("a21", "a25")],
+            setup="""
+                trap 'for file in "${rerun_failure_files[@]}"; do
+                        echo "recorded ${rerun_failure_properties[$file]}"
+                      done' EXIT
+                """,
+        )
+        self.assertEqual(
+            [f"{PROPERTY}=21", f"{PROPERTY}=25"],
+            re.findall(r"^recorded (.*)$", output, re.MULTILINE),
+        )
 
 
 class CoverageGoalsFromCiTest(unittest.TestCase):
@@ -5372,6 +5512,8 @@ class FailingCommitContextTest(unittest.TestCase):
             max_failed_test_scripts=3
             test_worktree=""
             failing_commit_context=""
+            test_script_properties=()
+            declare -A rerun_failure_properties=()
             pr_base_name=main
             set_pr_base() {{ pr_base_oid=$(git rev-parse main); }}
             {shell_assignment("risky_jq")}
@@ -5441,6 +5583,27 @@ class FailingCommitContextTest(unittest.TestCase):
                 for i, commit in enumerate(hashes):
                     if i != bad:
                         self.assertNotIn(f"{commit} commit {i}", text)
+
+    def test_gradle_properties(self):
+        """A test script runs with the Gradle properties of the step that reported its failure."""
+        test_script = f'#!/bin/sh\n[ "${PROPERTY}" != 25 ] || [ "$(cat state)" = good ]\n'
+        self.git("checkout", "-q", "main")
+        self.commit("test", {"tests/test-a.sh": test_script})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        bad = self.commit("break", {"state": "bad\n"})
+        result = self.run_functions(
+            f"""
+            echo "no failed test" > "$tmp_dir/other.log"
+            rerun_failure_properties[$tmp_dir/other.log]={PROPERTY}=21
+            rerun_failure_properties[$1]={PROPERTY}=25
+            set_failing_commit_context "$tmp_dir/other.log" "$1"
+            printf "%s" "$failing_commit_context"
+            """,
+            "FAILED: test-a.sh\n",
+        )
+        self.assertIn(f"`tests/test-a.sh` fails at commit {bad} break\n", result.stdout)
+        self.assertIn(f"`{PROPERTY}=25`", result.stdout)
+        self.assertNotIn(f"{PROPERTY}=21", result.stdout)
 
     def test_fails_on_base_branch(self):
         """The text says that a test script fails at the head of the base branch too."""
