@@ -744,6 +744,11 @@
 # another open pull request.  failed_lines describes the other errors about which this
 # gives neither hint.
 #
+# If `rerun-failed-ci` says that a commit added the line of an error, rather than last
+# changed it, then this also says whether the other branch lacks both that commit and the
+# line's text.  Such a branch does not need a fix that changes only code that the commit
+# added, so Claude Code need not examine the branch for that error.
+#
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
 # their jobs and their branches.  The failure can come from the code of such a pull
@@ -1910,6 +1915,7 @@ failed_job_names() {
 #    `rerun-failed-ci` gives it after the line number, as in "last changed line 12 of
 #    src/A.java", if the error names the file in another way.  If `rerun-failed-ci` does
 #    not give it, this is the same as the second field.
+#  * "added" if that commit added the line, or "last changed" if an earlier commit did
 #  * the error without the file and the line number, such as "error: cannot find symbol"
 # This omits an error if one of the commits $2, $3, ... contains the commit that last
 # changed the line.  It also omits an error if this repository lacks the commit that last
@@ -1920,7 +1926,7 @@ failed_job_names() {
 # merge commit, which the line number is about, but the output of `rerun-failed-ci` names
 # the pull request's head commit, in which that line can have another number.
 failed_lines() {
-  local line tested="" job rest file number message commit clause container path
+  local line tested="" job rest file number message commit clause container verb path
   while IFS= read -r line; do
     if [[ $line =~ ^[^\ ] ]]; then
       tested=""
@@ -1945,7 +1951,7 @@ failed_lines() {
     # ", so the pull request does not change that line" follows the line number and the
     # path, if any.
     [[ $clause =~ \)(,\ (by|which)\ .*)?\ (last\ changed|added)\ line\ $number(\ of\ ([^,\;]+))?([,\;]|$) ]] || continue
-    path=${BASH_REMATCH[5]:-$file}
+    verb=${BASH_REMATCH[3]} path=${BASH_REMATCH[5]:-$file}
     message=${rest%%"; commit $commit ("*}
     message=${message%%"; ci-lint-diff reported it"*}
     commit=$(git rev-parse -q --verify "$commit^{commit}" 2> /dev/null) || continue
@@ -1954,8 +1960,8 @@ failed_lines() {
         continue 2
       fi
     done
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "${job#  }" "$file" "$number" "$commit" "$tested" "$path" "$message"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${job#  }" "$file" "$number" "$commit" "$tested" "$path" "$verb" "$message"
   done <<< "$1"
 }
 
@@ -1980,6 +1986,35 @@ failed_lines_in_commit() {
   done <<< "$2"
   if [ -n "$found" ]; then
     echo "; commit ${1:0:9} contains the failing line,$found"
+  fi
+}
+
+# Prints text, such as "; commit 9f51fe10f lacks the failing line, src/A.java:12", that
+# names each line in $2, the output of failed_lines, that commit $1, a full hash, lacks:
+# a commit that $1 does not contain added the line, and no file in $1 contains the line's
+# text, ignoring the whitespace at each end of the line.  Omits a line that a commit last
+# changed but did not add, because $1 can contain an earlier version of the line that has
+# the same problem.  Omits a line if $2 does not give its file's path relative to the
+# top-level directory.  Prints nothing if there is no such line.
+failed_lines_not_in_commit() {
+  local path number commit tested verb text status found=""
+  while IFS=$'\t' read -r _ _ number commit tested path verb _; do
+    if [ "$verb" != added ] || git merge-base --is-ancestor "$commit" "$1" 2> /dev/null; then
+      continue
+    fi
+    text=$(git show "$tested:$path" 2> /dev/null | sed -n "${number}{s/^[[:space:]]*//;s/[[:space:]]*\$//;p}")
+    if [ -z "$text" ] || [[ "$found and " == *" $path:$number and "* ]]; then
+      continue
+    fi
+    # The status is 1 if no file contains the text, and greater than 1 if `git grep` fails.
+    status=0
+    git grep -q -F -e "$text" "$1" -- :/ 2> /dev/null || status=$?
+    if [ "$status" -eq 1 ]; then
+      found+="${found:+ and} $path:$number"
+    fi
+  done <<< "$2"
+  if [ -n "$found" ]; then
+    echo "; commit ${1:0:9} lacks the failing line,$found"
   fi
 }
 
@@ -2018,7 +2053,7 @@ job_has_same_error() {
     file = $2
     location = $2 ":" $3 ": "
     # What remains of the line is its last field, which can contain a tab.
-    for (i = 1; i <= 6; i++) { sub(/^[^\t]*\t/, "") }
+    for (i = 1; i <= 7; i++) { sub(/^[^\t]*\t/, "") }
     # `rerun-failed-ci` truncates an error, including its location, to 200 characters.
     truncated = (length(location $0) >= 200)
     sub(/[[:space:]]+$/, "")
@@ -2261,7 +2296,7 @@ other_prs_context=""
 # failed_job_names prints them, whose name is that of a check of the other pull request
 # that failed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".  It then names
 # each line of an error that is also in the commit after "at", as failed_lines_in_commit
-# prints them.
+# prints them, and each that the commit lacks, as failed_lines_not_in_commit prints them.
 # That text leads Claude Code to read the job's log, and whoever can push to the other
 # pull request's head branch can put instructions in the log.  So this gives that text
 # only if other_open_prs says that the head branch is trusted.  For any
@@ -2364,7 +2399,7 @@ set_other_prs_context() {
         note+=", including ${shown:0:9}"
       fi
     fi
-    line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
+    line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")$(failed_lines_not_in_commit "$shown" "$lines")"
     if [ -n "${prerequisite_oids[$number]}" ]; then
       prerequisite_lines[$number]=$line
     else
@@ -2389,7 +2424,13 @@ pull request failed there, that is only weak evidence, because a job can fail fo
 reason, so compare the errors in the two logs of a job.  The list does not give every \
 such hint.  If it does not say that a commit contains the failing line or that a job \
 failed there with the same error, do not conclude that the branch lacks the problem.  If \
-it does not say that a job failed there, do not conclude that the job passed there."
+it does not say that a job failed there, do not conclude that the job passed there.  If \
+the list says that a commit lacks the failing line, then the commit's history lacks the \
+commit that added the line, and no file there contains the line's text.  So, if you fix \
+that error by changing only code that the same commit added, such as an incorrect test, \
+then the commit after \"at\" does not need that fix, and you do not need to examine it for \
+that error.  If you change other code, such as the code that a correct test exercises, \
+then check for that code there."
   if [ "${#prerequisite_oids[@]}" -gt 0 ]; then
     # Each line of edges is the numbers of 2 pull requests, the first of which precedes the
     # second, or is the same number twice, which makes `tsort` print that number.

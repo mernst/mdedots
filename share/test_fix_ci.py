@@ -1305,7 +1305,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
                 "detailsUrl": "https://github.com/ORG/REPO/actions/runs/12/job/34",
             }
         ]
-        failed_lines = "build\tsrc/A.java\t12\tCOMMIT\tTESTED\tPATH\terror: [argument] bad \\n $x"
+        failed_lines = "build\tsrc/A.java\t12\tCOMMIT\tTESTED\tPATH\tadded\terror: [argument] bad \\n $x"
         prefix = "build\tCompile\t2026-01-01T00:00:00Z /__w/REPO/REPO/"
         for line, suffix in [
             ("src/A.java:12: error: [argument] bad \\n $x", " with the same error"),
@@ -1348,7 +1348,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
                     self.same_jobs_elsewhere(
                         ["build"],
                         checks,
-                        "build\tNode.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad",
+                        "build\tNode.java\t12\tCOMMIT\tTESTED\tPATH\tadded\terror: bad",
                         f"{line}\n",
                     ),
                     f"; there, build failed{suffix}",
@@ -1371,7 +1371,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
                     self.same_jobs_elsewhere(
                         ["build"],
                         checks,
-                        f"build\tsrc/A.java\t12\tCOMMIT\tTESTED\tPATH\t{message}",
+                        f"build\tsrc/A.java\t12\tCOMMIT\tTESTED\tPATH\tadded\t{message}",
                         f"src/A.java:9: {message}yz\n",
                     ),
                     f"; there, build failed{suffix}",
@@ -1389,7 +1389,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
             for i, job in enumerate(jobs)
         ]
         failed_lines = "\n".join(
-            f"{job}\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad" for job in jobs[1:]
+            f"{job}\tA.java\t12\tCOMMIT\tTESTED\tPATH\tadded\terror: bad" for job in jobs[1:]
         )
         for log, reads, suffix in [
             ("A.java:12: error: bad\n", 1, " with the same error"),
@@ -1417,7 +1417,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
             self.same_jobs_elsewhere(
                 ["build", "lint"],
                 checks,
-                "build\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad",
+                "build\tA.java\t12\tCOMMIT\tTESTED\tPATH\tadded\terror: bad",
                 "A.java:12: error: bad\n",
             ),
             "; there, lint failed",
@@ -1436,7 +1436,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
             self.same_jobs_elsewhere(
                 ["build"],
                 checks,
-                "build\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad",
+                "build\tA.java\t12\tCOMMIT\tTESTED\tPATH\tadded\terror: bad",
                 "A.java:12: error: bad\n",
             ),
             "; there, build failed",
@@ -4079,6 +4079,7 @@ class OtherPrsContextTest(unittest.TestCase):
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
+            {function_definition("failed_lines_not_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
@@ -4301,6 +4302,34 @@ class OtherPrsContextTest(unittest.TestCase):
             suffix = f"; commit {head} contains the failing line, src/A.java:2"
             self.assertTrue(lines[number].endswith(suffix), lines[number])
 
+    def test_lacks_failing_line(self):
+        """The text says which branches lack the failing line and the commit that added it."""
+        self.create_branch("first")
+        self.create_branch("feature", merged="first")
+        self.commit_file("a\nc", "Create the file")
+        self.create_branch("before", start="feature")
+        self.create_branch("copied", start="feature")
+        self.commit_file("a\nb\n\tbad();\nc", "Copy and indent the line")
+        self.git("checkout", "-q", "feature")
+        added = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("after", start="feature")
+        prs = [
+            PullRequest(3, "before"),
+            PullRequest(5, "copied"),
+            PullRequest(7, "first"),
+            PullRequest(9, "after"),
+        ]
+        for clause, lacking in [(" added line 2", [3, 7]), (" last changed line 2", [])]:
+            with self.subTest(clause=clause):
+                output = self.rerun_output(added, added, clause)
+                text = self.other_prs_context(*prs, rerun_output=output)
+                for pr in prs:
+                    head = self.git("rev-parse", pr.branch)[:9]
+                    suffix = f"; commit {head} lacks the failing line, src/A.java:2\n"
+                    with self.subTest(number=pr.number):
+                        self.assertIn(f"- #{pr.number} (at {head})", text)
+                        self.assertEqual(suffix in text, pr.number in lacking)
+
     def test_failing_line_with_path(self):
         """The path that `rerun-failed-ci` gives, not the name in the error, finds the line."""
         self.create_branch("first")
@@ -4408,9 +4437,6 @@ class FailedLinesTest(unittest.TestCase):
         """Each kind of report of a changed line yields the job, the line, and the error."""
         header = "GitHub Actions workflow run CI: https://github.com/O/R (commit 123abc789)\n"
         error = "error: src/A.java:12: error: [a:b] x: y"
-        expected = (
-            "build\tsrc/A.java\t12\tabcdef0123full\t123abc789full\tsrc/A.java\terror: [a:b] x: y"
-        )
         for report, lines in [
             (f"  build: not transient; {error}; commit abcdef0123 (S) last changed line 12", 1),
             (f"  build: not transient; {error}; commit abcdef0123 (S) added line 12", 1),
@@ -4436,20 +4462,31 @@ class FailedLinesTest(unittest.TestCase):
             (f"    run 1: not transient; {error}; commit abcdef0123 (S) added line 12", 0),
         ]:
             with self.subTest(report=report):
+                verb = "added" if " added line 12" in report else "last changed"
+                expected = (
+                    "build\tsrc/A.java\t12\tabcdef0123full\t123abc789full\tsrc/A.java\t"
+                    f"{verb}\terror: [a:b] x: y"
+                )
                 self.assertEqual(self.failed_lines(header + report), [expected] * lines)
 
     def test_path(self):
         """The path of the file is the one that follows the line number, if any."""
-        for clause in [
-            " last changed line 12 of src/A.java",
-            " added line 12 of src/A.java; same failure as build in CI",
+        for clause, verb in [
+            (" last changed line 12 of src/A.java", "last changed"),
+            (" added line 12 of src/A.java; same failure as build in CI", "added"),
             (
-                ", by Jane Doe rather than by the pull request's author, last changed line 12 of"
-                " src/A.java"
+                (
+                    ", by Jane Doe rather than by the pull request's author, last changed line 12"
+                    " of src/A.java"
+                ),
+                "last changed",
             ),
             (
-                ", which the pull request's base branch holds, last changed line 12 of src/A.java,"
-                " so the pull request does not change that line"
+                (
+                    ", which the pull request's base branch holds, last changed line 12 of"
+                    " src/A.java, so the pull request does not change that line"
+                ),
+                "last changed",
             ),
         ]:
             with self.subTest(clause=clause):
@@ -4459,7 +4496,10 @@ class FailedLinesTest(unittest.TestCase):
                         "  a: not transient; error: A.java:12: error: x; commit abcdef0123"
                         f" (S){clause}"
                     ),
-                    ["a\tA.java\t12\tabcdef0123full\t123abc789full\tsrc/A.java\terror: x"],
+                    [
+                        "a\tA.java\t12\tabcdef0123full\t123abc789full\tsrc/A.java\t"
+                        f"{verb}\terror: x"
+                    ],
                 )
 
     def test_azure_pipelines(self):
