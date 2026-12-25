@@ -153,15 +153,19 @@
 # earlier step, so this runs `./gradlew` wherever a script runs `gradlew-retry`.  This
 # runs each distinct pair of a shell and a script only once.  Two shells that differ
 # only in the directory of their program, such as "/usr/bin/bash -e {0}" and the shell
-# "bash -e {0}" of step "formatting check", count as the same shell.  Any two shells
-# count as the same shell for a script that is one simple command, such as
+# "bash -e {0}" of step "formatting check", count as the same shell.  Any two shells,
+# neither of which is a login shell or an interactive shell (as `bash -l {0}` and `bash -i
+# {0}` are), count as the same shell for a script that is one simple command, such as
 # "./checker/bin-devel/test-typecheck-part2.sh", whose words contain only letters,
 # digits, and the characters "_./:=,+@%-" and whose first word is not a command that
-# POSIX shells implement differently, such as `time`, `source`, or `echo`.  Every POSIX
-# shell runs such a script in the same way, whatever its options, such as "-e" and "-o
-# pipefail".  For example, this runs that script only once for a GitHub Actions job
-# that runs it with the shell "sh -e {0}" and a CircleCI job that runs it with the
-# shell "/bin/bash -eo pipefail {0}", with the shell of the first of those steps.  If a
+# POSIX shells implement differently, such as `time`, `source`, or `echo`.  One or more
+# commands `export NAME=VALUE &&` can precede the simple command, as in "export
+# ORG_GRADLE_PROJECT_jdkTestVersion=25 && ./scripts/test-systemTest.sh".  Every such
+# shell runs such a script in the same way, whatever its other options, such as "-e" and
+# "-o pipefail".  But a login shell or an interactive shell first reads startup files, such
+# as ~/.bash_profile, which can change the PATH.  For example, this runs that script only
+# once for a GitHub Actions job that runs it with the shell "sh -e {0}" and a CircleCI job
+# that runs it with the shell "/bin/bash -eo pipefail {0}", with the shell of the first of those steps.  If a
 # job that ran a script ran on macOS, this runs the script with the environment
 # variable TMPDIR set to a directory name that ends with "/", as TMPDIR does on macOS,
 # because a script can fail only there, as when it compares a pathname that it built
@@ -176,7 +180,8 @@
 #  * If some script fails, or some job's formatting check failed and this did not run
 #    the Gradle tasks of the formatting checks, this runs Claude Code, unless it pushes
 #    the changes of hooks and they fix every failure (see "Committing the changes of
-#    hooks" below).
+#    hooks" below), or unless the merge corrected Randoop's coverage goals (see "Coverage
+#    goals" below).
 #    It gives Claude Code each script that failed, the end of each one's output, and the
 #    file that holds each one's whole output.  If this ran the Gradle tasks of the
 #    formatting checks and they succeeded, it tells Claude Code that the formatting
@@ -201,8 +206,9 @@
 #    or "./run.sh: line 3: xvfb-run: command not found" (missing_program_re lists the
 #    forms that this recognizes).  Then the script stopped before the build or the tests
 #    that failed in CI.  So if `rerun-failed-ci` names, for the jobs that ran the
-#    script, a failed Gradle task, with the same arguments for each job (as described
-#    below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`), none of those
+#    script, a failed Gradle task, which is the same for each job (its arguments are
+#    described below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`; if
+#    different tests failed in different jobs, they select all of those tests), none of those
 #    jobs has another failed step (whose task it might be), the task does not publish
 #    (which `fix-ci` would not run, as for a script), and the top-level directory of the
 #    working copy has an executable `gradlew`, then this runs that task on HEAD in
@@ -214,12 +220,20 @@
 #    sets for the step (if it does so alike for each job).  (If this finds such a Gradle
 #    property but does not determine its value, as when the value comes from the job's
 #    matrix, or when two scripts, or a script and the CI configuration, give different
-#    values, or if this does not find the step in the CI configuration, as for Azure
-#    Pipelines, then this does not run the task.)  It gives Claude Code the line that shows
-#    the missing program, the command, its exit status, the end of its output in place of
-#    the end of the script's output, and the file that holds its output.  If this does not
-#    run such a task, it gives Claude Code the line and tells it to determine some other
-#    way whether the CI failure recurs.
+#    values, then this does not run the task.  Nor does it run the task if the CI
+#    configuration sets such a property for one of the jobs in a way that this cannot read,
+#    as when an earlier step writes the property to the file that $GITHUB_ENV names, or if
+#    this does not find the step of any of the jobs in the CI configuration, as for Azure
+#    Pipelines.  If it finds the step of only some of the jobs, as when a CircleCI job and
+#    an Azure Pipelines job ran the same script, it runs the task as for those jobs, and it
+#    names the other jobs to Claude Code.  But it does not run the task if the
+#    configuration files of the CI service of one of the other jobs set such a property for
+#    any job, other than in a script, as with `env: {ORG_GRADLE_PROJECT_jdkTestVersion:
+#    21}`.)  It gives Claude Code the line that shows the
+#    missing program, the command, its exit status, the end of its output in place of the
+#    end of the script's output, and the file that holds its output.  If this does not run
+#    such a task, it gives Claude Code the line and tells it to determine some other way
+#    whether the CI failure recurs.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -624,6 +638,21 @@
 #    nondeterministic, and new goals could make a job fail that now succeeds.
 # Otherwise, this says on standard error which condition does not hold.  If the push
 # fails, this undoes the commit and tells Claude Code so.
+#
+# If `git-pull-upstream` changed the pull request's branch, the merge might have corrected
+# the goals.  So this exits without running Claude Code, and you can run this command again
+# after the new CI run finishes, if all of the following hold:
+#  * Each failure that `rerun-failed-ci` reports as not transient is such a mismatch.
+#  * `git-pull-upstream` did not fail.
+#  * For each method that `rerun-failed-ci` lists, as in "C.m() include25", the goal that
+#    HEAD's goals file gives the method on that JDK agrees with the coverage in CI.
+#  * `rerun-failed-ci` lists at most 2 methods for each failed test.  If it lists more, it
+#    might have omitted some.
+#  * Each failed step's script that this reran (see "Rerunning the failed steps" above)
+#    either succeeded on HEAD or stopped because this machine lacks a program, and in the
+#    latter case the failed test, which this ran in place of the script, succeeded.
+# A successful test alone would not show that the merge fixed the failure, because the
+# coverage is not deterministic.
 #
 # A test of a javac-based tool such as the Checker Framework reports a warning that
 # garbage collection consumed much of the CPU, as in ":0: warning: [Garbage collection
@@ -4924,6 +4953,35 @@ gradle_task_arguments() {
   printf '%s%s\n' "$task" "$tests"
 }
 
+# Reads lists of arguments of `./gradlew`, one per line, as gradle_task_arguments prints
+# them.  If every line names the same Gradle task, prints one list that runs every test that
+# some line runs, as in ":test --tests ATest.x --tests BTest.y" for the lines ":test --tests
+# ATest.x" and ":test --tests BTest.y".  That list has no `--tests` option if some line has
+# none, because such a line runs every test of the task.  If two lines name different tasks,
+# prints the lines unchanged.  Prints nothing if there are no lines.
+merge_task_arguments() {
+  awk '
+    { lines = lines $0 "\n" }
+    NR == 1 { task = $1 }
+    $1 != task { tasks_differ = 1 }
+    NF == 1 { runs_every_test = 1 }
+    {
+      for (i = 3; i <= NF; i += 2) {
+        if (!($i in seen)) {
+          seen[$i] = 1
+          filters = filters " --tests " $i
+        }
+      }
+    }
+    END {
+      if (tasks_differ) {
+        printf "%s", lines
+      } else if (NR > 0) {
+        print task (runs_every_test ? "" : filters)
+      }
+    }'
+}
+
 # Matches a line of a script's output that shows that the script failed because this
 # machine lacks a program that the CI machine has, as in "/sbin/start-stop-daemon:
 # unable to stat /usr/bin/Xvfb (No such file or directory)", "./run.sh: line 3:
@@ -5203,6 +5261,42 @@ def sets_property_elsewhere(config, job, env_key):
     return "ORG_GRADLE_PROJECT_" in str(parts)
 
 
+# Matches text of a CI configuration file that sets a Gradle property other than in a script:  a
+# YAML key, as in "ORG_GRADLE_PROJECT_v: 25" but not "${ORG_GRADLE_PROJECT_v:-25}"; the name of a
+# variable of Azure Pipelines, as in "name: ORG_GRADLE_PROJECT_v"; or a command of Azure Pipelines
+# that sets a variable for later steps, "##vso[task.setvariable variable=ORG_GRADLE_PROJECT_v]25".
+PROPERTY_SETTING = (
+    r"ORG_GRADLE_PROJECT_[\w.-]*(?:[\"\x27]\s*:|\s*:(?=\s))"
+    r"|\bname[\"\x27]?\s*:\s*[\"\x27]?ORG_GRADLE_PROJECT_"
+    r"|\bvariable=ORG_GRADLE_PROJECT_"
+)
+
+
+def unrecognized_status(patterns):
+    """Return the exit status for a failed step that this program does not recognize.
+
+    The result is 3 if the configuration of the CI service can set a Gradle property for the step,
+    and 1 otherwise.  An assignment in a script, such as "export ORG_GRADLE_PROJECT_v=25", does not
+    count, because it affects only that script, unless its file mentions $GITHUB_ENV or $BASH_ENV.
+
+    `patterns` are glob patterns, relative to `toplevel`, that match the configuration files of the
+    CI service, including the files from which a program such as m4 generates the configuration.
+    """
+    for pattern in patterns:
+        for file in glob.glob(os.path.join(glob.escape(toplevel), pattern), recursive=True):
+            try:
+                with open(file, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                # `file` is a directory, for example.
+                continue
+            if re.search(PROPERTY_SETTING, text) or (
+                "ORG_GRADLE_PROJECT_" in text and re.search("(GITHUB|BASH)_ENV", text)
+            ):
+                return 3
+    return 1
+
+
 def job_match(job_id, job):
     """Return how well a job of the configuration matches `job_name`, the name of a job in CI.
 
@@ -5282,13 +5376,16 @@ for failed_step in failed_steps:
     # A CircleCI URL can contain "github", as in "https://app.circleci.com/pipelines/github/...".
     if "circleci.com/" in url:
         files = [os.path.join(toplevel, ".circleci", "config.yml")]
+        patterns = [".circleci/**"]
         env_key = "environment"
     elif "github.com/" in url:
         workflows = glob.escape(os.path.join(toplevel, ".github", "workflows"))
         files = [f for ext in ("yml", "yaml") for f in glob.glob(f"{workflows}/*.{ext}")]
+        patterns = [".github/**"]
         env_key = "env"
     else:
-        sys.exit(1)
+        # This does not recognize any step of Azure Pipelines.
+        sys.exit(unrecognized_status([".azure*/**", "azure-pipelines*"]))
     # These are empty if unknown.
     failed_name = (failed_step.get("step") or "").strip()
     failed_script = (failed_step.get("script") or "").strip()
@@ -5300,10 +5397,12 @@ for failed_step in failed_steps:
     ]
     best = max((match for match, _ in matches), default=(False, False))
     if not any(best):
-        sys.exit(1)
+        sys.exit(unrecognized_status(patterns))
     envs += [env for match, env in matches if match == best]
-if not envs or None in envs:
+if not envs:
     sys.exit(1)
+if None in envs:
+    sys.exit(3)
 
 for name in sorted({name for env in envs for name in env}):
     if name.startswith("ORG_GRADLE_PROJECT_"):
@@ -5338,13 +5437,18 @@ for name in sorted({name for env in envs for name in env}):
 #  * if the value is an unquoted YAML scalar that a parser can convert to other text, such as
 #    "on" (true) or "3.10" (3.1).
 #  * if the name is not a shell variable name, as in "ORG_GRADLE_PROJECT_jdk.version".
-# Prints nothing and returns a nonzero status, because the properties are unknown, if this
-# does not recognize every failed step.  Examples are a step of Azure Pipelines, a step that
-# runs an action or is within a CircleCI reusable command, and a step of a job that a
-# CircleCI workflow renames.  This does the same if an expression gives the whole
-# environment, if the job sets a Gradle property in another way (in the environment of a
-# Docker image or a CircleCI executor, or in the file that $GITHUB_ENV or $BASH_ENV names),
-# or if `python3` has no module `yaml`.
+# Prints nothing and returns a nonzero status if the properties are unknown:
+#  * If this does not recognize every failed step, returns status 3 if some configuration
+#    file of the CI service of the first step that it does not recognize sets a Gradle
+#    property for any job, other than in a script, and returns status 1 otherwise.  Examples
+#    of a step that this does not recognize are a step of Azure Pipelines, a step that runs
+#    an action or is within a CircleCI reusable command, and a step of a job that a CircleCI
+#    workflow renames.
+#  * Returns status 1 if `python3` has no module `yaml`.
+#  * Returns status 3 if this recognizes every failed step, but cannot read the properties of
+#    one:  an expression gives the whole environment, or the job sets a Gradle property in
+#    another way (in the environment of a Docker image or a CircleCI executor, or in the file
+#    that $GITHUB_ENV or $BASH_ENV names).
 config_exports() {
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
   python3 -I -c "$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
@@ -5357,9 +5461,12 @@ config_exports() {
 # a line such as "`ORG_GRADLE_PROJECT_v=8` or `ORG_GRADLE_PROJECT_v=25`" for any other
 # variable.  Such a variable can select how a Gradle task runs, such as the JDK on which it
 # runs the tests.
-# Returns status 1 if it does not know which Gradle properties the CI configuration sets,
-# because config_exports fails or because `rerun-failed-ci` did not write the failed steps.
-# In the former case, this still prints the variables that the scripts set.
+# Returns a nonzero status if it does not know which Gradle properties CI sets:
+#  * the status of config_exports if that fails, which is 3 if the configuration can set
+#    properties for the job that config_exports cannot read.  This still prints the
+#    variables that the scripts set.
+#  * 3 if step_assignments fails.
+#  * 1 if `rerun-failed-ci` did not write the failed steps.
 job_exports() {
   local toplevel step_script configuration status=0
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
@@ -5370,8 +5477,8 @@ job_exports() {
   step_script=$tmp_dir/job-exports-script
   jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
     "$failed_steps_file" > "$step_script" 2> /dev/null
-  configuration=$(config_exports "$1" "$toplevel") || status=1
-  step_assignments "$step_script" "$toplevel" "$configuration" || status=1
+  configuration=$(config_exports "$1" "$toplevel") || status=$?
+  step_assignments "$step_script" "$toplevel" "$configuration" || status=3
   return "$status"
 }
 
@@ -5415,6 +5522,8 @@ missing_program_note=""
 # The file that holds the output of the Gradle task that run_failed_task_instead ran, or
 # the empty string if it ran none.
 missing_program_task_output=""
+# True if run_failed_task_instead ran a Gradle task, and the task succeeded.
+missing_program_task_succeeded=false
 
 # Handles a failed step whose script failed on this machine because this machine lacks a
 # program that the CI machine has, as missing_program_line printed it in $2, such as
@@ -5423,31 +5532,38 @@ missing_program_task_output=""
 # object with the key "jobs", whose value lists the names of the CI jobs that ran the
 # script, such as ["systemTest_jdk25"]; $3 is the top-level directory of the working copy;
 # and $4 is a file to which this writes the output of the Gradle task that it runs.
-# If, for the jobs of step $1, `rerun-failed-ci` names failed Gradle tasks that give
-# exactly one distinct list of arguments of `./gradlew` (as gradle_task_arguments gives
-# them, such as ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
+# If, for the jobs of step $1, `rerun-failed-ci` names exactly one distinct failed Gradle
+# task (from which merge_task_arguments makes one list of arguments of `./gradlew`, such as
+# ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
 # has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
 # of a job, not of a step), the command does not match `risky` (which risky_jq defines,
-# as for a script that publishes), job_exports succeeds and determines the value of each
-# Gradle property that it prints (because without a property that CI set, the task can run
-# differently than in CI, as on another JDK), and directory $3 holds an executable
-# `gradlew`, then this runs `./gradlew` with those arguments in directory $3, as
-# rerun_failed_steps runs a script:  under step_runner and in the environment step_env, to
-# which it adds the assignments whose values job_exports determines.  What job_exports
-# prints must be the same for every one of those jobs.
-# It sets missing_program_task_output to file $4, and missing_program_note to text that
-# gives the line $2, the command, and its result.  Otherwise, it sets
-# missing_program_task_output to the empty string, and missing_program_note to text that
+# as for a script that publishes), job_exports succeeds for at least one of those jobs, does
+# not return status 3 for any of them (which means that CI can set properties that
+# job_exports cannot read), and determines the value of each Gradle property that it
+# prints (because without a property that CI set, the task can run differently than in CI,
+# as on another JDK), and directory $3 holds an executable `gradlew`, then this runs
+# `./gradlew` with those arguments in directory $3, as rerun_failed_steps runs a script:
+# under step_runner and in the environment step_env, to which it adds the assignments whose
+# values job_exports determines.  What job_exports prints must be the same for every one of
+# those jobs for which job_exports succeeds.
+# It sets missing_program_task_output to file $4, missing_program_task_succeeded to true if
+# the task succeeded and false if not, and missing_program_note to text that gives the
+# line $2, the command, and its result.  Otherwise, it sets missing_program_task_output to
+# the empty string, missing_program_task_succeeded to false, and missing_program_note to text that
 # gives the line $2 and tells Claude Code to determine some other way whether the CI
-# failure recurs.  If this shell receives a signal while the Gradle task runs, this exits,
+# failure recurs.  Unless the command matches `risky`, the text names each job for which
+# job_exports fails.  If this shell receives a signal while the Gradle task runs, this exits,
 # as run_step does.
 run_failed_task_instead() {
   local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
   missing_program_task_output=""
+  missing_program_task_succeeded=false
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line arguments all_arguments="" job_step_count other_steps=false
+  local job line arguments all_arguments="" job_step_count other_steps=false job_status
   local job_assignments first_job=true assignments="" exports=()
-  local undetermined undetermined_note="" unknown_configuration=false configuration_note=""
+  local undetermined undetermined_note=""
+  # The jobs for which job_exports fails, one per line, and what it prints for one of them.
+  local unknown_jobs="" unknown_assignments="" unknown_jobs_text unknown_jobs_note=""
   while IFS= read -r job; do
     # failed_steps_file is set by the code that runs `rerun-failed-ci`.
     job_step_count=$(jq --arg job "$job" '[.[]? | select(.job == $job)] | length' \
@@ -5455,8 +5571,18 @@ run_failed_task_instead() {
     if [ "$job_step_count" != 1 ]; then
       other_steps=true
     fi
-    job_assignments=$(job_exports "$job") || unknown_configuration=true
-    if [ "$first_job" = true ]; then
+    job_assignments=$(job_exports "$job")
+    job_status=$?
+    if [ "$job_status" -ne 0 ]; then
+      # Use the assignments of the other jobs, if any.
+      unknown_jobs+="$job"$'\n'
+      unknown_assignments=$job_assignments
+      if [ "$job_status" -eq 3 ]; then
+        # The configuration can set a property for this job, so the task might run differently
+        # for this job than for another.
+        other_steps=true
+      fi
+    elif [ "$first_job" = true ]; then
       assignments=$job_assignments
       first_job=false
     elif [ "$job_assignments" != "$assignments" ]; then
@@ -5469,7 +5595,10 @@ run_failed_task_instead() {
       fi
     done <<< "$rerun_output"
   done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
-  all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u)
+  if [ "$first_job" = true ]; then
+    assignments=$unknown_assignments
+  fi
+  all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u | merge_task_arguments)
   missing_program_note="  The end of its output shows that it failed because this \
 machine lacks a program that the CI machine has:
 
@@ -5487,10 +5616,11 @@ and the CI job's log:
 
 $undetermined"
   fi
-  if [ "$unknown_configuration" = true ]; then
-    configuration_note="  \`fix-ci\` could not determine which Gradle properties the CI \
-configuration sets for the script, so determine them from the CI configuration and the CI \
-job's log."
+  if [ -n "$unknown_jobs" ]; then
+    # shellcheck disable=SC2016 # The backticks are Markdown.
+    unknown_jobs_text=$(sed -e '/^$/d' -e 's/.*/`&`/' <<< "$unknown_jobs" | comma_separated)
+    unknown_jobs_note="  \`fix-ci\` could not determine which Gradle properties the CI \
+configuration sets for $unknown_jobs_text"
   fi
   local command_text="${exports[*]}${exports[*]:+ }./gradlew $all_arguments"
   if [ -n "$all_arguments" ] \
@@ -5501,13 +5631,19 @@ reports as failed in CI, because it can publish or change this machine's configu
     return 0
   fi
   if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
-    || [ "$other_steps" = true ] || [ "$unknown_configuration" = true ] \
+    || [ "$other_steps" = true ] || [ "$first_job" = true ] \
     || [[ $undetermined == *'`ORG_GRADLE_PROJECT_'* ]] || ! [ -x "$toplevel/gradlew" ]; then
+    if [ -n "$unknown_jobs_note" ]; then
+      unknown_jobs_note+=", so determine them from the CI configuration and the CI job's log."
+    fi
     missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
 other way, such as by running the Gradle task that failed in CI, if \`rerun-failed-ci\` \
 names one, with the environment variables that the script and the CI configuration \
-set.$configuration_note$undetermined_note"
+set.$unknown_jobs_note$undetermined_note"
     return 0
+  fi
+  if [ -n "$unknown_jobs_note" ]; then
+    unknown_jobs_note+=", so it used those of the other jobs that ran the script."
   fi
   local task_args=() status start_seconds timeout_note="" result
   read -r -a task_args <<< "$all_arguments"
@@ -5520,6 +5656,7 @@ set.$configuration_note$undetermined_note"
   status=$?
   if [ "$status" -eq 0 ]; then
     result="succeeded on HEAD"
+    missing_program_task_succeeded=true
   else
     if step_timed_out "$status" "$start_seconds"; then
       timeout_note=", because it ran longer than $step_time_limit_text and \`fix-ci\` \
@@ -5541,7 +5678,7 @@ That command $result.  File $task_output_file holds its output.  A variable that
 command sets might not have been set in CI, because \`fix-ci\` does not determine \
 whether CI executed each assignment, such as one in an \`if\` statement.  The \
 command might also lack a Gradle property that CI set, because \`fix-ci\` does not find \
-every setting.$undetermined_note"
+every setting.$unknown_jobs_note$undetermined_note"
 }
 
 # Matches the last component of the name of a Gradle formatting task, as in
@@ -5586,6 +5723,90 @@ coverage_goals_test_methods() {
     return 1
   fi
   sed '/^$/d' <<< "$methods" | sort -u
+}
+
+# Prints the coverage goal, "include", "exclude", or "ignore", of method $1, such as
+# "TreeMap.firstKey()", on JDK $2, such as "25", according to standard input, the contents
+# of a file of coverage goals.  Each line of the file is a method, a space, and a goal, as in
+# "TreeMap.firstKey() exclude17+"; text after "#" is a comment.  A goal can end with a JDK
+# version, which restricts the goal to that JDK, or with a JDK version and "+" or "-", which
+# also applies the goal to later or earlier JDKs.  Of the goals that apply to JDK $2, one for
+# a single JDK takes precedence over one for a range, which takes precedence over one without
+# a version.  If no goal applies, prints the default, "include".
+coverage_goal() {
+  METHOD=$1 JDK=$2 awk '
+    BEGIN { prefix = ENVIRON["METHOD"] " "; jdk = ENVIRON["JDK"] + 0; goal = "include" }
+    {
+      sub(/#.*/, "")
+      sub(/[ \t\r]+$/, "")
+      if (index($0, prefix) != 1) { next }
+      action = version = substr($0, length(prefix) + 1)
+      sub(/[0-9].*/, "", action)
+      sub(/^[a-z]*/, "", version)
+      if (version == "") {
+        applies = 1; precedence = 1
+      } else if (version ~ /[+]$/) {
+        applies = jdk >= version + 0; precedence = 2
+      } else if (version ~ /-$/) {
+        applies = jdk <= version + 0; precedence = 2
+      } else {
+        applies = jdk == version + 0; precedence = 3
+      }
+      if (applies && precedence > goal_precedence) {
+        goal = action
+        goal_precedence = precedence
+      }
+    }
+    END { print goal }'
+}
+
+# Returns 0 if HEAD's coverage goals agree with the coverage that CI reports for each method
+# of each mismatch that $rerun_output, the output of `rerun-failed-ci`, reports.  That is,
+# coverage_goals_test_methods returns status 0 for $rerun_output, and for each method that
+# a line "    first test failure: ..." lists, such as "TreeMap.firstKey()" in
+# "... (given lines adjust goals in FILE): TreeMap.firstKey() include25", HEAD's version of
+# FILE gives the method the listed goal, or the goal "ignore", on the listed JDK, which is
+# JDK 25 in the example.  Then HEAD's goals are not those with which CI failed.  $1 is the
+# top-level directory of the working copy.  Returns 1 otherwise, as when HEAD lacks FILE or
+# when a line might omit a method.
+coverage_goals_corrected() {
+  local line rest method listed_goal jdk method_count goals goal
+  local list_re='java\.lang\.AssertionError: [^()]+ \(given lines adjust goals in ([^() ]+)\):(.*)$'
+  local method_re='^ +([^ ()]+\([^()]*\)) (include|exclude)([0-9]+)(.*)$'
+  coverage_goals_test_methods "$rerun_output" > /dev/null || return 1
+  while IFS= read -r line; do
+    if [[ $line != "    first test failure: "* ]]; then
+      continue
+    fi
+    # `rerun-failed-ci` truncates the text after "    first test failure: " to 1000
+    # characters, so a longer line might omit a method.
+    if [ "${#line}" -ge 1000 ] || ! [[ $line =~ $list_re ]]; then
+      return 1
+    fi
+    rest=${BASH_REMATCH[2]}
+    goals=$(git -C "$1" show "HEAD:${BASH_REMATCH[1]}" 2> /dev/null) || return 1
+    method_count=0
+    # The body runs at least once, so that this returns 1 if the line lists no method.
+    while [ "$method_count" -eq 0 ] || [ -n "$rest" ]; do
+      # `rerun-failed-ci` joins at most the first 5 lines of the test's message, without
+      # saying whether it omitted any.  The text before the first method is 2 lines, and
+      # each method is 1 line, so a line that lists 3 methods might omit a method.  If the
+      # message has both a list of methods that should be covered and a list of methods that
+      # should not, then the text before the second list does not match method_re.
+      if [ "$method_count" -eq 2 ] || ! [[ $rest =~ $method_re ]]; then
+        return 1
+      fi
+      method_count=$((method_count + 1))
+      method=${BASH_REMATCH[1]}
+      listed_goal=${BASH_REMATCH[2]}
+      jdk=${BASH_REMATCH[3]}
+      rest=${BASH_REMATCH[4]}
+      goal=$(coverage_goal "$method" "$jdk" <<< "$goals")
+      if [ "$goal" != "$listed_goal" ] && [ "$goal" != ignore ]; then
+        return 1
+      fi
+    done
+  done <<< "$rerun_output"
 }
 
 # Text for Claude Code that says that the pull request's branch changed while
@@ -5775,7 +5996,10 @@ rerun_failure_files=()
 # steps it does not rerun passed in the new CI run, or if this cannot learn the failed
 # steps, exits with status 0, because the new CI run will show whether the failures
 # recur; but if `git-pull-upstream` failed (pull_upstream_context is set), sets
-# rerun_steps_context instead, so that Claude Code runs.  If some script fails, if some
+# rerun_steps_context instead, so that Claude Code runs.  It likewise exits with status 0 if
+# coverage_goals_corrected returns 0 and each script that fails does so because this
+# machine lacks a program and the Gradle task that run_failed_task_instead runs succeeds.
+# Otherwise, if some script fails, if some
 # job's formatting check failed and this did not run those Gradle tasks, or if this does
 # not rerun some failed step for another reason, sets rerun_steps_context.  If a script
 # changes the working copy, HEAD, the branch that HEAD names, or the repository's
@@ -5930,10 +6154,11 @@ circleci working_directory .circleci'
   # build", "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "kind": null,
   # "hook": null}.  Two pairs are the same if their scripts are the same and either their
   # shells are the same except for the directory of the shell's program, as in
-  # "/usr/bin/bash -e {0}" and "bash -e {0}", or the script is one simple command, as
-  # `simple_script` tests, which every POSIX shell runs in the same way.  Of two pairs
-  # that are the same, the object has the shell of the first, and its "hook" is true if
-  # either pair's "hook" is true.
+  # "/usr/bin/bash -e {0}" and "bash -e {0}", or neither shell reads startup files, as
+  # `reads_startup_files` tests, and the script is one simple command, possibly after some
+  # exports, as `simple_script` tests, which every other POSIX shell runs in the same way.
+  # Of two pairs that are the same, the object has the shell of the first, and its "hook" is
+  # true if either pair's "hook" is true.
   local classified_steps_file=$tmp_dir/classified-steps.json
   local rerun_steps_file=$tmp_dir/rerun-steps.json distinct_steps_file=$tmp_dir/distinct-steps.jsonl
   # Each failed step of a job whose formatting check failed, and each failed step that
@@ -5948,16 +6173,24 @@ circleci working_directory .circleci'
   # shellcheck disable=SC2016 # The $ are jq's, not the shell's.
   local distinct_jq='
       def shell_key: if type == "string" then sub("^\\S*/"; "") else . end;
+      # True if the shell is a login shell or an interactive shell, as in "bash -el {0}",
+      # "bash --login {0}", and "bash -i {0}".  Such a shell reads files such as
+      # ~/.bash_profile, which can change the PATH.
+      def reads_startup_files:
+        type == "string" and test("\\s(--login|-[A-Za-z]*[il][A-Za-z]*)(\\s|$)");
       # True if the script is one simple command whose first word is not a command that
       # POSIX shells implement differently:  words separated by spaces or tabs, each of
       # only characters that are not special to any POSIX shell, as in "./gradlew build
-      # -PcfNullness" but not "time ./gradlew build".
+      # -PcfNullness" but not "time ./gradlew build".  Commands `export NAME=VALUE &&`
+      # can precede the simple command, as in "export A=1 && ./gradlew build".
       def simple_script:
-        type == "string" and test("^\\s*[A-Za-z0-9_./:=,+@%-]+([ \\t]+[A-Za-z0-9_./:=,+@%-]+)*\\s*$")
-        and (capture("^\\s*(?<command>\\S+)").command
-             | IN("time", "source", ".", "echo", "shopt", "pushd", "popd", "declare",
-                  "typeset", "local", "let", "print")
-             | not);
+        type == "string"
+        and (sub("^\\s*(export[ \\t]+[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:=,+@%-]*[ \\t]*&&\\s*)+"; "")
+             | test("^\\s*[A-Za-z0-9_./:=,+@%-]+([ \\t]+[A-Za-z0-9_./:=,+@%-]+)*\\s*$")
+               and (capture("^\\s*(?<command>\\S+)").command
+                    | IN("time", "source", ".", "echo", "shopt", "pushd", "popd", "declare",
+                         "typeset", "local", "let", "print")
+                    | not));
       (if $tasks == "" then []
        else [.[] | select(.formatting == "failed")] | unique_by([.job, .url])
          | map({job: .job, url: .url, step: "formatting check", shell: "bash -e {0}",
@@ -5966,7 +6199,9 @@ circleci working_directory .circleci'
       + map(. + {kind: (if .formatting == "failed" then "formatting" else null end)})
       | reduce .[] as $s ([];
         (map(.script == $s.script
-             and (($s.script | simple_script) or (.shell | shell_key) == ($s.shell | shell_key)))
+             and ((.shell | shell_key) == ($s.shell | shell_key)
+                  or (($s.script | simple_script)
+                      and ([.shell, $s.shell] | any(reads_startup_files) | not))))
          | index(true)) as $i
         | if $i == null
           then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook, lint_diff_note: $s.lint_diff_note}]
@@ -6077,6 +6312,9 @@ If no failure recurs, change no code."
   local n=0 step_json state_before
   # The number of scripts that failed whose changes record_rerun_hook_changes recorded.
   local recorded_count=0
+  # The number of scripts that failed because this machine lacks a program, and in place of
+  # which a Gradle task succeeded.
+  local task_succeeded_count=0
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # True if this ran the script of step "formatting check", which runs formatting_tasks.
@@ -6151,6 +6389,7 @@ which ends with \"/\" as TMPDIR does on macOS, on which a CI job that ran the sc
     status=$?
     missing_program_note=""
     missing_program_task_output=""
+    missing_program_task_succeeded=false
     if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
       && missing_line=$(missing_program_line "$step_output_file"); then
       run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
@@ -6203,6 +6442,9 @@ $restored_files
         "$(< "$script_file")" "$shell" "$step_output_file" "$tmp_dir/step-$n.patch"; then
       recorded_count=$((recorded_count + 1))
     fi
+    if [ "$missing_program_task_succeeded" = true ]; then
+      task_succeeded_count=$((task_succeeded_count + 1))
+    fi
     echo "$PROGRAM: the script of failed step \"$step\" of $jobs failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
     failure_output_files+=("${missing_program_task_output:-$step_output_file}")
@@ -6220,6 +6462,12 @@ It failed with exit status $status$timeout_note.${hook_note:-  }File $step_outpu
 holds its output.${missing_program_note}")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
+  if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
+    && [ -z "$pull_upstream_context" ] && coverage_goals_corrected "$toplevel"; then
+    echo "$PROGRAM: the only failures that are not transient are mismatches of coverage goals, HEAD's goals agree with the coverage that CI reports for those methods, and the failed tests succeed on HEAD, so this does not run Claude." >&2
+    echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
+    exit 0
+  fi
   # The scripts that this reran, for Claude Code.  If quick_jobs_note is set, this
   # disregarded the quick jobs, which passed in the new CI run, and reran the failed
   # steps of the other jobs.
