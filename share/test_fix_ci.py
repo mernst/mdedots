@@ -855,29 +855,46 @@ class DefaultBranchFailureTest(unittest.TestCase):
 class SameJobsElsewhereTest(unittest.TestCase):
     """Tests of same_jobs_elsewhere."""
 
-    def same_jobs_elsewhere(self, jobs: list[str], checks: list[dict[str, str]]) -> str:
+    def same_jobs_elsewhere(
+        self, jobs: list[str], checks: list[dict[str, str]], failed_lines: str = "", log: str = ""
+    ) -> str:
         """Return the text that same_jobs_elsewhere prints for a pull request.
 
         Args:
             jobs: the names of the jobs to look for, such as ["junit_jdk25"]
             checks: the checks of the pull request, each a dict in the form of an element of the
                 "statusCheckRollup" list that `gh pr view --json statusCheckRollup` prints
+            failed_lines: the output of failed_lines
+            log: the log of every GitHub Actions job of the pull request
 
         Returns:
             the text that same_jobs_elsewhere prints, such as "; there, junit_jdk25 failed"
         """
         # This shell function replaces the `gh` program.
-        gh = "gh() { printf '%s' \"$rollup\"; }\n"
+        gh = """
+            gh() {
+              case "$1 $2" in
+                "pr view") printf '%s' "$rollup" ;;
+                "run view") printf '%s' "$job_log" ;;
+                *) return 1 ;;
+              esac
+            }
+        """
         result = subprocess.run(
             [
                 "bash",
                 "-c",
                 gh
+                + variable_assignment("GITHUB_JOB_URL_RE")
+                + function_definition("github_job_log")
+                + function_definition("job_has_same_error")
                 + function_definition("same_jobs_elsewhere")
-                + 'pr_base_url=unused; rollup=$1; same_jobs_elsewhere 1 "$2"',
+                + 'pr_base_url=unused; rollup=$1; job_log=$4; same_jobs_elsewhere 1 "$2" "$3"',
                 "bash",
                 json.dumps({"statusCheckRollup": checks}),
                 "\n".join(jobs),
+                failed_lines,
+                log,
             ],
             capture_output=True,
             check=False,
@@ -939,6 +956,72 @@ class SameJobsElsewhereTest(unittest.TestCase):
             },
         ]
         self.assertEqual(self.same_jobs_elsewhere(["build"], checks), "")
+
+    def test_same_error(self):
+        """The text says that a job failed with the same error only if the job's log shows it."""
+        checks = [
+            {
+                "name": "build",
+                "workflowName": "CI",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/ORG/REPO/actions/runs/12/job/34",
+            }
+        ]
+        failed_lines = "build\tsrc/A.java\t12\tCOMMIT\tTESTED\terror: [argument] bad \\n $x"
+        prefix = "build\tCompile\t2026-01-01T00:00:00Z /__w/REPO/REPO/"
+        for line, suffix in [
+            ("src/A.java:12: error: [argument] bad \\n $x", " with the same error"),
+            ("src/A.java:99: error: [argument] bad \\n $x", " with the same error"),
+            ("src/A.java:12: \x1b[31merror:\x1b[0m [argument] bad \\n $x", " with the same error"),
+            ("src/B.java:12: error: [argument] bad \\n $x", ""),
+            ("src/A.java:12: error: [return] bad", ""),
+            ("src/A.java: error: [argument] bad \\n $x", ""),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.same_jobs_elsewhere(
+                        ["build"], checks, failed_lines, f"{prefix}first\n{prefix}{line}\n"
+                    ),
+                    f"; there, build failed{suffix}",
+                )
+
+    def test_same_error_of_other_job(self):
+        """An error of one job is not sought in the log of another job."""
+        checks = [
+            {
+                "name": "lint",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/ORG/REPO/actions/runs/12/job/34",
+            }
+        ]
+        self.assertEqual(
+            self.same_jobs_elsewhere(
+                ["build", "lint"],
+                checks,
+                "build\tA.java\t12\tCOMMIT\tTESTED\terror: bad",
+                "A.java:12: error: bad\n",
+            ),
+            "; there, lint failed",
+        )
+
+    def test_same_error_without_log(self):
+        """A job of a CI service whose logs are not read is reported only as failed."""
+        checks = [
+            {
+                "context": "ci/circleci: build",
+                "state": "FAILURE",
+                "targetUrl": "https://circleci.com/gh/ORG/REPO/12",
+            }
+        ]
+        self.assertEqual(
+            self.same_jobs_elsewhere(
+                ["build"],
+                checks,
+                "build\tA.java\t12\tCOMMIT\tTESTED\terror: bad",
+                "A.java:12: error: bad\n",
+            ),
+            "; there, build failed",
+        )
 
     def test_cancelled(self):
         """A cancelled job is not reported, even if another check with its name passed."""
@@ -3019,6 +3102,8 @@ class OtherPrsContextTest(unittest.TestCase):
             failed_job_names() {{ echo lint; }}
             same_jobs_elsewhere() {{ echo "; there, $2 failed"; }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {function_definition("failed_lines")}
+            {function_definition("failed_lines_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
@@ -3180,6 +3265,144 @@ class OtherPrsContextTest(unittest.TestCase):
                 )
                 text = self.other_prs_context(*prs, rerun_output=rerun_output)
                 self.assertEqual(self.listed(text), numbers)
+
+    def commit_file(self, contents: str, message: str) -> str:
+        """Commit new contents of the file "src/A.java" on the current branch.
+
+        Args:
+            contents: the new contents of the file
+            message: the commit message
+
+        Returns:
+            the full hash of the commit
+        """
+        write_files(self.repository, {"src/A.java": contents})
+        self.git("add", "src/A.java")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def rerun_output(self, commit: str, tested: str, clause: str = " last changed line 2") -> str:
+        """Return output of `rerun-failed-ci` that reports an error at line 2 of "src/A.java".
+
+        Args:
+            commit: the hash of the commit that last changed the line
+            tested: the hash of the commit that the job built
+            clause: the text that follows the subject of `commit`
+
+        Returns:
+            the output of `rerun-failed-ci`
+        """
+        return (
+            f"GitHub Actions workflow run CI: https://github.com/O/R/actions/runs/1"
+            f" (commit {tested[:9]})\n"
+            "  lint: not transient; error: src/A.java:2: error: bad; ci-lint-diff reported it,"
+            f" from the diagnostics in /tmp/w.txt; commit {commit[:10]} (Edit (a) line){clause}"
+        )
+
+    def test_failing_line(self):
+        """The text says which branches contain the commit and the line of the error."""
+        self.create_branch("first")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("feature", merged="first")
+        tested = self.git("rev-parse", "HEAD")
+        self.create_branch("moved", start="feature")
+        self.commit_file("a\nb\n  bad();\nc", "Move the line")
+        self.create_branch("fixed", start="feature")
+        self.commit_file("a\n  good();\nc", "Change the line")
+        prs = [
+            PullRequest(3, "fixed"),
+            PullRequest(5, "moved"),
+            PullRequest(7, "first"),
+            PullRequest(9, "first", trusted=False),
+        ]
+        text = self.other_prs_context(*prs, rerun_output=self.rerun_output(commit, tested))
+        lines = {
+            int(line.split()[1][1:]): line for line in text.splitlines() if line.startswith("- #")
+        }
+        suffix = "; its branch contains the failing line, src/A.java:2"
+        self.assertEqual(sorted(lines), [3, 5, 7, 9])
+        self.assertNotIn("failing line", lines[3])
+        for number in (5, 7, 9):
+            self.assertTrue(lines[number].endswith(suffix), lines[number])
+
+    def test_failing_line_of_base_branch(self):
+        """The text names no line if the base branch holds the commit that last changed it."""
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("first")
+        self.create_branch("feature", merged="first")
+        tested = self.git("rev-parse", "HEAD")
+        text = self.other_prs_context(
+            PullRequest(7, "first"),
+            rerun_output=self.rerun_output(
+                commit,
+                tested,
+                ", which the pull request's base branch holds, last changed line 2, so the pull"
+                " request does not change that line",
+            ),
+        )
+        self.assertEqual(self.listed(text), [7])
+
+
+class FailedLinesTest(unittest.TestCase):
+    """Tests of failed_lines."""
+
+    def failed_lines(self, rerun_output: str) -> list[str]:
+        """Return the lines that failed_lines prints.
+
+        Args:
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the lines that failed_lines prints
+        """
+        # This shell function replaces the `git` program.  It prints each hash followed by "full".
+        git = 'git() { local name=${!#}; echo "${name%^*}full"; }\n'
+        return run_bash(
+            git
+            + variable_assignment("not_transient_line_re")
+            + function_definition("failed_lines")
+            + 'failed_lines "$1"',
+            rerun_output,
+        )
+
+    def test_reports(self):
+        """Each kind of report of a changed line yields the job, the line, and the error."""
+        header = "GitHub Actions workflow run CI: https://github.com/O/R (commit 123abc789)\n"
+        error = "error: src/A.java:12: error: [a:b] x: y"
+        expected = "build\tsrc/A.java\t12\tabcdef0123full\t123abc789full\terror: [a:b] x: y"
+        for report, lines in [
+            (f"  build: not transient; {error}; commit abcdef0123 (S) last changed line 12", 1),
+            (f"  build: not transient; {error}; commit abcdef0123 (S) added line 12", 1),
+            (f"  build: timed out, not transient; {error}; commit abcdef0123 (S) added line 12", 1),
+            (
+                (
+                    f"  build: not transient; {error}; ci-lint-diff reported it and 2 other"
+                    " diagnostics (2 errors, 0 warnings), from the diagnostics in /tmp/w.txt;"
+                    " commit abcdef0123 (S; commit 99 (T) added line 3), by Jane Doe rather than by"
+                    " the pull request's author, last changed line 12; same failure as build in CI"
+                ),
+                1,
+            ),
+            (f"  build: not transient; {error}", 0),
+            (
+                (
+                    f"  build: not transient; {error}; commit abcdef0123 (S), which the pull"
+                    " request's base branch holds, last changed line 12, so the pull request does"
+                    " not change that line"
+                ),
+                0,
+            ),
+            (f"    run 1: not transient; {error}; commit abcdef0123 (S) added line 12", 0),
+        ]:
+            with self.subTest(report=report):
+                self.assertEqual(self.failed_lines(header + report), [expected] * lines)
+
+    def test_unknown_commit(self):
+        """A report is omitted if its header does not name the commit that the job built."""
+        report = "  a: not transient; error: A.java:1: error: x; commit abcdef0123 (S) added line 1"
+        self.assertEqual(
+            self.failed_lines(f"CI: https://x/1 (commit 123abc789)\nCI: https://x/2\n{report}"), []
+        )
 
 
 class FailingCommitContextTest(unittest.TestCase):
