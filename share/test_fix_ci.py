@@ -2391,7 +2391,8 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
         program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in names)
-        program += function_definition("run_failed_task_instead")
+        for name in ("failed_task_command", "run_failed_task", "run_failed_task_instead"):
+            program += function_definition(name)
         # This run_step prints the command, without the output file and the directory.
         program += """
             run_step() { shift 2; echo "$*"; }
@@ -3365,6 +3366,58 @@ if grep -q exclude9927 "$goals"; then echo "m(): changed"; sed -i /exclude9927/d
 """A program that replaces Randoop's scripts/apply-coverage-to-goals.py."""
 
 
+def run_rerun_failed_steps(
+    directory: Path, toplevel: Path, steps: list[dict[str, str]], report: str
+) -> tuple[int, str]:
+    """Run rerun_failed_steps in a repository.
+
+    Args:
+        directory: a directory for temporary files, outside `toplevel`
+        toplevel: the top-level directory of the repository
+        steps: the failed steps, in the format of `rerun-failed-ci --failed-steps-file`
+        report: the output of `rerun-failed-ci`
+
+    Returns:
+        the exit status, which is 0 if the function exits and 9 if it returns, and everything
+        that the function prints, followed, if it returns, by its text for Claude Code
+    """
+    (directory / "failed-steps.json").write_text(json.dumps(steps), encoding="utf-8")
+    (directory / "rerun-failed-ci.out").write_text(report, encoding="utf-8")
+    text = FIX_CI.read_text(encoding="utf-8")
+    # The definition of each function, and the assignment of each variable whose name
+    # suggests that it holds a jq program, a Python program, or a regular expression.
+    definitions = re.findall(r"^[a-z_]+\(\) \{\n.*?^\}\n", text, re.DOTALL | re.MULTILINE)
+    programs = re.findall(r"""^[a-z_]+_(?:jq|py)\+?=(?:"[^"]*"|'[^']*')+\n""", text, re.MULTILINE)
+    patterns = re.findall(r"^[a-z_]+_re=.*\n", text, re.MULTILINE)
+    program = "".join([*patterns, *programs, *definitions])
+    program += """
+        PROGRAM=fix-ci
+        tmp_dir=$1
+        failed_steps_file=$tmp_dir/failed-steps.json output_file=$tmp_dir/rerun-failed-ci.out
+        rerun_output=$(< "$output_file")
+        step_runner=() step_env=(env -i "PATH=$PATH") step_env_description="only PATH"
+        step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
+        rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
+        rerun_failed_steps "$(git rev-parse HEAD)"
+        printf '%s\n' "$rerun_steps_context"
+        exit 9
+        """
+    # The program is longer than Linux permits an argument of a command to be.
+    program_file = directory / "program.bash"
+    program_file.write_text(program, encoding="utf-8")
+    result = subprocess.run(
+        ["bash", program_file, directory],
+        check=False,
+        cwd=toplevel,
+        env=environment_for_other_repository(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    return result.returncode, result.stdout
+
+
 class CoverageGoalsCorrectedTest(unittest.TestCase):
     """Tests of coverage_goals_corrected and of how rerun_failed_steps uses it."""
 
@@ -3549,42 +3602,7 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
                 ("systemTest-jdk25", "https://app.circleci.com/x", "/bin/bash -eo pipefail {0}"),
             )
         ]
-        (self.directory / "failed-steps.json").write_text(json.dumps(steps), encoding="utf-8")
-        (self.directory / "rerun-failed-ci.out").write_text(report, encoding="utf-8")
-        text = FIX_CI.read_text(encoding="utf-8")
-        # The definition of each function, and the assignment of each variable whose name
-        # suggests that it holds a jq program, a Python program, or a regular expression.
-        definitions = re.findall(r"^[a-z_]+\(\) \{\n.*?^\}\n", text, re.DOTALL | re.MULTILINE)
-        programs = re.findall(
-            r"""^[a-z_]+_(?:jq|py)\+?=(?:"[^"]*"|'[^']*')+\n""", text, re.MULTILINE
-        )
-        patterns = re.findall(r"^[a-z_]+_re=.*\n", text, re.MULTILINE)
-        program = "".join([*patterns, *programs, *definitions])
-        program += """
-            PROGRAM=fix-ci
-            tmp_dir=$1
-            failed_steps_file=$tmp_dir/failed-steps.json output_file=$tmp_dir/rerun-failed-ci.out
-            rerun_output=$(< "$output_file")
-            step_runner=() step_env=(env -i "PATH=$PATH") step_env_description="only PATH"
-            step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
-            rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
-            rerun_failed_steps "$(git rev-parse HEAD)"
-            exit 9
-            """
-        # The program is longer than Linux permits an argument of a command to be.
-        program_file = self.directory / "program.bash"
-        program_file.write_text(program, encoding="utf-8")
-        result = subprocess.run(
-            ["bash", program_file, self.directory],
-            check=False,
-            cwd=self.toplevel,
-            env=environment_for_other_repository(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=60,
-        )
-        return result.returncode, result.stdout
+        return run_rerun_failed_steps(self.directory, self.toplevel, steps, report)
 
     def test_exits(self) -> None:
         """If the merge corrected the goals and the test succeeds, Claude Code does not run."""
@@ -3609,6 +3627,128 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         self.assertIn("runJDKTest` failed on HEAD", output)
         self.assertNotIn("does not run Claude", output)
         self.assertEqual(9, status, output)
+
+
+class RunFailedTaskFirstTest(unittest.TestCase):
+    """Tests of run_failed_task_first and of how rerun_failed_steps uses it."""
+
+    ERROR = "error: [interning:not.interned] attempting to use a non-@Interned operand"
+    """The error that CI reports, without the file and the line number."""
+
+    REPORT = (
+        f"not transient; error: src/A.java:146: {ERROR}; commit f850db1b5a (Fix a bug) added line"
+        f" 146; Gradle task :checkInterning failed: /r/src/A.java:146: {ERROR}; the compiler"
+        " reported 4 errors"
+    )
+    """The report of `rerun-failed-ci` about a job, without the job's name."""
+
+    def rerun_failed_steps(
+        self, gradlew: str, *reports: str, names: tuple[str, ...] = ("job0", "job1")
+    ) -> str:
+        """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
+
+        Args:
+            gradlew: the commands of `gradlew`
+            reports: the report of `rerun-failed-ci` about each job, without the job's name
+            names: the names of the jobs, of which this ignores each one that has no report
+
+        Returns:
+            everything that the function prints, followed by its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            script = "export ORG_GRADLE_PROJECT_v=25 && ./test.sh"
+            names = names[: len(reports)]
+            write_files(
+                toplevel,
+                {
+                    # JSON is a subset of YAML.
+                    GITHUB_WORKFLOW: json.dumps(
+                        {"jobs": {name: {"steps": [{"run": script}]} for name in names}}
+                    ),
+                    "test.sh": "#!/bin/sh\necho 'the script ran'\nexit 1",
+                    "gradlew": f'#!/bin/sh\necho "gradlew $* $ORG_GRADLE_PROJECT_v"\n{gradlew}',
+                },
+            )
+            for program in ("test.sh", "gradlew"):
+                (toplevel / program).chmod(0o755)
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            url = "https://github.com/ORG/REPO/actions/runs/123/job"
+            steps = [
+                {
+                    "job": name,
+                    "url": f"{url}/{i}",
+                    "step": "Run",
+                    "shell": "bash {0}",
+                    "script": script,
+                }
+                for i, name in enumerate(names)
+            ]
+            report = "\n".join(f"  {n}: {r}" for n, r in zip(names, reports, strict=True))
+            status, output = run_rerun_failed_steps(directory, toplevel, steps, report)
+            self.assertEqual(9, status, output)
+            return output
+
+    def test_error_recurs(self) -> None:
+        """If the task fails with the same error, on any line, the script does not run."""
+        gradlew = f"echo '/other/src/A.java:150: {self.ERROR}'; exit 1"
+        for reports in ([self.REPORT], [self.REPORT, self.REPORT]):
+            with self.subTest(jobs=len(reports)):
+                output = self.rerun_failed_steps(gradlew, *reports)
+                self.assertIn("gradlew :checkInterning 25\n", output)
+                self.assertNotIn("the script ran\n", output)
+                self.assertIn("ORG_GRADLE_PROJECT_v=25 ./gradlew :checkInterning\n", output)
+                self.assertIn("so `fix-ci` did not run the step's script", output)
+                self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+
+    def test_jobs_with_same_name(self) -> None:
+        """The task runs first if two CI services each have a failed job of the same name."""
+        gradlew = f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1"
+        output = self.rerun_failed_steps(
+            gradlew, self.REPORT, self.REPORT, names=("build", "build")
+        )
+        self.assertNotIn("the script ran\n", output)
+        self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+
+    def test_error_does_not_recur(self) -> None:
+        """If the task succeeds or fails for another reason, the script runs."""
+        for gradlew in (
+            "exit 0",
+            "echo 'No space left on device'; exit 1",
+            f"echo '/other/src/BA.java:146: {self.ERROR}'; exit 1",
+            "echo '/other/src/A.java:146: error: cannot find symbol'; exit 1",
+        ):
+            with self.subTest(gradlew=gradlew):
+                output = self.rerun_failed_steps(gradlew, self.REPORT)
+                self.assertIn("gradlew :checkInterning 25\n", output)
+                self.assertIn("the script ran\n", output)
+                self.assertNotIn("did not run the step's script", output)
+
+    def test_other_failure(self) -> None:
+        """If CI reports no compiler error, or also another failure, only the script runs."""
+        gradlew = f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1"
+        error = f"not transient; error: src/A.java:146: {self.ERROR}"
+        task = "; Gradle task :checkInterning failed: X"
+        for reports in (
+            [f"not transient{task}"],
+            [error],
+            [f"{error}{task}; failed tests: ATest.x"],
+            [f"{error}; ci-lint-diff reported it, from the diagnostics in /tmp/w.txt{task}"],
+            [f"timed out, {error}{task}"],
+            [self.REPORT, f"not transient{task}"],
+            [self.REPORT, f"{error}; Gradle task :checkNullness failed: X"],
+        ):
+            with self.subTest(reports=reports):
+                output = self.rerun_failed_steps(gradlew, *reports)
+                self.assertNotIn("gradlew :check", output.partition("the script ran\n")[0])
+                self.assertIn("the script ran\n", output)
 
 
 class CoverageGoalsFromCiTest(unittest.TestCase):
