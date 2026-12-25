@@ -1304,13 +1304,14 @@ class SameJobsElsewhereTest(unittest.TestCase):
                 "detailsUrl": "https://github.com/ORG/REPO/actions/runs/12/job/34",
             }
         ]
-        failed_lines = "build\tsrc/A.java\t12\tCOMMIT\tTESTED\terror: [argument] bad \\n $x"
+        failed_lines = "build\tsrc/A.java\t12\tCOMMIT\tTESTED\tPATH\terror: [argument] bad \\n $x"
         prefix = "build\tCompile\t2026-01-01T00:00:00Z /__w/REPO/REPO/"
         for line, suffix in [
             ("src/A.java:12: error: [argument] bad \\n $x", " with the same error"),
             ("src/A.java:99: error: [argument] bad \\n $x", " with the same error"),
             ("src/A.java:12: \x1b[31merror:\x1b[0m [argument] bad \\n $x", " with the same error"),
             ("src/B.java:12: error: [argument] bad \\n $x", ""),
+            ("mysrc/A.java:12: error: [argument] bad \\n $x", ""),
             ("src/A.java:12: error: [return] bad", ""),
             ("src/A.java: error: [argument] bad \\n $x", ""),
             ("src/A.java:12: error: [argument] bad \\n $xy", ""),
@@ -1320,6 +1321,34 @@ class SameJobsElsewhereTest(unittest.TestCase):
                 self.assertEqual(
                     self.same_jobs_elsewhere(
                         ["build"], checks, failed_lines, f"{prefix}first\n{prefix}{line}\n"
+                    ),
+                    f"; there, build failed{suffix}",
+                )
+
+    def test_same_error_file_name(self):
+        """A file's name does not match the end of a longer name, but it can follow one."""
+        checks = [
+            {
+                "name": "build",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/ORG/REPO/actions/runs/12/job/34",
+            }
+        ]
+        for line, suffix in [
+            ("Node.java:9: error: bad", " with the same error"),
+            ("##[error]Node.java:9: error: bad", " with the same error"),
+            ("/checkout/src/Node.java:9: error: bad", " with the same error"),
+            ("CFGNode.java:9: error: bad", ""),
+            ("Test-Node.java:9: error: bad", ""),
+            ("CFGNode.java: see Node.java:9: error: bad", " with the same error"),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.same_jobs_elsewhere(
+                        ["build"],
+                        checks,
+                        "build\tNode.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad",
+                        f"{line}\n",
                     ),
                     f"; there, build failed{suffix}",
                 )
@@ -1341,7 +1370,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
                     self.same_jobs_elsewhere(
                         ["build"],
                         checks,
-                        f"build\tsrc/A.java\t12\tCOMMIT\tTESTED\t{message}",
+                        f"build\tsrc/A.java\t12\tCOMMIT\tTESTED\tPATH\t{message}",
                         f"src/A.java:9: {message}yz\n",
                     ),
                     f"; there, build failed{suffix}",
@@ -1359,7 +1388,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
             for i, job in enumerate(jobs)
         ]
         failed_lines = "\n".join(
-            f"{job}\tA.java\t12\tCOMMIT\tTESTED\terror: bad" for job in jobs[1:]
+            f"{job}\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad" for job in jobs[1:]
         )
         for log, reads, suffix in [
             ("A.java:12: error: bad\n", 1, " with the same error"),
@@ -1387,7 +1416,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
             self.same_jobs_elsewhere(
                 ["build", "lint"],
                 checks,
-                "build\tA.java\t12\tCOMMIT\tTESTED\terror: bad",
+                "build\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad",
                 "A.java:12: error: bad\n",
             ),
             "; there, lint failed",
@@ -1406,7 +1435,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
             self.same_jobs_elsewhere(
                 ["build"],
                 checks,
-                "build\tA.java\t12\tCOMMIT\tTESTED\terror: bad",
+                "build\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad",
                 "A.java:12: error: bad\n",
             ),
             "; there, build failed",
@@ -3932,6 +3961,23 @@ class OtherPrsContextTest(unittest.TestCase):
         # The order is arbitrary.
         self.assertEqual(sorted(numbers.split(", ")), ["#12", "#20"])
 
+    def test_failing_line_with_path(self):
+        """The path that `rerun-failed-ci` gives, not the name in the error, finds the line."""
+        self.create_branch("first")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("feature", merged="first")
+        output = self.rerun_output(
+            commit, self.git("rev-parse", "HEAD"), " last changed line 2 of src/A.java"
+        )
+        for name in ("A.java", "/checkout/src/A.java"):
+            with self.subTest(name=name):
+                text = self.other_prs_context(
+                    PullRequest(7, "first"),
+                    rerun_output=output.replace("error: src/A.java:2:", f"error: {name}:2:"),
+                )
+                head = self.git("rev-parse", "first")[:9]
+                self.assertIn(f"; commit {head} contains the failing line, src/A.java:2\n", text)
+
     def test_failing_line_of_advanced_untrusted_prerequisite(self):
         """The text attributes the line to the commit that it examined, not to the branch."""
         self.create_branch("first")
@@ -4002,7 +4048,7 @@ class HasOriginOfErrorTest(unittest.TestCase):
     def test_log_reads(self):
         """The number of logs that this reads is limited, however many jobs have an error."""
         jobs = [f"job{i}" for i in range(6)]
-        lines = [f"{job}\tA.java\t12\tCOMMIT\tTESTED\terror: bad" for job in jobs]
+        lines = [f"{job}\tA.java\t12\tCOMMIT\tTESTED\tPATH\terror: bad" for job in jobs]
         checks = [
             {
                 "name": job,
@@ -4061,7 +4107,9 @@ class FailedLinesTest(unittest.TestCase):
         """Each kind of report of a changed line yields the job, the line, and the error."""
         header = "GitHub Actions workflow run CI: https://github.com/O/R (commit 123abc789)\n"
         error = "error: src/A.java:12: error: [a:b] x: y"
-        expected = "build\tsrc/A.java\t12\tabcdef0123full\t123abc789full\terror: [a:b] x: y"
+        expected = (
+            "build\tsrc/A.java\t12\tabcdef0123full\t123abc789full\tsrc/A.java\terror: [a:b] x: y"
+        )
         for report, lines in [
             (f"  build: not transient; {error}; commit abcdef0123 (S) last changed line 12", 1),
             (f"  build: not transient; {error}; commit abcdef0123 (S) added line 12", 1),
@@ -4088,6 +4136,30 @@ class FailedLinesTest(unittest.TestCase):
         ]:
             with self.subTest(report=report):
                 self.assertEqual(self.failed_lines(header + report), [expected] * lines)
+
+    def test_path(self):
+        """The path of the file is the one that follows the line number, if any."""
+        for clause in [
+            " last changed line 12 of src/A.java",
+            " added line 12 of src/A.java; same failure as build in CI",
+            (
+                ", by Jane Doe rather than by the pull request's author, last changed line 12 of"
+                " src/A.java"
+            ),
+            (
+                ", which the pull request's base branch holds, last changed line 12 of src/A.java,"
+                " so the pull request does not change that line"
+            ),
+        ]:
+            with self.subTest(clause=clause):
+                self.assertEqual(
+                    self.failed_lines(
+                        "CI: https://x/1 (commit 123abc789)\n"
+                        "  a: not transient; error: A.java:12: error: x; commit abcdef0123"
+                        f" (S){clause}"
+                    ),
+                    ["a\tA.java\t12\tabcdef0123full\t123abc789full\tsrc/A.java\terror: x"],
+                )
 
     def test_azure_pipelines(self):
         """An Azure Pipelines build's error is omitted, because its header names another commit."""
