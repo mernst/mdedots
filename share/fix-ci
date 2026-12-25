@@ -38,8 +38,20 @@
 # or "failed, possibly in the same way" if the two failures look the same but the logs show
 # no specific cause, as when only a formatting check or a hook failed.  A fix of such a
 # failure in this pull request would duplicate or conflict with the fix of the default
-# branch.  So if `rerun-failed-ci` says either of these about some job, this does the
-# following:
+# branch.  So if `rerun-failed-ci` says that each job that did not fail transiently
+# "failed the same way" on the default branch, then this exits without running Claude Code
+# or `git-pull-upstream`; after the default branch is fixed, run this command again.  This
+# does not exit for this reason if any of the following holds:
+#  * `rerun-failed-ci` says "possibly in the same way" about some such job.
+#  * `rerun-failed-ci` could not examine some build, job, or check.
+#  * A merge, rebase, cherry-pick, or revert is in progress in the working copy, because
+#    Claude Code can finish it.
+#  * Randoop's coverage goals might need to change (see "Coverage goals" below).
+# `rerun-failed-ci` compares only the errors that it extracts from the logs, so this pull
+# request can cause another failure of such a job, which the CI shows after the default
+# branch is fixed.
+# If this does not exit but `rerun-failed-ci` says either of these about some job, this
+# does the following:
 #  * This tells Claude Code not to fix that failure in this pull request, but to say which
 #    open pull request, if any, fixes it.  Claude Code looks for the fix only in the pull
 #    requests that other_open_prs says are trusted.  For a mismatch with Randoop's coverage
@@ -53,8 +65,8 @@
 #  * If `ci-lint-diff` reported an error in such a job, this neither removes a redundant
 #    annotation nor rewrites a call of `equals`.
 # Each of the last three items applies even to a failure of another job, because the other
-# job can report the same violation:  `rerun-failed-ci` does not compare a GitHub Actions
-# job to the default branch.
+# job can report the same violation, and `rerun-failed-ci` might not have compared the
+# other job to the default branch.
 # A version of `rerun-failed-ci` that does not compare a failure to the default branch does
 # not print such a line, and then this does none of that.
 #
@@ -4785,6 +4797,43 @@ default_branch_failure_contains() {
   [[ $(default_branch_failures "$rerun_output") == *"$1"* ]]
 }
 
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, reports at least one job that
+# a rerun does not fix, says that each such job failed the same way, rather than possibly
+# the same way, on the default branch, and contains no line that reports a build, job, or
+# check that `rerun-failed-ci` could not examine, such as one that starts with
+# "rerun-failed-ci: ".  Returns 1 otherwise.
+only_default_branch_failures() {
+  local failures confirmed
+  if grep -q -E -e "^rerun-failed-ci: |: skipping a check from an unsupported CI service: " \
+    <<< "$rerun_output" \
+    || ! failures=$(grep -E -e "$not_transient_line_re" <<< "$rerun_output"); then
+    return 1
+  fi
+  confirmed=$(default_branch_failures \
+    "$(grep -v -F " failed, possibly in the same way (commit " <<< "$rerun_output")")
+  # Two jobs, such as those of two CI services, can have the same line, and each must have
+  # failed the same way.
+  [ "$confirmed" = "$failures" ]
+}
+
+# If only_default_branch_failures returns 0, then says so on standard error and exits with
+# status 0.  "A failure on the default branch" in the header comment of this file gives the
+# details and the exceptions.
+stop_if_only_default_branch_failures() {
+  # covgoals_context is set by the code that runs `rerun-failed-ci`.
+  if [ -n "$covgoals_context" ] || ! only_default_branch_failures \
+    || git_operation_in_progress; then
+    return 0
+  fi
+  echo "$PROGRAM: each CI job that failed for a non-transient reason failed the same way on the default branch, as rerun-failed-ci's output above shows.  So this pull request probably does not cause the failures, and this does not run Claude." >&2
+  echo "Run $PROGRAM again after the default branch is fixed, to fix any failure that remains." >&2
+  # checks is set by the code that reads the pull request's checks.
+  if grep -q -x pending <<< "$checks"; then
+    echo "Some CI checks are still running; also run $PROGRAM again after the CI finishes." >&2
+  fi
+  exit 0
+}
+
 # Text that tells Claude Code not to fix a failure of the default branch in this pull
 # request, or the empty string if `rerun-failed-ci` reports no such failure.
 default_branch_context=""
@@ -4801,8 +4850,8 @@ set_default_branch_context() {
 \`rerun-failed-ci\` says that some job \"failed the same way\" or \"failed, possibly \
 in the same way\" on the repository's default branch.  The rest of these instructions \
 about the default branch apply to each such failure, and to the same failure in another \
-job, such as a GitHub Actions job, which \`rerun-failed-ci\` does not compare to the \
-default branch.  They take precedence over every instruction above to fix a failure, \
+job, which \`rerun-failed-ci\` might not have compared to the default branch.  They take \
+precedence over every instruction above to fix a failure, \
 including a failure that recurs on HEAD.
 
 Verify in the two logs that the failures are the same.  If they are, then the pull \
@@ -9904,6 +9953,7 @@ $fix_push_output"
   exit 0
 }
 
+stop_if_only_default_branch_failures
 fast_forward_to_pr_branch
 pull_upstream
 update_coverage_goals_from_ci

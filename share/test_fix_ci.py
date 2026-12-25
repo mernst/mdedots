@@ -1030,6 +1030,94 @@ class DefaultBranchFailureTest(unittest.TestCase):
         output = self.COMPILE + "  lint: transient; Connection reset by peer\n" + self.SAME_WAY
         self.assertEqual(self.default_branch_failures(output), "")
 
+    def stop(self, rerun_output: str, setup: str = "") -> str:
+        """Return what stop_if_only_default_branch_failures prints.
+
+        Args:
+            rerun_output: the output of rerun-failed-ci
+            setup: shell commands to run just before the function
+
+        Returns:
+            the messages of the function, and "RETURNED" if it returned rather than exiting
+        """
+        return self.run_shell(
+            (
+                "default_branch_failures",
+                "only_default_branch_failures",
+                "stop_if_only_default_branch_failures",
+            ),
+            "checks=fail\ncovgoals_context=\ngit_operation_in_progress() { return 1; }\n"
+            f"{setup}\nstop_if_only_default_branch_failures\necho RETURNED",
+            rerun_output,
+        )
+
+    def test_stop(self):
+        """fix-ci stops if every non-transient failure is confirmed to occur on master."""
+        build = "GitHub Actions workflow run CI: https://github.com/o/r/actions/runs/1\n"
+        for output in (
+            self.COMPILE + self.SAME_WAY,
+            # Two services run the same job, so the output contains two identical lines.
+            build + self.COMPILE + self.SAME_WAY + build + self.COMPILE + self.SAME_WAY,
+            # Other lines of the job, and jobs that need no fix.
+            (
+                build
+                + self.COMPILE
+                + "    last succeeded at commit 9e246778e (1 tested commit earlier)\n"
+                + self.SAME_WAY
+                + "    cloned: plume-lib/plume-util at 31627429c\n"
+                "  guava: transient\n"
+                "  all_green: failed only because other jobs failed\n"
+                "Rerunning no job:  job build did not fail transiently.\n"
+            ),
+        ):
+            with self.subTest(output=output):
+                stopped = self.stop(output)
+                self.assertNotIn("RETURNED", stopped)
+                self.assertIn("failed the same way on the default branch", stopped)
+                self.assertNotIn("still running", stopped)
+        self.assertIn(
+            "Some CI checks are still running",
+            self.stop(self.COMPILE + self.SAME_WAY, "checks=$'fail\\npending'"),
+        )
+
+    def test_do_not_stop(self):
+        """fix-ci does not stop if this pull request might cause some failure."""
+        for output in (
+            "",
+            self.COMPILE,
+            self.COMPILE + self.POSSIBLY_SAME_WAY,
+            self.COMPILE + self.SAME_WAY + self.MARKDOWNLINT,
+            self.COMPILE + self.SAME_WAY + self.COMPILE,
+            self.COMPILE + self.SAME_WAY + self.SPOTLESS + self.POSSIBLY_SAME_WAY,
+            self.COMPILE + self.SAME_WAY + "  test: timed out, not transient\n",
+            self.COMPILE
+            + "    on master, the latest build succeeded (commit 6b49d9dd6, 2026-12-22), but it"
+            " failed the same way at commit 6acf662bd (2026-12-19)\n",
+            # rerun-failed-ci could not examine some job.
+            "rerun-failed-ci: cannot read the log of job lint\n" + self.COMPILE + self.SAME_WAY,
+            self.COMPILE
+            + self.SAME_WAY
+            + "lint: skipping a check from an unsupported CI service: https://example.org/1\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(self.stop(output), "RETURNED\n")
+
+    def test_do_not_stop_with_other_work(self):
+        """fix-ci does not stop if Claude Code has other work to do."""
+        for setup in (
+            "covgoals_context='Update the goals.'",
+            "git_operation_in_progress() { return 0; }",
+        ):
+            with self.subTest(setup=setup):
+                self.assertEqual(self.stop(self.COMPILE + self.SAME_WAY, setup), "RETURNED\n")
+
+    def test_stop_order(self):
+        """fix-ci decides whether to stop before it changes the working copy."""
+        self.assertIn(
+            "\nstop_if_only_default_branch_failures\nfast_forward_to_pr_branch\npull_upstream\n",
+            FIX_CI.read_text(encoding="utf-8"),
+        )
+
     def reformat(self, rerun_output: str) -> str:
         """Return what reformat_and_push prints when nothing but the failures can stop it.
 
@@ -1054,8 +1142,8 @@ class DefaultBranchFailureTest(unittest.TestCase):
         self.assertIn("REACHED", self.reformat(self.SPOTLESS + self.COMPILE + self.SAME_WAY))
         for output in (
             self.SPOTLESS + self.POSSIBLY_SAME_WAY,
-            # The hook of a GitHub Actions job, which rerun-failed-ci does not compare, can
-            # report the same violation.
+            # The hook of a job that rerun-failed-ci did not compare can report the same
+            # violation.
             self.SPOTLESS + self.POSSIBLY_SAME_WAY + self.HOOK,
         ):
             with self.subTest(output=output):
@@ -1090,7 +1178,7 @@ class DefaultBranchFailureTest(unittest.TestCase):
 
     def test_rewrap_long_lines(self):
         """rewrap_long_lines stops only if a hook also fails on the default branch."""
-        # A GitHub Actions job, which rerun-failed-ci does not compare to the default branch.
+        # A job that rerun-failed-ci did not compare to the default branch.
         prek = "  prek: not transient; failed hooks: markdownlint-cli2\n"
         self.assertIn("REACHED", self.rewrap(prek))
         self.assertIn("REACHED", self.rewrap(self.COMPILE + self.SAME_WAY + prek))
