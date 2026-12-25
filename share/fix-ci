@@ -715,8 +715,10 @@
 # the directory where the task runs, because each of these can make the task's tests fail.
 # To edit files or commit during a long task, Claude Code is to run the task in a separate
 # worktree and to read the task's test reports there.  A commit hook is then permitted to
-# run a build during the task.  Each command runs `./gradlew` under `build-slot` if
-# `build-slot` is on the PATH.
+# run a build during the task.  Claude Code is also to use a separate worktree for each JDK
+# version on which it runs tests, because a test on an older JDK can fail to read a class
+# file that a test on a newer JDK left behind.  Each command runs `./gradlew` under
+# `build-slot` if `build-slot` is on the PATH.
 #
 # If the repository has a jtreg test suite, and the `jtreg` on the PATH is so old that it
 # cannot run tests in `-agentvm` mode with JDK 18 or later, this prints a warning, and it
@@ -8948,7 +8950,15 @@ Gradle writes the test reports of that run under WORKTREE, as in \
 working copy are from an earlier run.  When you no longer need the worktree or its test \
 reports, remove it with \`git worktree remove --force WORKTREE\`.  While the long task \
 runs in the worktree, you are permitted to commit in the working copy even if a commit \
-hook runs a build, but do not start any other build."
+hook runs a build, but do not start any other build.
+
+If you run tests on more than one JDK version, use a separate worktree, made in the same \
+way, for each version, and run the versions one after another.  A test can leave behind \
+a class file that a later run of the tests in the same directory reads, as the Checker \
+Framework's tests do in \`checker/tests/build/testclasses\`.  If a newer JDK wrote the \
+file, then a test on an older JDK fails, whatever the code under test does, with a \
+message such as \"class file has wrong version 69.0, should be 65.0\".  Disregard such a \
+failure, and run the test again in a fresh worktree."
   fi
   # Text that tells Claude Code to regenerate the coverage goals of Randoop's system
   # tests, or the empty string, as the header comment of this file describes under

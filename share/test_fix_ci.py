@@ -3219,6 +3219,18 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("service outage", output)
 
+    def test_worktree_for_each_jdk(self):
+        """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="  build: not transient; Gradle task :test failed\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("use a separate worktree, made in the same way, for each version", output)
+
     def test_merge_fixes_other_job(self):
         """Claude Code does not run if the merge fixed each job other than the hook's."""
         output = self.run_fix_ci(
