@@ -3325,22 +3325,37 @@ class OtherPrsContextTest(unittest.TestCase):
         for number in (5, 7, 9):
             self.assertTrue(lines[number].endswith(suffix), lines[number])
 
-    def test_failing_line_of_base_branch(self):
-        """The text names no line if the base branch holds the commit that last changed it."""
+    BASE_HOLDS_CLAUSE = (
+        ", which the pull request's base branch holds, last changed line 2, so the pull"
+        " request does not change that line"
+    )
+    """What follows a commit's subject if the pull request's base branch holds the commit."""
+
+    def test_failing_line_of_default_branch(self):
+        """The text names no line if the default branch holds the commit that last changed it."""
         commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
         self.create_branch("first")
         self.create_branch("feature", merged="first")
         tested = self.git("rev-parse", "HEAD")
         text = self.other_prs_context(
             PullRequest(7, "first"),
-            rerun_output=self.rerun_output(
-                commit,
-                tested,
-                ", which the pull request's base branch holds, last changed line 2, so the pull"
-                " request does not change that line",
-            ),
+            rerun_output=self.rerun_output(commit, tested, self.BASE_HOLDS_CLAUSE),
         )
         self.assertEqual(self.listed(text), [7])
+
+    def test_failing_line_of_base_branch(self):
+        """The text names a line of the base branch only if that is a pull request's head branch."""
+        self.create_branch("develop")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("first", start="develop")
+        self.create_branch("feature", merged="first")
+        output = self.rerun_output(commit, self.git("rev-parse", "HEAD"), self.BASE_HOLDS_CLAUSE)
+        first = PullRequest(7, "first", base="develop")
+        text = self.other_prs_context(first, base="develop", rerun_output=output)
+        self.assertEqual(self.listed(text), [7])
+        develop = PullRequest(5, "develop")
+        text = self.other_prs_context(develop, base="develop", rerun_output=output)
+        self.assertIn("; its branch contains the failing line, src/A.java:2", text)
 
 
 class FailedLinesTest(unittest.TestCase):
@@ -3390,7 +3405,7 @@ class FailedLinesTest(unittest.TestCase):
                     " request's base branch holds, last changed line 12, so the pull request does"
                     " not change that line"
                 ),
-                0,
+                1,
             ),
             (f"    run 1: not transient; {error}; commit abcdef0123 (S) added line 12", 0),
         ]:
