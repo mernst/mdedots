@@ -561,14 +561,28 @@ alias javac='javac -g'
 alias javatags="rm -f TAGS; find . -type f -name '*.java' -print0 | xargs -0 etags -a"
 alias rusttags="rm -f TAGS; find . -type f -name '*.rs' -print0 | xargs -0 etags -a"
 
-alias usejdk8='(cd ~/java && rm -f jdk && ln -s jdk8 jdk)'
-alias usejdk11='(cd ~/java && rm -f jdk && ln -s jdk11 jdk)'
-alias usejdk17='(cd ~/java && rm -f jdk && ln -s jdk17 jdk)'
-alias usejdk21='(cd ~/java && rm -f jdk && ln -s jdk21 jdk)'
-alias usejdk24='(cd ~/java && rm -f jdk && ln -s jdk24 jdk)'
-alias usejdk25='(cd ~/java && rm -f jdk && ln -s jdk25 jdk)'
-alias usejdk26='(cd ~/java && rm -f jdk && ln -s jdk26 jdk)'
-alias usejdk27='(cd ~/java && rm -f jdk && ln -s jdk27 jdk)'
+# Make ~/java/jdk a symbolic link to ~/java/jdkVERSION, which must be a directory
+# or a symbolic link to one.  If it is not, leave ~/java/jdk unchanged and return 1.
+# Usage: usejdk VERSION
+usejdk() {
+  if [ "$#" -ne 1 ]; then
+    echo "Usage: usejdk VERSION" >&2
+    return 2
+  fi
+  if [ ! -d ~/java/jdk"$1" ]; then
+    echo "usejdk: no such directory: $HOME/java/jdk$1" >&2
+    return 1
+  fi
+  (cd ~/java && rm -f jdk && ln -s jdk"$1" jdk)
+}
+alias usejdk8='usejdk 8'
+alias usejdk11='usejdk 11'
+alias usejdk17='usejdk 17'
+alias usejdk21='usejdk 21'
+alias usejdk24='usejdk 24'
+alias usejdk25='usejdk 25'
+alias usejdk26='usejdk 26'
+alias usejdk27='usejdk 27'
 # shellcheck disable=SC2154  # $t is defined
 usenocf() { (cd "$t" && rm -f checker-framework stubparser libraries/jdk libraries/jdk11u checker-framework-inference); }
 
