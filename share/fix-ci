@@ -868,7 +868,12 @@
 # a bug.  So this tells Claude Code to read the description, to fix the bug rather than to
 # weaken the test, and not to work around a failure whose fix belongs outside the pull
 # request, such as in the repository's settings.  This does not quote the description, for
-# the reason in the previous paragraph.
+# the reason in the previous paragraph.  This tells Claude Code to do the same if the pull
+# request changes only test files and such a test fails, even if the description does not
+# mention the failure, unless the test is incorrect; then Claude Code is to fix the test.
+# This tells Claude Code to judge the test by the specification, because a correct test that
+# reveals a bug disagrees with what the code does.  A transient failure and a warning that
+# the prompt says to ignore are exceptions, because they say nothing about the test.
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
@@ -10957,6 +10962,12 @@ above or below, says to fix it.  Tell me what must happen before the failure end
 no other failure needs a fix, then commit nothing and rerun no job, except as needed to \
 finish a merge or to push a commit that \`fix-ci\` made, if an instruction above tells \
 you to.
+If the pull request changes only test files, and one of those tests fails for a reason \
+that is neither transient nor a warning that an instruction above says to ignore, then \
+determine whether the test is correct.  Judge the test by the specification of the code \
+under test, not by what the code currently does.  If the test is incorrect, then fix the \
+test.  If the test is correct, then treat the failure as one that the description \
+predicts, even if the description does not mention the failure.
 If your fix makes the pull request's title or description incorrect, then propose new \
 text to me, but do not edit the pull request.\
 ${other_prs_context}${default_branch_context}${readable_prs_context}
