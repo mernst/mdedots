@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, NamedTuple
 
@@ -2964,6 +2964,75 @@ class GradleCommandTest(unittest.TestCase):
         self.assertEqual(self.gradle_command("  build: not transient; tests failed", "true"), [])
 
 
+class CombineGradleCommandsTest(unittest.TestCase):
+    """Tests of combine_gradle_commands."""
+
+    def combine(self, *commands: str) -> list[str]:
+        """Return the lines that combine_gradle_commands prints.
+
+        Args:
+            commands: the lines that it reads, such as "`A=1 ./gradlew :test`"
+
+        Returns:
+            the lines that combine_gradle_commands prints
+        """
+        program = function_definition("merge_task_arguments")
+        program += function_definition("combine_gradle_commands")
+        return run_bash(program + "printf '%s\\n' \"$@\" | combine_gradle_commands", *commands)
+
+    def test_different_tasks(self):
+        """One command runs every task whose command sets the same variables."""
+        prefix = "A=1 B=2 build-slot ./gradlew"
+        tasks = (":a:generate", ":a:test --tests ATest.x --tests BTest", ":b:test")
+        self.assertEqual(
+            self.combine(*(f"`{prefix} {task}`" for task in tasks)),
+            [f"`{prefix} --continue {' '.join(tasks)}`"],
+        )
+
+    def test_same_task(self):
+        """A task appears once in a command, with the tests that every command runs."""
+        for arguments, expected in (
+            (
+                (":test --tests ATest.x", ":test --tests BTest"),
+                ":test --tests ATest.x --tests BTest",
+            ),
+            ((":test", ":test --tests ATest.x"), ":test"),
+            (
+                (":a --tests ATest.x", ":b", ":a --tests BTest"),
+                "--continue :a --tests ATest.x --tests BTest :b",
+            ),
+        ):
+            with self.subTest(arguments=arguments):
+                commands = [f"`./gradlew {argument}`" for argument in arguments]
+                self.assertEqual(self.combine(*commands), [f"`./gradlew {expected}`"])
+
+    def test_different_variables(self):
+        """Commands that set different variables, or different values, remain separate."""
+        self.assertEqual(
+            self.combine(
+                "`./gradlew :c`",
+                "`A=1 ./gradlew :a`",
+                "`A=1 ./gradlew :b`",
+                "`A=2 ./gradlew :a`",
+            ),
+            ["`./gradlew :c`", "`A=1 ./gradlew --continue :a :b`", "`A=2 ./gradlew :a`"],
+        )
+
+    def test_note(self):
+        """A command that a note follows remains unchanged, because the note is about one job."""
+        noted = "`A=1 ./gradlew :b` (but first determine ...:  `B=2 ./gradlew` or `B=3`)"
+        self.assertEqual(
+            self.combine("`A=1 ./gradlew :a`", noted, "`A=1 ./gradlew :c`"),
+            ["`A=1 ./gradlew --continue :a :c`", noted],
+        )
+
+    def test_no_commands(self):
+        """combine_gradle_commands prints nothing if it reads no command."""
+        program = function_definition("merge_task_arguments")
+        program += function_definition("combine_gradle_commands")
+        self.assertEqual(run_bash(program + "combine_gradle_commands < /dev/null"), [])
+
+
 class ShellcheckFilesCommandTest(unittest.TestCase):
     """Tests of shellcheck_files_command."""
 
@@ -3351,6 +3420,7 @@ class UpstreamMergeTest(unittest.TestCase):
         rerun_output: str = HOOK_LINE,
         *options: str,
         only_default_branch_failures: bool = False,
+        failed_steps: Sequence[dict[str, str | None]] = (),
     ) -> str:
         """Run fix-ci on a pull request.
 
@@ -3364,6 +3434,7 @@ class UpstreamMergeTest(unittest.TestCase):
             options: the command-line arguments of fix-ci
             only_default_branch_failures: True if `rerun-failed-ci` reports, by its exit status,
                 that each failure also occurs on the default branch
+            failed_steps: failed steps to report, other than those of the jobs "prek" and "build"
 
         Returns:
             everything that fix-ci prints, which contains "CLAUDE RUNS" if it runs Claude Code
@@ -3383,7 +3454,8 @@ class UpstreamMergeTest(unittest.TestCase):
                 "step": "Run j178/prek-action@v3.1.2",
                 "shell": None,
                 "script": None,
-            }
+            },
+            *failed_steps,
         ]
         if self.BUILD_LINE in rerun_output:
             steps.append(
@@ -3559,6 +3631,27 @@ class UpstreamMergeTest(unittest.TestCase):
         )
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("service outage", output)
+
+    def test_combined_gradle_command(self):
+        """The prompt gives one command that runs the failed Gradle tasks of several jobs."""
+        jobs = ("a", "b")
+        steps = [{"name": "Test", "run": "./gradlew test"}]
+        output = self.run_fix_ci(
+            # JSON is a subset of YAML.
+            base={GITHUB_WORKFLOW: json.dumps({"jobs": {job: {"steps": steps} for job in jobs}})},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output="".join(
+                f"  {job}: not transient; Gradle task :{job}:test failed\n" for job in jobs
+            ),
+            # This has no script, so fix-ci does not rerun it.
+            failed_steps=[
+                {**FAILED_STEP, "job": job, "step": "Test", "script": None} for job in jobs
+            ],
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("/gradlew --continue :a:test :b:test`", output)
 
     def run_with_java_home(self, *, has_gradlew: bool, has_java: bool) -> str:
         """Run fix-ci, with JAVA_HOME set, on a pull request whose job "build" fails.

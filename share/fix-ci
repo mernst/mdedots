@@ -591,8 +591,10 @@
 # ValueTest.testFoo, ValueUncheckedDefaultsTest"), the command passes a `--tests`
 # filter for each name, as in `./gradlew :framework:test --tests ValueTest.testFoo
 # --tests ValueUncheckedDefaultsTest`.  A name with a method selects that test, and a
-# class named alone selects every test of that class.  A filter can select no test, as
-# when the test belongs to a task other than the one that the line names, so this tells
+# class named alone selects every test of that class.  If several tasks failed, and their
+# commands would set the same variables (see below), then a single command runs those
+# tasks, as in `./gradlew --continue :checker:test :framework:test`.  A filter can select
+# no test, as when the test belongs to a task other than the one that the line names, so this tells
 # Claude Code to check that the command runs every test that the line names.  If
 # `rerun-failed-ci` wrote the failed steps, the command starts with each variable that
 # the script of a failed step of the job exports with a command `export NAME=VALUE`, as
@@ -5172,30 +5174,27 @@ gradle_task_arguments() {
 }
 
 # Reads lists of arguments of `./gradlew`, one per line, as gradle_task_arguments prints
-# them.  If every line names the same Gradle task, prints one list that runs every test that
-# some line runs, as in ":test --tests ATest.x --tests BTest.y" for the lines ":test --tests
-# ATest.x" and ":test --tests BTest.y".  That list has no `--tests` option if some line has
-# none, because such a line runs every test of the task.  If two lines name different tasks,
-# prints the lines unchanged.  Prints nothing if there are no lines.
+# them.  For each distinct Gradle task, prints one list, on its own line, that runs every
+# test that some input line for the task runs, as in ":test --tests ATest.x --tests BTest.y"
+# for the lines ":test --tests ATest.x" and ":test --tests BTest.y".  That list has no
+# `--tests` option if some line for the task has none, because such a line runs every test of
+# the task.  Prints the tasks in the order in which they first appear.  Prints nothing if
+# there are no lines.
 merge_task_arguments() {
   awk '
-    { lines = lines $0 "\n" }
-    NR == 1 { task = $1 }
-    $1 != task { tasks_differ = 1 }
-    NF == 1 { runs_every_test = 1 }
+    !($1 in filters) { tasks[++task_count] = $1; filters[$1] = "" }
+    NF == 1 { runs_every_test[$1] = 1 }
     {
       for (i = 3; i <= NF; i += 2) {
-        if (!($i in seen)) {
-          seen[$i] = 1
-          filters = filters " --tests " $i
+        if (!(($1, $i) in seen)) {
+          seen[$1, $i] = 1
+          filters[$1] = filters[$1] " --tests " $i
         }
       }
     }
     END {
-      if (tasks_differ) {
-        printf "%s", lines
-      } else if (NR > 0) {
-        print task (runs_every_test ? "" : filters)
+      for (i = 1; i <= task_count; i++) {
+        print tasks[i] (tasks[i] in runs_every_test ? "" : filters[tasks[i]])
       }
     }'
 }
@@ -5769,6 +5768,50 @@ semicolons if they are to different variables, was in effect in CI job \`$job\`:
   printf '%s\n' "\`$assignments${assignments:+ }${gradle_runner}./gradlew $arguments\`${note:+ (but first $note)}"
 }
 
+# Reads commands, one per line, as gradle_command prints them, and prints the commands to
+# run instead, one per line.  Combines the commands that have no note and that differ only in
+# their tasks and tests, as in "`A=1 ./gradlew --continue :a:test --tests ATest.x :b:test`"
+# for "`A=1 ./gradlew :a:test --tests ATest.x`" and "`A=1 ./gradlew :b:test`".  One command
+# waits for `build-slot` and configures the build only once.  Because of `--continue`, the
+# failure of one task does not prevent Gradle from running an independent task.  However,
+# Gradle runs no task at all if it rejects the command line, as when one task does not exist
+# or does not support `--tests`; the prompt tells Claude Code to run each task separately in
+# that case.  A command that a note follows remains unchanged, because the note is about a
+# single CI job.
+combine_gradle_commands() {
+  local line key option keys=() tasks=()
+  # For each command without its tasks, such as "`A=1 ./gradlew", its lists of tasks and
+  # tests, one per line.  For a line that remains unchanged, the empty string.
+  local -A task_lines=()
+  # shellcheck disable=SC2016 # The backticks are in a regular expression.
+  local command_re='^(`[^`]*\./gradlew) ([^`]+)`$'
+  while IFS= read -r line; do
+    if [[ $line =~ $command_re ]]; then
+      key=${BASH_REMATCH[1]}
+      line=${BASH_REMATCH[2]}$'\n'
+    else
+      key=$line
+      line=""
+    fi
+    if [ -z "${task_lines[$key]+set}" ]; then
+      keys+=("$key")
+    fi
+    task_lines[$key]+=$line
+  done
+  for key in "${keys[@]}"; do
+    if [ -z "${task_lines[$key]}" ]; then
+      printf '%s\n' "$key"
+      continue
+    fi
+    mapfile -t tasks < <(printf '%s' "${task_lines[$key]}" | merge_task_arguments)
+    option=""
+    if [ "${#tasks[@]}" -gt 1 ]; then
+      option=" --continue"
+    fi
+    printf '%s\n' "$key$option ${tasks[*]}\`"
+  done
+}
+
 # A Gradle init script that makes each checker that a Gradle task runs report no
 # `slow.typechecking` warning.
 #
@@ -5811,8 +5854,10 @@ worktree add --detach WORKTREE COMMIT\`.  (You do not need that run if the worki
 is identical to that commit.)  If the task reports the warning at that commit for every \
 file for which it reports the warning in the working copy, and the CI job's log shows \
 that the same task ran to completion without such a warning, then this machine is \
-slower than the CI machine.  In that case only, run the task in the working copy with \
-\`--init-script $2\` added after \`./gradlew\`, which suppresses only that warning.  \
+slower than the CI machine.  In that case only, run the task in the working copy, in a \
+command that runs no other failed task, with \`--init-script $2\` added after \
+\`./gradlew\`.  The init script suppresses only that warning, but it does so for every task \
+that the command runs.  \
 Otherwise, do not use the init script, because it could hide a real slowdown; treat the \
 warning as a failure to fix.  For a task that type-checks the code, follow this \
 paragraph rather than the instructions below about a test that fails because of such a warning."
@@ -9544,19 +9589,32 @@ scripts set, such as \`-PuseJdk21Compiler=true\` for \
   if command -v build-slot > /dev/null; then
     gradle_runner="build-slot "
   fi
-  # What gradle_command prints for each Gradle task that failed, as in
-  # "`./gradlew :compileJava`, `./gradlew :test --tests ATest.testFoo`", or the empty
-  # string if no Gradle task failed.
+  # The commands that run each Gradle task that failed, as combine_gradle_commands prints
+  # them, such as "`./gradlew :compileJava`, `A=1 ./gradlew :test --tests ATest.testFoo`",
+  # or the empty string if no Gradle task failed.
   gradle_commands=$(while IFS= read -r line; do
     gradle_command "$line"
-  done <<< "$rerun_output" | sort -u | comma_separated)
+  done <<< "$rerun_output" | sort -u | combine_gradle_commands | comma_separated)
   gradle_context=""
   if [ -n "$gradle_commands" ]; then
+    continue_context=""
+    if [[ $gradle_commands == *"./gradlew --continue "* ]]; then
+      continue_context="A command with \`--continue\` runs several tasks that failed in \
+CI.  It runs each task even if another one fails, except a task that depends on one that \
+failed.  However, Gradle runs none of the tasks if it rejects the command line, as when it \
+reports \"Cannot locate tasks\" or \"Unknown command-line option '--tests'\" for one of the \
+tasks.  If that happens, run each task by its own command, with the same variable \
+assignments and with the \`--tests\` options that follow the task, but omit those options if \
+Gradle rejects them for that task.  To investigate the failure of one task, run only \
+that task, with the same variable assignments and with the \`--tests\` options that \
+follow the task.  "
+    fi
     gradle_context="
 
 To reproduce a failure of a Gradle task that \`rerun-failed-ci\` reports, run that task \
 rather than the CI job's whole script, which can take much longer:  $gradle_commands.  \
-Run each of these commands as written, except for a variable that CI did not set:  a \
+${continue_context}Run each of these commands as written, except for a variable that CI \
+did not set:  a \
 variable assignment at its start sets a variable that the job's failed step, or a \
 repository script that the step names, sets, or a Gradle property that the CI \
 configuration sets for the step, which can select how the task runs, such \
