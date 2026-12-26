@@ -26,7 +26,9 @@
 # that failed did so only because its runner failed, as when no runner picked up the job,
 # but `rerun-failed-ci` reruns none because some job has already been run the maximum
 # number of times, this exits if `git-pull-upstream` (see below) pushes a commit, because
-# the push starts a new CI run and there is nothing to fix.
+# the push starts a new CI run and there is nothing to fix.  (With a version of
+# `rerun-failed-ci` that lacks `--exit-9-if-only-runners-failed`, this runs Claude Code
+# for such a failure.)
 # Otherwise, this runs Claude Code to fix the failure, commit, and push, and gives it the
 # output of `rerun-failed-ci`; for a blocked pull request, this tells Claude Code to
 # rerun no job; and if a service outage made some job fail, this tells Claude Code not to
@@ -4128,55 +4130,6 @@ $short_commit, for example by setting the uncommitted changes aside, running \
 committing the uncommitted changes and then running \`git merge $short_commit\`."
 }
 
-# Returns 0 if $1, the output of `rerun-failed-ci`, reports at least one failed job, and
-# reports of each failed job that the runner of the job's latest run failed.  Returns 1
-# otherwise.  `rerun-failed-ci` reports the runs of a job only if the job has been run the
-# maximum number of times, as in:
-#   GitHub Actions workflow run Tests: https://github.com/ORG/REPO/actions/runs/1 (commit 2bc0f16c9)
-#     tests: transient
-#     Not rerunning tests:  it has already been run 2 times.
-#     Runs of tests:
-#       run 1: transient: Connection reset by peer
-#       run 2: transient: We stopped hearing from agent A. (not counted, because the runner failed)
-#     This command counted too few runs of tests to tell whether its failure recurs.
-# This returns 1 if $1 contains a line of any other form, because the line might report a
-# problem that needs a fix.
-only_runner_failures() {
-  local line
-  # The number of jobs that failed transiently, the number of those jobs whose runs $1
-  # reports, and the number of those jobs whose latest run had a runner that failed.
-  local transient_jobs=0 reported_jobs=0 runner_failed_jobs=0
-  # True if the runner failed in the last run that a line reported of the current job.
-  local runner_failed=false
-  local build_re='^(Azure Pipelines build|CircleCI workflow|GitHub Actions workflow run) '
-  local transient_re='^  [^ ].*: transient(: .*)?$'
-  local limit_re='^(  Not rerunning.*|Rerunning no job):  .* has already been run [0-9]+ times\.$'
-  local runs_re='^  Runs of .*:$'
-  local run_re='^    run [0-9]+: '
-  local runner_failed_re='^    run [0-9]+: .* \(not counted, because the runner failed\)$'
-  local conclusion_re='^  (This command counted too few runs of|The runs of .* did not all fail in the same way) '
-  while IFS= read -r line; do
-    if [[ $line =~ $runner_failed_re ]]; then
-      runner_failed=true
-    elif [[ $line =~ $run_re ]]; then
-      runner_failed=false
-    elif [[ $line =~ $runs_re ]]; then
-      reported_jobs=$((reported_jobs + 1))
-      runner_failed=false
-    elif [[ $line =~ $conclusion_re ]]; then
-      if [ "$runner_failed" = true ]; then
-        runner_failed_jobs=$((runner_failed_jobs + 1))
-      fi
-    elif [[ $line =~ $transient_re ]]; then
-      transient_jobs=$((transient_jobs + 1))
-    elif [ -n "$line" ] && ! [[ $line =~ $build_re ]] && ! [[ $line =~ $limit_re ]]; then
-      return 1
-    fi
-  done <<< "$1"
-  [ "$transient_jobs" -gt 0 ] && [ "$reported_jobs" -eq "$transient_jobs" ] \
-    && [ "$runner_failed_jobs" -eq "$transient_jobs" ]
-}
-
 # The head commit of the pull request that CI tested, such as
 # "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d", if the pull request's branch changed while
 # `git-pull-upstream` ran, or else the empty string.
@@ -4241,7 +4194,7 @@ pull_upstream() {
       set_pull_upstream_context "$pull_status" "$pull_output"
     # only_runners_failed is set by the code that runs `rerun-failed-ci`.
     elif [ "$only_runners_failed" = true ]; then
-      echo "$PROGRAM: each failed CI job failed only because its runner failed, as rerun-failed-ci's output above shows, so there is nothing to fix, and this does not run Claude." >&2
+      echo "$PROGRAM: each failed CI job failed only because its runner failed, as rerun-failed-ci reports, so there is nothing to fix, and this does not run Claude." >&2
       echo "Run $PROGRAM again after the new CI run finishes, if some job fails." >&2
       exit 0
     fi
@@ -9504,8 +9457,8 @@ covgoals_methods=""
 # True if some job did not fail transiently, and `rerun-failed-ci` reports, by exit status 8,
 # that each such job failed the same way on the default branch.
 only_default_branch_failures=false
-# True if `rerun-failed-ci` reports, by exit status 0 and by its output, that each failed job
-# failed only because its runner failed.
+# True if `rerun-failed-ci` reports, by exit status 9, that each job that failed did so only
+# because its runner failed.
 only_runners_failed=false
 if command -v rerun-failed-ci > /dev/null; then
   rerun_help=$(rerun-failed-ci --help 2> /dev/null)
@@ -9526,6 +9479,10 @@ if command -v rerun-failed-ci > /dev/null; then
   if grep -q -e --exit-8-if-default-branch-fails <<< "$rerun_help"; then
     default_branch_option=(--exit-8-if-default-branch-fails)
   fi
+  only_runners_option=()
+  if grep -q -e --exit-9-if-only-runners-failed <<< "$rerun_help"; then
+    only_runners_option=(--exit-9-if-only-runners-failed)
+  fi
   failed_steps_option=()
   if grep -q -e --failed-steps-file <<< "$rerun_help"; then
     failed_steps_file=$tmp_dir/failed-steps.json
@@ -9537,7 +9494,8 @@ if command -v rerun-failed-ci > /dev/null; then
   # Show the output as it is printed, and also keep it for Claude.
   rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
     --exit-5-if-blocked "${no_pr_option[@]}" "${outage_option[@]}" \
-    "${default_branch_option[@]}" "${failed_steps_option[@]}" 2>&1 \
+    "${default_branch_option[@]}" "${only_runners_option[@]}" \
+    "${failed_steps_option[@]}" 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -9566,12 +9524,15 @@ if command -v rerun-failed-ci > /dev/null; then
   if [ "$status" -eq 8 ]; then
     only_default_branch_failures=true
   fi
+  if [ "$status" -eq 9 ]; then
+    only_runners_failed=true
+  fi
   pending_context=""
   if grep -q -x pending <<< "$checks"; then
     # Exit status 4 or 8 means that `rerun-failed-ci` examined some job, possibly one of a
     # build that is still running, that did not fail transiently.
     if [ "$status" -ne 4 ] && [ "$status" -ne 8 ]; then
-      if [ "$status" -ne 0 ]; then
+      if [ "$status" -ne 0 ] && [ "$status" -ne 9 ]; then
         echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci failed (exit status $status), so it might have missed a job that failed for a non-transient reason." >&2
         echo "Fix the problem that rerun-failed-ci's output above shows, then run $PROGRAM again." >&2
         exit 1
@@ -9646,9 +9607,6 @@ scripts set, such as \`-PuseJdk21Compiler=true\` for \
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
-  if [ "$status" -eq 0 ] && only_runner_failures "$rerun_output"; then
-    only_runners_failed=true
-  fi
   # What precedes `./gradlew` in each command that gradle_command prints:  "build-slot " if
   # `build-slot` is on the PATH, or else the empty string.
   gradle_runner=""
