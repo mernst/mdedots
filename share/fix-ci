@@ -861,7 +861,7 @@
 # request, such as in the repository's settings.  This does not quote the description, for
 # the reason in the previous paragraph.  This tells Claude Code to do the same if the pull
 # request changes only test files and such a test fails, even if the description does not
-# mention the failure.
+# mention the failure, unless the test is incorrect; then Claude Code is to fix the test.
 #
 # If `rerun-failed-ci` reports that `ci-lint-diff` (from
 # https://github.com/plume-lib/plume-scripts ) reported a compiler error (with a line
@@ -10845,7 +10845,8 @@ above or below, says to fix it.  Tell me what must happen before the failure end
 no other failure needs a fix, then commit nothing and rerun no job, except as needed to \
 finish a merge or to push a commit that \`fix-ci\` made, if an instruction above tells \
 you to.
-If the pull request changes only test files and one of those tests fails, then treat the \
+If the pull request changes only test files and one of those tests fails, then determine \
+whether the test is correct.  If it is not, then fix the test.  If it is, then treat the \
 failure as one that the description predicts, even if the description does not mention it.
 If your fix makes the pull request's title or description incorrect, then propose new \
 text to me, but do not edit the pull request.\
