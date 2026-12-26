@@ -139,6 +139,9 @@
 # sets GIT_SSH_COMMAND, so that an ssh command that git runs fails rather than prompts
 # for a passphrase or password (see step_env); GIT_SSH_COMMAND keeps the ssh command
 # that git would otherwise run, such as one that core.sshCommand names.  The environment
+# also sets GRADLE_OPTS and MAVEN_OPTS, so that a script that publishes to the local Maven
+# repository, as `./gradlew publishToMavenLocal` does, publishes to a temporary directory
+# rather than to ~/.m2/repository (see isolate_maven_repository).  The environment
 # also sets each Gradle property that the CI configuration sets for the step, such as
 # ORG_GRADLE_PROJECT_jdkTestVersion=25, if this determines its value (see
 # add_step_properties); otherwise, this tells Claude Code that the property is not set.
@@ -235,7 +238,13 @@
 #    for them.  A script can depend on the CI service's environment, such as an
 #    environment variable or a file that an earlier step made, so it can fail on this
 #    machine even where the CI failure does not recur; this tells Claude Code so.
-#    In particular, a script can fail because this machine lacks a program that the CI
+#    In particular, a script can fail because Gradle does not find an artifact that an
+#    earlier step of the CI job published to the local Maven repository, which is empty when
+#    this starts to rerun the scripts.  If Gradle's output shows that it searched that
+#    repository for an artifact and did not find the artifact, as in "Could not find
+#    org.foo:foo:4.5.1-SNAPSHOT.", then this gives Claude Code that line and tells it to
+#    look for a command that publishes the artifact.
+#    Furthermore, a script can fail because this machine lacks a program that the CI
 #    machine has, as when one of the last 5 non-blank lines of its output is
 #    "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)"
 #    or "./run.sh: line 3: xvfb-run: command not found" (missing_program_re lists the
@@ -4653,6 +4662,57 @@ step_env_description="only the variables $step_env_names of its own environment,
 GIT_SSH_COMMAND=\"$step_ssh_command\""
 unset step_ssh_command
 
+# Adds to step_env the variables GRADLE_OPTS and MAVEN_OPTS, which make each Gradle or
+# Maven command that a rerun script runs use a local Maven repository in directory $1 rather
+# than ~/.m2/repository, and describes them in step_env_description.  Sets
+# maven_repository_env to the assignments of the 2 variables, for Claude Code, in shell
+# syntax.  Otherwise, a script that runs `./gradlew publishToMavenLocal` would publish the
+# pull request's version of the project, such as 4.5.1-SNAPSHOT, into ~/.m2/repository, where
+# every later build on this machine that uses `mavenLocal()` would find it.  Furthermore, a
+# Gradle command would find what earlier builds published there, which a CI machine lacks.
+# Maven, unlike Gradle, keeps its downloads in the local repository, so Maven also reads (but
+# does not write) ~/.m2/repository, if its version is at least 3.9; an older version ignores
+# maven.repo.local.tail and downloads everything again.  Therefore, a Maven command can find
+# what earlier builds published in ~/.m2/repository.
+# The variables do not affect a build that a Gradle TestKit test runs, nor a program that uses
+# the path ~/.m2/repository.
+isolate_maven_repository() {
+  local option=-Dmaven.repo.local=$1/m2-repository
+  local maven_options="$option -Dmaven.repo.local.tail=$HOME/.m2/repository"
+  step_env+=("GRADLE_OPTS=$option" "MAVEN_OPTS=$maven_options")
+  maven_repository_env="GRADLE_OPTS=\"$option\" MAVEN_OPTS=\"$maven_options\""
+  step_env_description+=", and values of GRADLE_OPTS and MAVEN_OPTS that make \
+$1/m2-repository, which was empty before \`fix-ci\` ran the first script, the local Maven \
+repository in place of ~/.m2/repository (but Maven 3.9 and later also reads ~/.m2/repository, \
+where it can find an artifact that a CI machine lacks; and a build that a Gradle TestKit test \
+runs, or a program that uses the path ~/.m2/repository, uses only ~/.m2/repository, so it does \
+not find an artifact that the script published to $1/m2-repository)"
+}
+
+# Prints the first line of file $1, the output of a build, in which Gradle reports a
+# dependency or a plugin that it searched for in the local Maven repository, directory $2,
+# and did not find anywhere, and returns status 0.  An example, without its indentation and
+# "> ", is "Could not find org.foo:foo:4.5.1-SNAPSHOT."  Gradle lists the places that it
+# searched after that line, as in "- file:/tmp/tmp.X/m2-repository/org/foo/foo/..." or
+# "MavenLocal(file:/tmp/tmp.X/m2-repository)".  Prints nothing and returns status 1 if file $1
+# has no such line.
+# This compares only the last 2 components of directory $2, because Gradle can write the
+# others differently, as when $TMPDIR ends with "/".
+unresolved_local_artifact() {
+  local parent=${2%/*}
+  awk -v repository="/${parent##*/}/${2##*/}" '
+    /Could not find .*:|was not found in any of the following sources:/ {
+      artifact = $0
+      sub(/^[ >]+/, "", artifact)
+    }
+    artifact != "" && /^ *(- |MavenLocal\()file:/ && index($0, repository) {
+      print artifact
+      found = 1
+      exit
+    }
+    END { exit !found }' "$1"
+}
+
 # Returns status 0 if `timeout` stopped a command that started with step_runner, because
 # it ran longer than $step_time_limit_seconds seconds, and status 1 otherwise.  $1 is the
 # command's exit status, such as 124, and $2 is the value of $SECONDS when the command
@@ -6921,6 +6981,7 @@ If no failure recurs, change no code."
     local kind jobs step shell script_file step_output_file command=() status
     local script_note="" timeout_note="" hook_note="" hook job start_seconds
     local tmpdir_note="" macos_tmpdir lint_diff_note missing_line
+    local failure_output_file artifact_line artifact_note=""
     # What this ran, for messages, and the text for Claude Code if this ran only a task.
     local ran task_first_text=""
     # The Gradle properties that this sets, such as
@@ -7089,9 +7150,10 @@ $restored_files
     fi
     echo "$PROGRAM: $ran failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
-    failure_output_files+=("${missing_program_task_output:-$step_output_file}")
-    rerun_failure_files+=("${missing_program_task_output:-$step_output_file}")
-    rerun_failure_properties[${missing_program_task_output:-$step_output_file}]="${properties[*]}"
+    failure_output_file=${missing_program_task_output:-$step_output_file}
+    failure_output_files+=("$failure_output_file")
+    rerun_failure_files+=("$failure_output_file")
+    rerun_failure_properties[$failure_output_file]="${properties[*]}"
     failure_steps+=("$step")
     rerun_failed_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
     failure_job_urls+=("$(jq -r '[.urls // [] | .[] | select(. != null)] | join(" ")' <<< "$step_json")")
@@ -7101,6 +7163,20 @@ $restored_files
 The task's exit status was $status$timeout_note.  File $step_output_file holds its output.")
       continue
     fi
+    if artifact_line=$(unresolved_local_artifact "$failure_output_file" "$tmp_dir/m2-repository"); then
+      echo "$PROGRAM: Gradle did not find an artifact, perhaps because an earlier step of the CI job publishes it to the local Maven repository:" >&2
+      echo "  $artifact_line" >&2
+      artifact_note="
+
+File $failure_output_file contains \"$artifact_line\"  Gradle searched for that artifact in \
+the local Maven repository $tmp_dir/m2-repository, which was empty before \`fix-ci\` ran the \
+first script.  So this failure might not be the CI failure:  in CI, a command that \`fix-ci\` \
+did not run, such as \`./gradlew publishToMavenLocal\` in an earlier step of the job, might \
+have published the artifact.  Look for such a command in the CI configuration and in the \
+scripts that it runs.  If there is one, then to determine whether the CI failure recurs on \
+HEAD, run that command and then the command that failed, each with the environment variables \
+\`$maven_repository_env\`.  Do not publish to ~/.m2/repository."
+    fi
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 ${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \
 script, in an environment that holds $step_env_description${properties_note}${tmpdir_note}.  The script${script_note} was:
@@ -7108,7 +7184,7 @@ script, in an environment that holds $step_env_description${properties_note}${tm
 $(< "$script_file")
 
 It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
-holds its output.${missing_program_note}")
+holds its output.${missing_program_note}${artifact_note}")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
@@ -9429,6 +9505,7 @@ only_rewrapped_failures() {
 
 # A directory for temporary files, which the EXIT trap removes.
 tmp_dir=$(mktemp -d) || exit 1
+isolate_maven_repository "$tmp_dir"
 # The directory of the working copy that this command locks, or the empty string before
 # it tries to lock one.
 lock_dir=""

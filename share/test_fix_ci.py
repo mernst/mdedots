@@ -4043,6 +4043,7 @@ def run_rerun_failed_steps(
         step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
         rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
         declare -A rerun_failure_properties=()
+        isolate_maven_repository "$tmp_dir"
         """
     program += setup
     program += """
@@ -4461,6 +4462,144 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertIn("run 1\n", output)
                 self.assertNotIn("run 2\n", output)
                 self.assertIn(f"That command {result}.", output)
+
+    UNRESOLVED = (
+        "echo '   > Could not find org.foo:foo:4.5.1-SNAPSHOT.'; "
+        'echo "       - file:$(dirname "$PWD")/m2-repository/org/foo/foo/maven-metadata.xml"; '
+        "exit 1"
+    )
+    """Shell commands that fail as Gradle does if the local Maven repository lacks an artifact."""
+
+    def test_unresolved_artifact(self) -> None:
+        """Claude Code learns how to publish the artifact that the script did not find."""
+        output = self.rerun_failed_steps("exit 0", "not transient", test_sh=self.UNRESOLVED)
+        self.assertIn('"Could not find org.foo:foo:4.5.1-SNAPSHOT."', output)
+        # The command that publishes the artifact can be a Gradle command or a Maven command.
+        self.assertRegex(
+            output,
+            r'`GRADLE_OPTS="-Dmaven\.repo\.local=(/\S*/m2-repository)"'
+            r' MAVEN_OPTS="-Dmaven\.repo\.local=\1'
+            r' -Dmaven\.repo\.local\.tail=/\S*/\.m2/repository"`',
+        )
+
+    def test_unresolved_artifact_in_task(self) -> None:
+        """Claude Code learns the same about a task that ran in place of the script."""
+        output = self.rerun_failed_steps(
+            self.UNRESOLVED,
+            self.REPORT,
+            test_sh="echo 'test.sh: line 3: xvfb-run: command not found'; exit 1",
+        )
+        self.assertIn('"Could not find org.foo:foo:4.5.1-SNAPSHOT."', output)
+
+    def test_no_unresolved_artifact(self) -> None:
+        """The text for Claude Code does not blame the local repository for another failure."""
+        output = self.rerun_failed_steps("exit 0", "not transient")
+        self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+        self.assertNotIn("Gradle searched for that artifact", output)
+
+
+class IsolateMavenRepositoryTest(unittest.TestCase):
+    """Tests of isolate_maven_repository and of unresolved_local_artifact."""
+
+    def unresolved_local_artifact(self, output: str) -> list[str]:
+        """Run unresolved_local_artifact for the repository /tmp/tmp.Abc123/m2-repository.
+
+        Args:
+            output: the output of a build
+
+        Returns:
+            the lines that the function prints, followed by its exit status
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "step-1.out"
+            file.write_text(output, encoding="utf-8")
+            program = function_definition("unresolved_local_artifact")
+            program += 'unresolved_local_artifact "$1" /tmp/tmp.Abc123/m2-repository; echo "$?"'
+            return run_bash(program, file)
+
+    def test_unresolved_dependency(self) -> None:
+        """The function prints the first dependency that Gradle did not find."""
+        output = """\
+> Could not resolve all files for configuration ':compileClasspath'.
+   > Could not find org.foo:foo:4.5.1-SNAPSHOT.
+     Searched in the following locations:
+       - https://repo.maven.apache.org/maven2/org/foo/foo/4.5.1-SNAPSHOT/maven-metadata.xml
+       - file:/tmp/tmp.Abc123/m2-repository/org/foo/foo/4.5.1-SNAPSHOT/maven-metadata.xml
+     Required by:
+         root project 'consumer'
+   > Could not find org.foo:bar:4.5.1.
+     Searched in the following locations:
+       - file:/tmp/tmp.Abc123/m2-repository/org/foo/bar/4.5.1/bar-4.5.1.pom
+"""
+        self.assertEqual(
+            ["Could not find org.foo:foo:4.5.1-SNAPSHOT.", "0"],
+            self.unresolved_local_artifact(output),
+        )
+
+    def test_unresolved_plugin(self) -> None:
+        """The function prints the plugin that Gradle did not find."""
+        first_line = (
+            "Plugin [id: 'org.foo', version: '4.5.1-SNAPSHOT'] was not found in any of the"
+            " following sources:"
+        )
+        output = f"""\
+* What went wrong:
+{first_line}
+
+- Gradle Core Plugins (plugin is not in 'org.gradle' namespace)
+- Plugin Repositories (could not resolve plugin artifact 'org.foo:org.foo.gradle.plugin:4.5.1')
+  Searched in the following repositories:
+    MavenLocal(file:/tmp/tmp.Abc123/m2-repository)
+    Gradle Central Plugin Repository
+"""
+        self.assertEqual([first_line, "0"], self.unresolved_local_artifact(output))
+
+    def test_other_failure(self) -> None:
+        """The function returns 1 if Gradle did not search the local repository in vain."""
+        elsewhere = """\
+   > Could not find org.foo:bar:1.
+     Searched in the following locations:
+       - https://repo.maven.apache.org/maven2/org/foo/bar/1/bar-1.pom
+     Required by:
+         root project 'consumer'
+"""
+        publishing = "Publishing to file:/tmp/tmp.Abc123/m2-repository/org/foo/foo\n"
+        for output in (
+            "",
+            "error: cannot find symbol\n",
+            publishing,
+            elsewhere,
+            elsewhere + publishing,
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(["1"], self.unresolved_local_artifact(output))
+
+    def test_environment(self) -> None:
+        """A script's Gradle and Maven builds use a local Maven repository in the directory."""
+        program = function_definition("isolate_maven_repository")
+        program += """
+            step_env=(env -i "HOME=/home/me") step_env_description="only HOME"
+            isolate_maven_repository "$1"
+            "${step_env[@]}" /bin/sh -c 'echo "$GRADLE_OPTS"; echo "$MAVEN_OPTS"'
+            echo "$step_env_description"
+            """
+        gradle_opts, maven_opts, description = run_bash(program, "/tmp/x")
+        self.assertEqual("-Dmaven.repo.local=/tmp/x/m2-repository", gradle_opts)
+        self.assertEqual(
+            "-Dmaven.repo.local=/tmp/x/m2-repository"
+            f" -Dmaven.repo.local.tail={Path.home()}/.m2/repository",
+            maven_opts,
+        )
+        self.assertTrue(description.startswith("only HOME, and "), description)
+        self.assertIn("/tmp/x/m2-repository", description)
+        # Some builds still read ~/.m2/repository.
+        self.assertIn("Maven 3.9 and later also reads ~/.m2/repository", description)
+        self.assertIn("Gradle TestKit", description)
+
+    def test_every_rerun(self) -> None:
+        """fix-ci calls isolate_maven_repository, before it runs any script."""
+        text = FIX_CI.read_text(encoding="utf-8")
+        self.assertIn('\nisolate_maven_repository "$tmp_dir"\n', text)
 
 
 class StepPropertiesTest(unittest.TestCase):
