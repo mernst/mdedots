@@ -3262,6 +3262,7 @@ UPSTREAM_MERGE_PROGRAMS = {
             head=$(git ls-remote origin refs/heads/feature | cut -f 1)
             json='{"headRefOid": "'$head'", "headRefName": "feature", "baseRefName": "main",
               "statusCheckRollup": [
+                {"__typename": "CheckRun", "status": "'${OTHER_CHECK_STATUS}'"},
                 {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]}' ;;
           "repo view") json='{"url": "'$(git remote get-url origin)'"}' ;;
           "run view")
@@ -3277,7 +3278,7 @@ UPSTREAM_MERGE_PROGRAMS = {
         # Reports the failed jobs and steps that environment variables hold.
         if [ "$1" = --help ]; then
           echo "--exit-5-if-blocked --exit-7-if-outage --exit-8-if-default-branch-fails"
-          echo "--failed-steps-file"
+          echo "--exit-9-if-only-runners-failed --failed-steps-file"
           exit
         fi
         if [[ " $* " == *" --exit-7-if-outage "* && $RERUN_OUTPUT == *"service outage"* \
@@ -3289,6 +3290,12 @@ UPSTREAM_MERGE_PROGRAMS = {
         if [[ " $* " == *" --exit-8-if-default-branch-fails "* && $ONLY_DEFAULT_BRANCH_FAILURES ]]
         then
           status=8
+        fi
+        if [[ $ONLY_TRANSIENT_FAILURES ]]; then
+          status=0
+          if [[ " $* " == *" --exit-9-if-only-runners-failed "* && $ONLY_RUNNERS_FAILED ]]; then
+            status=9
+          fi
         fi
         while [ "$1" != --failed-steps-file ]; do shift; done
         printf '%s' "$FAILED_STEPS" > "$2"
@@ -3420,6 +3427,9 @@ class UpstreamMergeTest(unittest.TestCase):
         rerun_output: str = HOOK_LINE,
         *options: str,
         only_default_branch_failures: bool = False,
+        only_transient_failures: bool = False,
+        only_runners_failed: bool = False,
+        pending_check: bool = False,
         failed_steps: Sequence[dict[str, str | None]] = (),
     ) -> str:
         """Run fix-ci on a pull request.
@@ -3434,6 +3444,12 @@ class UpstreamMergeTest(unittest.TestCase):
             options: the command-line arguments of fix-ci
             only_default_branch_failures: True if `rerun-failed-ci` reports, by its exit status,
                 that each failure also occurs on the default branch
+            only_transient_failures: True if `rerun-failed-ci` reports, by its exit status and by
+                the lack of failed steps, that no job failed for a non-transient reason
+            only_runners_failed: True if `rerun-failed-ci` also reports, by its exit status, that
+                each job that failed did so only because its runner failed; it has effect only if
+                only_transient_failures is True
+            pending_check: True if another CI check of the pull request is still running
             failed_steps: failed steps to report, other than those of the jobs "prek" and "build"
 
         Returns:
@@ -3467,6 +3483,8 @@ class UpstreamMergeTest(unittest.TestCase):
                     "script": "sh ./build.sh",
                 }
             )
+        if only_transient_failures:
+            steps = []
         return subprocess.run(
             ["bash", FIX_CI, *options],
             check=False,
@@ -3475,6 +3493,9 @@ class UpstreamMergeTest(unittest.TestCase):
             | {
                 "CI_DIFF_FILES": ci_diff_files,
                 "ONLY_DEFAULT_BRANCH_FAILURES": "true" if only_default_branch_failures else "",
+                "ONLY_TRANSIENT_FAILURES": "true" if only_transient_failures else "",
+                "ONLY_RUNNERS_FAILED": "true" if only_runners_failed else "",
+                "OTHER_CHECK_STATUS": "IN_PROGRESS" if pending_check else "COMPLETED",
                 "FAILED_STEPS": json.dumps(steps),
                 "RERUN_OUTPUT": rerun_output,
             },
@@ -3631,6 +3652,61 @@ class UpstreamMergeTest(unittest.TestCase):
         )
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("service outage", output)
+
+    TRANSIENT_LINES = "  a: transient\n  Not rerunning a:  it has already been run 3 times.\n"
+    """The output of `rerun-failed-ci` about a job that has been run the maximum number of times."""
+
+    def run_on_transient_failure(
+        self,
+        upstream: dict[str, str],
+        *,
+        only_runners_failed: bool = True,
+        pending_check: bool = False,
+    ) -> str:
+        """Run fix-ci on a pull request whose every failed job failed transiently.
+
+        Args:
+            upstream: as for run_fix_ci
+            only_runners_failed: as for run_fix_ci
+            pending_check: as for run_fix_ci
+
+        Returns:
+            everything that fix-ci prints
+        """
+        return self.run_fix_ci(
+            {},
+            {"d.py": "pretty"},
+            upstream,
+            "",
+            self.TRANSIENT_LINES,
+            only_transient_failures=True,
+            only_runners_failed=only_runners_failed,
+            pending_check=pending_check,
+        )
+
+    def test_runner_failure(self):
+        """Claude Code does not run if only runners failed and a push started a new CI run."""
+        output = self.run_on_transient_failure({"c.py": "pretty"})
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertIn("only because its runner failed", output)
+        self.assertEqual(self.pushed_file("c.py"), "pretty", output)
+
+    def test_runner_failure_without_new_run(self):
+        """Claude Code runs if only runners failed but no push started a new CI run."""
+        output = self.run_on_transient_failure({})
+        self.assertIn("CLAUDE RUNS", output)
+
+    def test_runner_failure_while_check_is_running(self):
+        """If only runners failed and another check is running, fix-ci stops before it merges."""
+        output = self.run_on_transient_failure({"c.py": "pretty"}, pending_check=True)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertIn("found no job that failed for a non-transient reason", output)
+        self.assertNotIn("running git-pull-upstream", output)
+
+    def test_other_transient_failure(self):
+        """Claude Code runs if a job failed transiently though its runner did not fail."""
+        output = self.run_on_transient_failure({"c.py": "pretty"}, only_runners_failed=False)
+        self.assertIn("CLAUDE RUNS", output)
 
     def test_combined_gradle_command(self):
         """The prompt gives one command that runs the failed Gradle tasks of several jobs."""

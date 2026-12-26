@@ -22,7 +22,13 @@
 # a service, such as Adoptium's API, and no job failed for a non-transient reason, this
 # exits without a rerun, because a rerun would fail too until the outage ends; after it
 # ends, run `rerun-failed-ci --after-outage`.  (With a version of `rerun-failed-ci` that
-# lacks `--exit-7-if-outage`, this runs Claude Code for such a failure.)
+# lacks `--exit-7-if-outage`, this runs Claude Code for such a failure.)  And if each job
+# that failed did so only because its runner failed, as when no runner picked up the job,
+# but `rerun-failed-ci` reruns none because some job has already been run the maximum
+# number of times, this exits if `git-pull-upstream` (see below) pushes a commit, because
+# the push starts a new CI run and there is nothing to fix.  (With a version of
+# `rerun-failed-ci` that lacks `--exit-9-if-only-runners-failed`, this runs Claude Code
+# for such a failure.)
 # Otherwise, this runs Claude Code to fix the failure, commit, and push, and gives it the
 # output of `rerun-failed-ci`; for a blocked pull request, this tells Claude Code to
 # rerun no job; and if a service outage made some job fail, this tells Claude Code not to
@@ -102,7 +108,8 @@
 # branch, in the remote that `git push` pushes to (as `git ls-remote` reports it),
 # changes while `git-pull-upstream` runs, as when `git-pull-upstream` pushes a merge,
 # then a new CI run has started, and this reruns the failed steps on HEAD, as described
-# under "Rerunning the failed steps" below.  If that branch cannot be read after
+# under "Rerunning the failed steps" below, or exits if each job that failed did so only
+# because its runner failed.  If that branch cannot be read after
 # `git-pull-upstream` runs, this exits with a failure status, without running Claude
 # Code.  If `git-pull-upstream` fails, as when the working copy has uncommitted changes, or when
 # the merge conflicts or the build fails and the AI agent that `git-pull-upstream` asks
@@ -4165,9 +4172,10 @@ ci_tested_commit=""
 # pull_upstream_context.  If the pull request's branch, in the remote that `git push`
 # pushes to, changes meanwhile, a new CI run has started, so this sets ci_tested_commit
 # and calls rerun_failed_steps, which reruns the failed steps on HEAD, and which can exit
-# (its documentation says when) or set rerun_steps_context.  If that branch cannot be read
-# after `git-pull-upstream` runs, exits with status 1.  The header comment of this file
-# lists the conditions under which this does not run `git-pull-upstream`.
+# (its documentation says when) or set rerun_steps_context.  But if git-pull-upstream
+# succeeds and only_runners_failed is true, exits with status 0 instead.  If that branch
+# cannot be read after `git-pull-upstream` runs, exits with status 1.  The header comment
+# of this file lists the conditions under which this does not run `git-pull-upstream`.
 pull_upstream() {
   # blocked_context is set by the code that runs `rerun-failed-ci`.
   if [ -n "$blocked_context" ]; then
@@ -4216,6 +4224,11 @@ pull_upstream() {
     echo "$PROGRAM: branch $pr_branch in remote $push_remote changed from ${branch_before:0:12} to ${branch_after:0:12} while git-pull-upstream ran (exit status $pull_status), so a new CI run has started." >&2
     if [ "$pull_status" -ne 0 ]; then
       set_pull_upstream_context "$pull_status" "$pull_output"
+    # only_runners_failed is set by the code that runs `rerun-failed-ci`.
+    elif [ "$only_runners_failed" = true ]; then
+      echo "$PROGRAM: each failed CI job failed only because its runner failed, as rerun-failed-ci reports, so there is nothing to fix, and this does not run Claude." >&2
+      echo "Run $PROGRAM again after the new CI run finishes, if some job fails." >&2
+      exit 0
     fi
     ci_tested_commit=$branch_before
     rerun_failed_steps "$branch_after"
@@ -9476,6 +9489,9 @@ covgoals_methods=""
 # True if some job did not fail transiently, and `rerun-failed-ci` reports, by exit status 8,
 # that each such job failed the same way on the default branch.
 only_default_branch_failures=false
+# True if `rerun-failed-ci` reports, by exit status 9, that each job that failed did so only
+# because its runner failed.
+only_runners_failed=false
 if command -v rerun-failed-ci > /dev/null; then
   rerun_help=$(rerun-failed-ci --help 2> /dev/null)
   if ! grep -q -e --exit-5-if-blocked <<< "$rerun_help"; then
@@ -9495,6 +9511,10 @@ if command -v rerun-failed-ci > /dev/null; then
   if grep -q -e --exit-8-if-default-branch-fails <<< "$rerun_help"; then
     default_branch_option=(--exit-8-if-default-branch-fails)
   fi
+  only_runners_option=()
+  if grep -q -e --exit-9-if-only-runners-failed <<< "$rerun_help"; then
+    only_runners_option=(--exit-9-if-only-runners-failed)
+  fi
   failed_steps_option=()
   if grep -q -e --failed-steps-file <<< "$rerun_help"; then
     failed_steps_file=$tmp_dir/failed-steps.json
@@ -9506,7 +9526,8 @@ if command -v rerun-failed-ci > /dev/null; then
   # Show the output as it is printed, and also keep it for Claude.
   rerun-failed-ci --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
     --exit-5-if-blocked "${no_pr_option[@]}" "${outage_option[@]}" \
-    "${default_branch_option[@]}" "${failed_steps_option[@]}" 2>&1 \
+    "${default_branch_option[@]}" "${only_runners_option[@]}" \
+    "${failed_steps_option[@]}" 2>&1 \
     | tee "$output_file"
   status=${PIPESTATUS[0]}
   if [ "$status" -eq 3 ]; then
@@ -9535,12 +9556,15 @@ if command -v rerun-failed-ci > /dev/null; then
   if [ "$status" -eq 8 ]; then
     only_default_branch_failures=true
   fi
+  if [ "$status" -eq 9 ]; then
+    only_runners_failed=true
+  fi
   pending_context=""
   if grep -q -x pending <<< "$checks"; then
     # Exit status 4 or 8 means that `rerun-failed-ci` examined some job, possibly one of a
     # build that is still running, that did not fail transiently.
     if [ "$status" -ne 4 ] && [ "$status" -ne 8 ]; then
-      if [ "$status" -ne 0 ]; then
+      if [ "$status" -ne 0 ] && [ "$status" -ne 9 ]; then
         echo "$PROGRAM: some CI checks are still running, and rerun-failed-ci failed (exit status $status), so it might have missed a job that failed for a non-transient reason." >&2
         echo "Fix the problem that rerun-failed-ci's output above shows, then run $PROGRAM again." >&2
         exit 1
