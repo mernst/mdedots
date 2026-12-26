@@ -5075,6 +5075,7 @@ class OtherPrsContextTest(unittest.TestCase):
             {function_definition("default_branch_failures")}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
+            {function_definition("added_files_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
@@ -5465,6 +5466,36 @@ class OtherPrsContextTest(unittest.TestCase):
                 )
                 head = self.git("rev-parse", "first")[:9]
                 self.assertIn(f"; commit {head} contains the failing line, src/A.java:2\n", text)
+
+    def test_added_input_file(self):
+        """The text says which branches contain the input file that made a test fail."""
+        path = "src/A.java"
+        self.create_branch("feature")
+        commit = self.commit_file("bad();", "Add (a) test")
+        self.create_branch("last", start="feature")
+        self.create_branch("deleted", start="feature")
+        self.git("rm", "-q", path)
+        self.git("commit", "-q", "-m", "Delete the file")
+        # This branch has a file of the same name, but not the commit that added it.
+        self.create_branch("other", start="feature~1")
+        self.commit_file("good();", "Add another file of that name")
+        added = f"    {path} was added by commit {commit[:9]} (Add (a) test), which the base branch"
+        text = self.other_prs_context(
+            PullRequest(3, "last"),
+            PullRequest(5, "deleted"),
+            PullRequest(7, "other"),
+            # Two jobs can fail because of the same file.
+            rerun_output="\n".join(
+                [added, f"    ATest.testA was added by commit {commit[:9]} (B)", added]
+            ),
+        )
+        head = self.git("rev-parse", "last")[:9]
+        self.assertIn(
+            f"- #3 (at {head}); there, lint failed; commit {head} contains the failing test's"
+            f" input file, {path}\n",
+            text,
+        )
+        self.assertEqual(self.listed(text), [5, 7])
 
     def test_failing_line_of_advanced_untrusted_prerequisite(self):
         """The text attributes the line to the commit that it examined, not to the branch."""
