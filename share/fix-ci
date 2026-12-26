@@ -4612,23 +4612,31 @@ step_env_description="only the variables $step_env_names of its own environment,
 GIT_SSH_COMMAND=\"$step_ssh_command\""
 unset step_ssh_command
 
-# Adds to step_env the variables GRADLE_OPTS and MAVEN_OPTS, which make each Gradle and
-# Maven build that a rerun script runs use a local Maven repository in directory $1 rather
-# than ~/.m2/repository, and describes them in step_env_description.  Otherwise, a script
-# that runs `./gradlew publishToMavenLocal` would publish the pull request's version of the
-# project, such as 4.5.1-SNAPSHOT, into ~/.m2/repository, where every later build on this
-# machine that uses `mavenLocal()` would find it.  Furthermore, a script would find what
-# earlier builds published there, which a CI machine lacks.
+# Adds to step_env the variables GRADLE_OPTS and MAVEN_OPTS, which make each Gradle or
+# Maven command that a rerun script runs use a local Maven repository in directory $1 rather
+# than ~/.m2/repository, and describes them in step_env_description.  Sets
+# maven_repository_env to the assignments of the 2 variables, for Claude Code, in shell
+# syntax.  Otherwise, a script that runs `./gradlew publishToMavenLocal` would publish the
+# pull request's version of the project, such as 4.5.1-SNAPSHOT, into ~/.m2/repository, where
+# every later build on this machine that uses `mavenLocal()` would find it.  Furthermore, a
+# Gradle command would find what earlier builds published there, which a CI machine lacks.
 # Maven, unlike Gradle, keeps its downloads in the local repository, so Maven also reads (but
 # does not write) ~/.m2/repository, if its version is at least 3.9; an older version ignores
-# maven.repo.local.tail and downloads everything again.
+# maven.repo.local.tail and downloads everything again.  Therefore, a Maven command can find
+# what earlier builds published in ~/.m2/repository.
+# The variables do not affect a build that a Gradle TestKit test runs, nor a program that uses
+# the path ~/.m2/repository.
 isolate_maven_repository() {
   local option=-Dmaven.repo.local=$1/m2-repository
-  step_env+=("GRADLE_OPTS=$option"
-    "MAVEN_OPTS=$option -Dmaven.repo.local.tail=$HOME/.m2/repository")
+  local maven_options="$option -Dmaven.repo.local.tail=$HOME/.m2/repository"
+  step_env+=("GRADLE_OPTS=$option" "MAVEN_OPTS=$maven_options")
+  maven_repository_env="GRADLE_OPTS=\"$option\" MAVEN_OPTS=\"$maven_options\""
   step_env_description+=", and values of GRADLE_OPTS and MAVEN_OPTS that make \
 $1/m2-repository, which was empty before \`fix-ci\` ran the first script, the local Maven \
-repository in place of ~/.m2/repository"
+repository in place of ~/.m2/repository (but Maven 3.9 and later also reads ~/.m2/repository, \
+where it can find an artifact that a CI machine lacks; and a build that a Gradle TestKit test \
+runs, or a program that uses the path ~/.m2/repository, uses only ~/.m2/repository, so it does \
+not find an artifact that the script published to $1/m2-repository)"
 }
 
 # Prints the first line of file $1, the output of a build, in which Gradle reports a
@@ -7116,8 +7124,8 @@ first script.  So this failure might not be the CI failure:  in CI, a command th
 did not run, such as \`./gradlew publishToMavenLocal\` in an earlier step of the job, might \
 have published the artifact.  Look for such a command in the CI configuration and in the \
 scripts that it runs.  If there is one, then to determine whether the CI failure recurs on \
-HEAD, run that command and then the command that failed, each with the environment variable \
-\`GRADLE_OPTS=-Dmaven.repo.local=$tmp_dir/m2-repository\`.  Do not publish to ~/.m2/repository."
+HEAD, run that command and then the command that failed, each with the environment variables \
+\`$maven_repository_env\`.  Do not publish to ~/.m2/repository."
     fi
     failure_texts+=("The script of failed step \"$step\" of these CI jobs failed:  $jobs.  \
 ${lint_diff_note:+$lint_diff_note  }\`fix-ci\` ran \`$shell\`, in which {0} stands for a file that holds the \

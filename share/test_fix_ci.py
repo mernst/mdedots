@@ -3963,6 +3963,7 @@ def run_rerun_failed_steps(
         step_time_limited=false lint_diff_jobs="" pull_upstream_context="" quick_jobs_note=""
         rerun_steps_marker="" skipped_steps_jobs="" rerun_failure_files=()
         declare -A rerun_failure_properties=()
+        isolate_maven_repository "$tmp_dir"
         """
     program += setup
     program += """
@@ -4390,10 +4391,16 @@ class RunFailedTaskFirstTest(unittest.TestCase):
     """Shell commands that fail as Gradle does if the local Maven repository lacks an artifact."""
 
     def test_unresolved_artifact(self) -> None:
-        """Claude Code learns that the script failed because the local repository was empty."""
+        """Claude Code learns how to publish the artifact that the script did not find."""
         output = self.rerun_failed_steps("exit 0", "not transient", test_sh=self.UNRESOLVED)
         self.assertIn('"Could not find org.foo:foo:4.5.1-SNAPSHOT."', output)
-        self.assertRegex(output, r"GRADLE_OPTS=-Dmaven\.repo\.local=/.*/m2-repository`")
+        # The command that publishes the artifact can be a Gradle command or a Maven command.
+        self.assertRegex(
+            output,
+            r'`GRADLE_OPTS="-Dmaven\.repo\.local=(/\S*/m2-repository)"'
+            r' MAVEN_OPTS="-Dmaven\.repo\.local=\1'
+            r' -Dmaven\.repo\.local\.tail=/\S*/\.m2/repository"`',
+        )
 
     def test_unresolved_artifact_in_task(self) -> None:
         """Claude Code learns the same about a task that ran in place of the script."""
@@ -4408,7 +4415,7 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         """The text for Claude Code does not blame the local repository for another failure."""
         output = self.rerun_failed_steps("exit 0", "not transient")
         self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
-        self.assertNotIn("m2-repository", output)
+        self.assertNotIn("Gradle searched for that artifact", output)
 
 
 class IsolateMavenRepositoryTest(unittest.TestCase):
@@ -4505,6 +4512,9 @@ class IsolateMavenRepositoryTest(unittest.TestCase):
         )
         self.assertTrue(description.startswith("only HOME, and "), description)
         self.assertIn("/tmp/x/m2-repository", description)
+        # Some builds still read ~/.m2/repository.
+        self.assertIn("Maven 3.9 and later also reads ~/.m2/repository", description)
+        self.assertIn("Gradle TestKit", description)
 
     def test_every_rerun(self) -> None:
         """fix-ci calls isolate_maven_repository, before it runs any script."""
