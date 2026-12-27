@@ -3901,6 +3901,44 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assert_fixed(output)
         self.assertEqual(self.pushed_file("c.py"), "new\n\n\n\npretty")
 
+    def test_merge_commit_changes(self):
+        """Claude Code learns which files a hook changed while git made the merge commit."""
+        program = self.programs / "git-pull-upstream"
+        program.write_text(
+            textwrap.dedent("""
+                #!/usr/bin/env bash
+                # Formats a.py in the merge commit, as a `pre-merge-commit` hook does.
+                git fetch -q origin && git merge -q --no-commit origin/main \\
+                  && sed -i s/ugly/pretty/ a.py && git add a.py \\
+                  && git commit -q -m Merge && git push -q origin feature
+                """).lstrip(),
+            encoding="utf-8",
+        )
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.HOOK_LINE + self.BUILD_LINE,
+        )
+        merge = self.git("rev-parse", "--short=12", "HEAD")
+        self.assertIn("CLAUDE RUNS", output)
+        for text in output.split("CLAUDE RUNS"):
+            self.assertIn(f"\n  {merge}: a.py\n", text)
+        self.assertIn("git show --remerge-diff COMMIT", output)
+
+    def test_automatic_merge(self):
+        """The prompt mentions no such file if the merge commit is the automatic merge."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "pretty\n"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("remerge-diff", output)
+
     def run_with_job_not_run(self, build_script: str) -> str:
         """Run fix-ci on a pull request for which CI job "test_jdk17" did not run.
 
