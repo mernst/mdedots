@@ -813,6 +813,10 @@
 # a Gradle build script of the repository mentions the Gradle property `jdkTestVersion`,
 # this also tells Claude Code to select the JDK that runs the tests with that property
 # rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
+# If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
+# finds no JDK of that version, through a variable such as JAVA27_HOME or a directory such as
+# /usr/lib/jvm/java-27-openjdk-amd64, then this tells Claude Code that it cannot check the fix
+# in that job's configuration, and to report which jobs it did not check.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -9503,6 +9507,30 @@ only_rewrapped_failures() {
   [ "$found" = true ]
 }
 
+# Returns status 0 if this finds JDK version $1, such as "27", on this machine:  variable
+# JAVA27_HOME is set, or directory /usr/lib/jvm has a JDK whose name is like
+# java-27-openjdk-amd64.  Randoop's scripts/update-coverage-goals.sh finds a JDK in the same way.
+jdk_is_installed() {
+  local home_variable="JAVA${1}_HOME"
+  [ -n "${!home_variable:-}" ] || compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
+}
+
+# Prints the version of each JDK that this machine lacks, according to jdk_is_installed, and
+# that the name of a CI job that did not run contains, one per line and each once, such as
+# "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
+# `rerun-failed-ci`, in which a line such as "  Not run, because misc did not succeed:
+# systemTest-jdk25, systemTest-jdk27" names such jobs.
+missing_jdks_of_jobs_not_run() {
+  local jdk
+  sed -n -E 's/^  Not run, because .* did not succeed: //p' "$1" \
+    | grep -o -i -E 'jdk[ _-]?(1\.)?[0-9]+' | grep -o -E '[0-9]+$' | sort -n -u \
+    | while IFS= read -r jdk; do
+      if ! jdk_is_installed "$jdk"; then
+        echo "$jdk"
+      fi
+    done
+}
+
 # A directory for temporary files, which the EXIT trap removes.
 tmp_dir=$(mktemp -d) || exit 1
 isolate_maven_repository "$tmp_dir"
@@ -9706,6 +9734,16 @@ CI."
       not_run_context="${not_run_context}  Because \`cancel-blocked-ci\` cancelled some \
 jobs, check only the jobs of a \"Not run, because\" line that names a job that failed \
 for a non-transient reason; ignore a line that names only jobs that were cancelled."
+    fi
+    # The versions, such as "26, 27".
+    missing_jdks=$(missing_jdks_of_jobs_not_run "$output_file" | paste -s -d , - | sed 's/,/, /g')
+    if [ -n "$missing_jdks" ]; then
+      echo "$PROGRAM: this machine lacks these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
+      not_run_context+="  The names of some of those jobs contain a JDK version, and \`fix-ci\` \
+did not find these JDK versions on this machine:  $missing_jdks.  (It looked for a variable \
+such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64.)  Do not try \
+to check the fix in the configuration of a job that uses one of them.  When you finish, tell me \
+which jobs you did not check for that reason."
     fi
     if git grep -q -F jdkTestVersion -- ':(top)*.gradle' ':(top)*.gradle.kts' 2> /dev/null; then
       not_run_context+="
@@ -10545,13 +10583,6 @@ save_failed_step_logs() {
   while IFS= read -r url; do
     curl -sSf --max-time 60 "$url" || return 1
   done <<< "$urls" > "$2"
-}
-
-# Returns status 0 if Randoop's scripts/update-coverage-goals.sh finds JDK version $1,
-# such as "27", on this machine.
-jdk_is_installed() {
-  local home_variable="JAVA${1}_HOME"
-  [ -n "${!home_variable:-}" ] || compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
 }
 
 # Prints why the CI results do not determine the new coverage goals, as in "JDK 25 is

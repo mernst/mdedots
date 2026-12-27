@@ -3924,6 +3924,28 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("Some CI jobs did not run", output)
         self.assertIn("run Gradle with `-PjdkTestVersion=17`, and do not set JAVA_HOME", output)
 
+    def test_not_run_job_with_missing_jdk(self):
+        """The prompt names each JDK that this machine lacks and a job that did not run uses."""
+        self.environment |= {"JAVA9921_HOME": "/jdk21", "JAVA9925_HOME": "/jdk25"}
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE
+            + "  Not run, because build-jdk9930 did not succeed: a-jdk9927, b_JDK9921, lint\n"
+            "  Not run, because build did not succeed: JDK 9926: test, b-jdk9925, b-jdk9927\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("did not find these JDK versions on this machine:  9926, 9927.", output)
+
+    def test_not_run_job_without_missing_jdk(self):
+        """The prompt names no JDK if this machine has the JDK of each job that did not run."""
+        self.environment["JAVA17_HOME"] = "/jdk17"
+        output = self.run_with_job_not_run("apply plugin: 'java'")
+        self.assertIn("Some CI jobs did not run", output)
+        self.assertNotIn("did not find these JDK versions", output)
+
     def test_not_run_job_without_jdk_test_version(self):
         """The prompt does not mention `jdkTestVersion` if no build script does."""
         output = self.run_with_job_not_run("apply plugin: 'java'")
