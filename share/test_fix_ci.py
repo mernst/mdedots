@@ -3901,6 +3901,44 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assert_fixed(output)
         self.assertEqual(self.pushed_file("c.py"), "new\n\n\n\npretty")
 
+    def test_merge_fixes_formatting(self):
+        """Claude Code does not run if the merge fixes the formatting that a hook and Gradle check.
+
+        The script of the job whose Gradle formatting check failed also needs a missing program.
+        """
+        gradlew = self.toplevel / "gradlew"
+        gradlew.write_text("#!/bin/sh\n! grep -q ugly a.py\n", encoding="utf-8")
+        gradlew.chmod(0o755)
+        for is_fixed in (True, False):
+            with self.subTest(is_fixed=is_fixed):
+                if not is_fixed:
+                    self.setUp()
+                    shutil.copy(gradlew, self.toplevel)
+                output = self.run_fix_ci(
+                    base={
+                        "a.py": "ugly",
+                        "misc.sh": "./gradlew spotlessCheck && no-such-program-4711",
+                    },
+                    feature={"d.py": "pretty"},
+                    upstream={"a.py": "pretty"} if is_fixed else {"c.py": "pretty"},
+                    ci_diff_files="a.py",
+                    rerun_output=self.HOOK_LINE
+                    + "  misc: not transient; formatting check failed: > The following files had"
+                    " format violations; Gradle task :spotlessJavaCheck failed\n",
+                    failed_steps=[
+                        {
+                            **FAILED_STEP,
+                            "job": "misc",
+                            "step": "Misc",
+                            "shell": "sh -e {0}",
+                            "script": "sh ./misc.sh",
+                        }
+                    ],
+                )
+                self.assertEqual(is_fixed, "CLAUDE RUNS" not in output, output)
+                message = "formatting checks, which succeed on HEAD"
+                self.assertEqual(is_fixed, message in output, output)
+
     def run_with_job_not_run(self, build_script: str) -> str:
         """Run fix-ci on a pull request for which CI job "test_jdk17" did not run.
 
@@ -4437,6 +4475,7 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         names: tuple[str, ...] = ("job0", "job1"),
         test_sh: str = "exit 1",
         files: dict[str, str] | None = None,
+        expected_status: int = 9,
     ) -> str:
         """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
 
@@ -4446,6 +4485,8 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             names: the names of the jobs, of which this ignores each one that has no report
             test_sh: the commands of test.sh that follow the one that prints "the script ran"
             files: the text of each additional file of the repository, indexed by its path
+            expected_status: the exit status that this asserts:  9 if the function returns, so that
+                Claude Code runs, or 0 if the function exits
 
         Returns:
             everything that the function prints, followed by its text for Claude Code
@@ -4489,7 +4530,7 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             ]
             report = "\n".join(f"  {n}: {r}" for n, r in zip(names, reports, strict=True))
             status, output = run_rerun_failed_steps(directory, toplevel, steps, report)
-            self.assertEqual(9, status, output)
+            self.assertEqual(expected_status, status, output)
             return output
 
     def test_error_recurs(self) -> None:
@@ -4612,6 +4653,60 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         self.assertIn("this machine lacks a JDK that the CI machine has", output)
         self.assertIn(f"\n  {MISSING_JDK_CAUSE.strip()}\n", output)
         self.assertNotIn("lacks a program", output)
+
+    FORMATTING_REPORT = (
+        "not transient; formatting check failed: > The following files had format violations;"
+        " Gradle task :a:spotlessJavaCheck failed"
+    )
+    """The report of `rerun-failed-ci` about a job whose only failure is its formatting check."""
+
+    MISSING_JDK_SCRIPT = f"cat <<'EOF'\n{gradle_failure(MISSING_JDK_CAUSE)}EOF\nexit 1"
+    """The commands of a script that fails because this machine lacks a JDK."""
+
+    MISSING_PROGRAM_SCRIPT = "echo 'test.sh: line 3: xvfb-run: command not found'; exit 1"
+    """The commands of a script that fails because this machine lacks a program."""
+
+    def test_formatting_fixed(self) -> None:
+        """Claude Code does not run if HEAD fixes the only failures, those of formatting checks."""
+        for test_sh in (self.MISSING_JDK_SCRIPT, self.MISSING_PROGRAM_SCRIPT):
+            for reports in ([self.FORMATTING_REPORT], [self.FORMATTING_REPORT] * 2):
+                with self.subTest(test_sh=test_sh, jobs=len(reports)):
+                    output = self.rerun_failed_steps(
+                        "exit 0", *reports, test_sh=test_sh, expected_status=0
+                    )
+                    self.assertIn("gradlew :a:spotlessJavaCheck", output)
+                    self.assertIn("the script ran\n", output)
+                    self.assertIn("so this does not run Claude", output)
+
+    def test_formatting_not_fixed(self) -> None:
+        """Claude Code runs if another failure might recur on HEAD."""
+        for gradlew, test_sh, reports in (
+            # The formatting check fails on HEAD.
+            ("exit 1", self.MISSING_JDK_SCRIPT, [self.FORMATTING_REPORT]),
+            # The script fails for a reason other than missing software.
+            ("exit 0", "exit 1", [self.FORMATTING_REPORT]),
+            # Another job failed for another reason.
+            ("exit 0", self.MISSING_JDK_SCRIPT, [self.FORMATTING_REPORT, "not transient"]),
+            ("exit 0", self.MISSING_JDK_SCRIPT, ["not transient"]),
+            # `rerun-failed-ci` does not name the Gradle formatting task.
+            (
+                "exit 0",
+                self.MISSING_JDK_SCRIPT,
+                [self.FORMATTING_REPORT.partition("; Gradle task")[0]],
+            ),
+        ):
+            with self.subTest(gradlew=gradlew, test_sh=test_sh, reports=reports):
+                output = self.rerun_failed_steps(gradlew, *reports, test_sh=test_sh)
+                self.assertNotIn("does not run Claude", output)
+
+    def test_formatting_fixed_but_other_failure(self) -> None:
+        """Claude Code learns that the formatting failures do not recur, if it runs."""
+        message = "do not investigate those failures"
+        reports = [self.FORMATTING_REPORT, "not transient"]
+        output = self.rerun_failed_steps("exit 0", *reports, test_sh=self.MISSING_JDK_SCRIPT)
+        self.assertIn(message, output)
+        output = self.rerun_failed_steps("exit 0", self.FORMATTING_REPORT)
+        self.assertNotIn(message, output)
 
     UNRESOLVED = (
         "echo '   > Could not find org.foo:foo:4.5.1-SNAPSHOT.'; "
