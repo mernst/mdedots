@@ -5780,6 +5780,160 @@ class OtherPrsContextTest(unittest.TestCase):
         self.assertIn(f"; commit {head} contains the failing line, src/A.java:2", text)
 
 
+class MergedContextTest(unittest.TestCase):
+    """Tests of set_merged_context."""
+
+    INPUT_FILE = "tests/value/Cast.java"
+    """The path of a test's input file, which the pull request adds."""
+
+    KEY = "annotation.on.noninteger"
+    """The message key of the diagnostic that INPUT_FILE expects."""
+
+    MISSING = (
+        "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+        "    first test failure: ValueTest > run: java.lang.AssertionError: 9 out of 11 expected"
+        " diagnostics were found. 2 expected diagnostics were not found:"
+        f" Cast.java:65: error: [{KEY}] Cast.java:67: error: ({KEY})"
+    )
+    """Output of `rerun-failed-ci` for a test that did not find two expected diagnostics."""
+
+    TEXT = "make the expected diagnostic obsolete"
+    """Part of the text that names the commits that might make a diagnostic obsolete."""
+
+    def setUp(self) -> None:
+        """Create a repository in which branch "feature" merges three commits of "main"."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.repository = Path(temporary_directory.name)
+        self.git("init", "-q", "-b", "main")
+        visitor = f'class Visitor {{ String key = "{self.KEY}"; }}'
+        self.commit("Base", {"src/visitor/Visitor.java": visitor, "tests/other/Other.java": ""})
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("Add a test", {self.INPUT_FILE: f"// :: error: ({self.KEY})"})
+        self.git("checkout", "-q", "main")
+        self.commit("Fix a false positive", {"src/visitor/Visitor.java": f"{visitor} // Fixed"})
+        self.commit("Change another test", {"tests/other/Other.java": f'"{self.KEY}"'})
+        self.commit("Unrelated", {"src/visitor/Unrelated.java": "class Unrelated {}"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+
+    def git(self, *args: str) -> str:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "rev-parse" and "HEAD"
+
+        Returns:
+            the standard output of git, without its trailing newline
+        """
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str, files: dict[str, str]) -> None:
+        """Commit files on the current branch.
+
+        Args:
+            message: the commit message
+            files: the contents of each file, indexed by the file's path
+        """
+        write_files(self.repository, files)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", message)
+
+    def merged_context(self, rerun_output: str) -> str:
+        """Return the text that set_merged_context computes.
+
+        Args:
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the value of variable merged_context
+        """
+        functions = "".join(
+            function_definition(name)
+            for name in (
+                "failed_test_files",
+                "only_own_commits_since_success",
+                "missing_diagnostic_keys",
+                "files_mentioning_keys",
+                "merged_commits_changing",
+                "set_merged_context",
+            )
+        )
+        program = f"""
+            PROGRAM=fix-ci
+            rerun_output=$1
+            pr_base_oid=$(git rev-parse main)
+            merged_context=""
+            set_pr_base() {{ return 0; }}
+            {variable_assignment("not_transient_line_re")}
+            {functions}
+            set_merged_context
+            printf '%s' "$merged_context"
+        """
+        return "\n".join(run_bash(program, rerun_output, cwd=self.repository))
+
+    def test_missing_diagnostic(self) -> None:
+        """The text names only the merged commit that changes code that mentions the key."""
+        text = self.merged_context(self.MISSING)
+        self.assertIn(self.TEXT, text)
+        self.assertIn(f"such a diagnostic ({self.KEY}), most recent first", text)
+        commits = text[text.index(self.TEXT) :]
+        self.assertIn(" Fix a false positive", commits)
+        for subject in ("Change another test", "Unrelated", "Add a test"):
+            self.assertNotIn(subject, commits)
+
+    def test_one_missing_diagnostic(self) -> None:
+        """The text appears if only one expected diagnostic was not found."""
+        text = self.merged_context(
+            "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+            "    first failure of another test class: ValueTest > run: java.lang.AssertionError:"
+            f" 1 expected diagnostic was not found: Cast.java:65: warning: [{self.KEY}]"
+        )
+        self.assertIn(self.TEXT, text)
+
+    def test_key_removed(self) -> None:
+        """The text names a merged commit that removes the last mention of the key."""
+        self.git("checkout", "-q", "main")
+        self.commit("Remove the diagnostic", {"src/visitor/Visitor.java": "class Visitor {}"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+        text = self.merged_context(self.MISSING)
+        self.assertIn(" Remove the diagnostic\n", text[text.index(self.TEXT) :])
+
+    def test_no_text(self) -> None:
+        """No text appears unless a diagnostic is missing in a file that the branch changes."""
+        for rerun_output in (
+            "",
+            # The pull request does not change the input file.
+            self.MISSING.replace("Cast.java", "Other.java"),
+            # The diagnostics are unexpected rather than missing.
+            self.MISSING.replace("expected diagnostics were not", "unexpected diagnostics were"),
+            # No source file mentions the key.
+            self.MISSING.replace(self.KEY, "no.such.key"),
+        ):
+            with self.subTest(rerun_output=rerun_output):
+                self.assertNotIn(self.TEXT, self.merged_context(rerun_output))
+
+    def test_source_file_of_failed_test(self) -> None:
+        """The text names a merged commit that changes the source file of a failed test."""
+        self.git("checkout", "-q", "main")
+        self.commit("Change ValueTest", {"junit/ValueTest.java": "class ValueTest {}"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+        text = self.merged_context(self.MISSING)
+        heading = "change the source file of a test that failed"
+        self.assertIn(" Change ValueTest\n", text[text.index(heading) : text.index(self.TEXT)])
+
+
 class HasOriginOfErrorTest(unittest.TestCase):
     """Tests of has_origin_of_error."""
 
