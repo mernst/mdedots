@@ -3097,7 +3097,7 @@ a fix with the original command instead."
 # runs.
 gradle_failed_before_task() {
   local command=$1 file
-  local gradle_re='(^|[(/[:space:]])gradlew?[[:space:]]'
+  local gradle_re='(^|[(/[:space:]])(gradlew?|gradlew-retry)[[:space:]]'
   local quiet_re='[[:space:]](-q|--quiet|-w|--warn)[[:space:]]'
   shift
   if ! [[ $command =~ $gradle_re ]] || [[ $command =~ $quiet_re ]]; then
@@ -7144,13 +7144,27 @@ $restored_files
       echo "This left the changes in place.  Inspect them, as with \`git status\`, \`git log\`, and \`git diff\`, undo them, and run $PROGRAM again." >&2
       exit 1
     fi
-    if [ "$status" -eq 0 ] && [ -n "$lint_diff_output" ] \
-      && gradle_failed_before_task "$(< "$script_file")" "$lint_diff_output"; then
-      gradle_failure_hidden=true
-      lint_diff_note+="  Gradle failed before it ran any task of the command, so the script \
-did not test HEAD, and \`fix-ci\` treats the script as failed although its exit status is 0."
-      echo "$PROGRAM: Gradle failed before it ran any task of the command, so this treats the script as failed although its exit status is 0.  The end of Gradle's output is:" >&2
-      tail -n 20 "$lint_diff_output" >&2
+    # Gradle reports its failure on standard error, which the command might not redirect to
+    # $lint_diff_output.
+    if [ -n "$lint_diff_output" ] \
+      && gradle_failed_before_task "$(< "$script_file")" "$lint_diff_output" "$step_output_file"; then
+      # The code below looks in $step_output_file for the cause of the failure.  If Gradle
+      # ran a task, this does not append $lint_diff_output, because it can contain many
+      # diagnostics on lines that the pull request does not change.
+      {
+        echo
+        cat "$lint_diff_output"
+      } >> "$step_output_file"
+      lint_diff_note+="  Gradle failed before it ran any task of the command, so \`fix-ci\` \
+appended $lint_diff_output to the script's output."
+      echo "$PROGRAM: Gradle failed before it ran any task of the command.  The end of the output is:" >&2
+      tail -n 20 "$step_output_file" >&2
+      if [ "$status" -eq 0 ]; then
+        gradle_failure_hidden=true
+        lint_diff_note+="  The script did not test HEAD, so \`fix-ci\` treats the script as \
+failed although its exit status is 0."
+        echo "$PROGRAM: this treats the script as failed although its exit status is 0." >&2
+      fi
     fi
     if [ "$status" -eq 0 ] && [ -z "$hook_note" ] && [ "$gradle_failure_hidden" = false ]; then
       continue
