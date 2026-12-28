@@ -782,7 +782,8 @@
 # commit fixes a false positive that the pull request's own test expects.  So if a test
 # failed because it did not find an expected diagnostic, and the pull request changes the
 # test's input file, this also tells Claude Code which merged commits change a source file
-# that mentions the diagnostic's message key.  For example, for
+# that mentions the diagnostic's message key.  missing_diagnostic_keys says how this
+# determines whether the pull request changes the test's input file.  For example, for
 # "FloatCastRounding.java:65: error: [annotation.intrange.on.noninteger]", those are the
 # merged commits that change ValueVisitor.java, which reports that error.
 #
@@ -1909,25 +1910,32 @@ only_own_commits_since_success() {
 # [assignment]", for which this prints "assignment".  The key can instead be in
 # parentheses.  `rerun-failed-ci` truncates a long line, so this can omit some keys.
 #
-# $1: the files that the pull request changes, one path per line
+# The diagnostic gives only the base name of the input file, and files in different
+# directories can have the same base name.  So this treats a file that the pull request
+# changes as the input file only if the file has that base name and, at HEAD, contains the
+# message key in parentheses or brackets, as in "// :: error: (assignment)".
+#
+# $1: the files that the pull request changes, one path per line, each relative to the
+#     top-level directory
 missing_diagnostic_keys() {
+  local file key path
   sed -n -E 's/^ {4}first (test failure|failure of another test class): .* expected diagnostics? (was|were) not found: //p' \
     <<< "${rerun_output:-}" \
     | grep -oE '[^ ]+:[0-9]+: (error|warning): (\[[A-Za-z0-9._-]+\]|\([A-Za-z0-9._-]+\))' \
-    | PR_FILES=$1 awk '
-      BEGIN {
-        n = split(ENVIRON["PR_FILES"], files, "\n")
-        for (i = 1; i <= n; i++) {
-          sub(/.*\//, "", files[i])
-          changed[files[i]] = 1
-        }
-      }
-      {
-        file = $1
-        sub(/:[0-9]+:$/, "", file)
-        sub(/.*\//, "", file)
-        if (file in changed) { print substr($3, 2, length($3) - 2) }
-      }' | sort -u
+    | while read -r file _ key; do
+      # Convert "src/A.java:65:" to "A.java", and "[assignment]" to "assignment".
+      file=${file%:*:}
+      file=${file##*/}
+      key=${key:1:-1}
+      while IFS= read -r path; do
+        if [ "${path##*/}" = "$file" ] \
+          && git show "HEAD:$path" 2> /dev/null \
+          | grep -F -e "($key)" -e "[$key]" > /dev/null; then
+          echo "$key"
+          break
+        fi
+      done <<< "$1"
+    done | sort -u
 }
 
 # Prints the path, relative to the top-level directory of the working copy, of each source

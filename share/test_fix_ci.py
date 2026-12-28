@@ -5809,7 +5809,8 @@ class MergedContextTest(unittest.TestCase):
         visitor = f'class Visitor {{ String key = "{self.KEY}"; }}'
         self.commit("Base", {"src/visitor/Visitor.java": visitor, "tests/other/Other.java": ""})
         self.git("checkout", "-q", "-b", "feature")
-        self.commit("Add a test", {self.INPUT_FILE: f"// :: error: ({self.KEY})"})
+        input_file = f"// :: error: ({self.KEY})\n// :: error: (no.such.key)\n"
+        self.commit("Add a test", {self.INPUT_FILE: input_file})
         self.git("checkout", "-q", "main")
         self.commit("Fix a false positive", {"src/visitor/Visitor.java": f"{visitor} // Fixed"})
         self.commit("Change another test", {"tests/other/Other.java": f'"{self.KEY}"'})
@@ -5899,6 +5900,26 @@ class MergedContextTest(unittest.TestCase):
             f" 1 expected diagnostic was not found: Cast.java:65: warning: [{self.KEY}]"
         )
         self.assertIn(self.TEXT, text)
+
+    def test_key_syntax(self) -> None:
+        """The text appears whether the input file has parentheses or brackets around the key."""
+        for comment in (f"// :: warning: ({self.KEY})", f"// :: warning: [{self.KEY}]"):
+            with self.subTest(comment=comment):
+                self.commit("Edit the test", {self.INPUT_FILE: comment})
+                self.assertIn(self.TEXT, self.merged_context(self.MISSING))
+
+    def test_other_file_of_same_name(self) -> None:
+        """No text appears if the pull request changes only another file of the same name.
+
+        The message key that the other file expects ends with the missing diagnostic's key.
+        """
+        self.git("checkout", "-q", "main")
+        self.commit("Add a test", {self.INPUT_FILE: f"// :: error: ({self.KEY})"})
+        base = self.git("rev-list", "--max-parents=0", "main")
+        self.git("checkout", "-q", "-b", "other", base)
+        self.commit("Add other test", {"tests/tainting/Cast.java": f"// :: error: (a.{self.KEY})"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.assertNotIn(self.TEXT, self.merged_context(self.MISSING))
 
     def test_key_removed(self) -> None:
         """The text names a merged commit that removes the last mention of the key."""
