@@ -109,7 +109,11 @@
 # changes while `git-pull-upstream` runs, as when `git-pull-upstream` pushes a merge,
 # then a new CI run has started, and this reruns the failed steps on HEAD, as described
 # under "Rerunning the failed steps" below, or exits if each job that failed did so only
-# because its runner failed.  If that branch cannot be read after
+# because its runner failed.  Before that, this lists each file whose contents in a merge
+# commit of the new commits differ from those in git's automatic merge of the commit's
+# parents, as when a commit hook reformatted the file, because neither parent's history
+# shows such a change, which can be what fixes the CI failure.  It gives the list to Claude
+# Code too.  If that branch cannot be read after
 # `git-pull-upstream` runs, this exits with a failure status, without running Claude
 # Code.  If `git-pull-upstream` fails, as when the working copy has uncommitted changes, or when
 # the merge conflicts or the build fails and the AI agent that `git-pull-upstream` asks
@@ -4291,6 +4295,27 @@ committing the uncommitted changes and then running \`git merge $short_commit\`.
 # `git-pull-upstream` ran, or else the empty string.
 ci_tested_commit=""
 
+# Prints a line "  COMMIT: FILE", such as "  e4906cb88a41: src/main/java/A.java", for each
+# file FILE whose contents in a merge commit COMMIT differ from those in git's automatic
+# merge of the parents of COMMIT, as when a commit hook reformatted the file or someone
+# resolved a conflict in the file.  The merge commits are those that the first-parent
+# history of commit $2 contains and commit $1 does not.  Prints at most 20 lines.  Prints
+# nothing if this repository lacks one of the commits.
+merge_commit_changes() {
+  local merge file
+  while IFS= read -r merge; do
+    # `git show` would also print a description of the commit's signature if the git
+    # configuration variable log.showSignature is true.
+    while IFS= read -r file; do
+      printf '  %s: %s\n' "${merge:0:12}" "$file"
+    done < <(git diff-tree -r --no-commit-id --remerge-diff --name-only "$merge" 2> /dev/null)
+  done < <(git rev-list --first-parent --merges "$1..$2" -- 2> /dev/null) | head -n 20
+}
+
+# Text for Claude Code that lists what merge_commit_changes printed about the commits that
+# `git-pull-upstream` pushed, or the empty string if it printed nothing.
+merge_changes_note=""
+
 # Runs `git-pull-upstream`, which merges the upstream repository's default branch into
 # the current branch, builds, and pushes the result.  If `git-pull-upstream` fails, sets
 # pull_upstream_context.  If the pull request's branch, in the remote that `git push`
@@ -4346,6 +4371,19 @@ pull_upstream() {
   fi
   if [ "$branch_after" != "$branch_before" ]; then
     echo "$PROGRAM: branch $pr_branch in remote $push_remote changed from ${branch_before:0:12} to ${branch_after:0:12} while git-pull-upstream ran (exit status $pull_status), so a new CI run has started." >&2
+    local merge_changes
+    merge_changes=$(merge_commit_changes "$branch_before" "$branch_after")
+    if [ -n "$merge_changes" ]; then
+      echo "$PROGRAM: these merge commits change these files beyond the automatic merge, as when a commit hook reformats a file:" >&2
+      printf '%s\n' "$merge_changes" >&2
+      merge_changes_note="  Each of these merge commits changes the file after it in a way \
+that the automatic merge of the commit's parents does not, as when a commit hook reformatted \
+the file or someone resolved a conflict in it (at most 20 are shown):
+
+$merge_changes
+
+Such a change can be what fixes a CI failure.  \`git show --remerge-diff COMMIT\` shows it."
+    fi
     if [ "$pull_status" -ne 0 ]; then
       set_pull_upstream_context "$pull_status" "$pull_output"
     # only_runners_failed is set by the code that runs `rerun-failed-ci`.
@@ -6755,13 +6793,13 @@ rerun_failed_steps() {
   local changed="Before you started, the pull request's branch changed to commit \
 ${branch_commit:0:12} while \`fix-ci\` ran \`git-pull-upstream\`, which merges the \
 upstream repository's default branch into the current branch, builds, and pushes the \
-result.  So a new CI run has started:  rerun no job."
+result.  So a new CI run has started:  rerun no job.${merge_changes_note}"
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
   if [ -z "$failed_steps_file" ]; then
     echo "$PROGRAM: rerun-failed-ci is not on the PATH or does not support --failed-steps-file, so this cannot rerun the failed steps." >&2
   elif [ "$(git rev-parse HEAD)" != "$branch_commit" ]; then
     echo "$PROGRAM: HEAD is not ${branch_commit:0:12}, so this cannot rerun the failed steps on it." >&2
-    changed="$changed  That commit is not HEAD."
+    changed="$changed  Commit ${branch_commit:0:12} is not HEAD."
   fi
   if [ -z "$failed_steps_file" ] || [ "$(git rev-parse HEAD)" != "$branch_commit" ]; then
     # Claude Code runs anyway if git-pull-upstream failed, to handle that failure.
@@ -6774,7 +6812,7 @@ $changed"
     echo "Run $PROGRAM again after the CI finishes." >&2
     exit 0
   fi
-  local pushed="$changed  That commit is HEAD."
+  local pushed="$changed  Commit ${branch_commit:0:12} is HEAD."
   # quick_jobs_note is set only by wait_for_quick_jobs, below.
   quick_jobs_note=""
   local toplevel
@@ -7026,7 +7064,7 @@ ${quick_jobs_note#  }"
       fi
     # The wait gives someone time to change the working copy or HEAD.
     elif [ "$(git rev-parse HEAD)" != "$branch_commit" ]; then
-      pushed="$changed  That commit was HEAD when \`fix-ci\` began to rerun the failed \
+      pushed="$changed  Commit ${branch_commit:0:12} was HEAD when \`fix-ci\` began to rerun the failed \
 steps."
       unrunnable="While \`fix-ci\` waited for the new CI run, HEAD changed to commit \
 $(git rev-parse --short=12 HEAD), so \`fix-ci\` did not rerun the failed \
