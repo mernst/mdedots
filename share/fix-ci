@@ -4194,9 +4194,11 @@ ci_tested_commit=""
 merge_commit_changes() {
   local merge file
   while IFS= read -r merge; do
+    # `git show` would also print a description of the commit's signature if the git
+    # configuration variable log.showSignature is true.
     while IFS= read -r file; do
       printf '  %s: %s\n' "${merge:0:12}" "$file"
-    done < <(git show --remerge-diff --format= --name-only "$merge" 2> /dev/null)
+    done < <(git diff-tree -r --no-commit-id --remerge-diff --name-only "$merge" 2> /dev/null)
   done < <(git rev-list --first-parent --merges "$1..$2" -- 2> /dev/null) | head -n 20
 }
 

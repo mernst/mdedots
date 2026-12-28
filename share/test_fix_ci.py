@@ -3819,6 +3819,36 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("CLAUDE RUNS", output)
         self.assertNotIn("remerge-diff", output)
 
+    def test_signed_automatic_merge(self):
+        """The prompt does not mistake the text that describes a commit's signature for a file."""
+        if shutil.which("ssh-keygen", path=self.environment["PATH"]) is None:
+            self.skipTest("ssh-keygen is not on the PATH")
+        key = self.directory / "key"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True, timeout=30
+        )
+        public_key = key.with_suffix(".pub")
+        signers = self.directory / "signers"
+        signers.write_text(f"t@example.com {public_key.read_text(encoding='utf-8')}", "utf-8")
+        for name, value in {
+            "commit.gpgSign": "true",
+            "gpg.format": "ssh",
+            "gpg.ssh.allowedSignersFile": str(signers),
+            "log.showSignature": "true",
+            "user.signingKey": str(public_key),
+        }.items():
+            self.git("config", name, value)
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "pretty\n"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn('Good "git" signature', self.git("show", "--merges", "HEAD"))
+        self.assertNotIn("remerge-diff", output)
+
     def run_on_default_branch_failure(self, upstream: dict[str, str], *options: str) -> str:
         """Run fix-ci on a pull request whose only failure also occurs on the default branch.
 
