@@ -5294,6 +5294,7 @@ class OtherPrsContextTest(unittest.TestCase):
             {function_definition("default_branch_failures")}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
+            {function_definition("failed_lines_lacked_by_commit")}
             {function_definition("added_files_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
@@ -5517,6 +5518,41 @@ class OtherPrsContextTest(unittest.TestCase):
             head = self.git("rev-parse", branch)[:9]
             suffix = f"; commit {head} contains the failing line, src/A.java:2"
             self.assertTrue(lines[number].endswith(suffix), lines[number])
+        self.assertNotIn("lacks the failing line", text)
+
+    def test_lacked_failing_line(self):
+        """The text says which branches contain neither the commit nor the line of the error."""
+        self.create_branch("first")
+        self.commit_file("a\n  good();\nc", "Add the file")
+        self.create_branch("feature", merged="first")
+        # The next 2 branches contain one of this pull request's own commits, but not `commit`.
+        self.create_branch("old", start="feature")
+        self.create_branch("picked", start="feature")
+        self.commit_file("a\nb\n  bad();\nc", "Make the same change")
+        self.git("checkout", "-q", "feature")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("last", start="feature")
+        self.create_branch("fixed", start="feature")
+        self.commit_file("a\n  good();\nc", "Change the line")
+        output = self.rerun_output(commit, commit)
+        # Two jobs can report the same error.
+        output += "\n" + output.splitlines()[1].replace("lint:", "lint2:")
+        prs = [
+            PullRequest(3, "old"),
+            PullRequest(5, "picked"),
+            PullRequest(7, "last"),
+            PullRequest(9, "fixed"),
+            PullRequest(11, "first"),
+            PullRequest(13, "old", trusted=False),
+        ]
+        text = self.other_prs_context(*prs, rerun_output=output)
+        self.assertEqual(
+            re.findall(r"lacks the failing line, (\S+):  (.*?)\.  .*? commit (\w+),", text),
+            [("src/A.java:2", "#3, #11, #13", commit[:10])],
+        )
+        # If every listed pull request is one that this one builds on, the text says so too.
+        text = self.other_prs_context(PullRequest(11, "first"), rerun_output=output)
+        self.assertIn("lacks the failing line, src/A.java:2:  #11.  ", text)
 
     def assert_prerequisites_to_fix(
         self,
