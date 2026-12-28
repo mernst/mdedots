@@ -407,6 +407,11 @@
 #    shell scripts redirects output to FILE, and that line is a simple command in a
 #    shell script.
 # When the shorter script fails, this tells Claude Code what the script does.
+# CI ignores the exit status of a command that "|| true" follows, and so does the shorter
+# script:  Gradle can fail because of diagnostics on lines that the pull request does not
+# change.  But if Gradle fails before it runs any task of the command, as when a build
+# script does not compile, then `lint-diff.py` selects nothing although the command did
+# not test HEAD, so this treats the shorter script as failed even if it exits with status 0.
 # Except for the scripts that this refuses, running a script from CI on this machine runs
 # whatever the repository's CI configuration says, as building the project does.
 #
@@ -3216,7 +3221,7 @@ a fix with the original command instead."
 # runs.
 gradle_failed_before_task() {
   local command=$1 file
-  local gradle_re='(^|[(/[:space:]])gradlew?[[:space:]]'
+  local gradle_re='(^|[(/[:space:]])(gradlew?|gradlew-retry)[[:space:]]'
   local quiet_re='[[:space:]](-q|--quiet|-w|--warn)[[:space:]]'
   shift
   if ! [[ $command =~ $gradle_re ]] || [[ $command =~ $quiet_re ]]; then
@@ -6773,11 +6778,11 @@ lint_diff_only_re="^not transient; error: .*${lint_diff_reported_ere}([^ ;]+)(; 
 # command that writes the file of diagnostics and then `lint-diff.py`, as the header
 # comment of this file describes under "Rerunning the failed steps".  That command
 # writes the diagnostics to a file in the temporary directory instead, and this records
-# that file in lint_diff_step_files.  Such a script
-# gets the shell "bash -e {0}" and the key "lint_diff_note", whose value tells Claude
-# Code what the script does.  $2 is the top-level directory of the working copy.
-# Returns status 1 if `jq` cannot read or change the failed steps, and status 0
-# otherwise.
+# that file in lint_diff_step_files.  Such a script gets the shell "bash -e {0}"; the key
+# "lint_diff_note", whose value tells Claude Code what the script does; and the key
+# "lint_diff_output", whose value is that file.  $2 is the top-level directory of the
+# working copy.  Returns status 1 if `jq` cannot read or change the failed steps, and
+# status 0 otherwise.
 substitute_lint_diff_scripts() {
   local steps_file=$1 toplevel=$2
   if [ -z "$lint_diff_jobs" ]; then
@@ -6793,9 +6798,9 @@ substitute_lint_diff_scripts() {
     return 0
   fi
   local job line result path job_count report_count lint_only diff_file output_file
-  local command script note n=0
+  local command script note status_text n=0
   # A JSON object that maps the name of each job whose failed steps get a new script to
-  # an object with the keys "script" and "note".
+  # an object with the keys "script", "note", and "output".
   local substitutions='{}'
   while IFS= read -r job; do
     if [ -z "$job" ]; then
@@ -6848,17 +6853,21 @@ git diff --merge-base $pr_base_oid > $(printf '%q' "$diff_file")
 lint-diff.py --guess-strip $(printf '%q' "$diff_file") $(printf '%q' "$output_file")
 exit \"\$command_status\"
 "
+    status_text="The script also fails if the command fails."
+    if [[ $writer_run_text =~ \|\|[[:space:]]*true[[:space:]]*$ ]]; then
+      status_text="The script ignores the command's exit status, as CI does."
+    fi
     note="Each failed job named $job failed only because \`ci-lint-diff\` reported an \
 error from the diagnostics in \`$path\`.  So in place of the step's own script, \
 \`fix-ci\` ran a script that runs only the command of $writer_file:$writer_line\
 ${writer_dropped_clause:+ (without its clause \`$writer_dropped_clause\`)}, which writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
 --guess-strip\` on the output of \`git diff --merge-base ${pr_base_oid:0:12}\` (the head \
 of the pull request's base branch) and on $output_file.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
-changes, as \`ci-lint-diff\` does, and fails if it prints any.  The script also fails \
-if the command fails."
+changes, as \`ci-lint-diff\` does, and fails if it prints any.  $status_text"
     echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, with its output in $output_file, and lint-diff.py." >&2
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
-      '. + {($job): {script: $script, note: $note}}' <<< "$substitutions") || return 1
+      --arg output "$output_file" \
+      '. + {($job): {script: $script, note: $note, output: $output}}' <<< "$substitutions") || return 1
   done <<< "$lint_diff_jobs"
   if [ "$substitutions" = '{}' ]; then
     return 0
@@ -6866,7 +6875,8 @@ if the command fails."
   jq --argjson substitutions "$substitutions" \
     'map($substitutions[.job] as $s
       | if $s == null then .
-        else . + {script: $s.script, shell: "bash -e {0}", hook: null, lint_diff_note: $s.note}
+        else . + {script: $s.script, shell: "bash -e {0}", hook: null, lint_diff_note: $s.note,
+                   lint_diff_output: $s.output}
         end)' \
     "$steps_file" > "$steps_file.lint" && mv "$steps_file.lint" "$steps_file"
 }
@@ -7112,7 +7122,7 @@ circleci working_directory .circleci'
                       and ([.shell, $s.shell] | any(reads_startup_files) | not))))
          | index(true)) as $i
         | if $i == null
-          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook, lint_diff_note: $s.lint_diff_note, properties: $s.properties, undetermined: $s.undetermined}]
+          then . + [{jobs: [$s.job], urls: [$s.url], step: $s.step, shell: $s.shell, script: $s.script, kind: $s.kind, hook: $s.hook, lint_diff_note: $s.lint_diff_note, lint_diff_output: $s.lint_diff_output, properties: $s.properties, undetermined: $s.undetermined}]
           else .[$i].kind |= (if . == "task" or $s.kind == "task" then "task"
                               elif . == "formatting" and $s.kind == "formatting" then "formatting"
                               else null end)
@@ -7245,6 +7255,10 @@ If no failure recurs, change no code."
     local script_note="" timeout_note="" hook_note="" hook job start_seconds
     local tmpdir_note="" macos_tmpdir lint_diff_note missing_line
     local failure_output_file artifact_line artifact_note=""
+    # The file that holds the output of the command that writes diagnostics, or the empty
+    # string if substitute_lint_diff_scripts did not substitute the script; and true if
+    # the script succeeded although Gradle failed before it ran any task of that command.
+    local lint_diff_output gradle_failure_hidden=false
     # What this ran, for messages, and the text for Claude Code if this ran only a task.
     local ran task_first_text=""
     # The Gradle properties that this sets, such as
@@ -7264,6 +7278,7 @@ If no failure recurs, change no code."
     step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
     shell=$(jq -r '.shell' <<< "$step_json")
     lint_diff_note=$(jq -r '.lint_diff_note // ""' <<< "$step_json")
+    lint_diff_output=$(jq -r '.lint_diff_output // ""' <<< "$step_json")
     script_file=$tmp_dir/step-$n.sh
     step_output_file=$tmp_dir/step-$n.out
     jq -j '.script' <<< "$step_json" > "$script_file.ci"
@@ -7407,7 +7422,29 @@ $restored_files
       echo "This left the changes in place.  Inspect them, as with \`git status\`, \`git log\`, and \`git diff\`, undo them, and run $PROGRAM again." >&2
       exit 1
     fi
-    if [ "$status" -eq 0 ] && [ -z "$hook_note" ]; then
+    # Gradle reports its failure on standard error, which the command might not redirect to
+    # $lint_diff_output.
+    if [ -n "$lint_diff_output" ] \
+      && gradle_failed_before_task "$(< "$script_file")" "$lint_diff_output" "$step_output_file"; then
+      # The code below looks in $step_output_file for the cause of the failure.  If Gradle
+      # ran a task, this does not append $lint_diff_output, because it can contain many
+      # diagnostics on lines that the pull request does not change.
+      {
+        echo
+        cat "$lint_diff_output"
+      } >> "$step_output_file"
+      lint_diff_note+="  Gradle failed before it ran any task of the command, so \`fix-ci\` \
+appended $lint_diff_output to the script's output."
+      echo "$PROGRAM: Gradle failed before it ran any task of the command.  The end of the output is:" >&2
+      tail -n 20 "$step_output_file" >&2
+      if [ "$status" -eq 0 ]; then
+        gradle_failure_hidden=true
+        lint_diff_note+="  The script did not test HEAD, so \`fix-ci\` treats the script as \
+failed although its exit status is 0."
+        echo "$PROGRAM: this treats the script as failed although its exit status is 0." >&2
+      fi
+    fi
+    if [ "$status" -eq 0 ] && [ -z "$hook_note" ] && [ "$gradle_failure_hidden" = false ]; then
       continue
     fi
     if [ "$kind" = task ]; then

@@ -2873,6 +2873,17 @@ class GradleFailedBeforeTaskTest(unittest.TestCase):
                 self.assertIn(error.strip(), text)
                 self.assertNotIn("the failure might not recur on HEAD", text)
 
+    def test_gradlew_retry(self):
+        """A command that runs `gradlew-retry` runs Gradle."""
+        for program in ("gradlew-retry", "/home/runner/work/_temp/plume-scripts/gradlew-retry"):
+            with self.subTest(program=program):
+                command = self.COMMAND.replace("./gradlew", program)
+                status, *lines = self.select(command, self.BUILD_SCRIPT_FAILURE)
+                self.assertEqual(status, "status=1")
+                self.assertIn(
+                    "Gradle seems to have failed before it ran any task", "\n".join(lines)
+                )
+
     def test_wrapper_crash(self):
         """The text does not call a stack trace of `gradlew` a diagnostic on a changed line."""
         status, *lines = self.select(
@@ -2920,6 +2931,143 @@ class GradleFailedBeforeTaskTest(unittest.TestCase):
         status, *lines = self.select(self.COMMAND, diagnostic + "\n", selected=diagnostic)
         self.assertEqual(status, "status=0")
         self.assertEqual(lines[-1], diagnostic)
+
+
+class LintDiffScriptTest(unittest.TestCase):
+    """Tests of the script that rerun_failed_steps runs if only `ci-lint-diff` reported an error."""
+
+    DIAGNOSTICS = "/tmp/fix-ci-test-warnings.txt"
+    """The file of diagnostics in CI, which fix-ci does not write."""
+
+    REPORT = (
+        "  a: not transient; error: A.java:1: warning: [nullness] x; ci-lint-diff reported it,"
+        f" from the diagnostics in {DIAGNOSTICS}\n"
+    )
+    """The output of `rerun-failed-ci`."""
+
+    BUILD_SCRIPT_FAILURE = "FAILURE: Build failed with an exception.\n\nBUILD FAILED in 1s\n"
+    """The end of Gradle's output when a build script fails."""
+
+    MISSING_ARTIFACT_FAILURE = (
+        "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+        "> Could not find org.foo:foo:1-SNAPSHOT.\n"
+        "  Searched in the following locations:\n"
+        "    - file:$REPOSITORY/org/foo/foo/1-SNAPSHOT/foo-1-SNAPSHOT.pom\n\n"
+        "BUILD FAILED in 1s\n"
+    )
+    """The end of Gradle's output when a build script needs an artifact that Gradle does not find.
+
+    "$REPOSITORY" stands for the local Maven repository that fix-ci makes.
+    """
+
+    def rerun_failed_steps(
+        self, gradle_output: str, clause: str = "|| true", redirection: str = "2>&1"
+    ) -> tuple[int, str]:
+        """Run rerun_failed_steps for a job that failed only because of `ci-lint-diff`.
+
+        Args:
+            gradle_output: the output of `gradlew`, which fails; "$REPOSITORY" in it stands for
+                the local Maven repository that fix-ci makes
+            clause: what follows the command that runs `gradlew`
+            redirection: the redirection of the standard error of `gradlew`, or the empty string,
+                in which case `gradlew` prints `gradle_output` to its standard error
+
+        Returns:
+            the exit status, which is 0 if the function exits because every script succeeded and 9
+            if it returns, and everything that the function prints, followed, if it returns, by
+            its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            gradle_output = gradle_output.replace("$REPOSITORY", str(directory / "m2-repository"))
+            stream = "" if redirection else ">&2"
+            write_files(
+                toplevel,
+                {
+                    "test.sh": f"(./gradlew javadoc > {self.DIAGNOSTICS} {redirection}) {clause}",
+                    "gradlew": f"#!/bin/sh\ncat {stream} <<'EOF'\n{gradle_output}EOF\nexit 1",
+                },
+            )
+            (toplevel / "gradlew").chmod(0o755)
+            programs = directory / "bin"
+            # This selects each line that contains "A.java", and fails if it selects any.
+            write_files(programs, {"lint-diff.py": '#!/bin/sh\n! grep -F A.java "$3"'})
+            (programs / "lint-diff.py").chmod(0o755)
+            for args in (
+                ("init", "-q"),
+                ("add", "-A"),
+                ("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "A"),
+            ):
+                subprocess.run(
+                    ["git", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                    timeout=30,
+                )
+            step = {
+                "job": "a",
+                "url": "https://github.com/ORG/REPO/actions/runs/1/job/2",
+                "step": "Run ./test.sh",
+                "shell": "bash -e {0}",
+                "script": "./test.sh",
+            }
+            setup = f"""
+                {variable_assignment("lint_diff_reported_ere")}
+                {variable_assignment("lint_diff_only_re")}
+                declare -A lint_diff_step_files=()
+                lint_diff_jobs=a
+                PATH=$tmp_dir/bin:$PATH
+                step_env=(env -i "PATH=$PATH")
+                set_pr_base() {{ pr_base_oid=$(git rev-parse HEAD); }}
+                """
+            return run_rerun_failed_steps(directory, toplevel, [step], self.REPORT, setup)
+
+    def test_gradle_failed_before_task(self) -> None:
+        """Claude Code runs if Gradle failed before any task, even if the command hides that."""
+        for clause in ("|| true", '|| failures+=("javadoc")'):
+            with self.subTest(clause=clause):
+                status, output = self.rerun_failed_steps(self.BUILD_SCRIPT_FAILURE, clause)
+                self.assertEqual(9, status, output)
+                self.assertIn("1 distinct scripts, 1 failed", output)
+        status, output = self.rerun_failed_steps(self.BUILD_SCRIPT_FAILURE)
+        self.assertIn("Gradle failed before it ran any task of the command", output)
+        self.assertIn("The script ignores the command's exit status, as CI does.", output)
+
+    def test_standard_error_not_redirected(self) -> None:
+        """Claude Code runs if Gradle reports the failure outside the file of diagnostics."""
+        status, output = self.rerun_failed_steps(self.BUILD_SCRIPT_FAILURE, redirection="")
+        self.assertEqual(9, status, output)
+        self.assertIn("Gradle failed before it ran any task of the command", output)
+
+    def test_output_of_gradle_failure(self) -> None:
+        """The text for Claude Code gives Gradle's output and names an artifact that is missing."""
+        for clause in ("|| true", '|| failures+=("javadoc")'):
+            with self.subTest(clause=clause):
+                status, output = self.rerun_failed_steps(self.MISSING_ARTIFACT_FAILURE, clause)
+                self.assertEqual(9, status, output)
+                self.assertIn('contains "Could not find org.foo:foo:1-SNAPSHOT."', output)
+                end_of_output = output.partition("The end of its output")[2]
+                self.assertIn("BUILD FAILED in 1s", end_of_output)
+
+    def test_task_failed(self) -> None:
+        """A failure of a task is ignored if CI ignores it and it reports no changed line."""
+        gradle_output = f"> Task :javadoc FAILED\nB.java:1: error: x\n{self.BUILD_SCRIPT_FAILURE}"
+        status, output = self.rerun_failed_steps(gradle_output)
+        self.assertEqual(0, status, output)
+        self.assertIn("each succeeded", output)
+        status, output = self.rerun_failed_steps(gradle_output, '|| failures+=("javadoc")')
+        self.assertEqual(9, status, output)
+        self.assertIn("The script also fails if the command fails.", output)
+        self.assertNotIn("Gradle failed before", output)
+        self.assertNotIn("B.java:1: error: x", output)
+
+    def test_diagnostic_on_changed_line(self) -> None:
+        """The script fails if `lint-diff.py` selects a diagnostic."""
+        status, output = self.rerun_failed_steps("> Task :javadoc\nA.java:1: warning: x\n")
+        self.assertEqual(9, status, output)
+        self.assertNotIn("Gradle failed before", output)
 
 
 class GradleCommandTest(unittest.TestCase):
