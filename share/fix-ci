@@ -2723,7 +2723,9 @@ The branch of each of these pull requests lacks the failing line, ${lacked#*$'\t
 ${lacking[$lacked]}.  The branch does not contain commit ${commit:0:10}, which last changed \
 that line, and the file there has no line with the same text.  So check, as with \`git \
 show ${commit:0:10}\`, whether that commit introduced the problem.  If it did, then these \
-branches do not need the fix for that error, so do not examine them for it."
+branches probably do not need the fix for that error, so do not examine them for it, \
+except a branch for which the list above says that a job failed there with the same \
+error."
   done <<< "$(printf '%s\n' "${!lacking[@]}" | sort)"
 }
 

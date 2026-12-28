@@ -5550,6 +5550,12 @@ class OtherPrsContextTest(unittest.TestCase):
             re.findall(r"lacks the failing line, (\S+):  (.*?)\.  .*? commit (\w+),", text),
             [("src/A.java:2", "#3, #11, #13", commit[:10])],
         )
+        # The text of the line can differ in a branch that has the same error.
+        self.assertIn(
+            "do not examine them for it, except a branch for which the list above says that "
+            "a job failed there with the same error.",
+            text,
+        )
         # If every listed pull request is one that this one builds on, the text says so too.
         text = self.other_prs_context(PullRequest(11, "first"), rerun_output=output)
         self.assertIn("lacks the failing line, src/A.java:2:  #11.  ", text)
