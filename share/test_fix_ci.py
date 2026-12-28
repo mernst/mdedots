@@ -4350,7 +4350,7 @@ make: *** [Makefile:22: a.html] Error 1
         Returns:
             the lines that the function prints
         """
-        names = ("missing_program_line", "gradle_task_output_end", "missing_jdk_line")
+        names = ("missing_program_line", "gradle_missing_program_line", "missing_jdk_line")
         program = "".join(
             [
                 variable_assignment("missing_program_re"),
@@ -4377,6 +4377,58 @@ make: *** [Makefile:22: a.html] Error 1
                 self.assertEqual(
                     [self.MISSING_PROGRAM], self.missing_line("missing_program_line", output)
                 )
+
+    def test_program_that_make_runs(self) -> None:
+        """A missing program is recognized if `make` runs it without a shell."""
+        for line in (
+            "make: pdftotext: No such file or directory",
+            "make[2]: pdftotext: No such file or directory",
+            "make: pdftotext: Command not found",
+        ):
+            output = f"pdftotext a.pdf\n{line}\nmake: *** [Makefile:2: a] Error 127\n"
+            for text in (output, gradle_failure(self.PROCESS_CAUSE, output)):
+                with self.subTest(text=text):
+                    self.assertEqual([line], self.missing_line("missing_program_line", text))
+
+    def test_file_that_make_lacks(self) -> None:
+        """A missing file of the repository is not a missing program."""
+        for line in (
+            "make: ./run.sh: No such file or directory",
+            "Makefile:1: rules.mk: No such file or directory",
+            "make: *** docs: No such file or directory.  Stop.",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual([], self.missing_line("missing_program_line", f"{line}\n"))
+
+    def test_program_that_gradle_starts(self) -> None:
+        """A missing program is recognized if Gradle itself did not find it."""
+        for program in ("pdftotext", "/usr/bin/pdftotext"):
+            cause = f"> A problem occurred starting process 'command '{program}''"
+            with self.subTest(program=program):
+                self.assertEqual(
+                    [cause], self.missing_line("missing_program_line", gradle_failure(cause))
+                )
+        cause = "> A problem occurred starting process 'command './run.sh''"
+        self.assertEqual([], self.missing_line("missing_program_line", gradle_failure(cause)))
+
+    def test_several_gradle_failures(self) -> None:
+        """A missing program is reported only if it made every failed Gradle build fail."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        other = gradle_failure("> Compilation failed; see the compiler output below.")
+        # The output of this task is so short that the previous build's output is near it.
+        other_process = gradle_failure(self.PROCESS_CAUSE, "make: *** [Makefile:2: a] Error 1\n")
+        self.assertEqual(
+            [self.MISSING_PROGRAM], self.missing_line("missing_program_line", failure + failure)
+        )
+        for output in (other + failure, other_process + failure, failure + other_process):
+            with self.subTest(output=output):
+                self.assertEqual([], self.missing_line("missing_program_line", output))
+
+    def test_failure_after_gradle(self) -> None:
+        """A missing program is ignored if the script ran other commands after Gradle failed."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        output = failure + "".join(f"FAIL: test{i}\n" for i in range(6))
+        self.assertEqual([], self.missing_line("missing_program_line", output))
 
     def test_program_that_did_not_cause_failure(self) -> None:
         """A missing program is ignored if it did not cause the last Gradle build to fail."""
@@ -4609,9 +4661,44 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             "not transient",
             test_sh=f"cat <<'EOF'\n{gradle_failure(MISSING_JDK_CAUSE)}EOF\nexit 1",
         )
-        self.assertIn("this machine lacks a JDK that the CI machine has", output)
+        self.assertIn("this machine lacks a JDK that the build needs", output)
         self.assertIn(f"\n  {MISSING_JDK_CAUSE.strip()}\n", output)
         self.assertNotIn("lacks a program", output)
+        # CI can lack the JDK too, and then the failure is the CI failure.
+        self.assertIn("Unless the CI job's log reports the same error", output)
+
+    def test_other_cause_than_missing_program(self) -> None:
+        """Claude Code learns that the missing program might not be why the script failed."""
+        output = self.rerun_failed_steps(
+            "exit 0",
+            self.REPORT,
+            test_sh="echo 'test.sh: line 3: git: command not found'; echo 'LaTeX Error'; exit 1",
+        )
+        self.assertIn("If the output shows another error", output)
+        self.assertNotIn("tells nothing about the CI failure", output)
+
+    def test_task_lacks_software(self) -> None:
+        """Claude Code learns that the task that replaced the script lacks software too."""
+        missing_program = "test.sh: line 3: xvfb-run: command not found"
+        for task_output, line in (
+            (f"{missing_program}\n", missing_program),
+            (gradle_failure(MISSING_JDK_CAUSE), MISSING_JDK_CAUSE.strip()),
+            ("No space left on device\n", None),
+        ):
+            with self.subTest(line=line):
+                output = self.rerun_failed_steps(
+                    f"cat <<'EOF'\n{task_output}EOF\nexit 1",
+                    "not transient; Gradle task :manual failed",
+                    test_sh=f"echo '{missing_program}'; exit 1",
+                )
+                _, _, note = output.partition("That command failed on HEAD with exit status 1.")
+                self.assertNotEqual("", note)
+                text = "so its failure might not be the CI failure"
+                if line is None:
+                    self.assertNotIn(text, note)
+                else:
+                    self.assertIn(text, note)
+                    self.assertIn(f"\n  {line}\n", note)
 
     UNRESOLVED = (
         "echo '   > Could not find org.foo:foo:4.5.1-SNAPSHOT.'; "
