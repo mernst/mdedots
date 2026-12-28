@@ -3925,7 +3925,7 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("run Gradle with `-PjdkTestVersion=17`, and do not set JAVA_HOME", output)
 
     def test_not_run_job_with_missing_jdk(self):
-        """The prompt names each JDK that this machine lacks and a job that did not run uses."""
+        """The prompt names each JDK that `fix-ci` does not find and a job that did not run uses."""
         self.environment |= {"JAVA9921_HOME": "/jdk21", "JAVA9925_HOME": "/jdk25"}
         output = self.run_fix_ci(
             base={},
@@ -3938,6 +3938,7 @@ class UpstreamMergeTest(unittest.TestCase):
         )
         self.assertIn("CLAUDE RUNS", output)
         self.assertIn("did not find these JDK versions on this machine:  9926, 9927.", output)
+        self.assertIn("unless you find that JDK elsewhere on this machine", output)
 
     def test_not_run_job_without_missing_jdk(self):
         """The prompt names no JDK if this machine has the JDK of each job that did not run."""

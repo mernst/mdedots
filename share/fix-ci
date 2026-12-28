@@ -815,8 +815,9 @@
 # rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
 # finds no JDK of that version, through a variable such as JAVA27_HOME or a directory such as
-# /usr/lib/jvm/java-27-openjdk-amd64, then this tells Claude Code that it cannot check the fix
-# in that job's configuration, and to report which jobs it did not check.
+# /usr/lib/jvm/java-27-openjdk-amd64, then this tells Claude Code not to check the fix in that
+# job's configuration unless Claude Code finds such a JDK elsewhere, and to report which jobs
+# it did not check.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -9515,7 +9516,7 @@ jdk_is_installed() {
   [ -n "${!home_variable:-}" ] || compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
 }
 
-# Prints the version of each JDK that this machine lacks, according to jdk_is_installed, and
+# Prints the version of each JDK that jdk_is_installed does not find on this machine and
 # that the name of a CI job that did not run contains, one per line and each once, such as
 # "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
 # `rerun-failed-ci`, in which a line such as "  Not run, because misc did not succeed:
@@ -9738,12 +9739,13 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
     # The versions, such as "26, 27".
     missing_jdks=$(missing_jdks_of_jobs_not_run "$output_file" | paste -s -d , - | sed 's/,/, /g')
     if [ -n "$missing_jdks" ]; then
-      echo "$PROGRAM: this machine lacks these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
+      echo "$PROGRAM: did not find these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
       not_run_context+="  The names of some of those jobs contain a JDK version, and \`fix-ci\` \
 did not find these JDK versions on this machine:  $missing_jdks.  (It looked for a variable \
 such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64.)  Do not try \
-to check the fix in the configuration of a job that uses one of them.  When you finish, tell me \
-which jobs you did not check for that reason."
+to check the fix in the configuration of a job that uses one of them, unless you find that JDK \
+elsewhere on this machine.  When you finish, tell me which jobs you did not check for that \
+reason."
     fi
     if git grep -q -F jdkTestVersion -- ':(top)*.gradle' ':(top)*.gradle.kts' 2> /dev/null; then
       not_run_context+="
