@@ -252,8 +252,10 @@
 #    machine has, as when one of the last 5 non-blank lines of its output is
 #    "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)"
 #    or "./run.sh: line 3: xvfb-run: command not found" (missing_program_re lists the
-#    forms that this recognizes).  Then the script stopped before the build or the tests
-#    that failed in CI.  So if `rerun-failed-ci` names, for the jobs that ran the
+#    forms that this recognizes), or when the script's output ends with a failed Gradle
+#    build, and each failed Gradle build in the output failed for such a reason
+#    (gradle_missing_program_line gives the details).  Then the script probably stopped
+#    before the build or the tests that failed in CI.  So if `rerun-failed-ci` names, for the jobs that ran the
 #    script, a failed Gradle task, which is the same for each job (its arguments are
 #    described below, such as `:systemTest --tests RandoopSystemTest.runJDKTest`; if
 #    different tests failed in different jobs, they select all of those tests), none of those
@@ -272,9 +274,17 @@
 #    add_step_properties), as when an earlier step writes a property to the file that
 #    $GITHUB_ENV names.)  It gives Claude Code the line that shows the
 #    missing program, the command, its exit status, the end of its output in place of the
-#    end of the script's output, and the file that holds its output.  If this does not run
-#    such a task, it gives Claude Code the line and tells it to determine some other way
+#    end of the script's output, and the file that holds its output.  If the output of that
+#    task also shows that this machine lacks a program or a JDK, this gives Claude Code the
+#    line that shows it.  If this does not run such a task, it gives Claude Code the line and tells it to determine some other way
 #    whether the CI failure recurs.
+#    Likewise, a script can fail because this machine lacks a JDK, as when Gradle reports "Cannot find a Java installation on your machine (...) matching:
+#    {languageVersion=27, ...}".  If Gradle gives that reason for each failure that it
+#    reports in the script's output, this gives Claude Code that line and tells it, unless the
+#    CI job's log reports the same error, not to try to fix that failure and to determine some
+#    other way whether the CI failure recurs.  This
+#    runs the script even if the JDK is missing, because the script can run commands that do
+#    not need that JDK, such as a formatting check.
 #  * A script such as `./checker/bin-devel/test-typecheck-part1.sh` can run many Gradle
 #    tasks and take much longer than the one task that failed in CI.  So if
 #    `rerun-failed-ci` names, for the jobs that ran the script, a failed Gradle task that
@@ -5461,25 +5471,114 @@ merge_task_arguments() {
 # machine lacks a program that the CI machine has, as in "/sbin/start-stop-daemon:
 # unable to stat /usr/bin/Xvfb (No such file or directory)", "./run.sh: line 3:
 # xvfb-run: command not found", "sh: 1: xvfb-run: not found", "./run.sh: line 3:
-# /usr/bin/Xvfb: No such file or directory", or "/usr/bin/env: 'python2': No such file or
-# directory".  A "not found" line must name, before the program, a line number (as bash
-# and dash do) or the shell, so that this does not match an ordinary error message such
-# as "error: key: not found".
-missing_program_re='unable to stat /(usr/)?s?bin/[^ ]+ \(No such file or directory\)|(: line [0-9]+|: [0-9]+|^(ba|da)?sh): [^ :]+: (command )?not found$|(^|: )/(usr/)?s?bin/[^ :]+: No such file or directory$|^/usr/bin/env: .+: No such file or directory$'
+# /usr/bin/Xvfb: No such file or directory", "/usr/bin/env: 'python2': No such file or
+# directory", or "make: pdftotext: No such file or directory" (which `make` prints if it
+# runs the program without a shell).  A "not found" line must name, before the program, a
+# line number (as bash and dash do) or the shell, so that this does not match an ordinary
+# error message such as "error: key: not found".  A program that `make` names must not
+# contain "/", so that this does not match a missing file of the repository, such as
+# "./run.sh".
+missing_program_re='unable to stat /(usr/)?s?bin/[^ ]+ \(No such file or directory\)|(: line [0-9]+|: [0-9]+|^(ba|da)?sh): [^ :]+: (command )?not found$|(^|: )/(usr/)?s?bin/[^ :]+: No such file or directory$|^/usr/bin/env: .+: No such file or directory$|^g?make(\[[0-9]+\])?: [^ :/]+: (No such file or directory|Command not found)$'
 
-# Prints the line of file $1, the output of a script that failed, that shows that the
-# script failed because this machine lacks a program that the CI machine has, and returns
-# status 0.  That line is the last line that missing_program_re matches among the last 5
-# non-blank lines of file $1.  A script that runs under `set -e` stops at such a failure,
-# so such a line near the end of the output shows that the script stopped before the
-# commands after the missing program, such as the build or the tests that failed in CI.
-# Prints nothing and returns status 1 if file $1 has no such line.
+# Prints the line of file $1, the output of a command that failed, that shows that this
+# machine lacks a program, and returns status 0.  That line is the last line that
+# missing_program_re matches among the last 5 non-blank lines of file $1, or if there is
+# none, the line that gradle_missing_program_line prints.  A script that runs under `set -e`
+# stops when a program is missing, so such a line near the end of the output suggests that
+# the script stopped before the commands after the missing program, such as the build or the
+# tests that failed in CI.  The line does not prove that the missing program made the
+# command fail, because the command might tolerate the missing program and fail for another
+# reason.  Prints nothing and returns status 1 if file $1 has no such line.
 missing_program_line() {
   local line
   line=$(grep -v -E '^[[:space:]]*$' -- "$1" | tail -n 5 \
     | grep -E -e "$missing_program_re" | tail -n 1)
+  if [ -z "$line" ]; then
+    line=$(gradle_missing_program_line "$1")
+  fi
   [ -n "$line" ] || return 1
   printf '%s\n' "$line"
+}
+
+# Prints the line of file $1, the output of a command that failed, that shows that this
+# machine lacks a program that the last Gradle build in file $1 needs.  Prints nothing unless
+# the last Gradle build failed, at most 5 non-blank lines follow its line "BUILD FAILED"
+# (otherwise, the command continued after that build, so it might have failed for another
+# reason), and each failed Gradle build in file $1 failed in one of these ways:
+#  * A program that a task ran failed, as in "> Process 'command 'make'' finished with
+#    non-zero exit value 2", and missing_program_re matches one of the last 15 non-blank
+#    lines before Gradle's report "FAILURE: Build failed with an exception.", such as a line
+#    of the output of `make`.  This prints the last such line.
+#  * Gradle did not start a program that is not a file of the repository, as in "> A problem
+#    occurred starting process 'command 'pdftotext''".  This prints that line, without the
+#    spaces at its start.
+gradle_missing_program_line() {
+  LC_ALL=C missing_program_re=$missing_program_re awk -v keep=15 -v max_after=5 '
+    /^[[:space:]]*$/ { next }
+    /^FAILURE: Build / {
+      failures++
+      in_report = ($0 ~ / failed with an exception\.$/)
+      candidate = ""
+      for (i = (count > keep ? count - keep : 0); i < count; i++) {
+        if (recent[i % keep] ~ ENVIRON["missing_program_re"]) { candidate = recent[i % keep] }
+      }
+      next
+    }
+    /^BUILD (FAILED|SUCCESSFUL)/ {
+      last_build_failed = ($0 ~ /^BUILD FAILED/)
+      in_report = 0
+      count = 0
+      after = 0
+      next
+    }
+    in_report && candidate != "" \
+      && /^[[:space:]]*> Process .command .* finished with non-zero exit value / {
+      line = candidate
+      missing_program++
+      in_report = 0
+    }
+    in_report \
+      && /^[[:space:]]*> A problem occurred starting process .command .(\/(usr\/)?s?bin\/)?[^ \/]+$/ {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      missing_program++
+      in_report = 0
+    }
+    { recent[count++ % keep] = $0; after++ }
+    END {
+      if (last_build_failed && after <= max_after && missing_program == failures) { print line }
+    }
+  ' "$1"
+}
+
+# Matches a line of Gradle's output that shows that a build failed because Gradle did not
+# find a JDK of the version that a task needs, as in "   > Cannot find a Java installation
+# on your machine (Linux 6.18.58 aarch64) matching: {languageVersion=27, ...}." or "   > No
+# matching toolchains found for requested specification: {languageVersion=27, ...} for LINUX
+# on aarch64."
+missing_jdk_re='(Cannot find a Java installation on your machine|No matching toolchains found for requested specification).*[{]languageVersion='
+
+# Prints the line of file $1, the output of a command that failed, that shows that each
+# Gradle build that failed did so because this machine lacks a JDK, without the
+# spaces at the line's start, and returns status 0.  That line is the last line that
+# missing_jdk_re matches, if each of Gradle's explanations of a failure in file $1, which
+# starts with a line "* What went wrong:" and ends before a line "* Try:", contains such a
+# line.  Otherwise, some Gradle build failed for another reason, or none failed, and this
+# prints nothing and returns status 1.
+missing_jdk_line() {
+  local line
+  line=$(LC_ALL=C missing_jdk_re=$missing_jdk_re awk '
+    /^\* What went wrong:/ { explanations++; in_explanation = 1; next }
+    /^\* Try:/ { in_explanation = 0 }
+    in_explanation && $0 ~ ENVIRON["missing_jdk_re"] {
+      line = $0
+      missing_jdk++
+      in_explanation = 0
+    }
+    END { if (explanations > 0 && missing_jdk == explanations) { print line } }
+  ' "$1")
+  [ -n "$line" ] || return 1
+  printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
 }
 
 # The start of a Python program that reads a CI step's script and the scripts of the
@@ -6182,6 +6281,9 @@ comma_separated() {
 # Text for Claude Code that run_failed_task_instead set, which follows the text about a
 # failed step's script, or the empty string.
 missing_program_note=""
+# Text for Claude Code about the JDK that this machine lacks, which follows the text about a
+# failed step's script, or the empty string.
+missing_jdk_note=""
 # The file that holds the output of the Gradle task that run_failed_task_instead ran, or
 # the empty string if it ran none.
 missing_program_task_output=""
@@ -6301,33 +6403,35 @@ because \`fix-ci\` does not determine whether CI executed each assignment, such 
 \`if\` statement.  The command might also lack a Gradle property that CI set, because \
 \`fix-ci\` does not find every setting."
 
-# Handles a failed step whose script failed on this machine because this machine lacks a
-# program that the CI machine has, as missing_program_line printed it in $2, such as
+# Handles a failed step whose script failed on this machine, probably because this machine
+# lacks a program that the CI machine has, as missing_program_line printed it in $2, such as
 # "/sbin/start-stop-daemon: unable to stat /usr/bin/Xvfb (No such file or directory)".
-# The script's failure then tells nothing about the CI failure.  $1 is the step, as for
+# If so, the script's failure tells nothing about the CI failure.  $1 is the step, as for
 # failed_task_command; $3 is the top-level directory of the working copy;
 # and $4 is a file to which this writes the output of the Gradle task that it runs.
 # If failed_task_command returns 0, then this runs the Gradle task, by calling
 # run_failed_task, unless run_failed_task_first already ran the task for this step.
 # It sets missing_program_task_output to the file that holds the task's output,
 # missing_program_task_succeeded to true if the task succeeded and false if not, and
-# missing_program_note to text that gives the line $2, the command, and its result.
+# missing_program_note to text that gives the line $2, the command, its result, and, if the
+# task failed, the line of its output that shows that this machine lacks a program or a JDK.
 # Otherwise, it sets missing_program_task_output to the empty string,
 # missing_program_task_succeeded to false, and missing_program_note to text that gives the
 # line $2 and tells Claude Code to determine some other way whether the CI failure recurs.
 run_failed_task_instead() {
   local step_json=$1 missing_line=$2 toplevel=$3 task_output_file=$4
-  local status=0 timeout_note="" result
+  local status=0 timeout_note="" result task_missing_line task_missing_note=""
   missing_program_task_output=""
   missing_program_task_succeeded=false
   failed_task_command "$step_json" "$toplevel" || status=$?
-  missing_program_note="  The end of its output shows that it failed because this \
-machine lacks a program that the CI machine has:
+  missing_program_note="  Its output contains this line, which shows that this machine \
+lacks a program that the CI machine has:
 
   $missing_line
 
-So the script stopped before the commands that follow that program, such as the build or \
-the tests that failed in CI, and its failure tells nothing about the CI failure."
+If the output shows another error that made the script fail, then investigate that error.  \
+Otherwise, the script stopped before the commands that follow that program, such as the \
+build or the tests that failed in CI, so its failure is not evidence about the CI failure."
   if [ "$status" -eq 2 ]; then
     missing_program_note+="  Determine whether the CI failure recurs on HEAD some \
 other way.  Do not run \`$failed_task_text\`, the Gradle task that \`rerun-failed-ci\` \
@@ -6341,7 +6445,7 @@ names one, with the environment variables that the script and the CI configurati
 set.$failed_task_undetermined_note"
     return 0
   fi
-  echo "$PROGRAM: the script failed because this machine lacks a program that the CI machine has:" >&2
+  echo "$PROGRAM: the script failed, probably because this machine lacks a program that the CI machine has:" >&2
   echo "  $missing_line" >&2
   if [ -n "$failed_task_output_file" ]; then
     echo "$PROGRAM: so this uses the result of the Gradle task that this ran before the script:  $failed_task_text" >&2
@@ -6358,6 +6462,17 @@ set.$failed_task_undetermined_note"
 stopped it"
     fi
     result="failed on HEAD with exit status $failed_task_status$timeout_note"
+    if task_missing_line=$(missing_program_line "$failed_task_output_file") \
+      || task_missing_line=$(missing_jdk_line "$failed_task_output_file"); then
+      echo "$PROGRAM: this machine also lacks a program or a JDK that the Gradle task needs:" >&2
+      echo "  $task_missing_line" >&2
+      task_missing_note="  Its output contains this line, which shows that this machine lacks \
+a program or a JDK that the task needs, so its failure might not be the CI failure:
+
+  $task_missing_line
+
+"
+    fi
   fi
   echo "$PROGRAM: \`$failed_task_text\` $result." >&2
   missing_program_task_output=$failed_task_output_file
@@ -6369,7 +6484,7 @@ properties that the CI configuration sets for it:
 
   $failed_task_text
 
-That command $result.  File $failed_task_output_file holds its output.  \
+That command $result.${task_missing_note:-  }File $failed_task_output_file holds its output.  \
 $failed_task_environment_text$failed_task_undetermined_note"
 }
 
@@ -7166,6 +7281,7 @@ made in an earlier step) by \`./gradlew\`,"
     missing_program_note=""
     missing_program_task_output=""
     missing_program_task_succeeded=false
+    missing_jdk_note=""
     failed_task_output_file=""
     start_seconds=$SECONDS
     if [ "$kind" != task ] && [ "$kind" != formatting ] && [ "$hook" != true ] \
@@ -7240,10 +7356,24 @@ which it sets"
       run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" \
         "${properties[@]}" "${command[@]}"
       status=$?
-      if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ] \
-        && missing_line=$(missing_program_line "$step_output_file"); then
-        run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
-          "$tmp_dir/step-$n-task.out"
+      if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ]; then
+        if missing_line=$(missing_program_line "$step_output_file"); then
+          run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
+            "$tmp_dir/step-$n-task.out"
+        elif missing_line=$(missing_jdk_line "$step_output_file"); then
+          echo "$PROGRAM: each Gradle build of the script that failed did so because this machine lacks a JDK that the build needs:" >&2
+          echo "  $missing_line" >&2
+          missing_jdk_note="  Each Gradle build that its output reports as failed did so \
+because this machine lacks a JDK that the build needs:
+
+  $missing_line
+
+Unless the CI job's log reports the same error, such a failure tells nothing about the CI \
+failure, so do not try to fix it, and determine whether the CI failure recurs on HEAD some \
+other way, such as by running the command that failed in CI with a JDK that this machine has.  \
+If the script ran a command that does not need the missing JDK, then the script's output \
+still tells whether that command succeeds on HEAD."
+        fi
       fi
     fi
     if [ "$hook" = true ]; then
@@ -7332,7 +7462,7 @@ script, in an environment that holds $step_env_description${properties_note}${tm
 $(< "$script_file")
 
 It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
-holds its output.${missing_program_note}${artifact_note}")
+holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \

@@ -4369,6 +4369,197 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         self.assertEqual(9, status, output)
 
 
+MISSING_JDK_CAUSE = (
+    "   > Cannot find a Java installation on your machine (Linux 6.18.58 aarch64) matching:"
+    " {languageVersion=27, vendor=any vendor}. Toolchain download repositories have not been"
+    " configured."
+)
+"""The line with which Gradle reports that this machine lacks a JDK."""
+
+
+def gradle_failure(cause: str, task_output: str = "") -> str:
+    """Return the output of a Gradle build in which one task failed.
+
+    Args:
+        cause: the line that reports why the task failed
+        task_output: the output of the task, whose every line ends with a newline
+
+    Returns:
+        the output, which ends with a newline
+    """
+    return f"""\
+{task_output}
+> Task :a:b FAILED
+
+[Incubating] Problems report is available at: file:///r/build/reports/problems-report.html
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':a:b' (registered in build file 'a/build.gradle').
+{cause}
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+> Get more help at https://help.gradle.org.
+
+BUILD FAILED in 10s
+31 actionable tasks: 5 executed, 26 up-to-date
+"""
+
+
+class MissingSoftwareTest(unittest.TestCase):
+    """Tests of missing_program_line and missing_jdk_line."""
+
+    MISSING_PROGRAM = "sh: 1: pdftotext: not found"
+    """The line with which a shell reports that this machine lacks a program."""
+
+    TASK_OUTPUT = f"""\
+lwarpmk: Converting a.pdf to a.html
+{MISSING_PROGRAM}
+lwarpmk: ===
+lwarpmk: Ensure that the Poppler utilities are installed.
+lwarpmk: See the Lwarp manual: `Installing additional utilities'.
+lwarpmk: ===
+make: Leaving directory '/r/docs'
+make: *** [Makefile:22: a.html] Error 1
+"""
+    """The output of a Gradle task that runs `make`, which runs a missing program."""
+
+    PROCESS_CAUSE = "> Process 'command 'make'' finished with non-zero exit value 2"
+    """The line with which Gradle reports that a task failed because a program failed."""
+
+    def missing_line(self, function: str, output: str) -> list[str]:
+        """Run missing_program_line or missing_jdk_line.
+
+        Args:
+            function: the name of the function
+            output: the output of a script that failed
+
+        Returns:
+            the lines that the function prints
+        """
+        names = ("missing_program_line", "gradle_missing_program_line", "missing_jdk_line")
+        program = "".join(
+            [
+                variable_assignment("missing_program_re"),
+                variable_assignment("missing_jdk_re"),
+                *(function_definition(name) for name in names),
+                f'{function} "$1"',
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            file = Path(temporary_directory) / "output.txt"
+            file.write_text(output, encoding="utf-8")
+            return run_bash(program, file)
+
+    def test_program_at_end(self) -> None:
+        """A missing program is recognized near the end of the output."""
+        output = f"start\n{self.MISSING_PROGRAM}\n+ exit 1\n"
+        self.assertEqual([self.MISSING_PROGRAM], self.missing_line("missing_program_line", output))
+
+    def test_program_that_gradle_task_runs(self) -> None:
+        """A missing program is recognized in the output of the Gradle task that failed."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        for output in (failure, f"BUILD SUCCESSFUL in 5s\n{failure}+ status=1\n+ return 1\n"):
+            with self.subTest(output=output):
+                self.assertEqual(
+                    [self.MISSING_PROGRAM], self.missing_line("missing_program_line", output)
+                )
+
+    def test_program_that_make_runs(self) -> None:
+        """A missing program is recognized if `make` runs it without a shell."""
+        for line in (
+            "make: pdftotext: No such file or directory",
+            "make[2]: pdftotext: No such file or directory",
+            "make: pdftotext: Command not found",
+        ):
+            output = f"pdftotext a.pdf\n{line}\nmake: *** [Makefile:2: a] Error 127\n"
+            for text in (output, gradle_failure(self.PROCESS_CAUSE, output)):
+                with self.subTest(text=text):
+                    self.assertEqual([line], self.missing_line("missing_program_line", text))
+
+    def test_file_that_make_lacks(self) -> None:
+        """A missing file of the repository is not a missing program."""
+        for line in (
+            "make: ./run.sh: No such file or directory",
+            "Makefile:1: rules.mk: No such file or directory",
+            "make: *** docs: No such file or directory.  Stop.",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual([], self.missing_line("missing_program_line", f"{line}\n"))
+
+    def test_program_that_gradle_starts(self) -> None:
+        """A missing program is recognized if Gradle itself did not find it."""
+        for program in ("pdftotext", "/usr/bin/pdftotext"):
+            cause = f"> A problem occurred starting process 'command '{program}''"
+            with self.subTest(program=program):
+                self.assertEqual(
+                    [cause], self.missing_line("missing_program_line", gradle_failure(cause))
+                )
+        cause = "> A problem occurred starting process 'command './run.sh''"
+        self.assertEqual([], self.missing_line("missing_program_line", gradle_failure(cause)))
+
+    def test_several_gradle_failures(self) -> None:
+        """A missing program is reported only if it made every failed Gradle build fail."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        other = gradle_failure("> Compilation failed; see the compiler output below.")
+        # The output of this task is so short that the previous build's output is near it.
+        other_process = gradle_failure(self.PROCESS_CAUSE, "make: *** [Makefile:2: a] Error 1\n")
+        self.assertEqual(
+            [self.MISSING_PROGRAM], self.missing_line("missing_program_line", failure + failure)
+        )
+        for output in (other + failure, other_process + failure, failure + other_process):
+            with self.subTest(output=output):
+                self.assertEqual([], self.missing_line("missing_program_line", output))
+
+    def test_failure_after_gradle(self) -> None:
+        """A missing program is ignored if the script ran other commands after Gradle failed."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        output = failure + "".join(f"FAIL: test{i}\n" for i in range(6))
+        self.assertEqual([], self.missing_line("missing_program_line", output))
+
+    def test_program_that_did_not_cause_failure(self) -> None:
+        """A missing program is ignored if it did not cause the last Gradle build to fail."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        compilation_cause = "> Compilation failed; see the compiler output below."
+        for output in (
+            gradle_failure(compilation_cause, self.TASK_OUTPUT),
+            f"{failure}BUILD SUCCESSFUL in 5s\n" + "Checking.\n" * 5,
+            failure + gradle_failure(compilation_cause, "A.java:1: error: X\n" * 20),
+            failure + gradle_failure(self.PROCESS_CAUSE, "A.java:1: error: X\n" * 20),
+            gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT + "A.java:1: error: X\n" * 20),
+            failure.replace("Build failed with an exception.", "Build completed with 2 failures."),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual([], self.missing_line("missing_program_line", output))
+
+    def test_missing_jdk(self) -> None:
+        """A missing JDK is recognized if it made every Gradle build that failed fail."""
+        failure = gradle_failure(MISSING_JDK_CAUSE)
+        older_cause = (
+            "   > No matching toolchains found for requested specification: {languageVersion=27,"
+            " vendor=any, implementation=vendor-specific} for LINUX on aarch64."
+        )
+        for output, expected in (
+            (failure, MISSING_JDK_CAUSE),
+            (f"{failure}BUILD SUCCESSFUL in 5s\n{failure}Failures:\nx\n", MISSING_JDK_CAUSE),
+            (gradle_failure(older_cause), older_cause),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual([expected.strip()], self.missing_line("missing_jdk_line", output))
+
+    def test_other_failure(self) -> None:
+        """A missing JDK is not reported if some Gradle build failed for another reason."""
+        failure = gradle_failure(MISSING_JDK_CAUSE)
+        other = gradle_failure("> Compilation failed; see the compiler output below.")
+        for output in ("", "exit 1\n", other, failure + other, other + failure):
+            with self.subTest(output=output):
+                self.assertEqual([], self.missing_line("missing_jdk_line", output))
+
+
 class RunFailedTaskFirstTest(unittest.TestCase):
     """Tests of run_failed_task_first and of how rerun_failed_steps uses it."""
 
@@ -4553,6 +4744,52 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertIn("run 1\n", output)
                 self.assertNotIn("run 2\n", output)
                 self.assertIn(f"That command {result}.", output)
+
+    def test_missing_jdk(self) -> None:
+        """Claude Code learns that the script failed because this machine lacks a JDK."""
+        output = self.rerun_failed_steps(
+            "exit 0",
+            "not transient",
+            test_sh=f"cat <<'EOF'\n{gradle_failure(MISSING_JDK_CAUSE)}EOF\nexit 1",
+        )
+        self.assertIn("this machine lacks a JDK that the build needs", output)
+        self.assertIn(f"\n  {MISSING_JDK_CAUSE.strip()}\n", output)
+        self.assertNotIn("lacks a program", output)
+        # CI can lack the JDK too, and then the failure is the CI failure.
+        self.assertIn("Unless the CI job's log reports the same error", output)
+
+    def test_other_cause_than_missing_program(self) -> None:
+        """Claude Code learns that the missing program might not be why the script failed."""
+        output = self.rerun_failed_steps(
+            "exit 0",
+            self.REPORT,
+            test_sh="echo 'test.sh: line 3: git: command not found'; echo 'LaTeX Error'; exit 1",
+        )
+        self.assertIn("If the output shows another error", output)
+        self.assertNotIn("tells nothing about the CI failure", output)
+
+    def test_task_lacks_software(self) -> None:
+        """Claude Code learns that the task that replaced the script lacks software too."""
+        missing_program = "test.sh: line 3: xvfb-run: command not found"
+        for task_output, line in (
+            (f"{missing_program}\n", missing_program),
+            (gradle_failure(MISSING_JDK_CAUSE), MISSING_JDK_CAUSE.strip()),
+            ("No space left on device\n", None),
+        ):
+            with self.subTest(line=line):
+                output = self.rerun_failed_steps(
+                    f"cat <<'EOF'\n{task_output}EOF\nexit 1",
+                    "not transient; Gradle task :manual failed",
+                    test_sh=f"echo '{missing_program}'; exit 1",
+                )
+                _, _, note = output.partition("That command failed on HEAD with exit status 1.")
+                self.assertNotEqual("", note)
+                text = "so its failure might not be the CI failure"
+                if line is None:
+                    self.assertNotIn(text, note)
+                else:
+                    self.assertIn(text, note)
+                    self.assertIn(f"\n  {line}\n", note)
 
     UNRESOLVED = (
         "echo '   > Could not find org.foo:foo:4.5.1-SNAPSHOT.'; "
