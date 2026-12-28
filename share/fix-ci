@@ -868,6 +868,10 @@
 # the head branch of another open pull request.  failed_lines describes the other errors
 # about which this gives neither hint.
 #
+# For each such error, this also names the pull requests whose branches contain neither
+# that commit nor a line with the same text, so that Claude Code does not examine each of
+# those branches.
+#
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
 # their jobs and their branches.  The failure can come from the code of such a pull
@@ -2255,6 +2259,29 @@ failed_lines_in_commit() {
   fi
 }
 
+# Prints each line in $2, the output of failed_lines, that commit $1, a full hash, lacks:
+# $1 does not contain the commit that last changed the line, and the file in $1, if any,
+# has no line with the same text.  Each line of the output has these fields, separated by
+# a tab, and is printed only once:
+#  * the full hash of the commit that last changed the line
+#  * the line, such as "src/A.java:12"
+# Omits a line if $2 does not give its file's path relative to the top-level directory.
+# This is not the complement of failed_lines_in_commit:  neither prints a line if $1
+# contains only the commit or only the text.
+failed_lines_lacked_by_commit() {
+  local path number commit tested text
+  while IFS=$'\t' read -r _ _ number commit tested path _; do
+    if [ -z "$commit" ] || git merge-base --is-ancestor "$commit" "$1" 2> /dev/null; then
+      continue
+    fi
+    text=$(git show "$tested:$path" 2> /dev/null | sed -n "${number}p")
+    if [ -n "$text" ] \
+      && ! git show "$1:$path" 2> /dev/null | grep -xF -e "$text" > /dev/null; then
+      printf '%s\t%s\n' "$commit" "$path:$number"
+    fi
+  done <<< "$2" | sort -u
+}
+
 # Prints text, such as "; commit 9f51fe10f contains the failing test's input file,
 # checker/tests/nullness/A.java", that names each input file that $2, the output of
 # `rerun-failed-ci`, says that the pull request added, and that is also in commit $1, a
@@ -2611,12 +2638,14 @@ has_origin_of_error() {
 # that HEAD lacks, because a file in that commit can contain instructions too.  If HEAD
 # contains commits of such a pull request, this gives the most recent of those commits
 # rather than the pull request's head commit.
+# After the lists of pull requests, this names, for each line of an error, the listed pull
+# requests whose head commits lack the line, as failed_lines_lacked_by_commit determines.
 # This fetches the commits that this repository lacks, without asking for a username or
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
   local refs default_oid head_oid own prs pr_heads missing jobs lines origin_lines evidence suggestion=""
-  local number oid trusted base other other_own contained shown note line
+  local number oid trusted base other other_own contained shown note line commit
   local omit_prerequisites=false edges="" dependents="" prerequisites=""
   # The commits such that this names no line that one of their ancestors last changed.
   local -a shared_oids
@@ -2626,6 +2655,11 @@ set_other_prs_context() {
   local -A branch_oids prerequisite_oids prerequisite_own prerequisite_lines
   # The value is true if has_origin_of_error returns 0 for the pull request.
   local -A is_origin
+  # The value is the numbers, such as "#2085, #2091", of the listed pull requests whose
+  # head commits lack a line.  The index is the line, as failed_lines_lacked_by_commit
+  # prints it.
+  local -A lacking
+  local lacked
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
@@ -2714,6 +2748,13 @@ set_other_prs_context() {
     fi
     line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
     line+=$(added_files_in_commit "$shown" "$rerun_output")
+    # This examines the pull request's head commit even if someone else controls the head
+    # branch, because the text for Claude Code contains nothing from that commit.
+    while IFS= read -r lacked; do
+      if [ -n "$lacked" ]; then
+        lacking[$lacked]+="${lacking[$lacked]:+, }#$number"
+      fi
+    done <<< "$(failed_lines_lacked_by_commit "$oid" "$lines")"
     if [ -n "${prerequisite_oids[$number]}" ]; then
       prerequisite_lines[$number]=$line
       if [ "$trusted" = true ] && has_origin_of_error "$number" "$oid" "$other_own" "$origin_lines"; then
@@ -2786,10 +2827,8 @@ of those is first in the list:  that is the best place for the fix, because merg
 each branch into the ones that build on it then fixes them all.$suggestion  Do not \
 change their branches."
   fi
-  if [ -z "$dependents" ]; then
-    return 0
-  fi
-  other_prs_context+="
+  if [ -n "$dependents" ]; then
+    other_prs_context+="
 
 The branches of these other open pull requests contain some of this pull request's own \
 commits:
@@ -2801,6 +2840,22 @@ requests, check whether its branch contains that code too, as with \`git merge-b
 --is-ancestor COMMIT HEAD_COMMIT\`, where COMMIT is the commit that added the code and \
 HEAD_COMMIT is the commit after \"at\" above.  $evidence  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
+  fi
+  while IFS= read -r lacked; do
+    if [ -z "$lacked" ]; then
+      continue
+    fi
+    commit=${lacked%%$'\t'*}
+    other_prs_context+="
+
+The branch of each of these pull requests lacks the failing line, ${lacked#*$'\t'}:  \
+${lacking[$lacked]}.  The branch does not contain commit ${commit:0:10}, which last changed \
+that line, and the file there has no line with the same text.  So check, as with \`git \
+show ${commit:0:10}\`, whether that commit introduced the problem.  If it did, then these \
+branches probably do not need the fix for that error, so do not examine them for it, \
+except a branch for which the list above says that a job failed there with the same \
+error."
+  done <<< "$(printf '%s\n' "${!lacking[@]}" | sort)"
 }
 
 # Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
