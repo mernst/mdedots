@@ -4568,6 +4568,14 @@ class CoverageGoalsCorrectedTest(unittest.TestCase):
         self.assertNotIn("does not run Claude", output)
         self.assertEqual(9, status, output)
 
+    def test_incomplete_report(self) -> None:
+        """If `rerun-failed-ci` did not examine some job, Claude Code runs."""
+        warning = "rerun-failed-ci: cannot read the log of CircleCI job test: timeout"
+        status, output = self.rerun_failed_steps(f"{self.report()}\n{warning}")
+        self.assertIn("runJDKTest` succeeded on HEAD", output)
+        self.assertNotIn("does not run Claude", output)
+        self.assertEqual(9, status, output)
+
     def test_test_fails(self) -> None:
         """If the test fails on HEAD, Claude Code runs."""
         write_files(self.toplevel, {"gradlew": "#!/bin/sh\nexit 1"})
@@ -5096,21 +5104,41 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertIn("gradlew spotlessCheck", output)
                 self.assertNotIn("does not run Claude", output)
 
+    INCOMPLETE_REPORTS = (
+        (
+            "  test: transient\n  Each of the 2 counted runs of test failed in the same way,"
+            ' which the pattern "connection reset" matches, so the failure probably recurs on'
+            " every run and is not transient."
+        ),
+        (
+            "  test: runner failed\n  Each of the 2 counted runs of test failed for a reason"
+            " that is not transient, so test probably needs a fix."
+        ),
+        "rerun-failed-ci: cannot read the log of the failed steps of GitHub Actions job test",
+        "Travis: skipping a check from an unsupported CI service: https://travis-ci.com/1",
+    )
+    """Lines of `rerun-failed-ci`, the last of which shows that another job might need a fix."""
+
+    def test_scripts_succeed(self) -> None:
+        """Claude Code does not run if each script succeeds and the report is complete."""
+        output = self.rerun_failed_steps(
+            "exit 0", "not transient\n  test: transient", test_sh="exit 0", expected_status=0
+        )
+        self.assertIn("and each succeeded", output)
+
+    def test_scripts_succeed_but_incomplete_report(self) -> None:
+        """Claude Code runs if `rerun-failed-ci` reports that another job might need a fix."""
+        for lines in self.INCOMPLETE_REPORTS:
+            with self.subTest(lines=lines):
+                output = self.rerun_failed_steps(
+                    "exit 0", f"not transient\n{lines}", test_sh="exit 0"
+                )
+                self.assertIn("and each succeeded", output)
+                self.assertIn(f"might need a fix:\n\n{lines.splitlines()[-1]}\n", output)
+
     def test_formatting_fixed_but_incomplete_report(self) -> None:
         """Claude Code runs if `rerun-failed-ci` reports that another job might need a fix."""
-        for lines in (
-            (
-                "  test: transient\n  Each of the 2 counted runs of test failed in the same way,"
-                ' which the pattern "connection reset" matches, so the failure probably recurs on'
-                " every run and is not transient."
-            ),
-            (
-                "  test: runner failed\n  Each of the 2 counted runs of test failed for a reason"
-                " that is not transient, so test probably needs a fix."
-            ),
-            "rerun-failed-ci: cannot read the log of the failed steps of GitHub Actions job test",
-            "Travis: skipping a check from an unsupported CI service: https://travis-ci.com/1",
-        ):
+        for lines in self.INCOMPLETE_REPORTS:
             with self.subTest(lines=lines):
                 output = self.rerun_failed_steps(
                     "exit 0",

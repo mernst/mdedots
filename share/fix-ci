@@ -217,8 +217,9 @@
 # runner labels, such as "macos-latest", contains "macos", in any case.
 #  * If every script succeeds, and either no job's formatting check failed or this ran
 #    the Gradle tasks of the formatting checks, this exits, and you can run this command
-#    again after the new CI run finishes.  But if `git-pull-upstream` failed, this runs
-#    Claude Code.
+#    again after the new CI run finishes.  But if `git-pull-upstream` failed, or if the
+#    output of `rerun-failed-ci` shows that some other job might need a fix, as when
+#    `rerun-failed-ci` could not read a job's log, this runs Claude Code.
 #  * If some script fails, or some job's formatting check failed and this did not run
 #    the Gradle tasks of the formatting checks, this runs Claude Code, unless it pushes
 #    the changes of hooks and they fix every failure (see "Committing the changes of
@@ -7060,9 +7061,10 @@ declare -A rerun_failure_properties=()
 # formatting check failed or this ran those Gradle tasks, and each job whose failed
 # steps it does not rerun passed in the new CI run, or if this cannot learn the failed
 # steps, exits with status 0, because the new CI run will show whether the failures
-# recur; but if `git-pull-upstream` failed (pull_upstream_context is set), sets
-# rerun_steps_context instead, so that Claude Code runs.  It likewise exits with status 0 if
-# coverage_goals_corrected returns 0 and each script that fails does so because this
+# recur; but if `git-pull-upstream` failed (pull_upstream_context is set) or
+# report_is_incomplete returns 0, sets rerun_steps_context instead, so that Claude Code
+# runs.  It likewise exits with status 0 if report_is_incomplete returns 1,
+# coverage_goals_corrected returns 0, and each script that fails does so because this
 # machine lacks a program and the Gradle task that run_failed_task_instead runs succeeds.
 # It likewise exits with status 0 if `rerun-failed-ci` reports only failures of formatting
 # checks as not transient, report_is_incomplete returns 1, those checks succeed on HEAD, and
@@ -7686,7 +7688,8 @@ holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
-    && [ -z "$pull_upstream_context" ] && coverage_goals_corrected "$toplevel"; then
+    && [ -z "$pull_upstream_context" ] && ! report_is_incomplete \
+    && coverage_goals_corrected "$toplevel"; then
     echo "$PROGRAM: the only failures that are not transient are mismatches of coverage goals, HEAD's goals agree with the coverage that CI reports for those methods, and the failed tests succeed on HEAD, so this does not run Claude." >&2
     echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
     exit 0
@@ -7893,11 +7896,25 @@ Fix each failure that recurs, commit, and push.  If no failure recurs, change no
   else
     echo "$PROGRAM: this reran on HEAD $rerun_steps_text, and each succeeded." >&2
   fi
+  # The scripts do not include those of a job that `rerun-failed-ci` did not examine or that
+  # it calls transient.
+  local incomplete_text=""
+  if report_is_incomplete; then
+    incomplete_text="
+
+These lines of the output of \`rerun-failed-ci\` show that some other job might need a fix:
+
+$(grep -E -e "$incomplete_report_re" <<< "$rerun_output")
+
+Determine why each job that those lines are about failed, and whether the failure recurs on \
+HEAD.  Fix each failure that recurs, commit, and push.  If no failure recurs, change no code."
+    echo "$PROGRAM: rerun-failed-ci's output above shows that some other job might need a fix." >&2
+  fi
   # Claude Code runs anyway if git-pull-upstream failed, to handle that failure.
-  if [ -n "$pull_upstream_context" ]; then
+  if [ -n "$pull_upstream_context$incomplete_text" ]; then
     rerun_steps_context="
 
-$pushed${quick_jobs_note}${succeeded}"
+$pushed${quick_jobs_note}${succeeded}${incomplete_text}"
     return 0
   fi
   echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
