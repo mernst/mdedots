@@ -4346,6 +4346,7 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("Exception:  if your fix changes only comments, formatting, or", output)
         self.assertIn("before you push, run only the quick checks", output)
         self.assertIn("tests, which can take hours, after you push.", output)
+        self.assertIn("does not apply to a change to a test's input or expected output", output)
 
     def test_not_run_job_with_missing_jdk(self):
         """The prompt names each JDK that `fix-ci` does not find and a job that did not run uses."""

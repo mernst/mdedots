@@ -853,7 +853,9 @@
 # before it pushes the fix.  If the fix changes only comments, formatting, or annotations
 # that have no effect at run time, such as `@SuppressWarnings`, then this tells Claude Code
 # to run only the quick checks, such as compilation, before the push, and to run the tests,
-# which can take hours, after the push.
+# which can take hours, after the push.  That exception does not apply to a change to a
+# test's input or expected output:  in the Checker Framework, for example, a comment in a
+# test's input can state an expected diagnostic.
 # If a Gradle build script of the repository mentions the Gradle property `jdkTestVersion`,
 # this also tells Claude Code to select the JDK that runs the tests with that property
 # rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
@@ -10319,7 +10321,8 @@ Otherwise, the push can reveal a new failure of such a job and require another r
 CI.  Exception:  if your fix changes only comments, formatting, or annotations that have \
 no effect at run time, such as \`@SuppressWarnings\`, then before you push, run only the \
 quick checks, such as compilation, lint, and Javadoc, in those configurations.  Run their \
-tests, which can take hours, after you push."
+tests, which can take hours, after you push.  This exception does not apply to a change \
+to a test's input or expected output."
     if [ -n "$blocked_context" ]; then
       # On a blocked pull request, `cancel-blocked-ci` cancels jobs, and a "Not run"
       # line names a cancelled job as one that did not succeed.
