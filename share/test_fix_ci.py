@@ -2873,6 +2873,17 @@ class GradleFailedBeforeTaskTest(unittest.TestCase):
                 self.assertIn(error.strip(), text)
                 self.assertNotIn("the failure might not recur on HEAD", text)
 
+    def test_gradlew_retry(self):
+        """A command that runs `gradlew-retry` runs Gradle."""
+        for program in ("gradlew-retry", "/home/runner/work/_temp/plume-scripts/gradlew-retry"):
+            with self.subTest(program=program):
+                command = self.COMMAND.replace("./gradlew", program)
+                status, *lines = self.select(command, self.BUILD_SCRIPT_FAILURE)
+                self.assertEqual(status, "status=1")
+                self.assertIn(
+                    "Gradle seems to have failed before it ran any task", "\n".join(lines)
+                )
+
     def test_wrapper_crash(self):
         """The text does not call a stack trace of `gradlew` a diagnostic on a changed line."""
         status, *lines = self.select(
@@ -2920,6 +2931,143 @@ class GradleFailedBeforeTaskTest(unittest.TestCase):
         status, *lines = self.select(self.COMMAND, diagnostic + "\n", selected=diagnostic)
         self.assertEqual(status, "status=0")
         self.assertEqual(lines[-1], diagnostic)
+
+
+class LintDiffScriptTest(unittest.TestCase):
+    """Tests of the script that rerun_failed_steps runs if only `ci-lint-diff` reported an error."""
+
+    DIAGNOSTICS = "/tmp/fix-ci-test-warnings.txt"
+    """The file of diagnostics in CI, which fix-ci does not write."""
+
+    REPORT = (
+        "  a: not transient; error: A.java:1: warning: [nullness] x; ci-lint-diff reported it,"
+        f" from the diagnostics in {DIAGNOSTICS}\n"
+    )
+    """The output of `rerun-failed-ci`."""
+
+    BUILD_SCRIPT_FAILURE = "FAILURE: Build failed with an exception.\n\nBUILD FAILED in 1s\n"
+    """The end of Gradle's output when a build script fails."""
+
+    MISSING_ARTIFACT_FAILURE = (
+        "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+        "> Could not find org.foo:foo:1-SNAPSHOT.\n"
+        "  Searched in the following locations:\n"
+        "    - file:$REPOSITORY/org/foo/foo/1-SNAPSHOT/foo-1-SNAPSHOT.pom\n\n"
+        "BUILD FAILED in 1s\n"
+    )
+    """The end of Gradle's output when a build script needs an artifact that Gradle does not find.
+
+    "$REPOSITORY" stands for the local Maven repository that fix-ci makes.
+    """
+
+    def rerun_failed_steps(
+        self, gradle_output: str, clause: str = "|| true", redirection: str = "2>&1"
+    ) -> tuple[int, str]:
+        """Run rerun_failed_steps for a job that failed only because of `ci-lint-diff`.
+
+        Args:
+            gradle_output: the output of `gradlew`, which fails; "$REPOSITORY" in it stands for
+                the local Maven repository that fix-ci makes
+            clause: what follows the command that runs `gradlew`
+            redirection: the redirection of the standard error of `gradlew`, or the empty string,
+                in which case `gradlew` prints `gradle_output` to its standard error
+
+        Returns:
+            the exit status, which is 0 if the function exits because every script succeeded and 9
+            if it returns, and everything that the function prints, followed, if it returns, by
+            its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            gradle_output = gradle_output.replace("$REPOSITORY", str(directory / "m2-repository"))
+            stream = "" if redirection else ">&2"
+            write_files(
+                toplevel,
+                {
+                    "test.sh": f"(./gradlew javadoc > {self.DIAGNOSTICS} {redirection}) {clause}",
+                    "gradlew": f"#!/bin/sh\ncat {stream} <<'EOF'\n{gradle_output}EOF\nexit 1",
+                },
+            )
+            (toplevel / "gradlew").chmod(0o755)
+            programs = directory / "bin"
+            # This selects each line that contains "A.java", and fails if it selects any.
+            write_files(programs, {"lint-diff.py": '#!/bin/sh\n! grep -F A.java "$3"'})
+            (programs / "lint-diff.py").chmod(0o755)
+            for args in (
+                ("init", "-q"),
+                ("add", "-A"),
+                ("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "A"),
+            ):
+                subprocess.run(
+                    ["git", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                    timeout=30,
+                )
+            step = {
+                "job": "a",
+                "url": "https://github.com/ORG/REPO/actions/runs/1/job/2",
+                "step": "Run ./test.sh",
+                "shell": "bash -e {0}",
+                "script": "./test.sh",
+            }
+            setup = f"""
+                {variable_assignment("lint_diff_reported_ere")}
+                {variable_assignment("lint_diff_only_re")}
+                declare -A lint_diff_step_files=()
+                lint_diff_jobs=a
+                PATH=$tmp_dir/bin:$PATH
+                step_env=(env -i "PATH=$PATH")
+                set_pr_base() {{ pr_base_oid=$(git rev-parse HEAD); }}
+                """
+            return run_rerun_failed_steps(directory, toplevel, [step], self.REPORT, setup)
+
+    def test_gradle_failed_before_task(self) -> None:
+        """Claude Code runs if Gradle failed before any task, even if the command hides that."""
+        for clause in ("|| true", '|| failures+=("javadoc")'):
+            with self.subTest(clause=clause):
+                status, output = self.rerun_failed_steps(self.BUILD_SCRIPT_FAILURE, clause)
+                self.assertEqual(9, status, output)
+                self.assertIn("1 distinct scripts, 1 failed", output)
+        status, output = self.rerun_failed_steps(self.BUILD_SCRIPT_FAILURE)
+        self.assertIn("Gradle failed before it ran any task of the command", output)
+        self.assertIn("The script ignores the command's exit status, as CI does.", output)
+
+    def test_standard_error_not_redirected(self) -> None:
+        """Claude Code runs if Gradle reports the failure outside the file of diagnostics."""
+        status, output = self.rerun_failed_steps(self.BUILD_SCRIPT_FAILURE, redirection="")
+        self.assertEqual(9, status, output)
+        self.assertIn("Gradle failed before it ran any task of the command", output)
+
+    def test_output_of_gradle_failure(self) -> None:
+        """The text for Claude Code gives Gradle's output and names an artifact that is missing."""
+        for clause in ("|| true", '|| failures+=("javadoc")'):
+            with self.subTest(clause=clause):
+                status, output = self.rerun_failed_steps(self.MISSING_ARTIFACT_FAILURE, clause)
+                self.assertEqual(9, status, output)
+                self.assertIn('contains "Could not find org.foo:foo:1-SNAPSHOT."', output)
+                end_of_output = output.partition("The end of its output")[2]
+                self.assertIn("BUILD FAILED in 1s", end_of_output)
+
+    def test_task_failed(self) -> None:
+        """A failure of a task is ignored if CI ignores it and it reports no changed line."""
+        gradle_output = f"> Task :javadoc FAILED\nB.java:1: error: x\n{self.BUILD_SCRIPT_FAILURE}"
+        status, output = self.rerun_failed_steps(gradle_output)
+        self.assertEqual(0, status, output)
+        self.assertIn("each succeeded", output)
+        status, output = self.rerun_failed_steps(gradle_output, '|| failures+=("javadoc")')
+        self.assertEqual(9, status, output)
+        self.assertIn("The script also fails if the command fails.", output)
+        self.assertNotIn("Gradle failed before", output)
+        self.assertNotIn("B.java:1: error: x", output)
+
+    def test_diagnostic_on_changed_line(self) -> None:
+        """The script fails if `lint-diff.py` selects a diagnostic."""
+        status, output = self.rerun_failed_steps("> Task :javadoc\nA.java:1: warning: x\n")
+        self.assertEqual(9, status, output)
+        self.assertNotIn("Gradle failed before", output)
 
 
 class GradleCommandTest(unittest.TestCase):
@@ -3781,6 +3929,74 @@ class UpstreamMergeTest(unittest.TestCase):
     STOPPED = "failed the same way on the default branch, as rerun-failed-ci's output above shows"
     """Part of what fix-ci prints when it stops because of failures of the default branch."""
 
+    def test_merge_commit_changes(self):
+        """Claude Code learns which files a hook changed while git made the merge commit."""
+        program = self.programs / "git-pull-upstream"
+        program.write_text(
+            textwrap.dedent("""
+                #!/usr/bin/env bash
+                # Formats a.py in the merge commit, as a `pre-merge-commit` hook does.
+                git fetch -q origin && git merge -q --no-commit origin/main \\
+                  && sed -i s/ugly/pretty/ a.py && git add a.py \\
+                  && git commit -q -m Merge && git push -q origin feature
+                """).lstrip(),
+            encoding="utf-8",
+        )
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.HOOK_LINE + self.BUILD_LINE,
+        )
+        merge = self.git("rev-parse", "--short=12", "HEAD")
+        self.assertIn("CLAUDE RUNS", output)
+        for text in output.split("CLAUDE RUNS"):
+            self.assertIn(f"\n  {merge}: a.py\n", text)
+        self.assertIn("git show --remerge-diff COMMIT", output)
+
+    def test_automatic_merge(self):
+        """The prompt mentions no such file if the merge commit is the automatic merge."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "pretty\n"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("remerge-diff", output)
+
+    def test_signed_automatic_merge(self):
+        """The prompt does not mistake the text that describes a commit's signature for a file."""
+        if shutil.which("ssh-keygen", path=self.environment["PATH"]) is None:
+            self.skipTest("ssh-keygen is not on the PATH")
+        key = self.directory / "key"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True, timeout=30
+        )
+        public_key = key.with_suffix(".pub")
+        signers = self.directory / "signers"
+        signers.write_text(f"t@example.com {public_key.read_text(encoding='utf-8')}", "utf-8")
+        for name, value in {
+            "commit.gpgSign": "true",
+            "gpg.format": "ssh",
+            "gpg.ssh.allowedSignersFile": str(signers),
+            "log.showSignature": "true",
+            "user.signingKey": str(public_key),
+        }.items():
+            self.git("config", name, value)
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "pretty\n"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn('Good "git" signature', self.git("show", "--merges", "HEAD"))
+        self.assertNotIn("remerge-diff", output)
+
     def run_on_default_branch_failure(self, upstream: dict[str, str], *options: str) -> str:
         """Run fix-ci on a pull request whose only failure also occurs on the default branch.
 
@@ -3961,6 +4177,29 @@ class UpstreamMergeTest(unittest.TestCase):
         output = self.run_with_job_not_run('providers.gradleProperty("jdkTestVersion")')
         self.assertIn("Some CI jobs did not run", output)
         self.assertIn("run Gradle with `-PjdkTestVersion=17`, and do not set JAVA_HOME", output)
+
+    def test_not_run_job_with_missing_jdk(self):
+        """The prompt names each JDK that `fix-ci` does not find and a job that did not run uses."""
+        self.environment |= {"JAVA9921_HOME": "/jdk21", "JAVA9925_HOME": "/jdk25"}
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE
+            + "  Not run, because build-jdk9930 did not succeed: a-jdk9927, b_JDK9921, lint\n"
+            "  Not run, because build did not succeed: JDK 9926: test, b-jdk9925, b-jdk9927\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("did not find these JDK versions on this machine:  9926, 9927.", output)
+        self.assertIn("unless you find that JDK elsewhere on this machine", output)
+
+    def test_not_run_job_without_missing_jdk(self):
+        """The prompt names no JDK if this machine has the JDK of each job that did not run."""
+        self.environment["JAVA17_HOME"] = "/jdk17"
+        output = self.run_with_job_not_run("apply plugin: 'java'")
+        self.assertIn("Some CI jobs did not run", output)
+        self.assertNotIn("did not find these JDK versions", output)
 
     def test_not_run_job_without_jdk_test_version(self):
         """The prompt does not mention `jdkTestVersion` if no build script does."""
@@ -4388,7 +4627,7 @@ make: *** [Makefile:22: a.html] Error 1
         Returns:
             the lines that the function prints
         """
-        names = ("missing_program_line", "gradle_task_output_end", "missing_jdk_line")
+        names = ("missing_program_line", "gradle_missing_program_line", "missing_jdk_line")
         program = "".join(
             [
                 variable_assignment("missing_program_re"),
@@ -4415,6 +4654,58 @@ make: *** [Makefile:22: a.html] Error 1
                 self.assertEqual(
                     [self.MISSING_PROGRAM], self.missing_line("missing_program_line", output)
                 )
+
+    def test_program_that_make_runs(self) -> None:
+        """A missing program is recognized if `make` runs it without a shell."""
+        for line in (
+            "make: pdftotext: No such file or directory",
+            "make[2]: pdftotext: No such file or directory",
+            "make: pdftotext: Command not found",
+        ):
+            output = f"pdftotext a.pdf\n{line}\nmake: *** [Makefile:2: a] Error 127\n"
+            for text in (output, gradle_failure(self.PROCESS_CAUSE, output)):
+                with self.subTest(text=text):
+                    self.assertEqual([line], self.missing_line("missing_program_line", text))
+
+    def test_file_that_make_lacks(self) -> None:
+        """A missing file of the repository is not a missing program."""
+        for line in (
+            "make: ./run.sh: No such file or directory",
+            "Makefile:1: rules.mk: No such file or directory",
+            "make: *** docs: No such file or directory.  Stop.",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual([], self.missing_line("missing_program_line", f"{line}\n"))
+
+    def test_program_that_gradle_starts(self) -> None:
+        """A missing program is recognized if Gradle itself did not find it."""
+        for program in ("pdftotext", "/usr/bin/pdftotext"):
+            cause = f"> A problem occurred starting process 'command '{program}''"
+            with self.subTest(program=program):
+                self.assertEqual(
+                    [cause], self.missing_line("missing_program_line", gradle_failure(cause))
+                )
+        cause = "> A problem occurred starting process 'command './run.sh''"
+        self.assertEqual([], self.missing_line("missing_program_line", gradle_failure(cause)))
+
+    def test_several_gradle_failures(self) -> None:
+        """A missing program is reported only if it made every failed Gradle build fail."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        other = gradle_failure("> Compilation failed; see the compiler output below.")
+        # The output of this task is so short that the previous build's output is near it.
+        other_process = gradle_failure(self.PROCESS_CAUSE, "make: *** [Makefile:2: a] Error 1\n")
+        self.assertEqual(
+            [self.MISSING_PROGRAM], self.missing_line("missing_program_line", failure + failure)
+        )
+        for output in (other + failure, other_process + failure, failure + other_process):
+            with self.subTest(output=output):
+                self.assertEqual([], self.missing_line("missing_program_line", output))
+
+    def test_failure_after_gradle(self) -> None:
+        """A missing program is ignored if the script ran other commands after Gradle failed."""
+        failure = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
+        output = failure + "".join(f"FAIL: test{i}\n" for i in range(6))
+        self.assertEqual([], self.missing_line("missing_program_line", output))
 
     def test_program_that_did_not_cause_failure(self) -> None:
         """A missing program is ignored if it did not cause the last Gradle build to fail."""
@@ -4643,17 +4934,6 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertNotIn("run 2\n", output)
                 self.assertIn(f"That command {result}.", output)
 
-    def test_missing_jdk(self) -> None:
-        """Claude Code learns that the script failed because this machine lacks a JDK."""
-        output = self.rerun_failed_steps(
-            "exit 0",
-            "not transient",
-            test_sh=f"cat <<'EOF'\n{gradle_failure(MISSING_JDK_CAUSE)}EOF\nexit 1",
-        )
-        self.assertIn("this machine lacks a JDK that the CI machine has", output)
-        self.assertIn(f"\n  {MISSING_JDK_CAUSE.strip()}\n", output)
-        self.assertNotIn("lacks a program", output)
-
     FORMATTING_REPORT = (
         "not transient; formatting check failed: > The following files had format violations;"
         " Gradle task :a:spotlessJavaCheck failed"
@@ -4707,6 +4987,52 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         self.assertIn(message, output)
         output = self.rerun_failed_steps("exit 0", self.FORMATTING_REPORT)
         self.assertNotIn(message, output)
+
+    def test_missing_jdk(self) -> None:
+        """Claude Code learns that the script failed because this machine lacks a JDK."""
+        output = self.rerun_failed_steps(
+            "exit 0",
+            "not transient",
+            test_sh=f"cat <<'EOF'\n{gradle_failure(MISSING_JDK_CAUSE)}EOF\nexit 1",
+        )
+        self.assertIn("this machine lacks a JDK that the build needs", output)
+        self.assertIn(f"\n  {MISSING_JDK_CAUSE.strip()}\n", output)
+        self.assertNotIn("lacks a program", output)
+        # CI can lack the JDK too, and then the failure is the CI failure.
+        self.assertIn("Unless the CI job's log reports the same error", output)
+
+    def test_other_cause_than_missing_program(self) -> None:
+        """Claude Code learns that the missing program might not be why the script failed."""
+        output = self.rerun_failed_steps(
+            "exit 0",
+            self.REPORT,
+            test_sh="echo 'test.sh: line 3: git: command not found'; echo 'LaTeX Error'; exit 1",
+        )
+        self.assertIn("If the output shows another error", output)
+        self.assertNotIn("tells nothing about the CI failure", output)
+
+    def test_task_lacks_software(self) -> None:
+        """Claude Code learns that the task that replaced the script lacks software too."""
+        missing_program = "test.sh: line 3: xvfb-run: command not found"
+        for task_output, line in (
+            (f"{missing_program}\n", missing_program),
+            (gradle_failure(MISSING_JDK_CAUSE), MISSING_JDK_CAUSE.strip()),
+            ("No space left on device\n", None),
+        ):
+            with self.subTest(line=line):
+                output = self.rerun_failed_steps(
+                    f"cat <<'EOF'\n{task_output}EOF\nexit 1",
+                    "not transient; Gradle task :manual failed",
+                    test_sh=f"echo '{missing_program}'; exit 1",
+                )
+                _, _, note = output.partition("That command failed on HEAD with exit status 1.")
+                self.assertNotEqual("", note)
+                text = "so its failure might not be the CI failure"
+                if line is None:
+                    self.assertNotIn(text, note)
+                else:
+                    self.assertIn(text, note)
+                    self.assertIn(f"\n  {line}\n", note)
 
     UNRESOLVED = (
         "echo '   > Could not find org.foo:foo:4.5.1-SNAPSHOT.'; "
@@ -5539,6 +5865,7 @@ class OtherPrsContextTest(unittest.TestCase):
             {function_definition("default_branch_failures")}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
+            {function_definition("failed_lines_lacked_by_commit")}
             {function_definition("added_files_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
@@ -5762,6 +6089,47 @@ class OtherPrsContextTest(unittest.TestCase):
             head = self.git("rev-parse", branch)[:9]
             suffix = f"; commit {head} contains the failing line, src/A.java:2"
             self.assertTrue(lines[number].endswith(suffix), lines[number])
+        self.assertNotIn("lacks the failing line", text)
+
+    def test_lacked_failing_line(self):
+        """The text says which branches contain neither the commit nor the line of the error."""
+        self.create_branch("first")
+        self.commit_file("a\n  good();\nc", "Add the file")
+        self.create_branch("feature", merged="first")
+        # The next 2 branches contain one of this pull request's own commits, but not `commit`.
+        self.create_branch("old", start="feature")
+        self.create_branch("picked", start="feature")
+        self.commit_file("a\nb\n  bad();\nc", "Make the same change")
+        self.git("checkout", "-q", "feature")
+        commit = self.commit_file("a\n  bad();\nc", "Edit (a) line")
+        self.create_branch("last", start="feature")
+        self.create_branch("fixed", start="feature")
+        self.commit_file("a\n  good();\nc", "Change the line")
+        output = self.rerun_output(commit, commit)
+        # Two jobs can report the same error.
+        output += "\n" + output.splitlines()[1].replace("lint:", "lint2:")
+        prs = [
+            PullRequest(3, "old"),
+            PullRequest(5, "picked"),
+            PullRequest(7, "last"),
+            PullRequest(9, "fixed"),
+            PullRequest(11, "first"),
+            PullRequest(13, "old", trusted=False),
+        ]
+        text = self.other_prs_context(*prs, rerun_output=output)
+        self.assertEqual(
+            re.findall(r"lacks the failing line, (\S+):  (.*?)\.  .*? commit (\w+),", text),
+            [("src/A.java:2", "#3, #11, #13", commit[:10])],
+        )
+        # The text of the line can differ in a branch that has the same error.
+        self.assertIn(
+            "do not examine them for it, except a branch for which the list above says that "
+            "a job failed there with the same error.",
+            text,
+        )
+        # If every listed pull request is one that this one builds on, the text says so too.
+        text = self.other_prs_context(PullRequest(11, "first"), rerun_output=output)
+        self.assertIn("lacks the failing line, src/A.java:2:  #11.  ", text)
 
     def assert_prerequisites_to_fix(
         self,
@@ -6023,6 +6391,181 @@ class OtherPrsContextTest(unittest.TestCase):
         text = self.other_prs_context(develop, base="develop", rerun_output=output)
         head = self.git("rev-parse", "develop")[:9]
         self.assertIn(f"; commit {head} contains the failing line, src/A.java:2", text)
+
+
+class MergedContextTest(unittest.TestCase):
+    """Tests of set_merged_context."""
+
+    INPUT_FILE = "tests/value/Cast.java"
+    """The path of a test's input file, which the pull request adds."""
+
+    KEY = "annotation.on.noninteger"
+    """The message key of the diagnostic that INPUT_FILE expects."""
+
+    MISSING = (
+        "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+        "    first test failure: ValueTest > run: java.lang.AssertionError: 9 out of 11 expected"
+        " diagnostics were found. 2 expected diagnostics were not found:"
+        f" Cast.java:65: error: [{KEY}] Cast.java:67: error: ({KEY})"
+    )
+    """Output of `rerun-failed-ci` for a test that did not find two expected diagnostics."""
+
+    TEXT = "make the expected diagnostic obsolete"
+    """Part of the text that names the commits that might make a diagnostic obsolete."""
+
+    def setUp(self) -> None:
+        """Create a repository in which branch "feature" merges three commits of "main"."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.repository = Path(temporary_directory.name)
+        self.git("init", "-q", "-b", "main")
+        visitor = f'class Visitor {{ String key = "{self.KEY}"; }}'
+        self.commit("Base", {"src/visitor/Visitor.java": visitor, "tests/other/Other.java": ""})
+        self.git("checkout", "-q", "-b", "feature")
+        input_file = f"// :: error: ({self.KEY})\n// :: error: (no.such.key)\n"
+        self.commit("Add a test", {self.INPUT_FILE: input_file})
+        self.git("checkout", "-q", "main")
+        self.commit("Fix a false positive", {"src/visitor/Visitor.java": f"{visitor} // Fixed"})
+        self.commit("Change another test", {"tests/other/Other.java": f'"{self.KEY}"'})
+        self.commit("Unrelated", {"src/visitor/Unrelated.java": "class Unrelated {}"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+
+    def git(self, *args: str) -> str:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "rev-parse" and "HEAD"
+
+        Returns:
+            the standard output of git, without its trailing newline
+        """
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, message: str, files: dict[str, str]) -> None:
+        """Commit files on the current branch.
+
+        Args:
+            message: the commit message
+            files: the contents of each file, indexed by the file's path
+        """
+        write_files(self.repository, files)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", message)
+
+    def merged_context(self, rerun_output: str) -> str:
+        """Return the text that set_merged_context computes.
+
+        Args:
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the value of variable merged_context
+        """
+        functions = "".join(
+            function_definition(name)
+            for name in (
+                "failed_test_files",
+                "only_own_commits_since_success",
+                "missing_diagnostic_keys",
+                "files_mentioning_keys",
+                "merged_commits_changing",
+                "set_merged_context",
+            )
+        )
+        program = f"""
+            PROGRAM=fix-ci
+            rerun_output=$1
+            pr_base_oid=$(git rev-parse main)
+            merged_context=""
+            set_pr_base() {{ return 0; }}
+            {variable_assignment("not_transient_line_re")}
+            {functions}
+            set_merged_context
+            printf '%s' "$merged_context"
+        """
+        return "\n".join(run_bash(program, rerun_output, cwd=self.repository))
+
+    def test_missing_diagnostic(self) -> None:
+        """The text names only the merged commit that changes code that mentions the key."""
+        text = self.merged_context(self.MISSING)
+        self.assertIn(self.TEXT, text)
+        self.assertIn(f"such a diagnostic ({self.KEY}), most recent first", text)
+        commits = text[text.index(self.TEXT) :]
+        self.assertIn(" Fix a false positive", commits)
+        for subject in ("Change another test", "Unrelated", "Add a test"):
+            self.assertNotIn(subject, commits)
+
+    def test_one_missing_diagnostic(self) -> None:
+        """The text appears if only one expected diagnostic was not found."""
+        text = self.merged_context(
+            "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+            "    first failure of another test class: ValueTest > run: java.lang.AssertionError:"
+            f" 1 expected diagnostic was not found: Cast.java:65: warning: [{self.KEY}]"
+        )
+        self.assertIn(self.TEXT, text)
+
+    def test_key_syntax(self) -> None:
+        """The text appears whether the input file has parentheses or brackets around the key."""
+        for comment in (f"// :: warning: ({self.KEY})", f"// :: warning: [{self.KEY}]"):
+            with self.subTest(comment=comment):
+                self.commit("Edit the test", {self.INPUT_FILE: comment})
+                self.assertIn(self.TEXT, self.merged_context(self.MISSING))
+
+    def test_other_file_of_same_name(self) -> None:
+        """No text appears if the pull request changes only another file of the same name.
+
+        The message key that the other file expects ends with the missing diagnostic's key.
+        """
+        self.git("checkout", "-q", "main")
+        self.commit("Add a test", {self.INPUT_FILE: f"// :: error: ({self.KEY})"})
+        base = self.git("rev-list", "--max-parents=0", "main")
+        self.git("checkout", "-q", "-b", "other", base)
+        self.commit("Add other test", {"tests/tainting/Cast.java": f"// :: error: (a.{self.KEY})"})
+        self.git("merge", "-q", "--no-edit", "main")
+        self.assertNotIn(self.TEXT, self.merged_context(self.MISSING))
+
+    def test_key_removed(self) -> None:
+        """The text names a merged commit that removes the last mention of the key."""
+        self.git("checkout", "-q", "main")
+        self.commit("Remove the diagnostic", {"src/visitor/Visitor.java": "class Visitor {}"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+        text = self.merged_context(self.MISSING)
+        self.assertIn(" Remove the diagnostic\n", text[text.index(self.TEXT) :])
+
+    def test_no_text(self) -> None:
+        """No text appears unless a diagnostic is missing in a file that the branch changes."""
+        for rerun_output in (
+            "",
+            # The pull request does not change the input file.
+            self.MISSING.replace("Cast.java", "Other.java"),
+            # The diagnostics are unexpected rather than missing.
+            self.MISSING.replace("expected diagnostics were not", "unexpected diagnostics were"),
+            # No source file mentions the key.
+            self.MISSING.replace(self.KEY, "no.such.key"),
+        ):
+            with self.subTest(rerun_output=rerun_output):
+                self.assertNotIn(self.TEXT, self.merged_context(rerun_output))
+
+    def test_source_file_of_failed_test(self) -> None:
+        """The text names a merged commit that changes the source file of a failed test."""
+        self.git("checkout", "-q", "main")
+        self.commit("Change ValueTest", {"junit/ValueTest.java": "class ValueTest {}"})
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-edit", "main")
+        text = self.merged_context(self.MISSING)
+        heading = "change the source file of a test that failed"
+        self.assertIn(" Change ValueTest\n", text[text.index(heading) : text.index(self.TEXT)])
 
 
 class HasOriginOfErrorTest(unittest.TestCase):
