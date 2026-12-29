@@ -2467,6 +2467,7 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         names = (
             *JOB_EXPORTS_FUNCTIONS,
             "add_step_properties",
+            "each_job_has_one_failed_step",
             "gradle_task_arguments",
             "merge_task_arguments",
         )
@@ -4766,6 +4767,7 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         names: tuple[str, ...] = ("job0", "job1"),
         test_sh: str = "exit 1",
         files: dict[str, str] | None = None,
+        other_script: str | None = None,
         expected_status: int = 9,
     ) -> str:
         """Run rerun_failed_steps for jobs that ran the same script, test.sh, which fails.
@@ -4776,6 +4778,8 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             names: the names of the jobs, of which this ignores each one that has no report
             test_sh: the commands of test.sh that follow the one that prints "the script ran"
             files: the text of each additional file of the repository, indexed by its path
+            other_script: the script of another failed step of the first job, or None if the first
+                job has only one failed step
             expected_status: the exit status that this asserts:  9 if the function returns, so that
                 Claude Code runs, or 0 if the function exits
 
@@ -4819,6 +4823,8 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 }
                 for i, name in enumerate(names)
             ]
+            if other_script is not None:
+                steps.append({**steps[0], "step": "Other", "script": other_script})
             report = "\n".join(f"  {n}: {r}" for n, r in zip(names, reports, strict=True))
             status, output = run_rerun_failed_steps(directory, toplevel, steps, report)
             self.assertEqual(expected_status, status, output)
@@ -4974,9 +4980,38 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.MISSING_JDK_SCRIPT,
                 [self.FORMATTING_REPORT.partition("; Gradle task")[0]],
             ),
+            # `rerun-failed-ci` also reports another failure of the job.
+            *(
+                (
+                    "exit 0",
+                    self.MISSING_JDK_SCRIPT,
+                    [self.FORMATTING_REPORT.replace("; Gradle task", f"; {failure}; Gradle task")],
+                )
+                for failure in (
+                    "Checker Framework crashed: Compilation unit: /src/A.java",
+                    "Gradle did not find org.plumelib:plume-util:2.1.0-SNAPSHOT",
+                )
+            ),
         ):
             with self.subTest(gradlew=gradlew, test_sh=test_sh, reports=reports):
                 output = self.rerun_failed_steps(gradlew, *reports, test_sh=test_sh)
+                self.assertNotIn("does not run Claude", output)
+
+    def test_formatting_fixed_but_other_step(self) -> None:
+        """Claude Code runs if the job whose formatting check failed has another failed step.
+
+        `rerun-failed-ci` reports about a job, not about a step, so its report might not show why
+        the other step failed.
+        """
+        for test_sh in (self.MISSING_JDK_SCRIPT, self.MISSING_PROGRAM_SCRIPT):
+            with self.subTest(test_sh=test_sh):
+                output = self.rerun_failed_steps(
+                    "exit 0",
+                    self.FORMATTING_REPORT,
+                    test_sh=test_sh,
+                    other_script="./gradlew spotlessCheck",
+                )
+                self.assertIn("gradlew spotlessCheck", output)
                 self.assertNotIn("does not run Claude", output)
 
     def test_formatting_fixed_but_other_failure(self) -> None:

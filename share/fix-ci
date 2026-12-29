@@ -225,9 +225,10 @@
 #    hooks" below), unless the merge corrected Randoop's coverage goals (see "Coverage
 #    goals" below), or unless HEAD fixes every failure that is not transient.  The last is
 #    the case if `rerun-failed-ci` reports only formatting failures as not transient, those
-#    formatting checks succeed on HEAD, and each script that fails does so because this
-#    machine lacks a program or a JDK, as described below.  Then this exits, and you can run
-#    this command again after the new CI run finishes.
+#    formatting checks succeed on HEAD, and for each script that fails, its output shows
+#    that this machine lacks a program or a JDK, as described below, and its job has no other
+#    failed step.  Then this exits, and you can run this command again after the new CI run
+#    finishes.
 #    It gives Claude Code each script that failed, the end of each one's output, and the
 #    file that holds each one's whole output.  If this ran the Gradle tasks of the
 #    formatting checks and they succeeded, it tells Claude Code that the formatting
@@ -6367,6 +6368,22 @@ failed_task_text=""
 # a list that give the assignments whose values step_assignments does not determine.
 failed_task_undetermined_note=""
 
+# Returns 0 if each CI job that ran the script of a failed step has no other failed step.
+# $1 is the step, a JSON object with the key "jobs", whose value lists the names of those
+# jobs, such as ["systemTest_jdk25"].  Two jobs can have the same name, as when two CI
+# services run the same jobs, but each job has its own URL.  This requires that each failed
+# job that has the name of one of those jobs ran the same script in its only failed step.
+# Returns nonzero otherwise, or if $failed_steps_file does not list a failed step of some job.
+each_job_has_one_failed_step() {
+  # failed_steps_file is set by the code that runs `rerun-failed-ci`.
+  jq -e --slurpfile failed_steps "$failed_steps_file" '
+    all(.jobs // [] | .[];
+      . as $job
+      | [$failed_steps[0][]? | select(.job == $job)]
+      | length > 0 and (map(.url) | length == (unique | length))
+        and (map(.script) | unique | length == 1))' <<< "$1" > /dev/null 2>&1
+}
+
 # Finds the Gradle task that failed in CI in a failed step.  $1 is the step, a JSON
 # object with the key "jobs", whose value lists the names of the CI jobs that ran the
 # script, such as ["systemTest_jdk25"]; the key "script"; and the keys "properties" and
@@ -6376,11 +6393,10 @@ failed_task_undetermined_note=""
 # Returns 0 if `fix-ci` can run the task in place of the step's script.  That is,
 # for the jobs of step $1, `rerun-failed-ci` names exactly one distinct failed Gradle
 # task (from which merge_task_arguments makes one list of arguments of `./gradlew`, such as
-# ":systemTest --tests RandoopSystemTest.runJDKTest"), each of those jobs
-# has no failed step other than step $1 (because `rerun-failed-ci` names the failed task
-# of a job, not of a step), each failed job that has the name of one of those jobs, as on
-# another CI service, ran the same script in its only failed step, the command does not match
-# `risky` (which risky_jq defines, as for a script that publishes), the "properties" of step
+# ":systemTest --tests RandoopSystemTest.runJDKTest"), each_job_has_one_failed_step returns
+# 0 for step $1 (because `rerun-failed-ci` names the failed task of a job, not of a step),
+# the command does not match `risky` (which risky_jq defines, as for a script that
+# publishes), the "properties" of step
 # $1 are known, step_assignments determines the value of each Gradle property that it prints
 # (because without a property that CI set, the task can run differently than in CI, as on
 # another JDK), and directory $2 holds an executable `gradlew`.
@@ -6388,18 +6404,10 @@ failed_task_undetermined_note=""
 failed_task_command() {
   local step_json=$1 toplevel=$2
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line arguments all_arguments="" other_steps=false
+  local job line arguments all_arguments=""
   local configuration assignments assignments_known=true undetermined
   failed_task_undetermined_note=""
   while IFS= read -r job; do
-    # Two jobs can have the same name, as when two CI services run the same jobs, but each
-    # job has its own URL.  failed_steps_file is set by the code that runs `rerun-failed-ci`.
-    if ! jq -e --arg job "$job" '[.[]? | select(.job == $job)]
-        | length > 0 and (map(.url) | length == (unique | length))
-          and (map(.script) | unique | length == 1)' \
-      "$failed_steps_file" > /dev/null 2>&1; then
-      other_steps=true
-    fi
     while IFS= read -r line; do
       if [[ $line == "  $job: "* ]] && arguments=$(gradle_task_arguments "$line"); then
         all_arguments+="$arguments"$'\n'
@@ -6428,7 +6436,7 @@ $undetermined"
     return 2
   fi
   if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
-    || [ "$other_steps" = true ] || [ "$assignments_known" = false ] \
+    || ! each_job_has_one_failed_step "$step_json" || [ "$assignments_known" = false ] \
     || [[ $undetermined == *'`ORG_GRADLE_PROJECT_'* ]] || ! [ -x "$toplevel/gradlew" ]; then
     return 1
   fi
@@ -6967,8 +6975,9 @@ declare -A rerun_failure_properties=()
 # coverage_goals_corrected returns 0 and each script that fails does so because this
 # machine lacks a program and the Gradle task that run_failed_task_instead runs succeeds.
 # It likewise exits with status 0 if `rerun-failed-ci` reports only failures of formatting
-# checks as not transient, those checks succeed on HEAD, and each script that fails does so
-# because this machine lacks a program or a JDK.
+# checks as not transient, those checks succeed on HEAD, and for each script that fails, its
+# output shows that this machine lacks a program or a JDK and its job has no other failed
+# step.
 # Otherwise, if some script fails, if some
 # job's formatting check failed and this did not run those Gradle tasks, or if this does
 # not rerun some failed step for another reason, sets rerun_steps_context.  If a script
@@ -7296,8 +7305,8 @@ If no failure recurs, change no code."
   # The number of scripts that failed because this machine lacks a program, and in place of
   # which a Gradle task succeeded.
   local task_succeeded_count=0
-  # The number of scripts that failed because this machine lacks a program or a JDK, not
-  # counting a script in place of which a Gradle task failed.
+  # The number of scripts for which missing_software is true and each_job_has_one_failed_step
+  # returns 0.
   local missing_software_count=0
   # The number of scripts that this did not run, because the Gradle task that failed in CI
   # failed on HEAD with the same error.
@@ -7327,7 +7336,8 @@ If no failure recurs, change no code."
     local lint_diff_output gradle_failure_hidden=false
     # What this ran, for messages, and the text for Claude Code if this ran only a task.
     local ran task_first_text=""
-    # True if missing_software_count counts this script.
+    # True if this script failed, its output shows that this machine lacks a program or a JDK,
+    # and no Gradle task failed in place of the script.
     local missing_software=false
     # The Gradle properties that this sets, such as
     # ("ORG_GRADLE_PROJECT_jdkTestVersion=25"), and text for Claude Code about them.
@@ -7522,7 +7532,11 @@ failed although its exit status is 0."
       && { [ -z "$missing_program_task_output" ] \
         || [ "$missing_program_task_succeeded" = true ]; }; then
       missing_software=true
-      missing_software_count=$((missing_software_count + 1))
+      # `rerun-failed-ci` reports about a job, not about a step.  So if the job has another
+      # failed step, the report might not show why this step failed in CI.
+      if each_job_has_one_failed_step "$step_json"; then
+        missing_software_count=$((missing_software_count + 1))
+      fi
     fi
     if [ "$kind" = task ]; then
       formatting_tasks_failed=true
@@ -7590,7 +7604,7 @@ holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}")
     && { [ -z "$formatting_steps" ] || [ "$formatting_tasks_ran" = true ]; } \
     && [ -z "$pull_upstream_context" ] \
     && each_failure_satisfies reports_only_formatting_failure; then
-    echo "$PROGRAM: the only failures that are not transient are of formatting checks, which succeed on HEAD, and each script that failed on HEAD did so because this machine lacks a program or a JDK, so this does not run Claude." >&2
+    echo "$PROGRAM: the only failures that are not transient are of formatting checks, which succeed on HEAD, and the output of each script that failed on HEAD shows that this machine lacks a program or a JDK, so this does not run Claude." >&2
     echo "Run $PROGRAM again after the CI finishes, to fix any failure that the formatting failures hid." >&2
     exit 0
   fi
@@ -10423,8 +10437,10 @@ fi
 # matches, reports only a failed formatting check.  That is, LINE:
 #  * matches formatting_line_re, as in "  build: not transient; formatting check failed:
 #    The following files had format violations:";
-#  * contains none of "; error: ", "; failed tests: ", and "; Gradle build failed",
-#    which report a compiler error, a failed test, and a failed Gradle build; and
+#  * contains none of "; error: ", "; failed tests: ", "; Checker Framework crashed",
+#    "; Gradle did not find ", and "; Gradle build failed", which report a compiler error, a
+#    failed test, a crash of the Checker Framework, an artifact that Gradle did not find,
+#    and a failed Gradle build; and
 #  * names no failed Gradle task, or names a Gradle formatting task, as in "; Gradle task
 #    :spotlessJavaCheck failed" (formatting_task_re matches the last component of its
 #    name).
@@ -10435,6 +10451,8 @@ reports_only_formatting_failure() {
   if ! [[ $line =~ $formatting_line_re ]] \
     || [[ $line == *"; error: "* ]] \
     || [[ $line == *"; failed tests: "* ]] \
+    || [[ $line == *"; Checker Framework crashed"* ]] \
+    || [[ $line == *"; Gradle did not find "* ]] \
     || [[ $line == *"; Gradle build failed"* ]]; then
     return 1
   fi
