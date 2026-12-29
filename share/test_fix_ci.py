@@ -5453,6 +5453,223 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         self.assertNotIn("Gradle searched for that artifact", output)
 
 
+class ContinuedScriptTest(unittest.TestCase):
+    """Tests of how rerun_failed_steps treats a script that goes on after a JDK is missing.
+
+    In CI, jobs "jdk25" and "jdk27" run the same script with different Gradle properties, and only
+    their formatting checks fail.  HEAD fixes the formatting, and this machine lacks JDK 27.
+    """
+
+    UNFORMATTED = "throw new Error( );"
+    """The contents of file a/src/A.java in the commit that the CI tested."""
+
+    CIRCLECI_URL = "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/ab-12/jobs"
+    """The URL of a CircleCI job, without the job's number."""
+
+    CI_LOG = RunFailedTaskFirstTest.FORMATTING_CI_LOG
+    """The CI log of each job."""
+
+    # The script goes on after Gradle fails, and lists the failed builds at its end.
+    JDK_27_COMMANDS = (
+        f"cat <<'EOF'\n{gradle_failure(MISSING_JDK_CAUSE)}EOF\necho 'Failures: javadoc'"
+    )
+    """The commands that the script runs, before it exits with status 1, on JDK 27."""
+
+    def rerun_failed_steps(
+        self,
+        jdk_27_commands: str = JDK_27_COMMANDS,
+        jdk_25_commands: str = "exit 0",
+        jdks: tuple[str, ...] = ("25", "27"),
+        circleci_log: str = CI_LOG,
+        prs: tuple[str, ...] = (),
+        expected_status: int = 0,
+    ) -> str:
+        """Run rerun_failed_steps for GitHub Actions jobs and for a CircleCI job "jdk27".
+
+        Args:
+            jdk_27_commands: the commands that the script runs, before it exits with status 1, if
+                it tests on JDK 27
+            jdk_25_commands: the commands that the script runs if it tests on JDK 25
+            jdks: the version of the JDK on which each GitHub Actions job tests
+            circleci_log: the log of the CircleCI job, or the empty string if CircleCI does not
+                provide it
+            prs: the contents of file a/src/A.java in each other open pull request, whose numbers
+                are 1, 2, and so forth
+            expected_status: the exit status that this asserts:  9 if the function returns, so that
+                Claude Code runs, or 0 if the function exits
+
+        Returns:
+            everything that the function prints, followed by its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+
+            def git(*args: str) -> str:
+                # Runs git in the repository and returns its output, without the final newline.
+                return subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    capture_output=True,
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                    text=True,
+                    timeout=30,
+                ).stdout.rstrip("\n")
+
+            def commit(contents: str) -> str:
+                # Commits file a/src/A.java with these contents and returns the commit's hash.
+                write_files(toplevel, {"a/src/A.java": contents})
+                git("add", "-A")
+                git("commit", "-q", "--allow-empty", "-m", "Commit")
+                return git("rev-parse", "HEAD")
+
+            def job(version: str) -> dict[str, object]:
+                # Returns the configuration of the job that tests on this version of the JDK.
+                return {"steps": [{"run": "./test.sh", "env": {PROPERTY: version}}]}
+
+            write_files(
+                toplevel,
+                {
+                    # JSON is a subset of YAML.
+                    GITHUB_WORKFLOW: json.dumps({"jobs": {f"jdk{v}": job(v) for v in jdks}}),
+                    CIRCLECI_CONFIG: json.dumps(
+                        {
+                            "jobs": {
+                                "jdk27": {
+                                    "environment": {PROPERTY: "27"},
+                                    "steps": [{"run": {"name": "Run", "command": "./test.sh"}}],
+                                }
+                            }
+                        }
+                    ),
+                    "gradlew": "#!/bin/sh\nexit 0",
+                    "test.sh": "#!/bin/sh\n"
+                    f'if [ "${PROPERTY}" = 27 ]; then\n{jdk_27_commands}\nexit 1\nfi\n'
+                    f"{jdk_25_commands}",
+                },
+            )
+            for program in ("test.sh", "gradlew"):
+                (toplevel / program).chmod(0o755)
+            git("init", "-q", "-b", "main")
+            tested = commit(self.UNFORMATTED)
+            pr_heads = []
+            for contents in prs:
+                git("checkout", "-q", "--detach", tested)
+                pr_heads.append(commit(contents))
+            git("checkout", "-q", "main")
+            commit("throw new Error();")
+            step = {"step": "Run", "shell": "bash {0}", "script": "./test.sh"}
+            url = "https://github.com/ORG/REPO/actions/runs/123/job"
+            steps = [{**step, "job": f"jdk{v}", "url": f"{url}/{v}"} for v in jdks]
+            steps.append({**step, "job": "jdk27", "url": f"{self.CIRCLECI_URL}/127"})
+            formatting = RunFailedTaskFirstTest.FORMATTING_REPORT
+            report = "".join(
+                [
+                    f"GitHub Actions workflow run CI: {url} (commit {tested[:9]})\n",
+                    *(f"  jdk{v}: {formatting}\n" for v in jdks),
+                    f"CircleCI workflow build: https://app.circleci.com/x (commit {tested[:9]})\n",
+                    f"  jdk27: {formatting}\n",
+                ]
+            )
+            (directory / "ci-log.txt").write_text(github_log("Run", self.CI_LOG), encoding="utf-8")
+            # CircleCI ends each line with a carriage return and a newline.
+            (directory / "circleci-log.txt").write_text(
+                circleci_log.replace("\n", "\r\n"), encoding="utf-8", newline=""
+            )
+            open_prs = "".join(f"{i} {oid} true main\n" for i, oid in enumerate(pr_heads, 1))
+            (directory / "prs.txt").write_text(open_prs, encoding="utf-8")
+            setup = """
+                gh() { [ "$1 $2" = "run view" ] && cat "$tmp_dir/ci-log.txt"; }
+                curl() {
+                  case "${@: -1}" in
+                    */api/v1.1/project/gh/ORG/REPO/127)
+                      echo '{"steps": [{"actions":' \\
+                        '[{"status": "failed", "index": 0, "step": 5}]}]}' ;;
+                    */output/raw/gh/ORG/REPO/127/output/0/5)
+                      [ -s "$tmp_dir/circleci-log.txt" ] && cat "$tmp_dir/circleci-log.txt" ;;
+                    *) return 1 ;;
+                  esac
+                }
+                set_pr_base() { pr_base_url=file:///nonexistent; }
+                other_open_prs() { cat "$tmp_dir/prs.txt"; }
+                """
+            status, output = run_rerun_failed_steps(directory, toplevel, steps, report, setup)
+            self.assertEqual(expected_status, status, output)
+            return output
+
+    def test_other_jdk_succeeds(self) -> None:
+        """Claude Code does not run if the same script succeeds on HEAD with another JDK."""
+        for jdks in (("25", "27"), ("27", "25")):
+            with self.subTest(jdks=jdks):
+                output = self.rerun_failed_steps(jdks=jdks)
+                self.assertIn("so this does not run Claude", output)
+
+    def test_no_success_with_other_jdk(self) -> None:
+        """Claude Code runs unless the same script succeeds on HEAD with another JDK."""
+        for jdks, jdk_25_commands in ((("27",), "exit 0"), (("25", "27"), "exit 1")):
+            with self.subTest(jdks=jdks, jdk_25_commands=jdk_25_commands):
+                output = self.rerun_failed_steps(
+                    jdks=jdks, jdk_25_commands=jdk_25_commands, expected_status=9
+                )
+                self.assertNotIn("does not run Claude", output)
+
+    def test_other_failure_on_head(self) -> None:
+        """Claude Code runs if the script's output shows a failure other than the missing JDK's."""
+        error = "src/A.java:12: error: cannot find symbol"
+        other = gradle_failure("> Compilation failed; see the compiler output below.")
+        for commands in (
+            f"{self.JDK_27_COMMANDS}\necho '{error}'",
+            f"echo '{error}'\n{self.JDK_27_COMMANDS}",
+            f"{self.JDK_27_COMMANDS}\ncat <<'EOF'\n{other}EOF",
+        ):
+            with self.subTest(commands=commands):
+                output = self.rerun_failed_steps(commands, expected_status=9)
+                self.assertNotIn("does not run Claude", output)
+
+    def test_circleci_log(self) -> None:
+        """Claude Code runs if the CircleCI log is unavailable or shows another failure."""
+        for circleci_log in ("", f"FAILED: test-foo.sh\n{self.CI_LOG}"):
+            with self.subTest(circleci_log=circleci_log):
+                output = self.rerun_failed_steps(circleci_log=circleci_log, expected_status=9)
+                self.assertNotIn("does not run Claude", output)
+
+    def test_unformatted_prs(self) -> None:
+        """The function names each pull request that has the contents that failed the check."""
+        prs = (self.UNFORMATTED, "throw new Error();", "other", self.UNFORMATTED)
+        # The second case is that every script succeeds.
+        for jdk_27_commands in (self.JDK_27_COMMANDS, "exit 0"):
+            with self.subTest(jdk_27_commands=jdk_27_commands):
+                output = self.rerun_failed_steps(jdk_27_commands, prs=prs)
+                self.assertIn("need the fix too:\n  a/src/A.java: #1, #4\n", output)
+
+    def test_no_unformatted_prs(self) -> None:
+        """The function names no pull request if none has the contents that failed the check."""
+        for prs in ((), ("throw new Error();",)):
+            with self.subTest(prs=prs):
+                self.assertNotIn("need the fix too", self.rerun_failed_steps(prs=prs))
+
+    def test_spotless_violation_files(self) -> None:
+        """The function prints each file's path relative to the top-level directory."""
+        violations = (
+            "> The following files had format violations:\n"
+            "      src/A.java\n"
+            "          @@ -1 +1 @@\n"
+            "          -int  i;\n"
+            "      src/B.java\n"
+            "          @@ -1 +1 @@\n"
+            "  Run './gradlew spotlessApply' to fix all violations."
+        )
+        program = function_definition("spotless_violation_files") + 'spotless_violation_files "$1"'
+        for task, directory in ((":spotlessJavaCheck", ""), (":a:b:spotlessJavaCheck", "a/b/")):
+            with self.subTest(task=task), tempfile.TemporaryDirectory() as temporary_directory:
+                file = Path(temporary_directory) / "log.txt"
+                file.write_text(gradle_failure(violations).replace(":a:b", task), encoding="utf-8")
+                self.assertEqual(
+                    [f"{directory}src/A.java", f"{directory}src/B.java"], run_bash(program, file)
+                )
+
+
 class IsolateMavenRepositoryTest(unittest.TestCase):
     """Tests of isolate_maven_repository and of unresolved_local_artifact."""
 
