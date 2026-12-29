@@ -224,15 +224,19 @@
 #    the changes of hooks and they fix every failure (see "Committing the changes of
 #    hooks" below), unless the merge corrected Randoop's coverage goals (see "Coverage
 #    goals" below), or unless HEAD fixes every failure that is not transient.  The last is
-#    the case if `rerun-failed-ci` reports only formatting failures as not transient, those
-#    formatting checks succeed on HEAD, and for each script that fails, its output shows
-#    that this machine lacks a program or a JDK, as described below, and its job has no other
-#    failed step.  Then this exits, and you can run this command again after the new CI run
-#    finishes.
+#    the case if all of these hold:
+#     * `rerun-failed-ci` reports only formatting failures as not transient, and it examined
+#       every failed job.
+#     * Those formatting checks succeed on HEAD.
+#     * The output of each script that fails ends with a failure that occurred because this
+#       machine lacks a program or a JDK, as described below.
+#     * Each job that ran such a script is a GitHub Actions job that has no other failed step
+#       and whose log shows no other failure.
+#    Then this exits, and you can run this command again after the new CI run finishes.
 #    It gives Claude Code each script that failed, the end of each one's output, and the
 #    file that holds each one's whole output.  If this ran the Gradle tasks of the
-#    formatting checks and they succeeded, it tells Claude Code that the formatting
-#    failures do not recur on HEAD.  The end of the output omits each line of
+#    formatting checks and they succeeded, it tells Claude Code that the failures of those
+#    tasks do not recur on HEAD.  The end of the output omits each line of
 #    nested shell tracing except the last 10; such a line starts with "++ ", "+++ ", and
 #    so on, as in "++ local verbose=" from a file that a script under `set -o xtrace`
 #    sources, and such lines can fill the whole end of the output and push the error
@@ -4710,6 +4714,68 @@ ci_failure_lines() {
   return "$status"
 }
 
+# Returns 0 if ci_log_shows_only_task_failures returns 0, for the Gradle tasks
+# $formatting_tasks, for each CI job that ran a script that failed on HEAD.  Returns 1
+# otherwise, or if the URL of no such job is known for some script.
+# `rerun-failed-ci` reports only one failed Gradle task of a job, so its report does not show
+# this.
+ci_logs_show_only_formatting_failures() {
+  # rerun_failed_steps, which calls this, sets failure_steps, failure_job_urls, and
+  # formatting_tasks.
+  local i url urls
+  for i in "${!failure_steps[@]}"; do
+    read -r -a urls <<< "${failure_job_urls[i]}"
+    [ "${#urls[@]}" -gt 0 ] || return 1
+    for url in "${urls[@]}"; do
+      ci_log_shows_only_task_failures "$url" "${failure_steps[i]}" "$formatting_tasks" \
+        "$tmp_dir/ci-log-of-formatting-failure.txt" || return 1
+    done
+  done
+}
+
+# Returns 0 if the log of step $2 of the CI job whose URL is $1 shows that some Gradle task
+# in $3 failed, and shows no other failure.  $3 is a space-separated list of formatting
+# tasks, such as ":framework:spotlessJavaCheck :checker:spotlessJavaCheck".  This writes
+# the log to file $4, as ci_failure_lines does.  Another failure is any of these:
+#  * the failure of a Gradle task that is not in $3;
+#  * a Gradle failure that is not the failure of a task; and
+#  * any other line that failure_lines_before_end prints, except a line in Spotless's list
+#    of format violations, which quotes source code.
+# Returns 1 otherwise, as when $1 is not the URL of a GitHub Actions job or `gh` cannot
+# read the job's log.
+ci_log_shows_only_task_failures() {
+  # If ci_failure_lines returns status 3, it writes no file.
+  ci_failure_lines "$1" "$2" 1 1 "$4" > /dev/null
+  [ "$?" -ne 3 ] || return 1
+  # The lines of the log that do not belong to Gradle's report of the failure of a task in
+  # $3.
+  local other_lines_file=$4.other
+  LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$4" \
+    | LC_ALL=C awk -v tasks=" $3 " '
+      function permitted(task) { return index(tasks, " " task " ") > 0 }
+      in_violations {
+        if ($0 ~ /^[[:space:]]*Run .*spotlessApply.* to fix /) { in_violations = 0 }
+        next
+      }
+      /The following files had format violations:$/ { in_violations = 1; next }
+      /^\* What went wrong:/ { expect_task = 1; next }
+      expect_task {
+        expect_task = 0
+        # "Execution failed for task" is followed by the task in single quotes.
+        split($0, parts, "\047")
+        if ($0 ~ /^Execution failed for task / && permitted(parts[2])) { found = 1 } else { other = 1 }
+        next
+      }
+      /^> Task [^ ]+ FAILED$/ { if (!permitted($3)) { other = 1 }; next }
+      /^FAILURE: Build (failed with an exception|completed with [0-9]+ failures)\.$/ { next }
+      /^BUILD FAILED in / { next }
+      { print }
+      END { exit (found && !other && !in_violations && !expect_task) ? 0 : 1 }
+    ' > "$other_lines_file" || return 1
+  [ -z "$(failure_lines_before_end "$other_lines_file" \
+    "$(($(wc -l < "$other_lines_file") + 1))" 1 300)" ]
+}
+
 # Deletes each jtreg work directory of the working copy, which is a directory named
 # "jtreg" in a "build" directory, such as "checker/build/jtreg", at most 4 levels below
 # the top-level directory of the working copy and that git ignores, and prints the name
@@ -5644,6 +5710,30 @@ missing_jdk_line() {
   ' "$1")
   [ -n "$line" ] || return 1
   printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
+}
+
+# Matches a line that can follow the report of a failure in a command's output and that
+# reports no other failure:  a blank line; a line in which `make` reports that a command
+# failed or that it leaves a directory, as in "make: *** [Makefile:2: a] Error 127"; or a
+# line that Gradle prints after "BUILD FAILED", as in "31 actionable tasks: 5 executed, 26
+# up-to-date" or "Configuration cache entry stored."
+after_failure_re='^[[:space:]]*$|^g?make(\[[0-9]+\])?: (\*\*\* |Leaving directory )|^[0-9]+ actionable tasks?: |^Configuration cache entry '
+
+# Returns 0 if file $1, the output of a command that failed, ends with a failure that
+# occurred because this machine lacks a program or a JDK.  That is, the last line of file $1
+# that after_failure_re does not match is one that missing_program_re matches, or it is the
+# line "BUILD FAILED" of a Gradle build, and gradle_missing_program_line or missing_jdk_line
+# recognizes the cause.  Then no later command reported another failure.  Returns 1
+# otherwise, as when a command tolerated a missing program and then failed for another
+# reason.
+ends_with_missing_software() {
+  local line
+  line=$(grep -v -E -e "$after_failure_re" -- "$1" | tail -n 1)
+  if [[ $line == "BUILD FAILED"* ]]; then
+    [ -n "$(gradle_missing_program_line "$1")" ] || missing_jdk_line "$1" > /dev/null
+  else
+    [ -n "$line" ] && grep -q -E -e "$missing_program_re" <<< "$line"
+  fi
 }
 
 # The start of a Python program that reads a CI step's script and the scripts of the
@@ -6975,9 +7065,9 @@ declare -A rerun_failure_properties=()
 # coverage_goals_corrected returns 0 and each script that fails does so because this
 # machine lacks a program and the Gradle task that run_failed_task_instead runs succeeds.
 # It likewise exits with status 0 if `rerun-failed-ci` reports only failures of formatting
-# checks as not transient, those checks succeed on HEAD, and for each script that fails, its
-# output shows that this machine lacks a program or a JDK and its job has no other failed
-# step.
+# checks as not transient, report_is_incomplete returns 1, those checks succeed on HEAD, and
+# for each script that fails, each_job_has_one_failed_step and ends_with_missing_software
+# return 0 and the logs of its CI jobs show no other failure.
 # Otherwise, if some script fails, if some
 # job's formatting check failed and this did not run those Gradle tasks, or if this does
 # not rerun some failed step for another reason, sets rerun_steps_context.  If a script
@@ -7305,9 +7395,11 @@ If no failure recurs, change no code."
   # The number of scripts that failed because this machine lacks a program, and in place of
   # which a Gradle task succeeded.
   local task_succeeded_count=0
-  # The number of scripts for which missing_software is true and each_job_has_one_failed_step
-  # returns 0.
+  # The number of scripts for which missing_software is true and both
+  # each_job_has_one_failed_step and ends_with_missing_software return 0.
   local missing_software_count=0
+  # True if missing_software is true for some script.
+  local some_missing_software=false
   # The number of scripts that this did not run, because the Gradle task that failed in CI
   # failed on HEAD with the same error.
   local task_first_count=0
@@ -7532,9 +7624,11 @@ failed although its exit status is 0."
       && { [ -z "$missing_program_task_output" ] \
         || [ "$missing_program_task_succeeded" = true ]; }; then
       missing_software=true
+      some_missing_software=true
       # `rerun-failed-ci` reports about a job, not about a step.  So if the job has another
       # failed step, the report might not show why this step failed in CI.
-      if each_job_has_one_failed_step "$step_json"; then
+      if each_job_has_one_failed_step "$step_json" \
+        && ends_with_missing_software "$step_output_file"; then
         missing_software_count=$((missing_software_count + 1))
       fi
     fi
@@ -7599,11 +7693,14 @@ holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}")
   fi
   # If formatting_steps is nonempty but this did not run the Gradle formatting tasks, then
   # some formatting failure might recur on HEAD.  If one of those tasks or a hook failed, then
-  # missing_software_count is less than failure_count.
+  # missing_software_count is less than failure_count.  The test of the CI logs is last
+  # because it reads them from GitHub.
   if [ "$failure_count" -gt 0 ] && [ "$missing_software_count" -eq "$failure_count" ] \
     && { [ -z "$formatting_steps" ] || [ "$formatting_tasks_ran" = true ]; } \
     && [ -z "$pull_upstream_context" ] \
-    && each_failure_satisfies reports_only_formatting_failure; then
+    && each_failure_satisfies reports_only_fixed_formatting_failure \
+    && ! report_is_incomplete \
+    && ci_logs_show_only_formatting_failures; then
     echo "$PROGRAM: the only failures that are not transient are of formatting checks, which succeed on HEAD, and the output of each script that failed on HEAD shows that this machine lacks a program or a JDK, so this does not run Claude." >&2
     echo "Run $PROGRAM again after the CI finishes, to fix any failure that the formatting failures hid." >&2
     exit 0
@@ -7729,15 +7826,19 @@ $(output_end_without_nested_trace "${failure_output_files[i]}" 100 | tail -c "$e
 Each other script that \`fix-ci\` reran succeeded on HEAD."
     fi
     # If the Gradle formatting tasks succeeded and no other script that can check
-    # formatting failed, tell Claude Code that the formatting failures do not recur, so
-    # that it does not investigate them.
+    # formatting failed, tell Claude Code that the failures of those tasks do not recur,
+    # so that it does not investigate them.
     if [ "$formatting_tasks_ran" = true ] && [ "$formatting_tasks_failed" = false ] \
       && [ "$other_formatting_failed" = false ]; then
       others+="
 
-\`./gradlew $formatting_tasks\` succeeded on HEAD, so the Gradle formatting tasks that \
-failed in CI do not fail on HEAD:  do not investigate those failures, and do not \
-reformat any file to fix them."
+\`./gradlew $formatting_tasks\` succeeded on HEAD, so do not investigate the failures of \
+those tasks in CI, and do not reformat any file to fix them."
+      if [ "$some_missing_software" = true ]; then
+        others+="  However, \`rerun-failed-ci\` names only one failed Gradle task of each \
+job, so another formatting task might have failed in CI too, and a script that failed for \
+lack of software might not have run that task on HEAD."
+      fi
     fi
     local task_first_note=""
     if [ "$task_first_count" -gt 0 ]; then
@@ -10461,6 +10562,43 @@ reports_only_formatting_failure() {
     return 1
   fi
   return 0
+}
+
+# Returns 0 if LINE, a line of the output of `rerun-failed-ci` that not_transient_line_re
+# matches, reports only a failed formatting check, as reports_only_formatting_failure
+# defines it, and either LINE names no failed hook of prek or pre-commit, as "; failed
+# hooks: shellcheck" does, or rerun_fixed_job returns 0 for the job.  The Gradle formatting
+# tasks do not run the hooks, so their success does not show that the hooks succeed.
+# Returns 1 otherwise.
+reports_only_fixed_formatting_failure() {
+  local line=$1 job
+  reports_only_formatting_failure "$line" || return 1
+  if [[ $line == *"; failed hooks: "* ]]; then
+    # The job's name, such as "prek" in "  prek: not transient; ...".
+    job=${line#"  "}
+    job=${job%%: not transient*}
+    job=${job%%: timed out, not transient*}
+    rerun_fixed_job "$job"
+  fi
+}
+
+# Matches a line of the output of `rerun-failed-ci` that shows that some job might need a fix
+# although no line that not_transient_line_re matches reports that job:
+#  * a warning, as in "rerun-failed-ci: cannot read the log of CircleCI job test ...";
+#  * a check that `rerun-failed-ci` does not support, as in "Travis: skipping a check from
+#    an unsupported CI service: https://...";
+#  * "  Its status is unauthorized.", about a CircleCI workflow; or
+#  * a conclusion about a job that has been run the maximum number of times, as in "  Each of
+#    the 3 counted runs of test failed in the same way, so the failure probably recurs on
+#    every run and is not transient." or "  Each of the 2 counted runs of test failed for a
+#    reason that is not transient, so test probably needs a fix."
+incomplete_report_re='^rerun-failed-ci: |: skipping a check from an unsupported CI service: |^  Its status is unauthorized\.$|^  Each of the [0-9]+ counted runs of .* (so the failure probably recurs on every run and is not transient\.$|failed for a reason that is not transient, )'
+
+# Returns 0 if the output of `rerun-failed-ci`, $rerun_output, shows that some job might need
+# a fix although no line that not_transient_line_re matches reports that job.  Returns 1
+# otherwise.
+report_is_incomplete() {
+  grep -q -E -e "$incomplete_report_re" <<< "$rerun_output"
 }
 
 # Returns 0 if LINE, a line of the output of `rerun-failed-ci` that not_transient_line_re
