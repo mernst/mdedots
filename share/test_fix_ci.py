@@ -5463,6 +5463,12 @@ class ContinuedScriptTest(unittest.TestCase):
     UNFORMATTED = "throw new Error( );"
     """The contents of file a/src/A.java in the commit that the CI tested."""
 
+    MERGE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+    """The merge commit that each GitHub Actions job tests if it does not test the head commit.
+
+    The repository lacks this commit.
+    """
+
     CIRCLECI_URL = "https://app.circleci.com/pipelines/gh/ORG/REPO/7/workflows/ab-12/jobs"
     """The URL of a CircleCI job, without the job's number."""
 
@@ -5482,6 +5488,8 @@ class ContinuedScriptTest(unittest.TestCase):
         jdks: tuple[str, ...] = ("25", "27"),
         circleci_log: str = CI_LOG,
         prs: tuple[str, ...] = (),
+        head_contents: str = UNFORMATTED,
+        checkout_logged: bool = True,
         expected_status: int = 0,
     ) -> str:
         """Run rerun_failed_steps for GitHub Actions jobs and for a CircleCI job "jdk27".
@@ -5495,6 +5503,11 @@ class ContinuedScriptTest(unittest.TestCase):
                 provide it
             prs: the contents of file a/src/A.java in each other open pull request, whose numbers
                 are 1, 2, and so forth
+            head_contents: the contents of file a/src/A.java in the pull request's head commit when
+                the CI ran.  If they are not UNFORMATTED, each GitHub Actions job tests
+                MERGE_COMMIT, in which the file's contents are UNFORMATTED.
+            checkout_logged: True if the log of each GitHub Actions job names the commit that the
+                job checked out
             expected_status: the exit status that this asserts:  9 if the function returns, so that
                 Claude Code runs, or 0 if the function exits
 
@@ -5552,7 +5565,8 @@ class ContinuedScriptTest(unittest.TestCase):
             for program in ("test.sh", "gradlew"):
                 (toplevel / program).chmod(0o755)
             git("init", "-q", "-b", "main")
-            tested = commit(self.UNFORMATTED)
+            tested = commit(head_contents)
+            checked_out = tested if head_contents == self.UNFORMATTED else self.MERGE_COMMIT
             pr_heads = []
             for contents in prs:
                 git("checkout", "-q", "--detach", tested)
@@ -5573,14 +5587,32 @@ class ContinuedScriptTest(unittest.TestCase):
                 ]
             )
             (directory / "ci-log.txt").write_text(github_log("Run", self.CI_LOG), encoding="utf-8")
+            time = "2026-12-28T01:02:03.4567890Z"
+            checkout_log = (
+                f"{time} [command]/usr/bin/git log -1 --format=%H\n{time} {checked_out}\n"
+            )
+            (directory / "whole-log.txt").write_text(
+                f"{time} Start\n{checkout_log if checkout_logged else ''}", encoding="utf-8"
+            )
+            # The file whose hash the GitHub API reports for MERGE_COMMIT.
+            write_files(directory, {"merged.java": self.UNFORMATTED})
             # CircleCI ends each line with a carriage return and a newline.
             (directory / "circleci-log.txt").write_text(
                 circleci_log.replace("\n", "\r\n"), encoding="utf-8", newline=""
             )
             open_prs = "".join(f"{i} {oid} true main\n" for i, oid in enumerate(pr_heads, 1))
             (directory / "prs.txt").write_text(open_prs, encoding="utf-8")
-            setup = """
-                gh() { [ "$1 $2" = "run view" ] && cat "$tmp_dir/ci-log.txt"; }
+            setup = f"merge_commit={self.MERGE_COMMIT}\n"
+            setup += """
+                gh() {
+                  case "$*" in
+                    "run view "*) cat "$tmp_dir/ci-log.txt" ;;
+                    "api "*"repos/ORG/REPO/actions/jobs/"*"/logs") cat "$tmp_dir/whole-log.txt" ;;
+                    "api repos/ORG/REPO/contents/a/src/A.java?ref=$merge_commit --jq .sha")
+                      git hash-object "$tmp_dir/merged.java" ;;
+                    *) return 1 ;;
+                  esac
+                }
                 curl() {
                   case "${@: -1}" in
                     */api/v1.1/project/gh/ORG/REPO/127)
@@ -5618,10 +5650,15 @@ class ContinuedScriptTest(unittest.TestCase):
         """Claude Code runs if the script's output shows a failure other than the missing JDK's."""
         error = "src/A.java:12: error: cannot find symbol"
         other = gradle_failure("> Compilation failed; see the compiler output below.")
+        unterminated = re.sub(r"(?m)^BUILD FAILED in .*\n", "", self.JDK_27_COMMANDS)
+        self.assertNotEqual(self.JDK_27_COMMANDS, unterminated)
         for commands in (
             f"{self.JDK_27_COMMANDS}\necho '{error}'",
             f"echo '{error}'\n{self.JDK_27_COMMANDS}",
             f"{self.JDK_27_COMMANDS}\ncat <<'EOF'\n{other}EOF",
+            # The report of the missing JDK lacks its last line, "BUILD FAILED in ...".
+            f"{unterminated}\necho '{error}'",
+            f"{unterminated}\necho '{error}'\n{self.JDK_27_COMMANDS}",
         ):
             with self.subTest(commands=commands):
                 output = self.rerun_failed_steps(commands, expected_status=9)
@@ -5648,6 +5685,24 @@ class ContinuedScriptTest(unittest.TestCase):
         for prs in ((), ("throw new Error();",)):
             with self.subTest(prs=prs):
                 self.assertNotIn("need the fix too", self.rerun_failed_steps(prs=prs))
+
+    def test_unformatted_prs_of_merge_commit(self) -> None:
+        """The function uses the contents in the merge commit that a GitHub Actions job tested."""
+        head_contents = "throw new Exception();"
+        output = self.rerun_failed_steps(
+            "exit 0",
+            circleci_log="",
+            prs=(head_contents, self.UNFORMATTED),
+            head_contents=head_contents,
+        )
+        self.assertIn("need the fix too:\n  a/src/A.java: #2\n", output)
+
+    def test_unknown_checkout(self) -> None:
+        """The function names no pull request if no log names the commit that the job tested."""
+        output = self.rerun_failed_steps(
+            "exit 0", circleci_log="", prs=(self.UNFORMATTED,), checkout_logged=False
+        )
+        self.assertNotIn("need the fix too", output)
 
     def test_spotless_violation_files(self) -> None:
         """The function prints each file's path relative to the top-level directory."""

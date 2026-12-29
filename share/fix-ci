@@ -2346,6 +2346,24 @@ github_job_log() {
   printf '%s\n' "$log"
 }
 
+# Prints the full hash of the commit that the GitHub Actions job at URL $1 checked out, which
+# for a run of a pull request is usually a merge of the pull request's head commit into its
+# base branch, though GitHub and `rerun-failed-ci` name the head commit.  The hash is the
+# first one that the action `actions/checkout` wrote to the job's log.  Prints nothing and
+# returns a nonzero status if $1 is not the URL of a GitHub Actions job, if `gh` cannot read
+# the job's whole log, or if the log contains no such hash.
+github_job_commit() {
+  [[ $1 =~ $GITHUB_JOB_URL_RE ]] || return 1
+  # The hash is on the line after the command that prints it, "/usr/bin/git log -1
+  # --format=%H".  Some versions of the action put quotation marks around the hash.
+  gh api --allow-escape-sequences \
+    "repos/${BASH_REMATCH[1]}/actions/jobs/${BASH_REMATCH[3]}/logs" 2> /dev/null \
+    | sed -n -E '/\[command\].*git.* log -1 --format=/{
+        n
+        s/^(.*[^0-9a-f])?([0-9a-f]{40})[^0-9a-f]*$/\2/p
+      }' | head -n 1 | grep .
+}
+
 # Returns 0 if the log of the GitHub Actions job at URL $2 shows an error that $3, the
 # output of failed_lines, gives for job $1:  a line of the log contains the same file name,
 # possibly after a directory, any line number, and the same message, ignoring trailing
@@ -4875,34 +4893,62 @@ spotless_violation_files() {
   '
 }
 
+# Prints the hash of the blob that holds the contents of file $2, such as "src/A.java", in
+# commit $1, a hash.  If this repository lacks the commit, as it usually lacks the merge commit
+# that a GitHub Actions job tested, this asks GitHub for the hash of the blob in the repository
+# of the GitHub Actions job at URL $3.  Prints nothing and returns a nonzero status if the
+# commit has no such file, or if this repository lacks the commit and GitHub does not provide
+# the hash of the blob.
+blob_in_ci_commit() {
+  local blob
+  if git cat-file -e "$1^{commit}" 2> /dev/null; then
+    git rev-parse -q --verify "$1:$2" 2> /dev/null
+    return
+  fi
+  [[ $3 =~ $GITHUB_JOB_URL_RE ]] || return 1
+  # When `gh api` fails, it can print the error response.
+  blob=$(gh api "repos/${BASH_REMATCH[1]}/contents/$2?ref=$1" --jq .sha 2> /dev/null) || return 1
+  printf '%s\n' "$blob"
+}
+
 # Reports on standard error each other open pull request whose head commit has a file with
 # the same contents as the file that failed a formatting check in CI, if HEAD has other
 # contents.  The formatting check fails for that pull request too.  File $1 holds the failed
 # steps with the keys "formatting" and "hook", as rerun_failed_steps computes them.  The files
-# are those that Spotless or the hooks of prek or pre-commit name in the CI logs.  Prints
-# nothing if there is no such pull request.
+# are those that Spotless or the hooks of prek or pre-commit name in the CI logs.  This omits a
+# file if it cannot determine the contents that the CI tested.  Prints nothing if there is no
+# such pull request.
 report_unformatted_prs() {
-  local url step hook file tested blob files="" prs number oid numbers report=""
+  local url step hook file files reported_commit commit blob prs number oid numbers report=""
   local log_file=$tmp_dir/ci-log-of-unformatted-files.txt
+  # Each index is a file and the hash of the blob that holds the contents that failed the
+  # check, separated by a tab.  Two jobs can test different contents of a file, as when one
+  # tests a merge commit and the other tests the pull request's head commit.
   local -A blobs=()
   local -a missing=()
-  # The commit that the CI tested, which ends the line that names a job's workflow.
-  tested=$(sed -n -E 's/^[^ ].* \(commit ([0-9a-f]+)\)$/\1/p' <<< "$rerun_output" | head -n 1)
+  # The commit that ends the line that names a job's workflow, which is the one that a CircleCI
+  # job tested.  A GitHub Actions job might have tested a merge of that commit.
+  reported_commit=$(sed -n -E 's/^[^ ].* \(commit ([0-9a-f]+)\)$/\1/p' <<< "$rerun_output" | head -n 1)
   while IFS=$'\t' read -r url hook step; do
+    files=""
     if [ "$hook" = true ]; then
-      files+=$(ci_log_diff_files "$url")$'\n'
+      files=$(ci_log_diff_files "$url")
     elif save_step_log "$url" "$step" "$log_file"; then
-      files+=$(spotless_violation_files "$log_file")$'\n'
+      files=$(spotless_violation_files "$log_file")
     fi
+    [ -n "$files" ] || continue
+    commit=$reported_commit
+    if [[ $url =~ $GITHUB_JOB_URL_RE ]]; then
+      commit=$(github_job_commit "$url") || continue
+    fi
+    while IFS= read -r file; do
+      if blob=$(blob_in_ci_commit "$commit" "$file" "$url") \
+        && [ "$blob" != "$(git rev-parse -q --verify "HEAD:$file" 2> /dev/null)" ]; then
+        blobs[$file$'\t'$blob]=true
+      fi
+    done <<< "$files"
   done < <(jq -r '.[] | select(.url != null and (.formatting == "failed" or .hook == true))
     | [.url, .hook == true, .step // ""] | @tsv' "$1")
-  while IFS= read -r file; do
-    if [ -n "$file" ] \
-      && blob=$(git rev-parse -q --verify "$tested:$file" 2> /dev/null) \
-      && [ "$blob" != "$(git rev-parse -q --verify "HEAD:$file" 2> /dev/null)" ]; then
-      blobs[$file]=$blob
-    fi
-  done <<< "$files"
   if [ "${#blobs[@]}" -eq 0 ]; then
     return 0
   fi
@@ -4922,11 +4968,11 @@ report_unformatted_prs() {
       "$pr_base_url" "${missing[@]}" 2> /dev/null; then
     echo "$PROGRAM: the head commits of some open pull requests could not be fetched, so this might not name every pull request that has a file whose formatting HEAD fixes." >&2
   fi
-  while IFS= read -r file; do
+  while IFS=$'\t' read -r file blob; do
     numbers=""
     while read -r number oid _; do
       if [ -n "$oid" ] \
-        && [ "$(git rev-parse -q --verify "$oid:$file" 2> /dev/null)" = "${blobs[$file]}" ]; then
+        && [ "$(git rev-parse -q --verify "$oid:$file" 2> /dev/null)" = "$blob" ]; then
         numbers+="${numbers:+, }#$number"
       fi
     done <<< "$prs"
@@ -5905,15 +5951,18 @@ ends_with_missing_software() {
 # returns 0 for file $1, and failure_lines_before_end prints no line of it outside Gradle's
 # reports of those failures.  Unlike ends_with_missing_software, this permits the command to
 # go on after such a failure.  This does not show that the command had no other failure,
-# because the command can write the output of a build to a file.  Returns 1 otherwise.
+# because the command can write the output of a build to a file.  Returns 1 otherwise, as when
+# one of those reports lacks its last line, "BUILD FAILED in ...", so that this cannot
+# distinguish the report from the output that follows it.
 shows_only_missing_jdk() {
   missing_jdk_line "$1" > /dev/null || return 1
   local other_lines_file=$1.other
   LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$1" | LC_ALL=C awk '
-    /^FAILURE: Build / { in_report = 1 }
+    /^FAILURE: Build / { if (in_report) { unterminated = 1 }; in_report = 1 }
     !in_report && !/^> Task [^ ]+ FAILED$/ { print }
     /^BUILD FAILED in / { in_report = 0 }
-  ' > "$other_lines_file"
+    END { exit (in_report || unterminated) ? 1 : 0 }
+  ' > "$other_lines_file" || return 1
   [ -z "$(failure_lines_before_end "$other_lines_file" \
     "$(($(wc -l < "$other_lines_file") + 1))" 1 300)" ]
 }
