@@ -955,6 +955,139 @@ class StepAssignmentsTest(unittest.TestCase):
                 )
 
 
+TESTED_TREE_STUBS = """
+curl() {
+  local url
+  for url in "$@"; do :; done
+  jq -e --arg url "$url" '.[$url] // empty' <<< "$BUILDS"
+}
+gh() {
+  jq -e -r --arg path "$2" '.[$path] // empty' <<< "$TREES"
+}
+"""
+"""Shell functions that replace the programs `curl` and `gh`.
+
+The environment variables BUILDS and TREES hold JSON objects that map the URL that `curl` reads to
+the response, and the path that `gh api` reads to the tree that `--jq .tree.sha` selects.
+"""
+
+
+class TestedTreeTest(unittest.TestCase):
+    """Tests of set_tested_tree_note."""
+
+    BUILD = "https://dev.azure.com/org/project/_build/results?buildId=12345"
+    """The URL of the build that `rerun-failed-ci` reports."""
+
+    MERGE = "e933d2745f0977357842ad8e548b1b7f5f01ebca"
+    """The commit that the build tested."""
+
+    def setUp(self):
+        """Create a repository that has one commit."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repository = Path(directory.name)
+        self.git("init", "--quiet")
+        (self.repository / "a.txt").write_text("a\n", encoding="utf-8")
+        self.git("add", "a.txt")
+        identity = ("-c", "user.name=Test", "-c", "user.email=test@example.com")
+        self.git(*identity, "commit", "--quiet", "--no-verify", "-m", "Initial commit")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+
+    def git(self, *args: str) -> str:
+        """Return what a git command prints in the repository.
+
+        Args:
+            args: the arguments of `git`
+
+        Returns:
+            standard output, without the whitespace at its end
+        """
+        return subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip()
+
+    def note(
+        self, tree: str | None, header: str | None = None, repository_type: str = "GitHub"
+    ) -> str:
+        """Return the note that set_tested_tree_note sets.
+
+        Args:
+            tree: the tree of the commit that the build tested, or None if GitHub does not provide
+                the commit
+            header: the line of the output of `rerun-failed-ci` that names the build, or None for a
+                line about an Azure Pipelines build
+            repository_type: the type of the repository that the build tested
+
+        Returns:
+            the value of tested_tree_note
+        """
+        if header is None:
+            header = f"Azure Pipelines build org.repo: {self.BUILD} (commit b39da6e28)"
+        build = {
+            "sourceVersion": self.MERGE,
+            "repository": {"id": "org/repo", "type": repository_type},
+        }
+        api_url = "https://dev.azure.com/org/project/_apis/build/builds/12345?api-version=7.0"
+        trees = {} if tree is None else {f"repos/org/repo/git/commits/{self.MERGE}": tree}
+        program = (
+            TESTED_TREE_STUBS
+            + function_definition("set_tested_tree_note")
+            + "BUILDS=$1 TREES=$2 rerun_output=$3 tested_tree_note=unset PROGRAM=fix-ci\n"
+            + "set_tested_tree_note 2> /dev/null\n"
+            + 'printf "%s" "$tested_tree_note"\n'
+        )
+        rerun_output = f"{header}\n  test_jdk11: not transient; error: x"
+        lines = run_bash(
+            program,
+            json.dumps({api_url: build}),
+            json.dumps(trees),
+            rerun_output,
+            cwd=self.repository,
+        )
+        return "\n".join(lines)
+
+    def test_same_tree(self):
+        """The note names the build and the commit that it tested."""
+        note = self.note(self.tree)
+        self.assertIn(self.BUILD, note)
+        self.assertIn(self.MERGE[:12], note)
+        self.assertIn("same files as HEAD", note)
+
+    def test_other_tree(self):
+        """There is no note if the build tested other files."""
+        self.assertEqual(self.note("0" * 40), "")
+
+    def test_unreadable_commit(self):
+        """There is no note if GitHub does not provide the commit."""
+        self.assertEqual(self.note(None), "")
+
+    def test_unreadable_build(self):
+        """There is no note if Azure Pipelines does not provide the build."""
+        header = f"Azure Pipelines build org.repo: {self.BUILD}6 (commit b39da6e28)"
+        self.assertEqual(self.note(self.tree, header=header), "")
+
+    def test_other_ci_service(self):
+        """There is no note about a build of another CI service."""
+        header = "CircleCI workflow build: https://app.circleci.com/workflow/a0 (commit b39da6e28)"
+        self.assertEqual(self.note(self.tree, header=header), "")
+
+    def test_repository_not_on_github(self):
+        """There is no note if the build tested a repository that is not on GitHub."""
+        self.assertEqual(self.note(self.tree, repository_type="TfsGit"), "")
+
+    def test_prompt(self):
+        """The text about the rerun of the failed steps contains the note."""
+        definition = function_definition("rerun_failed_steps").replace("\\\n", "")
+        self.assertIn("rerun no job.${merge_changes_note}${tested_tree_note}", definition)
+        self.assertIn("set_tested_tree_note\n", function_definition("pull_upstream"))
+
+
 class DefaultBranchFailureTest(unittest.TestCase):
     """Tests of the functions that handle a failure that also occurs on the default branch."""
 
