@@ -4340,11 +4340,12 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("run Gradle with `-PjdkTestVersion=17`, and do not set JAVA_HOME", output)
 
     def test_not_run_job_and_fix_without_run_time_effect(self):
-        """The prompt says to push a fix that has no run-time effect before checking other jobs."""
+        """The prompt says to defer other jobs' tests if a fix has no run-time effect."""
         output = self.run_with_job_not_run("apply plugin: 'java'")
         self.assertIn("Before you push a fix, check the fix in the configuration", output)
         self.assertIn("Exception:  if your fix changes only comments, formatting, or", output)
-        self.assertIn("push as soon as each check that failed in CI passes", output)
+        self.assertIn("before you push, run only the quick checks", output)
+        self.assertIn("tests, which can take hours, after you push.", output)
 
     def test_not_run_job_with_missing_jdk(self):
         """The prompt names each JDK that `fix-ci` does not find and a job that did not run uses."""

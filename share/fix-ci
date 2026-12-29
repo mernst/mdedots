@@ -850,10 +850,11 @@
 #
 # If some CI jobs did not run, because a job that they require failed, this tells Claude
 # Code to check a fix in the configuration of each such job, such as each JDK version,
-# before it pushes the fix.  Those checks can take hours, so this tells Claude Code to push
-# first if the fix changes only comments, formatting, or annotations that have no effect at
-# run time, such as `@SuppressWarnings`, because such a fix cannot change the result of a
-# test.  If a Gradle build script of the repository mentions the Gradle property `jdkTestVersion`,
+# before it pushes the fix.  If the fix changes only comments, formatting, or annotations
+# that have no effect at run time, such as `@SuppressWarnings`, then this tells Claude Code
+# to run only the quick checks, such as compilation, before the push, and to run the tests,
+# which can take hours, after the push.
+# If a Gradle build script of the repository mentions the Gradle property `jdkTestVersion`,
 # this also tells Claude Code to select the JDK that runs the tests with that property
 # rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
@@ -10316,10 +10317,9 @@ another JDK version.  Before you push a fix, check the fix in the configuration 
 job that did not run, such as each JDK version, when this machine can run it.  \
 Otherwise, the push can reveal a new failure of such a job and require another round of \
 CI.  Exception:  if your fix changes only comments, formatting, or annotations that have \
-no effect at run time, such as \`@SuppressWarnings\`, then the fix cannot change the \
-result of a test.  In that case, push as soon as each check that failed in CI passes on \
-this machine, and check those configurations after you push, because the pull request's \
-other changes can make such a job fail."
+no effect at run time, such as \`@SuppressWarnings\`, then before you push, run only the \
+quick checks, such as compilation, lint, and Javadoc, in those configurations.  Run their \
+tests, which can take hours, after you push."
     if [ -n "$blocked_context" ]; then
       # On a blocked pull request, `cancel-blocked-ci` cancels jobs, and a "Not run"
       # line names a cancelled job as one that did not succeed.
