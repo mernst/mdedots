@@ -113,7 +113,9 @@
 # commit of the new commits differ from those in git's automatic merge of the commit's
 # parents, as when a commit hook reformatted the file, because neither parent's history
 # shows such a change, which can be what fixes the CI failure.  It gives the list to Claude
-# Code too.  If that branch cannot be read after
+# Code too.  This also tells Claude Code which Azure Pipelines builds tested the same files as
+# HEAD, as when CI tested the merge that `git-pull-upstream` then made, because the results of
+# those builds apply to that commit.  If that branch cannot be read after
 # `git-pull-upstream` runs, this exits with a failure status, without running Claude
 # Code.  If `git-pull-upstream` fails, as when the working copy has uncommitted changes, or when
 # the merge conflicts or the build fails and the AI agent that `git-pull-upstream` asks
@@ -4396,6 +4398,59 @@ merge_commit_changes() {
 # `git-pull-upstream` pushed, or the empty string if it printed nothing.
 merge_changes_note=""
 
+# Text for Claude Code that names each Azure Pipelines build that tested the same files as the
+# commit that was HEAD when set_tested_tree_note ran, or the empty string if
+# set_tested_tree_note found none.
+tested_tree_note=""
+
+# Sets tested_tree_note to name each Azure Pipelines build in $rerun_output (the output of
+# `rerun-failed-ci`) that tested a commit whose tree is the tree of HEAD, or to the empty
+# string if there is none.  A build of a pull request tests a merge of the pull request's
+# head commit into the base branch, but `rerun-failed-ci` names only the head commit.  So,
+# after `git-pull-upstream` merges the base branch, the build might have tested exactly the
+# files of HEAD, though `rerun-failed-ci` names a different commit.  The note gives the hash
+# of HEAD rather than calling it "HEAD", because `fix-ci` can commit, as when it reformats,
+# before Claude Code reads the note.  This ignores a build if its repository is not on
+# GitHub, or if Azure Pipelines does not provide the build or GitHub does not provide the
+# commit that the build tested.
+set_tested_tree_note() {
+  tested_tree_note=""
+  local head head_tree line url json slug commit tree builds=""
+  local build_re='^Azure Pipelines build .*: ((https://dev\.azure\.com/[^/ ]+/[^/ ]+)/_build/results\?buildId=([0-9]+))( |$)'
+  head=$(git rev-parse -q --verify HEAD) || return 0
+  head_tree=$(git rev-parse -q --verify "$head^{tree}") || return 0
+  while IFS= read -r line; do
+    if ! [[ $line =~ $build_re ]]; then
+      continue
+    fi
+    url=${BASH_REMATCH[1]}
+    json=$(curl -sSf --max-time 60 \
+      "${BASH_REMATCH[2]}/_apis/build/builds/${BASH_REMATCH[3]}?api-version=7.0" 2> /dev/null) || continue
+    # The GitHub slug of the build's repository, such as "ORG/REPO", and the commit that the
+    # build tested, which is the merge commit for a build of a pull request.
+    read -r slug commit < <(jq -r 'select(.repository.type == "GitHub")
+      | "\(.repository.id) \(.sourceVersion)"' <<< "$json" 2> /dev/null) || continue
+    tree=$(gh api "repos/$slug/git/commits/$commit" --jq .tree.sha 2> /dev/null) || continue
+    if [ "$tree" = "$head_tree" ]; then
+      echo "$PROGRAM: $url tested commit ${commit:0:12}, which has the same files as HEAD." >&2
+      builds+="
+  $url (commit ${commit:0:12})"
+    fi
+  done <<< "$rerun_output"
+  if [ -n "$builds" ]; then
+    tested_tree_note="
+
+Each of these Azure Pipelines builds tested a commit that has the same files as commit \
+${head:0:12}, though \`rerun-failed-ci\` might name a different commit for the build:
+$builds
+
+So the result of each job of such a build applies to commit ${head:0:12}:  a job that passed, \
+such as one that uses a JDK that this machine lacks, passed on the files of that commit, and \
+the merge by \`git-pull-upstream\` did not fix a failure that is not transient.  The result \
+might not apply to a later commit, such as one in which \`fix-ci\` reformatted the code."
+  fi
+}
+
 # Runs `git-pull-upstream`, which merges the upstream repository's default branch into
 # the current branch, builds, and pushes the result.  If `git-pull-upstream` fails, sets
 # pull_upstream_context.  If the pull request's branch, in the remote that `git push`
@@ -4473,6 +4528,7 @@ Such a change can be what fixes a CI failure.  \`git show --remerge-diff COMMIT\
       exit 0
     fi
     ci_tested_commit=$branch_before
+    set_tested_tree_note
     rerun_failed_steps "$branch_after"
     return 0
   fi
@@ -7081,7 +7137,7 @@ rerun_failed_steps() {
   local changed="Before you started, the pull request's branch changed to commit \
 ${branch_commit:0:12} while \`fix-ci\` ran \`git-pull-upstream\`, which merges the \
 upstream repository's default branch into the current branch, builds, and pushes the \
-result.  So a new CI run has started:  rerun no job.${merge_changes_note}"
+result.  So a new CI run has started:  rerun no job.${merge_changes_note}${tested_tree_note}"
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
   if [ -z "$failed_steps_file" ]; then
     echo "$PROGRAM: rerun-failed-ci is not on the PATH or does not support --failed-steps-file, so this cannot rerun the failed steps." >&2
