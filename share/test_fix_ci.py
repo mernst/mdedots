@@ -1053,11 +1053,16 @@ class TestedTreeTest(unittest.TestCase):
         return "\n".join(lines)
 
     def test_same_tree(self):
-        """The note names the build and the commit that it tested."""
+        """The note names the build, the commit that it tested, and the commit that is HEAD.
+
+        The note does not contain "HEAD", because `fix-ci` can commit, as when it reformats, after
+        it sets the note and before Claude Code reads the note.
+        """
         note = self.note(self.tree)
         self.assertIn(self.BUILD, note)
         self.assertIn(self.MERGE[:12], note)
-        self.assertIn("same files as HEAD", note)
+        self.assertIn(f"same files as commit {self.git('rev-parse', 'HEAD')[:12]}", note)
+        self.assertNotIn("HEAD", note)
 
     def test_other_tree(self):
         """There is no note if the build tested other files."""

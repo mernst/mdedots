@@ -115,7 +115,7 @@
 # shows such a change, which can be what fixes the CI failure.  It gives the list to Claude
 # Code too.  This also tells Claude Code which Azure Pipelines builds tested the same files as
 # HEAD, as when CI tested the merge that `git-pull-upstream` then made, because the results of
-# those builds apply to HEAD.  If that branch cannot be read after
+# those builds apply to that commit.  If that branch cannot be read after
 # `git-pull-upstream` runs, this exits with a failure status, without running Claude
 # Code.  If `git-pull-upstream` fails, as when the working copy has uncommitted changes, or when
 # the merge conflicts or the build fails and the AI agent that `git-pull-upstream` asks
@@ -4398,8 +4398,9 @@ merge_commit_changes() {
 # `git-pull-upstream` pushed, or the empty string if it printed nothing.
 merge_changes_note=""
 
-# Text for Claude Code that names each Azure Pipelines build that tested the same files as
-# HEAD, or the empty string if set_tested_tree_note found none.
+# Text for Claude Code that names each Azure Pipelines build that tested the same files as the
+# commit that was HEAD when set_tested_tree_note ran, or the empty string if
+# set_tested_tree_note found none.
 tested_tree_note=""
 
 # Sets tested_tree_note to name each Azure Pipelines build in $rerun_output (the output of
@@ -4407,14 +4408,17 @@ tested_tree_note=""
 # string if there is none.  A build of a pull request tests a merge of the pull request's
 # head commit into the base branch, but `rerun-failed-ci` names only the head commit.  So,
 # after `git-pull-upstream` merges the base branch, the build might have tested exactly the
-# files of HEAD, though `rerun-failed-ci` names a different commit.  This ignores a build
-# if its repository is not on GitHub, or if Azure Pipelines does not provide the build or
-# GitHub does not provide the commit that the build tested.
+# files of HEAD, though `rerun-failed-ci` names a different commit.  The note gives the hash
+# of HEAD rather than calling it "HEAD", because `fix-ci` can commit, as when it reformats,
+# before Claude Code reads the note.  This ignores a build if its repository is not on
+# GitHub, or if Azure Pipelines does not provide the build or GitHub does not provide the
+# commit that the build tested.
 set_tested_tree_note() {
   tested_tree_note=""
-  local head_tree line url json slug commit tree builds=""
+  local head head_tree line url json slug commit tree builds=""
   local build_re='^Azure Pipelines build .*: ((https://dev\.azure\.com/[^/ ]+/[^/ ]+)/_build/results\?buildId=([0-9]+))( |$)'
-  head_tree=$(git rev-parse -q --verify 'HEAD^{tree}') || return 0
+  head=$(git rev-parse -q --verify HEAD) || return 0
+  head_tree=$(git rev-parse -q --verify "$head^{tree}") || return 0
   while IFS= read -r line; do
     if ! [[ $line =~ $build_re ]]; then
       continue
@@ -4436,13 +4440,14 @@ set_tested_tree_note() {
   if [ -n "$builds" ]; then
     tested_tree_note="
 
-Each of these Azure Pipelines builds tested a commit that has the same files as HEAD, though \
-\`rerun-failed-ci\` might name a different commit for the build:
+Each of these Azure Pipelines builds tested a commit that has the same files as commit \
+${head:0:12}, though \`rerun-failed-ci\` might name a different commit for the build:
 $builds
 
-So the result of each job of such a build applies to HEAD:  a job that passed, such as one \
-that uses a JDK that this machine lacks, passed on the files of HEAD, and the merge by \
-\`git-pull-upstream\` did not fix a failure that is not transient."
+So the result of each job of such a build applies to commit ${head:0:12}:  a job that passed, \
+such as one that uses a JDK that this machine lacks, passed on the files of that commit, and \
+the merge by \`git-pull-upstream\` did not fix a failure that is not transient.  The result \
+might not apply to a later commit, such as one in which \`fix-ci\` reformatted the code."
   fi
 }
 
