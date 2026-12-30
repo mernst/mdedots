@@ -870,7 +870,8 @@
 # For each such job of CircleCI that runs Gradle, this also gives Claude Code a command that
 # runs a Gradle task with each variable that the job sets, such as
 # `ORG_GRADLE_PROJECT_jdkTestVersion=17 ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew
-# TASK`, if python_with_yaml finds a program.
+# TASK`, if python_with_yaml finds a program.  This does not determine whether CI executed
+# each assignment, so it tells Claude Code to correct the command if CI sets other variables.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
 # finds no JDK of that version, through a variable such as JAVA27_HOME or a directory such as
 # /usr/lib/jvm/java-27-openjdk-amd64, then this tells Claude Code not to check the fix in that
@@ -10712,7 +10713,14 @@ These commands run a Gradle task in the configuration of some of the jobs that d
 In each command, replace TASK by the task and its options, such as \`:test --tests ATest\`.  \
 Each command sets every Gradle property that \`fix-ci\` found in the CI configuration and in \
 the job's scripts, except a property that a note in parentheses after the command names.  So \
-use the command as written, rather than adding a \`-P\` option for a property that it sets.  \
+do not add a \`-P\` option for a property that the command sets.  \`fix-ci\` does not \
+determine whether CI executed each assignment, such as one in an \`if\` statement, nor \
+whether an assignment in one step's script affects the step that runs the task, and it does \
+not read a step that is within a \`when\` or \`unless\` step or a reusable command.  So if a \
+result is surprising, check in the scripts and the CI configuration which variables CI sets \
+for the task, and correct the command accordingly.  Omit an assignment to JAVA_HOME if this \
+machine does not have that directory or if the command sets \
+\`ORG_GRADLE_PROJECT_jdkTestVersion\`.  \
 The list can contain a job that does not run the task that failed.
 
 $not_run_commands"

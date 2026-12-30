@@ -4528,6 +4528,8 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn(
             "\n  * test_jdk17:  `ORG_GRADLE_PROJECT_v=17 build-slot ./gradlew TASK`", output
         )
+        self.assertIn("does not determine whether CI executed each assignment", output)
+        self.assertIn("Omit an assignment to JAVA_HOME if", output)
 
     def test_not_run_job_and_fix_without_run_time_effect(self):
         """The prompt says to defer other jobs' tests if a fix has no run-time effect."""
