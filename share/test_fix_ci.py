@@ -3897,6 +3897,44 @@ class UpstreamMergeTest(unittest.TestCase):
         self.environment["CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"] = ""
         self.assertIn("\nDISABLE_REAP=\n", self.run_claude())
 
+    def test_commit_pushed_while_steps_rerun(self):
+        """The prompt names a commit that someone else pushes while fix-ci reruns a step."""
+        output = self.run_fix_ci(
+            base={},
+            feature={
+                "a.py": "ugly",
+                # The step pushes a commit from another clone, then fails.
+                "build.sh": """
+                    git clone -q -b feature "$(git remote get-url origin)" ../other
+                    cd ../other
+                    echo good > config.txt
+                    git -c user.name=T -c user.email=t@example.com commit -q -a -m "Late fix"
+                    git push -q origin feature
+                    exit 1
+                """,
+            },
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\n`fix-ci` then")
+        self.assertIn("check whether it recurs at commit", prompt)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Late fix")
+
+    def test_no_commit_pushed_while_steps_rerun(self):
+        """The prompt mentions no late commit if only `git-pull-upstream` pushes."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("While `fix-ci` ran, someone else", output)
+
     def test_worktree_for_each_jdk(self):
         """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
         output = self.run_fix_ci(
