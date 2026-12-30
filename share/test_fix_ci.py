@@ -3987,6 +3987,59 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertNotIn("While `fix-ci` ran, someone else", output)
         self.assertNotIn("while this ran, someone else", output)
 
+    def test_commit_pushed_during_unfinished_merge(self):
+        """The prompt does not suggest setting an unfinished merge aside."""
+        # The merge of the default branch stops at a conflict in a.py.
+        self.prepend_to_program("git-pull-upstream", self.PUSH_LATE_FIX)
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"a.py": "upstream"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        merge_head = self.git("rev-parse", "--short=12", "MERGE_HEAD")
+        late_commit = self.git("rev-parse", "--short=12", "origin/feature")
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertIn("The current branch is behind branch feature", prompt)
+        self.assertIn(f"because a merge of commit {merge_head} is in progress", prompt)
+        self.assertIn(f"then run `git merge {late_commit}`", prompt)
+        self.assertNotIn("setting the uncommitted changes aside", prompt)
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current")
+
+    def test_commits_pushed_before_and_while_running(self):
+        """The prompt lists as late only the commit that was pushed while fix-ci ran."""
+        # Before fix-ci first fetches the pull request's branch, that branch holds a commit that
+        # conflicts with an uncommitted change, so fix-ci cannot fast-forward the current branch.
+        self.prepend_to_program(
+            "gh",
+            """
+            if [[ "$*" == "pr view --json headRefName --jq .headRefName" && ! -e ../other ]]; then
+              git clone -q -b feature "$(git remote get-url origin)" ../other
+              echo early > ../other/config.txt
+              git -C ../other commit -q -a -m "Early commit"
+              git -C ../other push -q origin feature
+              echo uncommitted > config.txt
+            fi
+            """,
+        )
+        self.prepend_to_program(
+            "git-pull-upstream",
+            """
+            echo late > ../other/late.txt
+            git -C ../other add late.txt
+            git -C ../other commit -q -m "Late fix"
+            git -C ../other push -q origin feature
+            """,
+        )
+        output = self.run_claude()
+        messages, prompt = output.split("CLAUDE RUNS")
+        self.assertIn("The current branch is behind branch feature", prompt)
+        self.assertRegex(messages, r"someone else pushed these commits.*:\n[0-9a-f]+ Late fix\n")
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current")
+        self.assertNotIn("Early commit", output)
+
     def test_no_commit_pushed_while_steps_rerun(self):
         """The prompt mentions no late commit if only `git-pull-upstream` pushes."""
         output = self.run_fix_ci(

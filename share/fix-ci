@@ -97,10 +97,12 @@
 # changes, this applies the changes of the remote commits to the uncommitted changes and
 # moves the current branch to the remote branch's head.  If the two branches have
 # diverged, or if those changes do not apply cleanly, this says so, tells Claude Code to
-# bring the current branch up to date before it commits, and continues.  If the branches
-# have diverged and a merge is in progress of a commit that the remote branch already
-# contains, this also tells Claude Code to abort that merge, unless Claude Code has
-# already resolved some of its conflicts, and to merge the remote branch's head instead.
+# bring the current branch up to date before it commits, and continues.  If those changes
+# do not apply because a merge is in progress, this tells Claude Code to finish that merge
+# and then to merge the remote branch's head.  If the branches have diverged and a merge is
+# in progress of a commit that the remote branch already contains, this also tells Claude
+# Code to abort that merge, unless Claude Code has already resolved some of its conflicts,
+# and to merge the remote branch's head instead.
 #
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
@@ -4324,6 +4326,7 @@ combine them, and describe how the two sides differ, before you resolve the conf
 # to push to, or if the pull request or its branch cannot be read.
 fast_forward_to_pr_branch() {
   local branch_ref push_remote pr_branch tracking_ref remote_commit short_commit merge_output
+  local merge_head
   pr_branch_head=""
   branch_ref=$(git symbolic-ref -q HEAD) || return 0
   push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref")
@@ -4356,7 +4359,7 @@ the current branch, and resolve any conflicts."
     # earlier `git pull` of the remote branch stopped at a conflict, merges a subset of
     # the commits that merging the remote branch's head does.  Finishing it and then merging
     # the remote branch's head can mean resolving the same conflict twice.
-    local merge_head other_changes
+    local other_changes
     if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD) \
       && git merge-base --is-ancestor "$merge_head" "$remote_commit"; then
       # Each file that differs from HEAD but that the merge in progress does not change,
@@ -4395,6 +4398,21 @@ Instead, finish the merge in progress, then merge commit $short_commit."
   fi
   echo "$PROGRAM: could not fast-forward the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote, nor apply the changes up to it to the uncommitted changes:" >&2
   printf '%s\n' "$merge_output" >&2
+  # Git refuses both `git merge --ff-only` and `git reset --soft` during a merge.  Setting the
+  # changes aside, as with `git stash`, deletes MERGE_HEAD, so a commit of the restored
+  # changes would not be a merge commit.
+  if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD); then
+    fast_forward_context="
+
+The current branch is behind branch $pr_branch in remote $push_remote, whose head is \
+commit $short_commit.  \`fix-ci\` could not fast-forward the current branch to commit \
+$short_commit, because a merge of commit ${merge_head:0:12} is in progress.  First finish \
+that merge:  resolve any conflicts and commit the merge.  Before you commit anything else, \
+then run \`git merge $short_commit\`.  Do not set the changes of the merge in progress \
+aside, for example with \`git stash\`, because git would then forget that a merge is in \
+progress, and your commit would lack the history of commit ${merge_head:0:12}."
+    return 0
+  fi
   # Each file that has uncommitted changes and that the remote commits change, one per
   # line.
   local both_changed reason
@@ -4437,7 +4455,7 @@ fast_forward_late_commits() {
   if [ "$reformat_pushed" = true ] && [ "$reformat_pushed_to_current_branch" = false ]; then
     return 0
   fi
-  local old_head new_head commits head_text run_text
+  local old_head new_head commits late_commits="" head_text run_text
   # The head of the pull request's branch before the steps that can take a long time, or the
   # empty string if it could not be read.
   local old_pr_branch_head=$pr_branch_head
@@ -4453,9 +4471,15 @@ fast_forward_late_commits() {
   # True if someone else pushed some of the commits while this command ran.  Each commit that
   # this command pushed is in $old_head.
   local pushed_late=false
-  if [ -n "$old_pr_branch_head" ] \
-    && [ -n "$(git rev-list --max-count=1 "$pr_branch_head" "^$old_head" "^$old_pr_branch_head")" ]; then
+  if [ -n "$old_pr_branch_head" ]; then
+    late_commits=$(git log --first-parent --max-count=20 --format='%h %s' \
+      "$pr_branch_head" "^$old_head" "^$old_pr_branch_head")
+  fi
+  if [ -n "$late_commits" ]; then
     pushed_late=true
+    # Omit each commit that the pull request's branch already held, because CI might have
+    # tested that commit.
+    commits=$late_commits
   fi
   new_head=$(git rev-parse --verify --quiet HEAD)
   if [ "$new_head" != "$old_head" ]; then
