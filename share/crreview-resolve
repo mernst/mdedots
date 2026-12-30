@@ -117,8 +117,8 @@
 # It refuses if the current branch has commits that have not been pushed, if
 # the working tree has uncommitted changes, or if there are untracked files
 # that did not exist when the comments were printed, other than the file
-# AGENT-TODO.md at the top of the working tree, where the crreview-resolve
-# skill writes its questions and errors.  It also refuses if AGENT-TODO.md
+# AGENTS-TODO.md at the top of the working tree, where the crreview-resolve
+# skill writes its questions and errors.  It also refuses if AGENTS-TODO.md
 # has a line with a "?", which marks a question, that it did not have when
 # the comments were printed, because resolving every printed thread would
 # resolve the one that the question is about.  The two options
@@ -471,11 +471,11 @@ untracked_json() {
   untracked_files . | jq -Rs 'split("\u0000") | map(select(length > 0))'
 }
 
-# Print, as a JSON array, the lines of the file AGENT-TODO.md that contain a
+# Print, as a JSON array, the lines of the file AGENTS-TODO.md that contain a
 # "?", which marks a question.  The crreview-resolve skill writes its
 # questions and errors to that file.
 todo_questions_json() {
-  grep -F '?' AGENT-TODO.md 2> /dev/null | jq -Rs 'split("\n") | map(select(length > 0))'
+  grep -F '?' AGENTS-TODO.md 2> /dev/null | jq -Rs 'split("\n") | map(select(length > 0))'
 }
 
 # Record that the "Outside diff range comments" in $data were addressed.
@@ -578,10 +578,10 @@ if [ "$mode" = resolve ]; then
     show_tracked_changes . >&2
     exit 1
   fi
-  # The session writes its questions and errors to AGENT-TODO.md, which is
+  # The session writes its questions and errors to AGENTS-TODO.md, which is
   # not part of its changes.
   created=$(untracked_json | jq -r --argjson data "$data" \
-    '. - $data.untracked - ["AGENT-TODO.md"] | .[]') || exit 1
+    '. - $data.untracked - ["AGENTS-TODO.md"] | .[]') || exit 1
   if [ -n "$created" ]; then
     printf '%s\n' "$created" >&2
     echo "${0##*/}: the untracked files listed above did not exist when the" \
@@ -595,7 +595,7 @@ if [ "$mode" = resolve ]; then
   questions=$(todo_questions_json | jq -r --argjson data "$data" '. - ($data.todoQuestions // []) | .[]') || exit 1
   if [ -n "$questions" ]; then
     printf '%s\n' "$questions" >&2
-    echo "${0##*/}: AGENT-TODO.md has the questions listed above, which it did" \
+    echo "${0##*/}: AGENTS-TODO.md has the questions listed above, which it did" \
       "not have when the comments were printed; answer them, remove them," \
       "and run \`${0##*/} --resolve-printed\` again" >&2
     exit 1
@@ -823,7 +823,7 @@ if [ "$mode" = print ]; then
     echo "${0##*/}: could not pull $push_branch from $push_remote" >&2
     exit 1
   fi
-  # --resolve-printed refuses untracked files and questions in AGENT-TODO.md
+  # --resolve-printed refuses untracked files and questions in AGENTS-TODO.md
   # that are not listed here.
   untracked=$(untracked_json) || exit 1
   todo_questions=$(todo_questions_json) || exit 1
@@ -1362,7 +1362,7 @@ check_commits() {
   # push sends large files, and editing a .gitignore file could un-ignore a
   # file that the check below would otherwise catch.
   if git -C "$1" diff -z --name-only --no-renames "$2" "$3" | tr '\0' '\n' \
-    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$' >&2; then
+    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS?|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$' >&2; then
     echo "${0##*/}: the session changed the configuration files listed above" \
       "in $1; check them and push manually; see $log" >&2
     exit 1
