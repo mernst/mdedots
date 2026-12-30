@@ -868,10 +868,12 @@
 # this also tells Claude Code to select the JDK that runs the tests with that property
 # rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
-# finds no JDK of that version, through a variable such as JAVA27_HOME or a directory such as
-# /usr/lib/jvm/java-27-openjdk-amd64, then this tells Claude Code not to check the fix in that
-# job's configuration unless Claude Code finds such a JDK elsewhere, and to report which jobs
-# it did not check.
+# finds no JDK of that version in a directory such as /usr/lib/jvm/java-27-openjdk-amd64, then
+# this looks for the JDK through a variable such as JAVA27_HOME and in a directory such as
+# ~/java/jdk27.  If this finds the JDK, this tells Claude Code how to make Gradle use the JDK,
+# because Gradle does not look there by default.  Otherwise, this tells Claude Code not to check
+# the fix in that job's configuration unless Claude Code finds such a JDK elsewhere, and to
+# report which jobs it did not check.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -10299,25 +10301,51 @@ only_rewrapped_failures() {
   [ "$found" = true ]
 }
 
-# Returns status 0 if this finds JDK version $1, such as "27", on this machine:  variable
-# JAVA27_HOME is set, or directory /usr/lib/jvm has a JDK whose name is like
-# java-27-openjdk-amd64.  Randoop's scripts/update-coverage-goals.sh finds a JDK in the same way.
-jdk_is_installed() {
-  local home_variable="JAVA${1}_HOME"
-  [ -n "${!home_variable:-}" ] || compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
+# Returns status 0 if directory /usr/lib/jvm, where Gradle looks for JDKs, has a JDK of version
+# $1, such as "27", whose name is like java-27-openjdk-amd64.
+jdk_in_usr_lib_jvm() {
+  compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
 }
 
-# Prints the version of each JDK that jdk_is_installed does not find on this machine and
+# Returns status 0 if variable JAVA27_HOME is set or jdk_in_usr_lib_jvm finds the JDK, where
+# $1 is the JDK version, such as "27".  Randoop's scripts/update-coverage-goals.sh finds a JDK
+# in the same way.
+jdk_is_installed() {
+  local home_variable="JAVA${1}_HOME"
+  [ -n "${!home_variable:-}" ] || jdk_in_usr_lib_jvm "$1"
+}
+
+# Prints the directory of JDK version $1, such as "/home/me/java/jdk27" for version "27", if a
+# variable such as JAVA27_HOME names the directory or if the directory is in ~/java.  By
+# default, Gradle looks in neither place.  The name of a directory in ~/java can also be like
+# "jdk-27", which is the name of the directory in a JDK's archive.  Prints nothing and returns
+# status 1 if there is no such variable or directory.
+jdk_outside_usr_lib_jvm() {
+  local directory home_variable="JAVA${1}_HOME"
+  if [ -n "${!home_variable:-}" ]; then
+    printf '%s\n' "${!home_variable}"
+    return 0
+  fi
+  for directory in "$HOME/java/jdk$1" "$HOME/java/jdk-$1"; do
+    if [ -x "$directory/bin/java" ]; then
+      printf '%s\n' "$directory"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Prints the version of each JDK that jdk_in_usr_lib_jvm does not find on this machine and
 # that the name of a CI job that did not run contains, one per line and each once, such as
 # "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
 # `rerun-failed-ci`, in which a line such as "  Not run, because misc did not succeed:
 # systemTest-jdk25, systemTest-jdk27" names such jobs.
-missing_jdks_of_jobs_not_run() {
+other_jdks_of_jobs_not_run() {
   local jdk
   sed -n -E 's/^  Not run, because .* did not succeed: //p' "$1" \
     | grep -o -i -E 'jdk[ _-]?(1\.)?[0-9]+' | grep -o -E '[0-9]+$' | sort -n -u \
     | while IFS= read -r jdk; do
-      if ! jdk_is_installed "$jdk"; then
+      if ! jdk_in_usr_lib_jvm "$jdk"; then
         echo "$jdk"
       fi
     done
@@ -10531,13 +10559,32 @@ to a test's input or expected output."
 jobs, check only the jobs of a \"Not run, because\" line that names a job that failed \
 for a non-transient reason; ignore a line that names only jobs that were cancelled."
     fi
-    # The versions, such as "26, 27".
-    missing_jdks=$(missing_jdks_of_jobs_not_run "$output_file" | paste -s -d , - | sed 's/,/, /g')
+    # The versions that this does not find at all, such as "26, 27"; and the directories, such as
+    # "/home/me/java/jdk28,/home/me/java/jdk29", of those that only jdk_outside_usr_lib_jvm finds.
+    missing_jdks=""
+    other_jdks=""
+    while IFS= read -r jdk; do
+      if jdk_directory=$(jdk_outside_usr_lib_jvm "$jdk"); then
+        other_jdks+="${other_jdks:+,}$jdk_directory"
+      else
+        missing_jdks+="${missing_jdks:+, }$jdk"
+      fi
+    done < <(other_jdks_of_jobs_not_run "$output_file")
+    if [ -n "$other_jdks" ]; then
+      not_run_context+="  The names of some of those jobs contain the version of a JDK that is on \
+this machine, but in a directory where Gradle does not look for JDKs by default:  \
+${other_jdks//,/, }.  When you check the fix on such a JDK, add the option \
+\`-Porg.gradle.java.installations.paths=$other_jdks\` to the \`./gradlew\` command.  Without it, \
+Gradle fails with a message such as \"Cannot find a Java installation on your machine\".  If a \
+\`gradle.properties\` file, in this repository or in the Gradle user home directory, already sets \
+that property, then include its value in the option too, because the option replaces the value."
+    fi
     if [ -n "$missing_jdks" ]; then
       echo "$PROGRAM: did not find these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
       not_run_context+="  The names of some of those jobs contain a JDK version, and \`fix-ci\` \
 did not find these JDK versions on this machine:  $missing_jdks.  (It looked for a variable \
-such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64.)  Do not try \
+such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64 or \
+$HOME/java/jdk17.)  Do not try \
 to check the fix in the configuration of a job that uses one of them, unless you find that JDK \
 elsewhere on this machine.  When you finish, tell me which jobs you did not check for that \
 reason."

@@ -4364,6 +4364,45 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("did not find these JDK versions on this machine:  9926, 9927.", output)
         self.assertIn("unless you find that JDK elsewhere on this machine", output)
 
+    def test_not_run_job_with_jdk_in_home(self):
+        """The prompt says how to use each JDK that only the home directory holds."""
+        with tempfile.TemporaryDirectory() as home:
+            for name in ("jdk9926", "jdk-9927"):
+                java = Path(home) / "java" / name / "bin" / "java"
+                java.parent.mkdir(parents=True)
+                java.touch(mode=0o755)
+            self.environment["HOME"] = home
+            output = self.run_fix_ci(
+                base={},
+                feature={"a.py": "ugly"},
+                upstream={},
+                ci_diff_files="",
+                rerun_output=self.BUILD_LINE
+                + "  Not run, because build did not succeed: a-jdk9925, a-jdk9926, a-jdk9927\n",
+            )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn(
+            f"`-Porg.gradle.java.installations.paths={home}/java/jdk9926,{home}/java/jdk-9927`",
+            output,
+        )
+        self.assertIn("include its value in the option too", output)
+        self.assertIn("did not find these JDK versions on this machine:  9925.", output)
+
+    def test_not_run_job_with_jdk_variable(self):
+        """The prompt says how to use each JDK that only a variable such as JAVA27_HOME names."""
+        self.environment |= {"JAVA9926_HOME": "/a/jdk26", "JAVA9927_HOME": "/b/jdk27"}
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE
+            + "  Not run, because build did not succeed: a-jdk9926, a-jdk9927\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("`-Porg.gradle.java.installations.paths=/a/jdk26,/b/jdk27`", output)
+        self.assertNotIn("did not find these JDK versions", output)
+
     def test_not_run_job_without_missing_jdk(self):
         """The prompt names no JDK if this machine has the JDK of each job that did not run."""
         self.environment["JAVA17_HOME"] = "/jdk17"
@@ -4404,6 +4443,7 @@ COVERAGE_GOALS_FUNCTIONS = (
     "ci_build_api_url",
     "ci_build_jobs",
     "save_failed_step_logs",
+    "jdk_in_usr_lib_jvm",
     "jdk_is_installed",
     "coverage_goals_undetermined_reason",
     "update_coverage_goals_from_ci",
