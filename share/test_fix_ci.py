@@ -5035,9 +5035,38 @@ class LoadWarningTextTest(unittest.TestCase):
         )
 
     def test_every_failure_is_a_load_warning(self):
-        """The text says so if no test failed for another reason."""
-        text = self.load_warning_text(failed_checker_test("GcTest", self.GC))
-        self.assertTrue(text.endswith("No test failed for another reason."), text)
+        """The text says so if Gradle reports no test that failed for another reason."""
+        text = self.load_warning_text(failed_checker_test("GcTest", self.GC) + "FAILED: Foo.java\n")
+        # Another test tool, such as jtreg, can report a failure in the same output.
+        self.assertNotIn("No test failed for another reason", text)
+        self.assertIn("Gradle reports no other test failure in that file, but", text)
+
+    def test_several_exceptions(self):
+        """A test failed for another reason if any of its exceptions has another cause."""
+        gc_report = failed_checker_test("GcTest", self.GC).rstrip("\n")
+        # The report of an exception without the line that names the test.
+        gc_exception = gc_report.partition("\n")[2]
+        missing_exception = failed_checker_test("GcTest", self.GC, found=1).partition("\n")[2]
+        crash = "    java.lang.NullPointerException: x\n        at A.after(A.java:1)\n"
+        cause = "        Caused by:\n        java.io.IOException: x\n            at A.f(A.java:1)\n"
+        for later, expected in (
+            (gc_exception, "load"),
+            (crash, "other"),
+            (cause, "other"),
+            (missing_exception, "other"),
+            (f"{missing_exception}\n{gc_exception}", "other"),
+        ):
+            with self.subTest(later=later), tempfile.TemporaryDirectory() as directory:
+                file = Path(directory) / "output.txt"
+                file.write_text(
+                    f"{gc_report}\n\n{later}\n\n1 test completed, 1 failed\n    x\n",
+                    encoding="utf-8",
+                )
+                program = function_definition("classify_failed_tests")
+                self.assertEqual(
+                    [f"{expected}\tGcTest > [/r/tests/x] > run[/r/tests/x]"],
+                    run_bash(program + 'classify_failed_tests "$1"', file),
+                )
 
     def test_no_load_warning(self):
         """There is no text if no test failed only because of the machine's load."""

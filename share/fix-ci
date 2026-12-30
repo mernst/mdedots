@@ -4672,12 +4672,14 @@ NOT_FAILURE_LINE_RE='has been deprecated\. This will fail with an error in Gradl
 # as in "ATest > [/a/tests/x] > run[/a/tests/x] FAILED".  The line is the name of the test, such
 # as "ATest > [/a/tests/x] > run[/a/tests/x]", preceded by "load" and a tab if the test failed
 # only because of warnings that appear when the machine is short of memory or busy, or by
-# "other" and a tab otherwise.  A test failed only because of such warnings if its report, up to
-# the stack trace, says that every expected diagnostic was found and lists only such warnings
-# as unexpected diagnostics, as in the output of a test of the Checker Framework:
+# "other" and a tab otherwise.  A test failed only because of such warnings if its report says
+# that every expected diagnostic was found and lists only such warnings as unexpected
+# diagnostics, as in the output of a test of the Checker Framework:
 #       java.lang.AssertionError: 364 out of 364 expected diagnostics were found.
 #       1 unexpected diagnostic was found:
 #         A.java:20: warning: [slow.typechecking] typechecking took 59 seconds; consider ...
+# The report of a test can contain several exceptions, such as one that the test throws and one
+# that its @After method throws.  The report extends to the next line that is not indented.
 classify_failed_tests() {
   LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$1" | LC_ALL=C awk '
     function finish() {
@@ -4693,10 +4695,12 @@ classify_failed_tests() {
       next
     }
     test == "" { next }
-    /^[[:space:]]*$/ || /^[[:space:]]+at / { finish(); next }
+    /^[[:space:]]*$/ || /^[[:space:]]+at / { next }
+    /^[^[:space:]]/ { finish(); next }
     match($0, /[0-9]+ out of [0-9]+ expected diagnostics? (was|were) found\.$/) {
       split(substr($0, RSTART), words, " ")
-      found_all = (words[1] == words[4])
+      found_all = 1
+      if (words[1] != words[4]) { other = 1 }
       next
     }
     /: warning: \[(Garbage collection consumed [0-9]+% of CPU |slow\.typechecking\])/ {
@@ -4730,7 +4734,8 @@ Of the $((load_count + other_count)) test failures that Gradle reports in that f
 $load_count have no cause other than warnings that appear when the machine is short of memory \
 or busy, as described above.  Those failures are in these test classes:  $classes.  "
   if [ "$other_count" -eq 0 ]; then
-    printf '%s' "No test failed for another reason."
+    printf '%s' "Gradle reports no other test failure in that file, but that file can show a \
+failure that Gradle does not report, such as one from another test tool."
   else
     printf '%s\n\n%s' "These tests failed for another reason (at most 20 tests and 300 bytes \
 of each name):" "$(sed -n 's/^other\t/  /p' <<< "$tests" | head -n 20 | LC_ALL=C cut -b 1-300)"
