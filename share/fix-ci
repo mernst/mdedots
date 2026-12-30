@@ -869,9 +869,11 @@
 # rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
 # finds no JDK of that version, through a variable such as JAVA27_HOME or a directory such as
-# /usr/lib/jvm/java-27-openjdk-amd64, then this tells Claude Code not to check the fix in that
-# job's configuration unless Claude Code finds such a JDK elsewhere, and to report which jobs
-# it did not check.
+# /usr/lib/jvm/java-27-openjdk-amd64, then this looks for the JDK in the home directory, in a
+# directory such as ~/java/jdk27.  If it is there, this tells Claude Code how to make Gradle
+# use it, because Gradle does not look there.  Otherwise, this tells Claude Code not to check
+# the fix in that job's configuration unless Claude Code finds such a JDK elsewhere, and to
+# report which jobs it did not check.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -10307,6 +10309,21 @@ jdk_is_installed() {
   [ -n "${!home_variable:-}" ] || compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
 }
 
+# Prints the directory in the home directory that holds JDK version $1, such as
+# "/home/me/java/jdk27" for version "27".  Its name can also be like "jdk-27", which is the
+# name of the directory in a JDK's archive.  Prints nothing and returns status 1 if there is no
+# such directory.
+jdk_in_home() {
+  local directory
+  for directory in "$HOME/java/jdk$1" "$HOME/java/jdk-$1"; do
+    if [ -x "$directory/bin/java" ]; then
+      printf '%s\n' "$directory"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Prints the version of each JDK that jdk_is_installed does not find on this machine and
 # that the name of a CI job that did not run contains, one per line and each once, such as
 # "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
@@ -10531,13 +10548,30 @@ to a test's input or expected output."
 jobs, check only the jobs of a \"Not run, because\" line that names a job that failed \
 for a non-transient reason; ignore a line that names only jobs that were cancelled."
     fi
-    # The versions, such as "26, 27".
-    missing_jdks=$(missing_jdks_of_jobs_not_run "$output_file" | paste -s -d , - | sed 's/,/, /g')
+    # The versions that this does not find at all, such as "26, 27"; and the directories, such as
+    # "/home/me/java/jdk28,/home/me/java/jdk29", of those that only jdk_in_home finds.
+    missing_jdks=""
+    home_jdks=""
+    while IFS= read -r jdk; do
+      if jdk_directory=$(jdk_in_home "$jdk"); then
+        home_jdks+="${home_jdks:+,}$jdk_directory"
+      else
+        missing_jdks+="${missing_jdks:+, }$jdk"
+      fi
+    done < <(missing_jdks_of_jobs_not_run "$output_file")
+    if [ -n "$home_jdks" ]; then
+      not_run_context+="  The names of some of those jobs contain the version of a JDK that is on \
+this machine, but in a directory where Gradle does not look for JDKs:  ${home_jdks//,/, }.  When \
+you check the fix on such a JDK, add the option \
+\`-Porg.gradle.java.installations.paths=$home_jdks\` to the \`./gradlew\` command.  Without it, \
+Gradle fails with a message such as \"Cannot find a Java installation on your machine\"."
+    fi
     if [ -n "$missing_jdks" ]; then
       echo "$PROGRAM: did not find these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
       not_run_context+="  The names of some of those jobs contain a JDK version, and \`fix-ci\` \
 did not find these JDK versions on this machine:  $missing_jdks.  (It looked for a variable \
-such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64.)  Do not try \
+such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64 or \
+$HOME/java/jdk17.)  Do not try \
 to check the fix in the configuration of a job that uses one of them, unless you find that JDK \
 elsewhere on this machine.  When you finish, tell me which jobs you did not check for that \
 reason."
