@@ -8,6 +8,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -7231,6 +7232,177 @@ class MergedContextTest(unittest.TestCase):
         text = self.merged_context(self.MISSING)
         heading = "change the source file of a test that failed"
         self.assertIn(" Change ValueTest\n", text[text.index(heading) : text.index(self.TEXT)])
+
+
+class JavacContextTest(unittest.TestCase):
+    """Tests of set_javac_context, installed_javacs, and unexpected_diagnostics."""
+
+    INPUT_FILE = "tests/all-systems/Close.java"
+    """The path of a test's input file, which the pull request adds."""
+
+    UNEXPECTED = (
+        "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+        "    first test failure: ValueTest > run: java.lang.AssertionError: 6 out of 6 expected"
+        " diagnostics were found. 2 unexpected diagnostics were found:"
+        " Close.java:3: error: [incompatible types: int cannot be converted to String]"
+        " Close.java:7: warning: [unchecked] close() in A clashes with close() in B\n"
+    )
+    """Output of `rerun-failed-ci` for a test that found two unexpected diagnostics."""
+
+    ERROR = "error: incompatible types: int cannot be converted to String"
+    """What javac reports at line 3 of INPUT_FILE."""
+
+    WARNING = "warning: [unchecked] close() in A clashes with close() in B"
+    """What some versions of javac report at line 7 of INPUT_FILE."""
+
+    def setUp(self) -> None:
+        """Create a repository whose branch "feature" adds INPUT_FILE."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name).resolve()
+        self.repository = self.directory / "repository"
+        write_files(self.repository, {"tests/other/Other.java": "class Other {}"})
+        self.git("init", "-q", "-b", "main")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "Base")
+        self.git("checkout", "-q", "-b", "feature")
+        write_files(self.repository, {self.INPUT_FILE: "class Close {}"})
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "Add a test")
+
+    def git(self, *args: str) -> None:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "add" and "."
+        """
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run(
+            ["git", *identity, *args],
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            timeout=30,
+        )
+
+    def javac_context(
+        self, diagnostics: dict[int, list[str]], rerun_output: str = UNEXPECTED
+    ) -> tuple[str, str]:
+        """Run set_javac_context with stubs of javac.
+
+        Args:
+            diagnostics: for each JDK version, what its javac prints after the name of the file
+                and a colon, such as "3: error: ';' expected"
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the value of variable javac_context, and the standard error
+        """
+        javacs = ""
+        for version, messages in diagnostics.items():
+            javac = self.directory / f"javac-{version}"
+            commands = "".join(
+                f"printf '%s:%s\\n    source line\\n' \"$file\" {shlex.quote(message)}\n"
+                for message in messages
+            )
+            javac.write_text(f"#!/bin/bash\nfile=${{*: -1}}\n{commands}", encoding="utf-8")
+            javac.chmod(0o755)
+            javacs += f"{version}\t{javac}\n"
+        program = f"""
+            PROGRAM=fix-ci
+            rerun_output=$1
+            tmp_dir=$2
+            pr_base_oid=$(git rev-parse main)
+            set_pr_base() {{ return 0; }}
+            installed_javacs() {{ printf '%s' {shlex.quote(javacs)}; }}
+            {function_definition("unexpected_diagnostics")}
+            {function_definition("set_javac_context")}
+            javac_context=""
+            set_javac_context
+            printf '%s' "$javac_context"
+        """
+        result = subprocess.run(
+            ["bash", "-c", program, "bash", rerun_output, str(self.directory)],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        )
+        return result.stdout, result.stderr
+
+    def test_groups_jdks(self) -> None:
+        """The text groups the JDKs whose javac reports the same diagnostics."""
+        both = [f"3: {self.ERROR}", f"7: {self.WARNING}"]
+        context, message = self.javac_context({17: both, 25: both, 26: both[:1]})
+        self.assertIn(
+            f"The javac of JDK 17, 25 reports, in {self.INPUT_FILE}:\n\n"
+            f"  Close.java:3: {self.ERROR}\n  Close.java:7: {self.WARNING}\n\n"
+            f"The javac of JDK 26 reports, in {self.INPUT_FILE}:\n\n"
+            f"  Close.java:3: {self.ERROR}\n\n",
+            context,
+        )
+        self.assertNotIn("source line", context)
+        self.assertIn("the test's input might be incorrect Java", message)
+
+    def test_one_unexpected_diagnostic(self) -> None:
+        """The text appears if a test of another class found only one unexpected diagnostic."""
+        context, _ = self.javac_context(
+            {21: [f"3: {self.ERROR}"]},
+            "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+            "    first failure of another test class: ValueTest > run: java.lang.AssertionError:"
+            " 1 unexpected diagnostic was found: Close.java:3: error: [incompatible types]\n",
+        )
+        self.assertIn("The javac of JDK 21 reports", context)
+
+    def test_no_text(self) -> None:
+        """No text appears unless javac reports an unexpected diagnostic of a test."""
+        error = [f"3: {self.ERROR}"]
+        missing = self.UNEXPECTED.replace("unexpected", "expected")
+        missing = missing.replace("were found:", "were not found:")
+        for description, diagnostics, rerun_output in (
+            ("javac reports nothing", {21: []}, self.UNEXPECTED),
+            ("javac reports another error", {8: ["3: error: ')' expected"]}, self.UNEXPECTED),
+            ("javac reports another line", {21: [f"33: {self.ERROR}"]}, self.UNEXPECTED),
+            (
+                "the file uses a class that javac lacks",
+                {21: [*error, "1: error: package org.junit does not exist"]},
+                self.UNEXPECTED,
+            ),
+            ("no JDK is installed", {}, self.UNEXPECTED),
+            ("no test failed", {21: error}, ""),
+            (
+                "the diagnostics are missing rather than unexpected",
+                {21: error},
+                missing,
+            ),
+            (
+                "the pull request does not change the file",
+                {21: error},
+                self.UNEXPECTED.replace("Close.java", "Other.java"),
+            ),
+        ):
+            with self.subTest(description):
+                self.assertEqual(self.javac_context(diagnostics, rerun_output), ("", ""))
+
+    def test_installed_javacs(self) -> None:
+        """A JDK that a variable such as JAVA98_HOME names is listed if it has a javac."""
+        javac = self.directory / "jdk" / "bin" / "javac"
+        write_files(self.directory, {"jdk/bin/javac": "#!/bin/sh"})
+        javac.chmod(0o755)
+        lines = run_bash(
+            f"""
+            export JAVA98_HOME=$1 JAVA99_HOME=/no/such/directory
+            {function_definition("installed_javacs")}
+            installed_javacs
+            """,
+            self.directory / "jdk",
+        )
+        self.assertIn(f"98\t{javac}", lines)
+        versions = [int(line.split("\t")[0]) for line in lines]
+        self.assertNotIn(99, versions)
+        self.assertEqual(versions, sorted(set(versions)))
 
 
 class HasOriginOfErrorTest(unittest.TestCase):
