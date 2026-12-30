@@ -1362,7 +1362,7 @@ check_commits() {
   # push sends large files, and editing a .gitignore file could un-ignore a
   # file that the check below would otherwise catch.
   if git -C "$1" diff -z --name-only --no-renames "$2" "$3" | tr '\0' '\n' \
-    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$' >&2; then
+    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS?|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$' >&2; then
     echo "${0##*/}: the session changed the configuration files listed above" \
       "in $1; check them and push manually; see $log" >&2
     exit 1
