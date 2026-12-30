@@ -7286,7 +7286,10 @@ class JavacContextTest(unittest.TestCase):
         )
 
     def javac_context(
-        self, diagnostics: dict[int, list[str]], rerun_output: str = UNEXPECTED
+        self,
+        diagnostics: dict[int, list[str]],
+        rerun_output: str = UNEXPECTED,
+        failures: Mapping[int, str] | None = None,
     ) -> tuple[str, str]:
         """Run set_javac_context with stubs of javac.
 
@@ -7294,20 +7297,37 @@ class JavacContextTest(unittest.TestCase):
             diagnostics: for each JDK version, what its javac prints after the name of the file
                 and a colon, such as "3: error: ';' expected"
             rerun_output: the output of `rerun-failed-ci`
+            failures: for each other JDK version, the shell commands that its javac runs, such as
+                "exit 3"
 
         Returns:
             the value of variable javac_context, and the standard error
         """
-        javacs = ""
+        scripts = dict(failures or {})
         for version, messages in diagnostics.items():
-            javac = self.directory / f"javac-{version}"
-            commands = "".join(
+            scripts[version] = "".join(
                 f"printf '%s:%s\\n    source line\\n' \"$file\" {shlex.quote(message)}\n"
                 for message in messages
-            )
+            ) + ("exit 1\n" if any(": error: " in message for message in messages) else "")
+        javacs = ""
+        for version, commands in sorted(scripts.items()):
+            javac = self.directory / f"javac-{version}"
             javac.write_text(f"#!/bin/bash\nfile=${{*: -1}}\n{commands}", encoding="utf-8")
             javac.chmod(0o755)
             javacs += f"{version}\t{javac}\n"
+        return self.javac_context_of(javacs, rerun_output)
+
+    def javac_context_of(self, javacs: str, rerun_output: str) -> tuple[str, str]:
+        """Run set_javac_context.
+
+        Args:
+            javacs: the output of installed_javacs, each of whose lines is a JDK version, a tab,
+                and the path of its javac
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the value of variable javac_context, and the standard error
+        """
         program = f"""
             PROGRAM=fix-ci
             rerun_output=$1
@@ -7389,11 +7409,6 @@ class JavacContextTest(unittest.TestCase):
             ("javac reports nothing", {21: []}, self.UNEXPECTED),
             ("javac reports another error", {8: ["3: error: ')' expected"]}, self.UNEXPECTED),
             ("javac reports another line", {21: [f"33: {self.ERROR}"]}, self.UNEXPECTED),
-            (
-                "the file uses a class that javac lacks",
-                {21: [*error, "1: error: package org.junit does not exist"]},
-                self.UNEXPECTED,
-            ),
             ("no JDK is installed", {}, self.UNEXPECTED),
             ("no test failed", {21: error}, ""),
             (
@@ -7409,6 +7424,105 @@ class JavacContextTest(unittest.TestCase):
         ):
             with self.subTest(description):
                 self.assertEqual(self.javac_context(diagnostics, rerun_output), ("", ""))
+
+    def test_missing_class(self) -> None:
+        """The text appears even if the file also uses a class that javac lacks."""
+        context, _ = self.javac_context(
+            {21: ["1: error: package org.junit does not exist", f"3: {self.ERROR}"]}
+        )
+        self.assertIn(
+            f"The javac of JDK 21 reports, in {self.INPUT_FILE}:\n\n"
+            f"  Close.java:3: {self.ERROR}\n\n",
+            context,
+        )
+
+    def test_missing_symbol(self) -> None:
+        """The text names each symbol that javac cannot find where the test found that error."""
+        nullable = "3: error: cannot find symbol\n@Nullable\n^\n  symbol:   class Nullable"
+        get_first = "3: error: cannot find symbol\nx\n^\n  symbol:   method getFirst()"
+        elsewhere = "5: error: cannot find symbol\nx\n^\n  symbol:   class Elsewhere"
+        context, _ = self.javac_context(
+            {17: [nullable, get_first, elsewhere], 21: [nullable, elsewhere]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError:"
+            " 1 unexpected diagnostic was found: Close.java:3: error: [cannot find symbol"
+            " symbol: method getFirst()]\n",
+        )
+        error = "  Close.java:3: error: cannot find symbol\n    symbol:   "
+        self.assertIn(
+            f"JDK 17 reports, in {self.INPUT_FILE}:\n\n"
+            f"{error}class Nullable\n{error}method getFirst()\n\n"
+            f"The javac of JDK 21 reports, in {self.INPUT_FILE}:\n\n{error}class Nullable\n\n",
+            context,
+        )
+
+    def test_javac_error_line(self) -> None:
+        """The text lists a javac error that the truncated failure message omits."""
+        context, _ = self.javac_context(
+            {21: [f"3: {self.ERROR}"]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError: 65 out of 384"
+            " expected diagnostics were found. 9 unexpected diagnostics were found:"
+            " Other.java:3: error: [assignment] incompat...\n"
+            "    javac error Close.java:3: error: [incompatible types: int cannot be converted to"
+            " String] is not a checker's diagnostic, and only 65 of 384 expected diagnostics were"
+            " found; such an error can keep the checker from checking the test's files\n",
+        )
+        self.assertIn(f"  Close.java:3: {self.ERROR}\n", context)
+
+    def test_javac_cannot_run(self) -> None:
+        """The text and a message name each JDK whose javac failed without a diagnostic."""
+        failures = {
+            8: "echo 'Error occurred during initialization of VM'; exit 1",
+            11: "echo 'An exception has occurred in the compiler'; exit 3",
+            17: "exit 124",
+        }
+        failed = f"The javac of JDK 8, 11, 17 timed out or failed to run on {self.INPUT_FILE}"
+        other_error = ["9: error: ')' expected"]
+        context, message = self.javac_context(
+            {21: [f"3: {self.ERROR}"], 25: other_error, 26: []}, failures=failures
+        )
+        self.assertIn(failed, context)
+        self.assertIn(failed.replace("The", "the", 1), message)
+        context, message = self.javac_context({25: other_error}, failures=failures)
+        self.assertEqual(context, "")
+        self.assertIn(failed.replace("The", "the", 1), message)
+
+    def test_real_javac(self) -> None:
+        """A javac reports each kind of diagnostic in a file that is not ASCII."""
+        javacs = run_bash(f"{function_definition('installed_javacs')}\ninstalled_javacs")
+        if not javacs:
+            self.skipTest("no JDK is installed")
+        source = (
+            "import org.example.Missing;\n"
+            "class Close {  // caf\u00e9\n"
+            "  String s = 1;\n"
+            "  Object date = new java.util.Date(1, 2, 3);\n"
+            + "  Missing m;\n" * 120
+            + "  void m() { String t = 1; }\n}\n"
+        )
+        write_files(self.repository, {self.INPUT_FILE: source})
+        # The oldest JDK is the likeliest to read a file as ASCII by default.
+        context, _ = self.javac_context_of(
+            javacs[0] + "\n",
+            "    first test failure: ValueTest > run: java.lang.AssertionError:"
+            " 3 unexpected diagnostics were found:"
+            " Close.java:3: error: [incompatible types: int cannot be converted to String]"
+            " Close.java:4: warning: [deprecation] Date(int,int,int) in Date has been deprecated"
+            " Close.java:125: error: [incompatible types: int cannot be converted to String]\n",
+        )
+        self.assertIn(f"  Close.java:3: {self.ERROR}\n", context)
+        self.assertIn("  Close.java:4: warning: [deprecation] Date(int,int,int)", context)
+        self.assertIn(f"  Close.java:125: {self.ERROR}\n", context)
+
+    def test_installed_javacs_empty_variable(self) -> None:
+        """An empty variable such as JAVA98_HOME does not name the JDK in the root directory."""
+        lines = run_bash(
+            f"""
+            export JAVA98_HOME=
+            {function_definition("installed_javacs")}
+            installed_javacs
+            """
+        )
+        self.assertFalse([line for line in lines if line.startswith("98\t")])
 
     def test_installed_javacs(self) -> None:
         """A JDK that a variable such as JAVA98_HOME names is listed if it has a javac."""
