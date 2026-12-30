@@ -23,12 +23,12 @@ after this one.  Always address it in the appropriate branch and PR.
 Finally, commit, push, and run `crreview-resolve --resolve-printed`, which
 resolves the printed review threads.  Do not resolve review threads in any
 other way.  Do not reply to any review thread.  Do not commit the file
-`AGENT-TODO.md`.  If you wrote a question to `AGENT-TODO.md`, commit and push,
+`AGENTS-TODO.md`.  If you wrote a question to `AGENTS-TODO.md`, commit and push,
 but do not run `crreview-resolve --resolve-printed`, which would resolve every
 printed review thread, including the one that the question is about.  (It
-refuses to run if `AGENT-TODO.md` has a new line that contains "?".)
+refuses to run if `AGENTS-TODO.md` has a new line that contains "?".)
 
 Do not print anything except questions for the user and error messages
-(both should also be written to the file `AGENT-TODO.md` at the top of the
+(both should also be written to the file `AGENTS-TODO.md` at the top of the
 working tree).  End each question with "?", and do not write "?" in an error
 message.  In particular, do not report your resolution of each comment.
