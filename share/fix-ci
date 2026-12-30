@@ -2941,11 +2941,19 @@ installed_javacs() {
 # diagnostic is in a line of the output of `rerun-failed-ci`, $rerun_output, such as "    first
 # test failure: ValueTest > run: java.lang.AssertionError: 9 out of 9 expected diagnostics were
 # found. 1 unexpected diagnostic was found: A.java:65: error: [incompatible types: String
-# cannot be converted to int]".
+# cannot be converted to int]".  The same line can then list the expected diagnostics that the
+# test did not find, which this does not print.
 unexpected_diagnostics() {
-  sed -n -E 's/^ {4}first (test failure|failure of another test class): .* unexpected diagnostics? (was|were) found: //p' \
-    <<< "${rerun_output:-}" \
-    | grep -oE '[^ /]+\.java:[0-9]+: (error|warning): [^ ]+( [^ ]+)?' | sort -u
+  # The last substitution puts each diagnostic on its own line, so that the second word of a
+  # message is never the location of the next diagnostic.  A message can be a single word, such
+  # as "[assignment]".
+  sed -n -E '/^ {4}first (test failure|failure of another test class): .* unexpected diagnostics? (was|were) found: /{
+      s///
+      s/ (All )?[0-9]+ expected diagnostics? (was|were) not found.*//
+      s/[^ /]+\.java:[0-9]+: /\n&/g
+      p
+    }' <<< "${rerun_output:-}" \
+    | grep -oE '^[^ /]+\.java:[0-9]+: (error|warning): [^ ]+( [^ ]+)?' | sort -u
 }
 
 # Text for Claude Code that says which unexpected diagnostics of failed tests javac reports
@@ -3031,8 +3039,9 @@ which a failed test found an unexpected diagnostic, with \`javac -proc:none \
 -Xlint:unchecked\` and an empty class path, so no annotation processor or compiler plugin \
 ran.  Here are the unexpected diagnostics that javac reported.$reports
 
-If a JDK on this machine is not listed for a file, then its javac did not report the \
-unexpected diagnostics, perhaps because it could not compile the file.
+If a JDK on this machine is not listed for a file, then either its javac did not report the \
+unexpected diagnostics, or it could not find a class or other symbol that the file uses, so \
+its result is unknown.
 
 Determine whether each such file is incorrect Java.  If it is, then fix it so that the javac \
 of every JDK on which the CI runs the test accepts it, and so that it still tests what it was \

@@ -7356,6 +7356,30 @@ class JavacContextTest(unittest.TestCase):
         )
         self.assertIn("The javac of JDK 21 reports", context)
 
+    def test_diagnostic_after_bare_key(self) -> None:
+        """The text lists a diagnostic that follows one whose message is only a message key."""
+        context, _ = self.javac_context(
+            {21: [f"7: {self.ERROR}"]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError: 6 out of 6 expected"
+            " diagnostics were found. 2 unexpected diagnostics were found:"
+            " Close.java:3: error: [assignment]"
+            " Close.java:7: error: [incompatible types: int cannot be converted to String]\n",
+        )
+        self.assertIn(f"  Close.java:7: {self.ERROR}\n", context)
+
+    def test_omits_missing_diagnostics(self) -> None:
+        """The text omits an expected diagnostic that the test did not find."""
+        context, _ = self.javac_context(
+            {21: [f"3: {self.ERROR}", f"7: {self.WARNING}"]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError: 5 out of 6 expected"
+            " diagnostics were found. 1 unexpected diagnostic was found:"
+            " Close.java:3: error: [incompatible types: int cannot be converted to String]"
+            " 1 expected diagnostic was not found:"
+            " Close.java:7: warning: [unchecked] close() in A clashes with close() in B\n",
+        )
+        self.assertIn(f"  Close.java:3: {self.ERROR}\n", context)
+        self.assertNotIn("Close.java:7", context)
+
     def test_no_text(self) -> None:
         """No text appears unless javac reports an unexpected diagnostic of a test."""
         error = [f"3: {self.ERROR}"]
