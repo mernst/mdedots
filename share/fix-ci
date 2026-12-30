@@ -826,6 +826,15 @@
 # "FloatCastRounding.java:65: error: [annotation.intrange.on.noninteger]", those are the
 # merged commits that change ValueVisitor.java, which reports that error.
 #
+# The input of a test of a compiler plugin, such as a checker of the Checker Framework, can
+# itself be incorrect Java, or correct only for some versions of javac.  Then the test finds
+# an unexpected diagnostic that comes from javac rather than from the plugin.  So if a test
+# failed because it found an unexpected diagnostic in a Java file that the pull request
+# changes, this compiles the file with the javac of each JDK that installed_javacs finds,
+# without the plugin, and tells Claude Code which of the unexpected diagnostics each javac
+# reports, and which javac could not run.  It does not list a JDK whose javac reports only
+# other errors, as when the JDK does not support the file's syntax.
+#
 # When this tells Claude Code to run a Gradle task, it also tells Claude Code not to start
 # another build in any directory while the task runs, and not to edit files or commit in
 # the directory where the task runs, because each of these can make the task's tests fail.
@@ -2902,6 +2911,180 @@ branches probably do not need the fix for that error, so do not examine them for
 except a branch for which the list above says that a job failed there with the same \
 error."
   done <<< "$(printf '%s\n' "${!lacking[@]}" | sort)"
+}
+
+# Prints each `javac` that this finds on this machine, one per line and at most one for each
+# JDK version, in increasing order of version:  the version, such as 17, then a tab, then the
+# path of the program, such as /usr/lib/jvm/java-17-openjdk-amd64/bin/javac.  Finds a JDK in
+# the same places as jdk_is_installed.
+installed_javacs() {
+  local variable javac
+  {
+    for variable in "${!JAVA@}"; do
+      if [[ $variable =~ ^JAVA([0-9]+)_HOME$ ]] && [ -n "${!variable}" ]; then
+        printf '%s\t%s\n' "${BASH_REMATCH[1]}" "${!variable}/bin/javac"
+      fi
+    done
+    for javac in /usr/lib/jvm/java-*-openjdk-*/bin/javac; do
+      if [[ $javac =~ /java-([0-9]+)-openjdk- ]]; then
+        printf '%s\t%s\n' "${BASH_REMATCH[1]}" "$javac"
+      fi
+    done
+  } | while IFS=$'\t' read -r variable javac; do
+    if [ -x "$javac" ]; then
+      printf '%s\t%s\n' "$variable" "$javac"
+    fi
+  done | sort -s -n -u -k 1,1
+}
+
+# Prints the beginning of each unexpected diagnostic that a failed test found in a Java file,
+# one per line and each once:  the base name of the file, the line number, the kind, and at
+# most two words of the message, such as "A.java:65: error: [incompatible types:".  Such a
+# diagnostic is in a line of the output of `rerun-failed-ci`, $rerun_output, such as "    first
+# test failure: ValueTest > run: java.lang.AssertionError: 9 out of 9 expected diagnostics were
+# found. 1 unexpected diagnostic was found: A.java:65: error: [incompatible types: String
+# cannot be converted to int]".  The same line can then list the expected diagnostics that the
+# test did not find, which this does not print.  `rerun-failed-ci` truncates that line, so this
+# also reads each line such as "    javac error A.java:65: error: [incompatible types: String
+# cannot be converted to int] is not a checker's diagnostic, and only 65 of 384 expected
+# diagnostics were found; ...", which `rerun-failed-ci` takes from the whole log.
+unexpected_diagnostics() {
+  # The last substitution puts each diagnostic on its own line, so that the second word of a
+  # message is never the location of the next diagnostic.  A message can be a single word, such
+  # as "[assignment]".
+  sed -n -E 's/^ {4}javac error //p
+    /^ {4}first (test failure|failure of another test class): .* unexpected diagnostics? (was|were) found: /{
+      s///
+      s/ (All )?[0-9]+ expected diagnostics? (was|were) not found.*//
+      s/[^ /]+\.java:[0-9]+: /\n&/g
+      p
+    }' <<< "${rerun_output:-}" \
+    | grep -oE '^[^ /]+\.java:[0-9]+: (error|warning): [^ ]+( [^ ]+)?' | sort -u
+}
+
+# Text for Claude Code that says which unexpected diagnostics of failed tests javac reports
+# without any compiler plugin, or the empty string if it reports none of them.
+javac_context=""
+
+# Sets javac_context, and prints a message if it is nonempty.  Reads the files in the working
+# copy.  Treats a diagnostic of javac as an unexpected one if the two have the same beginning,
+# as unexpected_diagnostics defines it, disregarding brackets and colons, because a test puts
+# brackets around the message.  The rest of the message can differ, as in whether it qualifies
+# the name of a nested class.  Also prints a message for each javac that could not run, as when
+# it timed out or crashed, and javac_context mentions that javac if javac_context is nonempty.
+set_javac_context() {
+  local unexpected toplevel files file base output status matches jdks version javac
+  local reports="" failed_jdks failures=""
+  unexpected=$(unexpected_diagnostics)
+  if [ -z "$unexpected" ] || ! toplevel=$(git rev-parse --show-toplevel) || ! set_pr_base; then
+    return 0
+  fi
+  files=$(git -C "$toplevel" -c core.quotePath=false diff --name-only --diff-filter=d \
+    "$pr_base_oid...HEAD" -- '*.java')
+  # An empty directory as the class path keeps javac from reading other files of the project.
+  local class_path=$tmp_dir/javac-class-path classes=$tmp_dir/javac-classes
+  mkdir -p "$class_path" "$classes" || return 0
+  # `-proc:none` disables annotation processors, so javac runs no code of the project.  Without
+  # `-encoding`, a javac before JDK 18 reads the file as ASCII, because of `LC_ALL=C` below.
+  # The `-Xlint` options are those that the Checker Framework's test harness passes.  By
+  # default, javac reports only 100 errors, and errors about classes that are not on the class
+  # path could be the first 100.
+  local -a javac_options=(-proc:none -encoding UTF-8 "-Xlint:unchecked,deprecation"
+    -Xmaxerrs 100000 -Xmaxwarns 100000)
+  while IFS= read -r file; do
+    base=${file##*/}
+    if [ -z "$file" ] || ! grep -q -F -e "$base:" <<< "$unexpected"; then
+      continue
+    fi
+    # For each distinct set of unexpected diagnostics that some javac reports, the JDK versions
+    # whose javac reports it, such as "17, 21".
+    local -A versions=()
+    # The keys of `versions`, in increasing order of the first JDK version that reports each.
+    local -a distinct=()
+    # The JDK versions whose javac could not run, such as "17, 21".
+    failed_jdks=""
+    while IFS=$'\t' read -r version javac; do
+      status=0
+      output=$(LC_ALL=C timeout 60 env -u JDK_JAVAC_OPTIONS -u JAVA_TOOL_OPTIONS \
+        "$javac" "${javac_options[@]}" -cp "$class_path" -d "$classes" \
+        "$toplevel/$file" 2>&1 < /dev/null) || status=$?
+      # The first line of each unexpected diagnostic that javac reports, without the directory.
+      # If that line is "cannot find symbol", then also the later line that names the symbol.
+      matches=$(BASE=$base FILE=$toplevel/$file UNEXPECTED=$unexpected awk '
+        # The beginning of a diagnostic, as in "A.java 65 error incompatible types".
+        function beginning(diagnostic, words) {
+          gsub(/\[|\]|:/, " ", diagnostic)
+          split(diagnostic, words, " ")
+          return words[1] " " words[2] " " words[3] " " words[4] " " words[5]
+        }
+        BEGIN {
+          n = split(ENVIRON["UNEXPECTED"], diagnostics, "\n")
+          for (i = 1; i <= n; i++) { wanted[beginning(diagnostics[i])] = 1 }
+          file = ENVIRON["FILE"] ":"
+        }
+        index($0, file) == 1 {
+          diagnostic = ENVIRON["BASE"] ":" substr($0, length(file) + 1)
+          matched = beginning(diagnostic) in wanted
+          if (matched) { print "  " diagnostic }
+          in_missing_symbol = matched && diagnostic ~ /: cannot find symbol$/
+          next
+        }
+        in_missing_symbol && /^  symbol: / {
+          print "  " $0
+          in_missing_symbol = 0
+        }' <<< "$output")
+      if [ -z "$matches" ]; then
+        # The exit status of javac is 1 if the file has an error, and 3 or 4 if javac crashed.
+        # The exit status of `timeout` is 124 or more if javac timed out or did not start.
+        if [ "$status" -ge 3 ] \
+          || { [ "$status" -ne 0 ] && ! grep -q -F -e "$toplevel/$file:" <<< "$output"; }; then
+          failed_jdks+="${failed_jdks:+, }$version"
+        fi
+        continue
+      fi
+      if [ -z "${versions[$matches]:-}" ]; then
+        distinct+=("$matches")
+        versions[$matches]=$version
+      else
+        versions[$matches]+=", $version"
+      fi
+    done < <(installed_javacs)
+    for matches in "${distinct[@]}"; do
+      jdks=${versions[$matches]}
+      reports+="
+
+The javac of JDK $jdks reports, in $file:
+
+$matches"
+    done
+    if [ -n "$failed_jdks" ]; then
+      echo "$PROGRAM: the javac of JDK $failed_jdks timed out or failed to run on $file, so this does not know whether it reports the unexpected diagnostics of failed tests." >&2
+      failures+="
+
+The javac of JDK $failed_jdks timed out or failed to run on $file, so its result is unknown."
+    fi
+  done <<< "$files"
+  if [ -z "$reports" ]; then
+    return 0
+  fi
+  echo "$PROGRAM: javac, without any annotation processor, reports an unexpected diagnostic that a failed test found, so the test's input might be incorrect Java." >&2
+  javac_context="
+
+Some unexpected diagnostics that failed tests found come from javac rather than from the \
+tool under test.  \`fix-ci\` compiled each Java file that the pull request changes and in \
+which a failed test found an unexpected diagnostic, with \`javac ${javac_options[*]}\` \
+and an empty class path, so no annotation processor or compiler plugin \
+ran.  Here are the unexpected diagnostics that javac reported.$reports$failures
+
+If a JDK on this machine is not listed for a file, then its javac ran but reported none of \
+the unexpected diagnostics.  That does not show that the JDK accepts the file.  Because the \
+class path is empty, javac cannot find a class of the project or of a library, and that error \
+can hide another error.  For the same reason, if javac reports \"cannot find symbol\" above, \
+check that the symbol is the one that the test's diagnostic names.
+
+Determine whether each such file is incorrect Java.  If it is, then fix it so that the javac \
+of every JDK on which the CI runs the test accepts it, and so that it still tests what it was \
+meant to test."
 }
 
 # Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
@@ -11759,6 +11942,7 @@ set_default_branch_context
 set_readable_prs_context
 set_lint_diff_context
 set_jtreg_context
+set_javac_context
 echo "$PROGRAM: running Claude." >&2
 
 # Mark the current directory as trusted, so that Claude Code does not ask whether to
@@ -11944,7 +12128,7 @@ ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}${failing_commit_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\
 ${background_memory_context}\
-${merged_context}${jtreg_context}
+${merged_context}${jtreg_context}${javac_context}
 
 The description of this pull request might say that CI is expected to fail until \
 something happens, as when the pull request adds a test that reveals a bug that nobody \
