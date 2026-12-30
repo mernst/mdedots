@@ -4385,6 +4385,7 @@ class UpstreamMergeTest(unittest.TestCase):
             f"`-Porg.gradle.java.installations.paths={home}/java/jdk9926,{home}/java/jdk-9927`",
             output,
         )
+        self.assertIn("include its value in the option too", output)
         self.assertIn("did not find these JDK versions on this machine:  9925.", output)
 
     def test_not_run_job_without_missing_jdk(self):

@@ -10564,7 +10564,9 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
 this machine, but in a directory where Gradle does not look for JDKs:  ${home_jdks//,/, }.  When \
 you check the fix on such a JDK, add the option \
 \`-Porg.gradle.java.installations.paths=$home_jdks\` to the \`./gradlew\` command.  Without it, \
-Gradle fails with a message such as \"Cannot find a Java installation on your machine\"."
+Gradle fails with a message such as \"Cannot find a Java installation on your machine\".  If a \
+\`gradle.properties\` file, in this repository or in the Gradle user home directory, already sets \
+that property, then include its value in the option too, because the option replaces the value."
     fi
     if [ -n "$missing_jdks" ]; then
       echo "$PROGRAM: did not find these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
