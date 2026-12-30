@@ -5001,6 +5001,152 @@ make: *** [Makefile:22: a.html] Error 1
                 self.assertEqual([expected], run_bash(program, file))
 
 
+def failed_checker_test(name: str, *diagnostics: str, found: int = 2) -> str:
+    """Return Gradle's report of a failed test of the Checker Framework.
+
+    Args:
+        name: the name of the test class, such as "LockTest"
+        diagnostics: the unexpected diagnostics
+        found: how many of the 2 expected diagnostics the checker issued
+
+    Returns:
+        the report, which ends with a newline
+    """
+    lines = [
+        f"{name} > [/r/tests/x] > run[/r/tests/x] FAILED",
+        f"    java.lang.AssertionError: {found} out of 2 expected diagnostics were found.",
+    ]
+    if diagnostics:
+        lines.append(f"    {len(diagnostics)} unexpected diagnostics were found:")
+        lines += [f"      {diagnostic}" for diagnostic in diagnostics]
+    lines += ["        at org.junit.Assert.fail(Assert.java:89)", "", ""]
+    return "\n".join(lines)
+
+
+class LoadWarningTextTest(unittest.TestCase):
+    """Tests of load_warning_text and of how rerun_failed_steps uses it."""
+
+    GC = ":0: warning: [Garbage collection consumed 26% of CPU during the past 60 seconds.]"
+    """A warning that javac's machine is short of memory."""
+
+    SLOW = "A.java:66: warning: [slow.typechecking] typechecking took 55 seconds; consider x"
+    """A warning that type-checking a file was slow."""
+
+    ERROR = "A.java:3: error: [argument] incompatible argument"
+    """A diagnostic that does not depend on the machine's load."""
+
+    def load_warning_text(self, output: str) -> str:
+        """Return the text that load_warning_text prints for the output of a command.
+
+        Args:
+            output: the output of a command
+
+        Returns:
+            the text, without the newlines at its start
+        """
+        names = ("classify_failed_tests", "comma_separated", "load_warning_text")
+        program = "".join(function_definition(name) for name in names)
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "output.txt"
+            file.write_text(output, encoding="utf-8")
+            return "\n".join(run_bash(program + 'load_warning_text "$1"', file)).lstrip("\n")
+
+    def test_some_tests_have_other_failures(self):
+        """The text names each test that failed for a reason other than the machine's load."""
+        text = self.load_warning_text(
+            failed_checker_test("GcTest", self.GC, self.GC)
+            + failed_checker_test("SlowTest", self.SLOW)
+            + failed_checker_test("ShortMessageTest", "A.java:1: warning: [slow.typechecking]")
+            + failed_checker_test("ErrorTest", self.GC, self.ERROR)
+            + failed_checker_test("MissingTest", self.GC, found=1)
+            + "CrashTest > crash FAILED\n    java.lang.NullPointerException\n"
+            "        at A.f(A.java:1)\n\n"
+            "6 tests completed, 6 failed\n\n> Task :checker:test FAILED\n"
+        )
+        self.assertIn("Of the 6 test failures", text)
+        self.assertIn("3 have no cause other than warnings", text)
+        self.assertIn("in these test classes:  GcTest, ShortMessageTest, SlowTest.", text)
+        self.assertEqual(
+            [
+                "  ErrorTest > [/r/tests/x] > run[/r/tests/x]",
+                "  MissingTest > [/r/tests/x] > run[/r/tests/x]",
+                "  CrashTest > crash",
+            ],
+            text.partition("another reason")[2].splitlines()[2:],
+        )
+
+    def test_every_failure_is_a_load_warning(self):
+        """The text says so if Gradle reports no test that failed for another reason."""
+        text = self.load_warning_text(failed_checker_test("GcTest", self.GC) + "FAILED: Foo.java\n")
+        # Another test tool, such as jtreg, can report a failure in the same output.
+        self.assertNotIn("No test failed for another reason", text)
+        self.assertIn("Gradle reports no other test failure in that file, but", text)
+
+    def test_several_exceptions(self):
+        """A test failed for another reason if any of its exceptions has another cause."""
+        gc_report = failed_checker_test("GcTest", self.GC).rstrip("\n")
+        # The report of an exception without the line that names the test.
+        gc_exception = gc_report.partition("\n")[2]
+        missing_exception = failed_checker_test("GcTest", self.GC, found=1).partition("\n")[2]
+        crash = "    java.lang.NullPointerException: x\n        at A.after(A.java:1)\n"
+        cause = "        Caused by:\n        java.io.IOException: x\n            at A.f(A.java:1)\n"
+        for later, expected in (
+            (gc_exception, "load"),
+            (crash, "other"),
+            (cause, "other"),
+            (missing_exception, "other"),
+            (f"{missing_exception}\n{gc_exception}", "other"),
+        ):
+            with self.subTest(later=later), tempfile.TemporaryDirectory() as directory:
+                file = Path(directory) / "output.txt"
+                file.write_text(
+                    f"{gc_report}\n\n{later}\n\n1 test completed, 1 failed\n    x\n",
+                    encoding="utf-8",
+                )
+                program = function_definition("classify_failed_tests")
+                self.assertEqual(
+                    [f"{expected}\tGcTest > [/r/tests/x] > run[/r/tests/x]"],
+                    run_bash(program + 'classify_failed_tests "$1"', file),
+                )
+
+    def test_no_load_warning(self):
+        """There is no text if no test failed only because of the machine's load."""
+        for output in (
+            "",
+            failed_checker_test("ErrorTest", self.ERROR),
+            failed_checker_test("ErrorTest", self.GC, self.ERROR),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual("", self.load_warning_text(output))
+
+    def test_rerun_failed_steps(self):
+        """The text for Claude Code about a failed script includes the text about its tests."""
+        report = failed_checker_test("GcTest", self.GC) + failed_checker_test("ETest", self.ERROR)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            write_files(toplevel, {"output.txt": report})
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            step = {
+                "job": "test",
+                "url": "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=1",
+                "step": "Run",
+                "shell": "bash {0}",
+                "script": "cat output.txt; exit 1",
+            }
+            status, output = run_rerun_failed_steps(
+                directory, toplevel, [step], "  test: not transient"
+            )
+        self.assertEqual(9, status, output)
+        self.assertIn("Of the 2 test failures that Gradle reports in that file, 1 have", output)
+
+
 class RunFailedTaskFirstTest(unittest.TestCase):
     """Tests of run_failed_task_first and of how rerun_failed_steps uses it."""
 

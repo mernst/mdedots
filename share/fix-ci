@@ -769,7 +769,9 @@
 # a warning appears when the machine is short of memory or busy, as when several builds
 # run at once, but also when a change makes the tool use much more memory or time.  So
 # this tells Claude Code to rerun such a test while no other build runs, and to ignore
-# the failure only if the test then passes.
+# the failure only if the test then passes.  If a script that this reran fails, this tells
+# Claude Code which failed tests have only such warnings as unexpected diagnostics, and which
+# failed for another reason (see load_warning_text).
 #
 # This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
 # repository's jobs without credentials, and which `gh` commands print the log of a
@@ -4851,6 +4853,80 @@ FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|err
 # `fix-ci` shows.
 NOT_FAILURE_LINE_RE='has been deprecated\. This will fail with an error in Gradle [0-9]+\.'
 
+# Prints one line for each failed test that Gradle reports in file $1, the output of a command,
+# as in "ATest > [/a/tests/x] > run[/a/tests/x] FAILED".  The line is the name of the test, such
+# as "ATest > [/a/tests/x] > run[/a/tests/x]", preceded by "load" and a tab if the test failed
+# only because of warnings that appear when the machine is short of memory or busy, or by
+# "other" and a tab otherwise.  A test failed only because of such warnings if its report says
+# that every expected diagnostic was found and lists only such warnings as unexpected
+# diagnostics, as in the output of a test of the Checker Framework:
+#       java.lang.AssertionError: 364 out of 364 expected diagnostics were found.
+#       1 unexpected diagnostic was found:
+#         A.java:20: warning: [slow.typechecking] typechecking took 59 seconds; consider ...
+# The report of a test can contain several exceptions, such as one that the test throws and one
+# that its @After method throws.  The report extends to the next line that is not indented.
+classify_failed_tests() {
+  LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$1" | LC_ALL=C awk '
+    function finish() {
+      if (test != "") {
+        print ((found_all && warnings > 0 && !other) ? "load" : "other") "\t" test
+      }
+      test = ""
+    }
+    /^[^ >].* > .* FAILED$/ {
+      finish()
+      test = substr($0, 1, length($0) - length(" FAILED"))
+      found_all = warnings = other = 0
+      next
+    }
+    test == "" { next }
+    /^[[:space:]]*$/ || /^[[:space:]]+at / { next }
+    /^[^[:space:]]/ { finish(); next }
+    match($0, /[0-9]+ out of [0-9]+ expected diagnostics? (was|were) found\.$/) {
+      split(substr($0, RSTART), words, " ")
+      found_all = 1
+      if (words[1] != words[4]) { other = 1 }
+      next
+    }
+    /: warning: \[(Garbage collection consumed [0-9]+% of CPU |slow\.typechecking\])/ {
+      warnings++
+      next
+    }
+    /^ +[0-9]+ unexpected diagnostics? (was|were) found:$/ { next }
+    /AssertionError: The test run was expected to issue errors\/warnings, but it did not\.$/ { next }
+    { other = 1 }
+    END { finish() }
+  '
+}
+
+# Prints text for Claude Code about the failed tests that Gradle reports in file $1, the output
+# of a command, if some of them failed only because of warnings that appear when the machine is
+# short of memory or busy, so that Claude Code need not search the output for the others.
+# Otherwise, prints nothing.
+load_warning_text() {
+  local tests load_count other_count classes
+  tests=$(classify_failed_tests "$1")
+  load_count=$(grep -c '^load' <<< "$tests")
+  if [ "$load_count" -eq 0 ]; then
+    return
+  fi
+  other_count=$(grep -c '^other' <<< "$tests")
+  # The names of the test classes, such as "ATest, BTest".
+  classes=$(sed -n -E 's/^load\t([^ ]+) > .*/\1/p' <<< "$tests" | sort -u | comma_separated)
+  printf '%s' "
+
+Of the $((load_count + other_count)) test failures that Gradle reports in that file, \
+$load_count have no cause other than warnings that appear when the machine is short of memory \
+or busy, as described above.  Those failures are in these test classes:  $classes.  "
+  if [ "$other_count" -eq 0 ]; then
+    printf '%s' "Gradle reports no other test failure in that file, but that file can show a \
+failure that Gradle does not report, such as one from another test tool."
+  else
+    printf '%s\n\n%s' "These tests failed for another reason (at most 20 tests and 300 bytes \
+of each name):" "$(sed -n 's/^other\t/  /p' <<< "$tests" | head -n 20 | LC_ALL=C cut -b 1-300)"
+  fi
+}
+
 # Prints the lines of file $1 before its line number $2 that FAILURE_LINE_RE matches, each
 # preceded by its line number and a colon, as in "35:FAILED: test-foo.sh".  If more than
 # 2 * $3 lines match, this prints only the first $3 and the last $3 of them.  This
@@ -8096,7 +8172,8 @@ failed although its exit status is 0."
     if [ -n "$task_first_text" ]; then
       failure_texts+=("$task_first_text
 
-The task's exit status was $status$timeout_note.  File $step_output_file holds its output.")
+The task's exit status was $status$timeout_note.  File $step_output_file holds its \
+output.$(load_warning_text "$failure_output_file")")
       continue
     fi
     if artifact_line=$(unresolved_local_artifact "$failure_output_file" "$tmp_dir/m2-repository"); then
@@ -8120,7 +8197,7 @@ script, in an environment that holds $step_env_description${properties_note}${tm
 $(< "$script_file")
 
 It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
-holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}")
+holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}$(load_warning_text "$failure_output_file")")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
