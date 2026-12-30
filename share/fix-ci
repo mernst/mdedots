@@ -680,17 +680,17 @@
 # sources the shell script.  The command also sets each
 # Gradle property that `.circleci/config.yml` (with the key `environment`) or a GitHub
 # Actions workflow (with the key `env`) sets for the step, such as
-# `ORG_GRADLE_PROJECT_jdkTestVersion: 25`, if `python3` has the module `yaml`.  The command
-# sets a variable only if the CI configuration and every assignment to the variable in those
-# scripts give it the same value, each assignment is in a command `export NAME=VALUE`, and
-# that value contains no character that is special to the shell, such as "$".  For any other
-# variable, this gives Claude Code every value that it finds, and tells it to determine
-# which one was in effect in CI.  This does not determine whether CI executed each
-# assignment, so it tells Claude Code that CI might not have set each variable, and that
-# the command might omit a variable that CI set.  If this does not find each failed step of
-# the job in the CI configuration, as for a job of Azure Pipelines, then it ignores the
-# configuration and tells Claude Code to determine which Gradle properties the
-# configuration sets.
+# `ORG_GRADLE_PROJECT_jdkTestVersion: 25`, if some `python3` on the PATH has the module
+# `yaml` (see python_with_yaml).  The command sets a variable only if the CI configuration
+# and every assignment to the variable in those scripts give it the same value, each
+# assignment is in a command `export NAME=VALUE`, and that value contains no character
+# that is special to the shell, such as "$".  For any other variable, this gives Claude
+# Code every value that it finds, and tells it to determine which one was in effect in CI.
+# This does not determine whether CI executed each assignment, so it tells Claude Code
+# that CI might not have set each variable, and that the command might omit a variable
+# that CI set.  If this does not find each failed step of the job in the CI configuration,
+# as for a job of Azure Pipelines, then it ignores the configuration and tells Claude Code
+# to determine which Gradle properties the configuration sets.
 #
 # In a working copy of the Checker Framework, a Gradle task that type-checks the Checker
 # Framework's own code, such as `:framework:checkInterning`, runs javac with `-Werror`, so
@@ -6807,6 +6807,22 @@ for name in sorted({name for env in envs for name in env}):
             print(name)
 '
 
+# Prints the path of the first program `python3` on the PATH that has the module `yaml`, such
+# as "/usr/bin/python3".  The first `python3` on the PATH can lack the module although another
+# one has it, as when `uv` installed the first one and the operating system's package manager
+# installed the other one and the module.  Prints nothing and returns status 1 if no `python3`
+# on the PATH has the module.
+python_with_yaml() {
+  local python
+  while IFS= read -r python; do
+    if "$python" -I -c 'import yaml' 2> /dev/null; then
+      printf '%s\n' "$python"
+      return 0
+    fi
+  done < <(type -a -P python3)
+  return 1
+}
+
 # Prints, one per line and each once, each assignment of a Gradle property, such as
 # "ORG_GRADLE_PROJECT_jdkTestVersion=25", that the CI configuration makes, rather than a
 # script, for the failed steps of CI job $1, such as "junit_part2_jdk25":  with the key
@@ -6835,14 +6851,16 @@ for name in sorted({name for env in envs for name in env}):
 #    is null (for which this examines the files of every CI service), a step that runs
 #    an action or is within a CircleCI reusable command, and a step of a job that a CircleCI
 #    workflow renames.
-#  * Returns status 1 if `python3` has no module `yaml`.
+#  * Returns status 1 if python_with_yaml finds no program.
 #  * Returns status 3 if this recognizes every failed step, but cannot read the properties of
 #    one:  an expression gives the whole environment, or the job sets a Gradle property in
 #    another way (in the environment of a Docker image or a CircleCI executor, or in the file
 #    that $GITHUB_ENV or $BASH_ENV names).
 config_exports() {
+  local python
+  python=$(python_with_yaml) || return 1
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
-  python3 -I -c "$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
+  "$python" -I -c "$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
 }
 
 # Prints, one per line, the variables that can be set when the failed steps of CI job $1,
@@ -7022,7 +7040,10 @@ add_step_properties() {
   count=$(jq 'length' "$file") || return 1
   # Without the module `yaml`, config_exports returns the same status as when the CI
   # configuration sets no property.
-  python3 -I -c 'import yaml' 2> /dev/null || can_read_yaml=false
+  if ! python_with_yaml > /dev/null; then
+    can_read_yaml=false
+    echo "$PROGRAM: cannot determine which Gradle properties the CI configuration sets, because no \`python3\` on the PATH has the module \`yaml\`." >&2
+  fi
   for ((i = 0; i < count; i++)); do
     jq --argjson i "$i" '[.[$i]]' "$file" > "$failed_steps_file" || return 1
     job=$(jq -r '.[0].job // ""' "$failed_steps_file")
