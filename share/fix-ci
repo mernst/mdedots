@@ -6385,8 +6385,9 @@ def unrecognized_status(patterns):
     """Return the exit status for a failed step that this program does not recognize.
 
     The result is 3 if the configuration of the CI service can set a Gradle property for the step,
-    and 1 otherwise.  An assignment in a script, such as "export ORG_GRADLE_PROJECT_v=25", does not
-    count, because it affects only that script, unless its file mentions $GITHUB_ENV or $BASH_ENV.
+    and 4 otherwise.  (It is not 1, because Python exits with status 1 if a program crashes.)
+    An assignment in a script, such as "export ORG_GRADLE_PROJECT_v=25", does not count, because it
+    affects only that script, unless its file mentions $GITHUB_ENV or $BASH_ENV.
 
     `patterns` are glob patterns, relative to `toplevel`, that match the configuration files of the
     CI service, including the files from which a program such as m4 generates the configuration.
@@ -6403,7 +6404,7 @@ def unrecognized_status(patterns):
                 "ORG_GRADLE_PROJECT_" in text and re.search("(GITHUB|BASH)_ENV", text)
             ):
                 return 3
-    return 1
+    return 4
 
 
 with open(failed_steps_file, encoding="utf-8") as f:
@@ -6488,15 +6489,18 @@ python_with_yaml() {
 #  * if the value is an unquoted YAML scalar that a parser can convert to other text, such as
 #    "on" (true) or "3.10" (3.1).
 #  * if the name is not a shell variable name, as in "ORG_GRADLE_PROJECT_jdk.version".
-# Prints nothing and returns a nonzero status if the properties are unknown:
+# Prints nothing and returns a nonzero status if this does not read the properties of every
+# failed step:
 #  * If this does not recognize every failed step, returns status 3 if some configuration
 #    file of the CI service of the first step that it does not recognize sets a Gradle
-#    property for any job, other than in a script, and returns status 1 otherwise.  Examples
+#    property for any job, other than in a script, and returns status 4 otherwise, in which
+#    case the configuration sets no property for that step.  Examples
 #    of a step that this does not recognize are a step of Azure Pipelines, a step whose URL
 #    is null (for which this examines the files of every CI service), a step that runs
 #    an action or is within a CircleCI reusable command, and a step of a job that a CircleCI
 #    workflow renames.
-#  * Returns status 1 if python_with_yaml finds no program.
+#  * Returns status 1 if python_with_yaml finds no program, if the Python program crashes, or
+#    if no failed step belongs to job $1.
 #  * Returns status 3 if this recognizes every failed step, but cannot read the properties of
 #    one:  an expression gives the whole environment, or the job sets a Gradle property in
 #    another way (in the environment of a Docker image or a CircleCI executor, or in the file
@@ -6774,14 +6778,11 @@ paragraph rather than the instructions below about a test that fails because of 
 # script.
 # Returns a nonzero status, and leaves the file unchanged, if `jq` cannot read the file.
 add_step_properties() {
-  local file=$1 toplevel=$2 count i job lines status described="" can_read_yaml=true
+  local file=$1 toplevel=$2 count i job lines status described=""
   # config_exports reads the failed step from this file.
   local failed_steps_file=$tmp_dir/step-properties-step.json
   count=$(jq 'length' "$file") || return 1
-  # Without the module `yaml`, config_exports returns the same status as when the CI
-  # configuration sets no property.
   if ! python_with_yaml > /dev/null; then
-    can_read_yaml=false
     echo "$PROGRAM: cannot determine which Gradle properties the CI configuration sets, because no \`python3\` on the PATH has the module \`yaml\`." >&2
   fi
   for ((i = 0; i < count; i++)); do
@@ -6789,7 +6790,7 @@ add_step_properties() {
     job=$(jq -r '.[0].job // ""' "$failed_steps_file")
     status=0
     lines=$(config_exports "$job" "$toplevel") || status=$?
-    if [ "$status" -eq 1 ] && [ "$can_read_yaml" = true ]; then
+    if [ "$status" -eq 4 ]; then
       # No configuration file of the CI service sets a property other than in a script.
       status=0
     fi

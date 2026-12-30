@@ -6160,6 +6160,26 @@ class StepPropertiesTest(unittest.TestCase):
         self.assertEqual(["unset"], self.printed_versions(output))
         self.assertIn("`fix-ci` could not determine which it sets", output)
 
+    def test_crash(self) -> None:
+        """If the program that reads the CI configuration crashes, the properties are unknown."""
+        output = self.rerun_failed_steps(
+            {"jdk25": "25"},
+            [("jdk25", self.CIRCLECI_URL)],
+            setup="config_exports_py='raise AttributeError'\n",
+        )
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn("`fix-ci` could not determine which it sets", output)
+
+    def test_no_yaml_module(self) -> None:
+        """If no `python3` on the PATH has the module yaml, the properties are unknown."""
+        output = self.rerun_failed_steps(
+            {"jdk25": "25"},
+            [("jdk25", self.CIRCLECI_URL)],
+            setup="python_with_yaml() { return 1; }\n",
+        )
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn("`fix-ci` could not determine which it sets", output)
+
     def test_unrecognized_url(self) -> None:
         """If the CI service is unknown, the properties are unknown if any service sets one."""
         for version, is_unknown in (("25", True), (None, False)):
