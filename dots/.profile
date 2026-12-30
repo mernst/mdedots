@@ -205,6 +205,32 @@ if [ "$(hostname -s)" = "sl7" ] && command -v gsettings > /dev/null 2>&1 \
   gsettings set org.gnome.Ptyxis font-name 'Monospace 20'
 fi
 
+# At UW CSE (that is, when directory /homes/gws/mernst exists) and on my home
+# machines (op7010 and xps8940), but not on a laptop, restore GNOME settings if
+# the dconf database (~/.config/dconf/user) has been wiped.  A wipe resets every
+# setting, so a false `left-handed` indicates that the other settings also need
+# to be restored.
+case "$(hostname -s)" in
+  op7010 | xps8940) restore_gnome_settings=true ;;
+  *) if [ -d /homes/gws/mernst ]; then restore_gnome_settings=true; fi ;;
+esac
+if [ -n "$restore_gnome_settings" ] && [ -n "$DBUS_SESSION_BUS_ADDRESS" ] \
+  && command -v gsettings > /dev/null 2>&1 \
+  && [ "$(gsettings get org.gnome.desktop.peripherals.mouse left-handed 2> /dev/null)" = "false" ]; then
+  # Switch the left and right mouse buttons.
+  gsettings set org.gnome.desktop.peripherals.mouse left-handed true
+  # Do not lock the screen.
+  gsettings set org.gnome.desktop.screensaver lock-enabled false
+  # Alt-Tab switches among windows rather than among applications.
+  gsettings set org.gnome.desktop.wm.keybindings switch-applications "[]"
+  gsettings set org.gnome.desktop.wm.keybindings switch-applications-backward "[]"
+  gsettings set org.gnome.desktop.wm.keybindings switch-windows "['<Alt>Tab']"
+  gsettings set org.gnome.desktop.wm.keybindings switch-windows-backward "['<Shift><Alt>Tab']"
+  # Disable the keyboard shortcut for the window menu.
+  gsettings set org.gnome.desktop.wm.keybindings activate-window-menu "[]"
+fi
+unset restore_gnome_settings
+
 if [ -d /opt/libreoffice7.4/program/ ]; then
   export PATH=$PATH:/opt/libreoffice7.4/program/
 fi

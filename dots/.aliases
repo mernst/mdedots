@@ -169,13 +169,13 @@ alias claude-review='claude "/review $(pr-number)"'
 alias claude-fix-ci=fix-ci
 alias claude-ci=fix-ci
 #
-alias claude-fix-merge-conflict='claude-unless-agent-working "If an AGENT-TODO.md file exists, follow its directions then delete it (except that often doing work in this session is better than resuming a previous session).  Fix merge conflict, commit, and push."'
+alias claude-fix-merge-conflict='claude-unless-agent-working "If an AGENTS-TODO.md file exists, follow its directions then delete it (except that often doing work in this session is better than resuming a previous session).  Fix merge conflict, commit, and push."'
 alias claude-merge-conflict=claude-fix-merge-conflict
 #
 alias claude-fix-crreview=crreview-resolve
 alias claude-crreview-resolve=crreview-resolve
 #
-alias claude-fix-todo='claude-unless-agent-working "Follow the instructions in the AGENT-TODO.md file."'
+alias claude-fix-todo='claude-unless-agent-working "Follow the instructions in the AGENTS-TODO.md file."'
 alias claude-todo=claude-fix-todo
 #
 alias claude-fix-build='claude-unless-agent-working "Fix the build failure, then commit and push."'
@@ -185,19 +185,19 @@ alias claude-uncommitted-changes='claude-unless-agent-working "Assess the uncomm
 #
 # A function rather than an alias, so that it can return a failure status
 # without exiting the interactive shell.
-# With an argument, which must be an AGENT-TODO.md or AGENTS-TODO.md file, run
+# With an argument, which must be an AGENTS-TODO.md or AGENT-TODO.md file, run
 # in that file's directory.  A subshell does the `cd`, so the interactive
 # shell's current directory does not change.
 function claude-agent-todo {
   if [ $# -gt 1 ]; then
-    echo "Usage: claude-agent-todo [AGENT-TODO.md]" >&2
+    echo "Usage: claude-agent-todo [AGENTS-TODO.md]" >&2
     return 2
   fi
   if [ $# -eq 1 ]; then
     case "$(basename -- "$1")" in
-      AGENT-TODO.md | AGENTS-TODO.md) ;;
+      AGENTS-TODO.md | AGENT-TODO.md) ;;
       *)
-        echo "claude-agent-todo: not an AGENT-TODO.md or AGENTS-TODO.md file: $1" >&2
+        echo "claude-agent-todo: not an AGENTS-TODO.md or AGENT-TODO.md file: $1" >&2
         return 2
         ;;
     esac
@@ -209,13 +209,13 @@ function claude-agent-todo {
     return
   fi
   local todo_file
-  for todo_file in AGENT-TODO.md AGENTS-TODO.md; do
+  for todo_file in AGENTS-TODO.md AGENT-TODO.md; do
     if [ -f "$todo_file" ]; then
       claude-unless-agent-working "See @$todo_file .  Follow its directions then delete it (except that often doing work in this session is better than resuming a previous session).  Commit and push any work."
       return
     fi
   done
-  echo "No AGENT-TODO.md or AGENTS-TODO.md file exists." >&2
+  echo "No AGENTS-TODO.md or AGENT-TODO.md file exists." >&2
   return 1
 }
 

@@ -97,10 +97,12 @@
 # changes, this applies the changes of the remote commits to the uncommitted changes and
 # moves the current branch to the remote branch's head.  If the two branches have
 # diverged, or if those changes do not apply cleanly, this says so, tells Claude Code to
-# bring the current branch up to date before it commits, and continues.  If the branches
-# have diverged and a merge is in progress of a commit that the remote branch already
-# contains, this also tells Claude Code to abort that merge, unless Claude Code has
-# already resolved some of its conflicts, and to merge the remote branch's head instead.
+# bring the current branch up to date before it commits, and continues.  If those changes
+# do not apply because a merge is in progress, this tells Claude Code to finish that merge
+# and then to merge the remote branch's head.  If the branches have diverged and a merge is
+# in progress of a commit that the remote branch already contains, this also tells Claude
+# Code to abort that merge, unless Claude Code has already resolved some of its conflicts,
+# and to merge the remote branch's head instead.
 #
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
@@ -128,6 +130,18 @@
 #  * The pull request cannot be read, as when the current branch has no pull request.
 #  * HEAD is detached, or `git push` has no remote to push to.
 #  * The pull request's branch, in the remote that `git push` pushes to, cannot be read.
+#
+# This can take an hour, mostly to rerun the failed steps, and meanwhile someone else, such
+# as another AI agent, can push a fix to the pull request's branch.  So just before it runs
+# Claude Code, this fast-forwards the current branch to the pull request's branch again, in
+# the same way.  If the pull request's branch then holds new commits, this tells Claude Code
+# which commits they are, that they might fix some failures, and that they started a new CI
+# run, even if this could not fast-forward the current branch.  If the first attempt to
+# fast-forward could not read the pull request's branch, then this does not know whether CI
+# has already tested the commits, so it tells Claude Code to find out.  This does not
+# fast-forward again if this pushed a commit of the formatter's changes from a temporary
+# worktree (see below) and the current branch lacks that commit, because this already tells
+# Claude Code to bring the current branch up to date.
 #
 # Rerunning the failed steps:  When `git-pull-upstream` changes the pull request's
 # branch, the CI failure might not recur in the new CI run.  To learn sooner whether it
@@ -769,7 +783,9 @@
 # a warning appears when the machine is short of memory or busy, as when several builds
 # run at once, but also when a change makes the tool use much more memory or time.  So
 # this tells Claude Code to rerun such a test while no other build runs, and to ignore
-# the failure only if the test then passes.
+# the failure only if the test then passes.  If a script that this reran fails, this tells
+# Claude Code which failed tests have only such warnings as unexpected diagnostics, and which
+# failed for another reason (see load_warning_text).
 #
 # This tells Claude Code where Azure Pipelines and CircleCI serve the logs of a public
 # repository's jobs without credentials, and which `gh` commands print the log of a
@@ -826,6 +842,15 @@
 # "FloatCastRounding.java:65: error: [annotation.intrange.on.noninteger]", those are the
 # merged commits that change ValueVisitor.java, which reports that error.
 #
+# The input of a test of a compiler plugin, such as a checker of the Checker Framework, can
+# itself be incorrect Java, or correct only for some versions of javac.  Then the test finds
+# an unexpected diagnostic that comes from javac rather than from the plugin.  So if a test
+# failed because it found an unexpected diagnostic in a Java file that the pull request
+# changes, this compiles the file with the javac of each JDK that installed_javacs finds,
+# without the plugin, and tells Claude Code which of the unexpected diagnostics each javac
+# reports, and which javac could not run.  It does not list a JDK whose javac reports only
+# other errors, as when the JDK does not support the file's syntax.
+#
 # When this tells Claude Code to run a Gradle task, it also tells Claude Code not to start
 # another build in any directory while the task runs, and not to edit files or commit in
 # the directory where the task runs, because each of these can make the task's tests fail.
@@ -873,10 +898,12 @@
 # TASK`, if python_with_yaml finds a program.  This does not determine whether CI executed
 # each assignment, so it tells Claude Code to correct the command if CI sets other variables.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
-# finds no JDK of that version, through a variable such as JAVA27_HOME or a directory such as
-# /usr/lib/jvm/java-27-openjdk-amd64, then this tells Claude Code not to check the fix in that
-# job's configuration unless Claude Code finds such a JDK elsewhere, and to report which jobs
-# it did not check.
+# finds no JDK of that version in a directory such as /usr/lib/jvm/java-27-openjdk-amd64, then
+# this looks for the JDK through a variable such as JAVA27_HOME and in a directory such as
+# ~/java/jdk27.  If this finds the JDK, this tells Claude Code how to make Gradle use the JDK,
+# because Gradle does not look there by default.  Otherwise, this tells Claude Code not to check
+# the fix in that job's configuration unless Claude Code finds such a JDK elsewhere, and to
+# report which jobs it did not check.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -2907,6 +2934,180 @@ error."
   done <<< "$(printf '%s\n' "${!lacking[@]}" | sort)"
 }
 
+# Prints each `javac` that this finds on this machine, one per line and at most one for each
+# JDK version, in increasing order of version:  the version, such as 17, then a tab, then the
+# path of the program, such as /usr/lib/jvm/java-17-openjdk-amd64/bin/javac.  Finds a JDK in
+# the same places as jdk_is_installed.
+installed_javacs() {
+  local variable javac
+  {
+    for variable in "${!JAVA@}"; do
+      if [[ $variable =~ ^JAVA([0-9]+)_HOME$ ]] && [ -n "${!variable}" ]; then
+        printf '%s\t%s\n' "${BASH_REMATCH[1]}" "${!variable}/bin/javac"
+      fi
+    done
+    for javac in /usr/lib/jvm/java-*-openjdk-*/bin/javac; do
+      if [[ $javac =~ /java-([0-9]+)-openjdk- ]]; then
+        printf '%s\t%s\n' "${BASH_REMATCH[1]}" "$javac"
+      fi
+    done
+  } | while IFS=$'\t' read -r variable javac; do
+    if [ -x "$javac" ]; then
+      printf '%s\t%s\n' "$variable" "$javac"
+    fi
+  done | sort -s -n -u -k 1,1
+}
+
+# Prints the beginning of each unexpected diagnostic that a failed test found in a Java file,
+# one per line and each once:  the base name of the file, the line number, the kind, and at
+# most two words of the message, such as "A.java:65: error: [incompatible types:".  Such a
+# diagnostic is in a line of the output of `rerun-failed-ci`, $rerun_output, such as "    first
+# test failure: ValueTest > run: java.lang.AssertionError: 9 out of 9 expected diagnostics were
+# found. 1 unexpected diagnostic was found: A.java:65: error: [incompatible types: String
+# cannot be converted to int]".  The same line can then list the expected diagnostics that the
+# test did not find, which this does not print.  `rerun-failed-ci` truncates that line, so this
+# also reads each line such as "    javac error A.java:65: error: [incompatible types: String
+# cannot be converted to int] is not a checker's diagnostic, and only 65 of 384 expected
+# diagnostics were found; ...", which `rerun-failed-ci` takes from the whole log.
+unexpected_diagnostics() {
+  # The last substitution puts each diagnostic on its own line, so that the second word of a
+  # message is never the location of the next diagnostic.  A message can be a single word, such
+  # as "[assignment]".
+  sed -n -E 's/^ {4}javac error //p
+    /^ {4}first (test failure|failure of another test class): .* unexpected diagnostics? (was|were) found: /{
+      s///
+      s/ (All )?[0-9]+ expected diagnostics? (was|were) not found.*//
+      s/[^ /]+\.java:[0-9]+: /\n&/g
+      p
+    }' <<< "${rerun_output:-}" \
+    | grep -oE '^[^ /]+\.java:[0-9]+: (error|warning): [^ ]+( [^ ]+)?' | sort -u
+}
+
+# Text for Claude Code that says which unexpected diagnostics of failed tests javac reports
+# without any compiler plugin, or the empty string if it reports none of them.
+javac_context=""
+
+# Sets javac_context, and prints a message if it is nonempty.  Reads the files in the working
+# copy.  Treats a diagnostic of javac as an unexpected one if the two have the same beginning,
+# as unexpected_diagnostics defines it, disregarding brackets and colons, because a test puts
+# brackets around the message.  The rest of the message can differ, as in whether it qualifies
+# the name of a nested class.  Also prints a message for each javac that could not run, as when
+# it timed out or crashed, and javac_context mentions that javac if javac_context is nonempty.
+set_javac_context() {
+  local unexpected toplevel files file base output status matches jdks version javac
+  local reports="" failed_jdks failures=""
+  unexpected=$(unexpected_diagnostics)
+  if [ -z "$unexpected" ] || ! toplevel=$(git rev-parse --show-toplevel) || ! set_pr_base; then
+    return 0
+  fi
+  files=$(git -C "$toplevel" -c core.quotePath=false diff --name-only --diff-filter=d \
+    "$pr_base_oid...HEAD" -- '*.java')
+  # An empty directory as the class path keeps javac from reading other files of the project.
+  local class_path=$tmp_dir/javac-class-path classes=$tmp_dir/javac-classes
+  mkdir -p "$class_path" "$classes" || return 0
+  # `-proc:none` disables annotation processors, so javac runs no code of the project.  Without
+  # `-encoding`, a javac before JDK 18 reads the file as ASCII, because of `LC_ALL=C` below.
+  # The `-Xlint` options are those that the Checker Framework's test harness passes.  By
+  # default, javac reports only 100 errors, and errors about classes that are not on the class
+  # path could be the first 100.
+  local -a javac_options=(-proc:none -encoding UTF-8 "-Xlint:unchecked,deprecation"
+    -Xmaxerrs 100000 -Xmaxwarns 100000)
+  while IFS= read -r file; do
+    base=${file##*/}
+    if [ -z "$file" ] || ! grep -q -F -e "$base:" <<< "$unexpected"; then
+      continue
+    fi
+    # For each distinct set of unexpected diagnostics that some javac reports, the JDK versions
+    # whose javac reports it, such as "17, 21".
+    local -A versions=()
+    # The keys of `versions`, in increasing order of the first JDK version that reports each.
+    local -a distinct=()
+    # The JDK versions whose javac could not run, such as "17, 21".
+    failed_jdks=""
+    while IFS=$'\t' read -r version javac; do
+      status=0
+      output=$(LC_ALL=C timeout 60 env -u JDK_JAVAC_OPTIONS -u JAVA_TOOL_OPTIONS \
+        "$javac" "${javac_options[@]}" -cp "$class_path" -d "$classes" \
+        "$toplevel/$file" 2>&1 < /dev/null) || status=$?
+      # The first line of each unexpected diagnostic that javac reports, without the directory.
+      # If that line is "cannot find symbol", then also the later line that names the symbol.
+      matches=$(BASE=$base FILE=$toplevel/$file UNEXPECTED=$unexpected awk '
+        # The beginning of a diagnostic, as in "A.java 65 error incompatible types".
+        function beginning(diagnostic, words) {
+          gsub(/\[|\]|:/, " ", diagnostic)
+          split(diagnostic, words, " ")
+          return words[1] " " words[2] " " words[3] " " words[4] " " words[5]
+        }
+        BEGIN {
+          n = split(ENVIRON["UNEXPECTED"], diagnostics, "\n")
+          for (i = 1; i <= n; i++) { wanted[beginning(diagnostics[i])] = 1 }
+          file = ENVIRON["FILE"] ":"
+        }
+        index($0, file) == 1 {
+          diagnostic = ENVIRON["BASE"] ":" substr($0, length(file) + 1)
+          matched = beginning(diagnostic) in wanted
+          if (matched) { print "  " diagnostic }
+          in_missing_symbol = matched && diagnostic ~ /: cannot find symbol$/
+          next
+        }
+        in_missing_symbol && /^  symbol: / {
+          print "  " $0
+          in_missing_symbol = 0
+        }' <<< "$output")
+      if [ -z "$matches" ]; then
+        # The exit status of javac is 1 if the file has an error, and 3 or 4 if javac crashed.
+        # The exit status of `timeout` is 124 or more if javac timed out or did not start.
+        if [ "$status" -ge 3 ] \
+          || { [ "$status" -ne 0 ] && ! grep -q -F -e "$toplevel/$file:" <<< "$output"; }; then
+          failed_jdks+="${failed_jdks:+, }$version"
+        fi
+        continue
+      fi
+      if [ -z "${versions[$matches]:-}" ]; then
+        distinct+=("$matches")
+        versions[$matches]=$version
+      else
+        versions[$matches]+=", $version"
+      fi
+    done < <(installed_javacs)
+    for matches in "${distinct[@]}"; do
+      jdks=${versions[$matches]}
+      reports+="
+
+The javac of JDK $jdks reports, in $file:
+
+$matches"
+    done
+    if [ -n "$failed_jdks" ]; then
+      echo "$PROGRAM: the javac of JDK $failed_jdks timed out or failed to run on $file, so this does not know whether it reports the unexpected diagnostics of failed tests." >&2
+      failures+="
+
+The javac of JDK $failed_jdks timed out or failed to run on $file, so its result is unknown."
+    fi
+  done <<< "$files"
+  if [ -z "$reports" ]; then
+    return 0
+  fi
+  echo "$PROGRAM: javac, without any annotation processor, reports an unexpected diagnostic that a failed test found, so the test's input might be incorrect Java." >&2
+  javac_context="
+
+Some unexpected diagnostics that failed tests found come from javac rather than from the \
+tool under test.  \`fix-ci\` compiled each Java file that the pull request changes and in \
+which a failed test found an unexpected diagnostic, with \`javac ${javac_options[*]}\` \
+and an empty class path, so no annotation processor or compiler plugin \
+ran.  Here are the unexpected diagnostics that javac reported.$reports$failures
+
+If a JDK on this machine is not listed for a file, then its javac ran but reported none of \
+the unexpected diagnostics.  That does not show that the JDK accepts the file.  Because the \
+class path is empty, javac cannot find a class of the project or of a library, and that error \
+can hide another error.  For the same reason, if javac reports \"cannot find symbol\" above, \
+check that the symbol is the one that the test's diagnostic names.
+
+Determine whether each such file is incorrect Java.  If it is, then fix it so that the javac \
+of every JDK on which the CI runs the test accepts it, and so that it still tests what it was \
+meant to test."
+}
+
 # Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
 # `-agentvm` mode with JDK 18 or later, and which options avoid the problem.  The empty
 # string if that `jtreg` can, if there is no `jtreg` on the PATH, or if the repository has
@@ -4248,6 +4449,11 @@ fast_forward_context=""
 # branches have diverged, or the empty string otherwise.
 diverged_commits_context=""
 
+# The full hash of the head commit of the pull request's branch that the most recent call of
+# fast_forward_to_pr_branch fetched, such as "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d", or
+# the empty string if that call could not read the branch.
+pr_branch_head=""
+
 # Sets diverged_commits_context to list the commits that only one of HEAD and commit $1
 # holds, the head of the branch that $2 names, such as "my-feature in remote origin".
 # Each list omits merge commits, and each commit that a remote-tracking branch of the
@@ -4308,11 +4514,12 @@ combine them, and describe how the two sides differ, before you resolve the conf
 # fast-forwards or applies.  If the two branches have diverged or the changes do not
 # apply cleanly, prints a message and sets fast_forward_context.  If the two branches
 # have diverged, also sets diverged_commits_context (see set_diverged_commits_context).
-# Does nothing if HEAD is
-# detached, if `git push` has no remote to push to, or if the pull request or its branch
-# cannot be read.
+# Sets pr_branch_head.  Does nothing else if HEAD is detached, if `git push` has no remote
+# to push to, or if the pull request or its branch cannot be read.
 fast_forward_to_pr_branch() {
   local branch_ref push_remote pr_branch tracking_ref remote_commit short_commit merge_output
+  local merge_head
+  pr_branch_head=""
   branch_ref=$(git symbolic-ref -q HEAD) || return 0
   push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref")
   [ -n "$push_remote" ] || return 0
@@ -4326,6 +4533,7 @@ fast_forward_to_pr_branch() {
     || ! remote_commit=$(git rev-parse --verify --quiet "$tracking_ref^{commit}"); then
     return 0
   fi
+  pr_branch_head=$remote_commit
   if git merge-base --is-ancestor "$remote_commit" HEAD; then
     return 0
   fi
@@ -4343,7 +4551,7 @@ the current branch, and resolve any conflicts."
     # earlier `git pull` of the remote branch stopped at a conflict, merges a subset of
     # the commits that merging the remote branch's head does.  Finishing it and then merging
     # the remote branch's head can mean resolving the same conflict twice.
-    local merge_head other_changes
+    local other_changes
     if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD) \
       && git merge-base --is-ancestor "$merge_head" "$remote_commit"; then
       # Each file that differs from HEAD but that the merge in progress does not change,
@@ -4382,6 +4590,21 @@ Instead, finish the merge in progress, then merge commit $short_commit."
   fi
   echo "$PROGRAM: could not fast-forward the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote, nor apply the changes up to it to the uncommitted changes:" >&2
   printf '%s\n' "$merge_output" >&2
+  # Git refuses both `git merge --ff-only` and `git reset --soft` during a merge.  Setting the
+  # changes aside, as with `git stash`, deletes MERGE_HEAD, so a commit of the restored
+  # changes would not be a merge commit.
+  if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD); then
+    fast_forward_context="
+
+The current branch is behind branch $pr_branch in remote $push_remote, whose head is \
+commit $short_commit.  \`fix-ci\` could not fast-forward the current branch to commit \
+$short_commit, because a merge of commit ${merge_head:0:12} is in progress.  First finish \
+that merge:  resolve any conflicts and commit the merge.  Before you commit anything else, \
+then run \`git merge $short_commit\`.  Do not set the changes of the merge in progress \
+aside, for example with \`git stash\`, because git would then forget that a merge is in \
+progress, and your commit would lack the history of commit ${merge_head:0:12}."
+    return 0
+  fi
   # Each file that has uncommitted changes and that the remote commits change, one per
   # line.
   local both_changed reason
@@ -4399,7 +4622,7 @@ $merge_output"
   fast_forward_context="
 
 The current branch is behind branch $pr_branch in remote $push_remote, whose head is \
-commit $short_commit, which is the commit that the CI tested.  \`fix-ci\` could not \
+commit $short_commit.  \`fix-ci\` could not \
 fast-forward the current branch to commit $short_commit, nor apply the changes up to it \
 cleanly to the uncommitted changes, because $reason
 
@@ -4407,6 +4630,94 @@ Before you commit anything, bring the current branch up to date with commit \
 $short_commit, for example by setting the uncommitted changes aside, running \
 \`git merge --ff-only $short_commit\`, and restoring the uncommitted changes, or by \
 committing the uncommitted changes and then running \`git merge $short_commit\`."
+}
+
+# Text for Claude Code that lists the commits that fast_forward_late_commits found on the
+# pull request's branch, or the empty string if it found none.
+late_commits_context=""
+
+# Calls fast_forward_to_pr_branch again, to obtain the commits that someone else pushed to
+# the pull request's branch after this command last read that branch.  If that branch holds
+# commits that the current branch lacked, and either some of them are new since the previous
+# call of fast_forward_to_pr_branch, that call could not read the branch, or this moves the
+# current branch, then prints a message and sets late_commits_context.  Does nothing if the
+# current branch lacks the commit that reformat_and_push pushed, because reformat_context
+# describes that.
+fast_forward_late_commits() {
+  if [ "$reformat_pushed" = true ] && [ "$reformat_pushed_to_current_branch" = false ]; then
+    return 0
+  fi
+  local old_head new_head commits late_commits="" head_text run_text
+  # The head of the pull request's branch before the steps that can take a long time, or the
+  # empty string if it could not be read.
+  local old_pr_branch_head=$pr_branch_head
+  old_head=$(git rev-parse --verify --quiet HEAD) || return 0
+  fast_forward_to_pr_branch
+  if [ -z "$pr_branch_head" ]; then
+    return 0
+  fi
+  commits=$(git log --first-parent --max-count=20 --format='%h %s' "$old_head..$pr_branch_head")
+  if [ -z "$commits" ]; then
+    return 0
+  fi
+  # True if someone else pushed some of the commits while this command ran.  Each commit that
+  # this command pushed is in $old_head.
+  local pushed_late=false
+  if [ -n "$old_pr_branch_head" ]; then
+    late_commits=$(git log --first-parent --max-count=20 --format='%h %s' \
+      "$pr_branch_head" "^$old_head" "^$old_pr_branch_head")
+  fi
+  if [ -n "$late_commits" ]; then
+    pushed_late=true
+    # Omit each commit that the pull request's branch already held, because CI might have
+    # tested that commit.
+    commits=$late_commits
+  fi
+  new_head=$(git rev-parse --verify --quiet HEAD)
+  if [ "$new_head" != "$old_head" ]; then
+    # An earlier call of fast_forward_to_pr_branch might have failed.  The current branch is
+    # now up to date.
+    fast_forward_context=""
+    diverged_commits_context=""
+    head_text="\`fix-ci\` then fast-forwarded the current branch, so HEAD is now commit \
+${new_head:0:12}.  Whatever these instructions say about HEAD is about commit \
+${old_head:0:12}, including the result of each script that \`fix-ci\` reran.  The new \
+commits might fix some or all of the failures, so read them first, and before you fix a \
+failure, check whether it recurs at commit ${new_head:0:12}."
+  elif [ "$pushed_late" = false ] && [ -n "$old_pr_branch_head" ]; then
+    # The earlier call of fast_forward_to_pr_branch already described these commits.
+    return 0
+  else
+    head_text="The current branch still lacks these commits:  HEAD is commit \
+${old_head:0:12}, and an instruction above says how to bring the current branch up to \
+date.  The new commits might fix some or all of the failures, so read them first.  Bring \
+the current branch up to date before you fix a failure, not only before you commit, and \
+then check whether the failure recurs."
+  fi
+  if [ "$pushed_late" = true ]; then
+    echo "$PROGRAM: while this ran, someone else pushed these commits to the pull request's branch:" >&2
+    late_commits_context="
+
+While \`fix-ci\` ran, someone else, such as another AI agent, pushed these commits to the \
+pull request's branch (at most 20, most recent first):"
+    run_text="The push of the new commits started a new CI run, so rerun no job."
+  else
+    echo "$PROGRAM: the pull request's branch holds these commits, which the current branch lacked:" >&2
+    late_commits_context="
+
+The pull request's branch holds these commits, which the current branch lacked while \
+\`fix-ci\` ran (at most 20, most recent first):"
+    run_text="\`fix-ci\` does not know when someone pushed the new commits.  Before you \
+decide whether to rerun a job, determine which commit the failed CI jobs tested.  If they \
+tested commit ${pr_branch_head:0:12}, then the new commits do not fix the failures.  \
+Otherwise, the push of the new commits started a new CI run, so rerun no job."
+  fi
+  printf '%s\n' "$commits" >&2
+  late_commits_context+="
+
+$commits
+
+$head_text  Do not undo or duplicate the new commits.  $run_text"
 }
 
 # The head commit of the pull request that CI tested, such as
@@ -4670,6 +4981,80 @@ FAILURE_LINE_RE='(^|[^[:alnum:]_./-])(FAIL|FAILED|FAILURE|Failed|ERROR|Error|err
 # `--warning-mode=fail`, and then Gradle says so at the end of its output, which
 # `fix-ci` shows.
 NOT_FAILURE_LINE_RE='has been deprecated\. This will fail with an error in Gradle [0-9]+\.'
+
+# Prints one line for each failed test that Gradle reports in file $1, the output of a command,
+# as in "ATest > [/a/tests/x] > run[/a/tests/x] FAILED".  The line is the name of the test, such
+# as "ATest > [/a/tests/x] > run[/a/tests/x]", preceded by "load" and a tab if the test failed
+# only because of warnings that appear when the machine is short of memory or busy, or by
+# "other" and a tab otherwise.  A test failed only because of such warnings if its report says
+# that every expected diagnostic was found and lists only such warnings as unexpected
+# diagnostics, as in the output of a test of the Checker Framework:
+#       java.lang.AssertionError: 364 out of 364 expected diagnostics were found.
+#       1 unexpected diagnostic was found:
+#         A.java:20: warning: [slow.typechecking] typechecking took 59 seconds; consider ...
+# The report of a test can contain several exceptions, such as one that the test throws and one
+# that its @After method throws.  The report extends to the next line that is not indented.
+classify_failed_tests() {
+  LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$1" | LC_ALL=C awk '
+    function finish() {
+      if (test != "") {
+        print ((found_all && warnings > 0 && !other) ? "load" : "other") "\t" test
+      }
+      test = ""
+    }
+    /^[^ >].* > .* FAILED$/ {
+      finish()
+      test = substr($0, 1, length($0) - length(" FAILED"))
+      found_all = warnings = other = 0
+      next
+    }
+    test == "" { next }
+    /^[[:space:]]*$/ || /^[[:space:]]+at / { next }
+    /^[^[:space:]]/ { finish(); next }
+    match($0, /[0-9]+ out of [0-9]+ expected diagnostics? (was|were) found\.$/) {
+      split(substr($0, RSTART), words, " ")
+      found_all = 1
+      if (words[1] != words[4]) { other = 1 }
+      next
+    }
+    /: warning: \[(Garbage collection consumed [0-9]+% of CPU |slow\.typechecking\])/ {
+      warnings++
+      next
+    }
+    /^ +[0-9]+ unexpected diagnostics? (was|were) found:$/ { next }
+    /AssertionError: The test run was expected to issue errors\/warnings, but it did not\.$/ { next }
+    { other = 1 }
+    END { finish() }
+  '
+}
+
+# Prints text for Claude Code about the failed tests that Gradle reports in file $1, the output
+# of a command, if some of them failed only because of warnings that appear when the machine is
+# short of memory or busy, so that Claude Code need not search the output for the others.
+# Otherwise, prints nothing.
+load_warning_text() {
+  local tests load_count other_count classes
+  tests=$(classify_failed_tests "$1")
+  load_count=$(grep -c '^load' <<< "$tests")
+  if [ "$load_count" -eq 0 ]; then
+    return
+  fi
+  other_count=$(grep -c '^other' <<< "$tests")
+  # The names of the test classes, such as "ATest, BTest".
+  classes=$(sed -n -E 's/^load\t([^ ]+) > .*/\1/p' <<< "$tests" | sort -u | comma_separated)
+  printf '%s' "
+
+Of the $((load_count + other_count)) test failures that Gradle reports in that file, \
+$load_count have no cause other than warnings that appear when the machine is short of memory \
+or busy, as described above.  Those failures are in these test classes:  $classes.  "
+  if [ "$other_count" -eq 0 ]; then
+    printf '%s' "Gradle reports no other test failure in that file, but that file can show a \
+failure that Gradle does not report, such as one from another test tool."
+  else
+    printf '%s\n\n%s' "These tests failed for another reason (at most 20 tests and 300 bytes \
+of each name):" "$(sed -n 's/^other\t/  /p' <<< "$tests" | head -n 20 | LC_ALL=C cut -b 1-300)"
+  fi
+}
 
 # Prints the lines of file $1 before its line number $2 that FAILURE_LINE_RE matches, each
 # preceded by its line number and a colon, as in "35:FAILED: test-foo.sh".  If more than
@@ -8058,7 +8443,8 @@ failed although its exit status is 0."
     if [ -n "$task_first_text" ]; then
       failure_texts+=("$task_first_text
 
-The task's exit status was $status$timeout_note.  File $step_output_file holds its output.")
+The task's exit status was $status$timeout_note.  File $step_output_file holds its \
+output.$(load_warning_text "$failure_output_file")")
       continue
     fi
     if artifact_line=$(unresolved_local_artifact "$failure_output_file" "$tmp_dir/m2-repository"); then
@@ -8082,7 +8468,7 @@ script, in an environment that holds $step_env_description${properties_note}${tm
 $(< "$script_file")
 
 It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
-holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}")
+holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}$(load_warning_text "$failure_output_file")")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
@@ -10446,24 +10832,50 @@ only_rewrapped_failures() {
   [ "$found" = true ]
 }
 
-# Returns status 0 if this finds JDK version $1, such as "27", on this machine:  variable
-# JAVA27_HOME is set, or directory /usr/lib/jvm has a JDK whose name is like
-# java-27-openjdk-amd64.  Randoop's scripts/update-coverage-goals.sh finds a JDK in the same way.
-jdk_is_installed() {
-  local home_variable="JAVA${1}_HOME"
-  [ -n "${!home_variable:-}" ] || compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
+# Returns status 0 if directory /usr/lib/jvm, where Gradle looks for JDKs, has a JDK of version
+# $1, such as "27", whose name is like java-27-openjdk-amd64.
+jdk_in_usr_lib_jvm() {
+  compgen -G "/usr/lib/jvm/java-$1-openjdk-*/bin/java" > /dev/null
 }
 
-# Prints the version of each JDK that jdk_is_installed does not find on this machine and
+# Returns status 0 if variable JAVA27_HOME is set or jdk_in_usr_lib_jvm finds the JDK, where
+# $1 is the JDK version, such as "27".  Randoop's scripts/update-coverage-goals.sh finds a JDK
+# in the same way.
+jdk_is_installed() {
+  local home_variable="JAVA${1}_HOME"
+  [ -n "${!home_variable:-}" ] || jdk_in_usr_lib_jvm "$1"
+}
+
+# Prints the directory of JDK version $1, such as "/home/me/java/jdk27" for version "27", if a
+# variable such as JAVA27_HOME names the directory or if the directory is in ~/java.  By
+# default, Gradle looks in neither place.  The name of a directory in ~/java can also be like
+# "jdk-27", which is the name of the directory in a JDK's archive.  Prints nothing and returns
+# status 1 if there is no such variable or directory.
+jdk_outside_usr_lib_jvm() {
+  local directory home_variable="JAVA${1}_HOME"
+  if [ -n "${!home_variable:-}" ]; then
+    printf '%s\n' "${!home_variable}"
+    return 0
+  fi
+  for directory in "$HOME/java/jdk$1" "$HOME/java/jdk-$1"; do
+    if [ -x "$directory/bin/java" ]; then
+      printf '%s\n' "$directory"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Prints the version of each JDK that jdk_in_usr_lib_jvm does not find on this machine and
 # that the name of a CI job that did not run contains, one per line and each once, such as
 # "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
 # `rerun-failed-ci`.
-missing_jdks_of_jobs_not_run() {
+other_jdks_of_jobs_not_run() {
   local jdk
   jobs_not_run "$1" \
     | grep -o -i -E 'jdk[ _-]?(1\.)?[0-9]+' | grep -o -E '[0-9]+$' | sort -n -u \
     | while IFS= read -r jdk; do
-      if ! jdk_is_installed "$jdk"; then
+      if ! jdk_in_usr_lib_jvm "$jdk"; then
         echo "$jdk"
       fi
     done
@@ -10683,13 +11095,32 @@ to a test's input or expected output."
 jobs, check only the jobs of a \"Not run, because\" line that names a job that failed \
 for a non-transient reason; ignore a line that names only jobs that were cancelled."
     fi
-    # The versions, such as "26, 27".
-    missing_jdks=$(missing_jdks_of_jobs_not_run "$output_file" | paste -s -d , - | sed 's/,/, /g')
+    # The versions that this does not find at all, such as "26, 27"; and the directories, such as
+    # "/home/me/java/jdk28,/home/me/java/jdk29", of those that only jdk_outside_usr_lib_jvm finds.
+    missing_jdks=""
+    other_jdks=""
+    while IFS= read -r jdk; do
+      if jdk_directory=$(jdk_outside_usr_lib_jvm "$jdk"); then
+        other_jdks+="${other_jdks:+,}$jdk_directory"
+      else
+        missing_jdks+="${missing_jdks:+, }$jdk"
+      fi
+    done < <(other_jdks_of_jobs_not_run "$output_file")
+    if [ -n "$other_jdks" ]; then
+      not_run_context+="  The names of some of those jobs contain the version of a JDK that is on \
+this machine, but in a directory where Gradle does not look for JDKs by default:  \
+${other_jdks//,/, }.  When you check the fix on such a JDK, add the option \
+\`-Porg.gradle.java.installations.paths=$other_jdks\` to the \`./gradlew\` command.  Without it, \
+Gradle fails with a message such as \"Cannot find a Java installation on your machine\".  If a \
+\`gradle.properties\` file, in this repository or in the Gradle user home directory, already sets \
+that property, then include its value in the option too, because the option replaces the value."
+    fi
     if [ -n "$missing_jdks" ]; then
       echo "$PROGRAM: did not find these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
       not_run_context+="  The names of some of those jobs contain a JDK version, and \`fix-ci\` \
 did not find these JDK versions on this machine:  $missing_jdks.  (It looked for a variable \
-such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64.)  Do not try \
+such as JAVA17_HOME and a directory such as /usr/lib/jvm/java-17-openjdk-amd64 or \
+$HOME/java/jdk17.)  Do not try \
 to check the fix in the configuration of a job that uses one of them, unless you find that JDK \
 elsewhere on this machine.  When you finish, tell me which jobs you did not check for that \
 reason."
@@ -11879,6 +12310,7 @@ set_default_branch_context
 set_readable_prs_context
 set_lint_diff_context
 set_jtreg_context
+set_javac_context
 echo "$PROGRAM: running Claude." >&2
 
 # Mark the current directory as trusted, so that Claude Code does not ask whether to
@@ -11958,6 +12390,9 @@ if [ -n "$reran_steps_commit" ]; then
 elif [ -n "$saved_logs" ]; then
   set_failing_commit_context "$tmp_dir"/ci-logs/*.log
 fi
+
+# This is as late as possible, because the steps above can take a long time.
+fast_forward_late_commits
 
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
@@ -12062,9 +12497,10 @@ test then passes, ignore that failure.  If it fails again with the same warning,
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}${failing_commit_context}\
+${late_commits_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\
 ${background_memory_context}\
-${merged_context}${jtreg_context}
+${merged_context}${jtreg_context}${javac_context}
 
 The description of this pull request might say that CI is expected to fail until \
 something happens, as when the pull request adds a test that reveals a bug that nobody \

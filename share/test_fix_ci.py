@@ -8,6 +8,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -4069,6 +4070,161 @@ class UpstreamMergeTest(unittest.TestCase):
         self.environment["CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"] = ""
         self.assertIn("\nDISABLE_REAP=\n", self.run_claude())
 
+    def test_commit_pushed_while_steps_rerun(self):
+        """The prompt names a commit that someone else pushes while fix-ci reruns a step."""
+        output = self.run_fix_ci(
+            base={},
+            feature={
+                "a.py": "ugly",
+                # The step pushes a commit from another clone, then fails.
+                "build.sh": """
+                    git clone -q -b feature "$(git remote get-url origin)" ../other
+                    cd ../other
+                    echo good > config.txt
+                    git -c user.name=T -c user.email=t@example.com commit -q -a -m "Late fix"
+                    git push -q origin feature
+                    exit 1
+                """,
+            },
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\n`fix-ci` then")
+        self.assertIn("check whether it recurs at commit", prompt)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Late fix")
+
+    PUSH_LATE_FIX = """
+        git clone -q -b feature "$(git remote get-url origin)" ../other
+        echo good > ../other/config.txt
+        git -C ../other commit -q -a -m "Late fix"
+        git -C ../other push -q origin feature
+        """
+    """Shell commands that push a commit to the pull request's branch from another clone."""
+
+    def prepend_to_program(self, name: str, commands: str) -> None:
+        """Make a stub run additional commands before its own.
+
+        Args:
+            name: the name of a stub, such as "gh"
+            commands: the shell commands to run first
+        """
+        program = self.programs / name
+        shebang, body = program.read_text(encoding="utf-8").split("\n", 1)
+        program.write_text(f"{shebang}\n{textwrap.dedent(commands)}\n{body}", encoding="utf-8")
+
+    def test_commit_pushed_while_reformatting(self):
+        """The prompt describes a late commit even if the current branch has diverged from it."""
+        # Because the job "build" failed too, fix-ci commits the formatter's changes but does not
+        # push them.
+        self.prepend_to_program("compile-project", self.PUSH_LATE_FIX)
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE
+            + "  format: not transient; formatting check failed: :spotlessJavaCheck\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Reformat", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertIn("have diverged", prompt)
+        self.assertRegex(
+            prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current branch"
+        )
+        self.assertIn("might fix some or all of the failures", prompt)
+        self.assertIn("started a new CI run, so rerun no job", prompt)
+
+    def test_commit_pushed_before_failed_read(self):
+        """The prompt does not say when a commit was pushed if fix-ci does not know."""
+        # The first time that fix-ci reads the name of the pull request's branch in order to
+        # fast-forward, the branch already holds a commit that the current branch lacks, and the
+        # read fails.
+        self.prepend_to_program(
+            "gh",
+            f"""
+        if [[ "$*" == "pr view --json headRefName --jq .headRefName" && ! -e ../other ]]; then
+        {self.PUSH_LATE_FIX}
+          exit 1
+        fi
+        """,
+        )
+        output = self.run_claude()
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Late fix", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertRegex(prompt, r"[0-9a-f]+ Late fix\n\n`fix-ci` then fast-forwarded")
+        self.assertIn("does not know when", prompt)
+        self.assertNotIn("While `fix-ci` ran, someone else", output)
+        self.assertNotIn("while this ran, someone else", output)
+
+    def test_commit_pushed_during_unfinished_merge(self):
+        """The prompt does not suggest setting an unfinished merge aside."""
+        # The merge of the default branch stops at a conflict in a.py.
+        self.prepend_to_program("git-pull-upstream", self.PUSH_LATE_FIX)
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"a.py": "upstream"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        merge_head = self.git("rev-parse", "--short=12", "MERGE_HEAD")
+        late_commit = self.git("rev-parse", "--short=12", "origin/feature")
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertIn("The current branch is behind branch feature", prompt)
+        self.assertIn(f"because a merge of commit {merge_head} is in progress", prompt)
+        self.assertIn(f"then run `git merge {late_commit}`", prompt)
+        self.assertNotIn("setting the uncommitted changes aside", prompt)
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current")
+
+    def test_commits_pushed_before_and_while_running(self):
+        """The prompt lists as late only the commit that was pushed while fix-ci ran."""
+        # Before fix-ci first fetches the pull request's branch, that branch holds a commit that
+        # conflicts with an uncommitted change, so fix-ci cannot fast-forward the current branch.
+        self.prepend_to_program(
+            "gh",
+            """
+            if [[ "$*" == "pr view --json headRefName --jq .headRefName" && ! -e ../other ]]; then
+              git clone -q -b feature "$(git remote get-url origin)" ../other
+              echo early > ../other/config.txt
+              git -C ../other commit -q -a -m "Early commit"
+              git -C ../other push -q origin feature
+              echo uncommitted > config.txt
+            fi
+            """,
+        )
+        self.prepend_to_program(
+            "git-pull-upstream",
+            """
+            echo late > ../other/late.txt
+            git -C ../other add late.txt
+            git -C ../other commit -q -m "Late fix"
+            git -C ../other push -q origin feature
+            """,
+        )
+        output = self.run_claude()
+        messages, prompt = output.split("CLAUDE RUNS")
+        self.assertIn("The current branch is behind branch feature", prompt)
+        self.assertRegex(messages, r"someone else pushed these commits.*:\n[0-9a-f]+ Late fix\n")
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current")
+        self.assertNotIn("Early commit", output)
+
+    def test_no_commit_pushed_while_steps_rerun(self):
+        """The prompt mentions no late commit if only `git-pull-upstream` pushes."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("While `fix-ci` ran, someone else", output)
+
     def test_worktree_for_each_jdk(self):
         """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
         output = self.run_fix_ci(
@@ -4556,6 +4712,45 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("did not find these JDK versions on this machine:  9926, 9927.", output)
         self.assertIn("unless you find that JDK elsewhere on this machine", output)
 
+    def test_not_run_job_with_jdk_in_home(self):
+        """The prompt says how to use each JDK that only the home directory holds."""
+        with tempfile.TemporaryDirectory() as home:
+            for name in ("jdk9926", "jdk-9927"):
+                java = Path(home) / "java" / name / "bin" / "java"
+                java.parent.mkdir(parents=True)
+                java.touch(mode=0o755)
+            self.environment["HOME"] = home
+            output = self.run_fix_ci(
+                base={},
+                feature={"a.py": "ugly"},
+                upstream={},
+                ci_diff_files="",
+                rerun_output=self.BUILD_LINE
+                + "  Not run, because build did not succeed: a-jdk9925, a-jdk9926, a-jdk9927\n",
+            )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn(
+            f"`-Porg.gradle.java.installations.paths={home}/java/jdk9926,{home}/java/jdk-9927`",
+            output,
+        )
+        self.assertIn("include its value in the option too", output)
+        self.assertIn("did not find these JDK versions on this machine:  9925.", output)
+
+    def test_not_run_job_with_jdk_variable(self):
+        """The prompt says how to use each JDK that only a variable such as JAVA27_HOME names."""
+        self.environment |= {"JAVA9926_HOME": "/a/jdk26", "JAVA9927_HOME": "/b/jdk27"}
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE
+            + "  Not run, because build did not succeed: a-jdk9926, a-jdk9927\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("`-Porg.gradle.java.installations.paths=/a/jdk26,/b/jdk27`", output)
+        self.assertNotIn("did not find these JDK versions", output)
+
     def test_not_run_job_without_missing_jdk(self):
         """The prompt names no JDK if this machine has the JDK of each job that did not run."""
         self.environment["JAVA17_HOME"] = "/jdk17"
@@ -4596,6 +4791,7 @@ COVERAGE_GOALS_FUNCTIONS = (
     "ci_build_api_url",
     "ci_build_jobs",
     "save_failed_step_logs",
+    "jdk_in_usr_lib_jvm",
     "jdk_is_installed",
     "coverage_goals_undetermined_reason",
     "update_coverage_goals_from_ci",
@@ -5150,6 +5346,152 @@ make: *** [Makefile:22: a.html] Error 1
                 file = Path(directory) / "output.txt"
                 file.write_text(output, encoding="utf-8")
                 self.assertEqual([expected], run_bash(program, file))
+
+
+def failed_checker_test(name: str, *diagnostics: str, found: int = 2) -> str:
+    """Return Gradle's report of a failed test of the Checker Framework.
+
+    Args:
+        name: the name of the test class, such as "LockTest"
+        diagnostics: the unexpected diagnostics
+        found: how many of the 2 expected diagnostics the checker issued
+
+    Returns:
+        the report, which ends with a newline
+    """
+    lines = [
+        f"{name} > [/r/tests/x] > run[/r/tests/x] FAILED",
+        f"    java.lang.AssertionError: {found} out of 2 expected diagnostics were found.",
+    ]
+    if diagnostics:
+        lines.append(f"    {len(diagnostics)} unexpected diagnostics were found:")
+        lines += [f"      {diagnostic}" for diagnostic in diagnostics]
+    lines += ["        at org.junit.Assert.fail(Assert.java:89)", "", ""]
+    return "\n".join(lines)
+
+
+class LoadWarningTextTest(unittest.TestCase):
+    """Tests of load_warning_text and of how rerun_failed_steps uses it."""
+
+    GC = ":0: warning: [Garbage collection consumed 26% of CPU during the past 60 seconds.]"
+    """A warning that javac's machine is short of memory."""
+
+    SLOW = "A.java:66: warning: [slow.typechecking] typechecking took 55 seconds; consider x"
+    """A warning that type-checking a file was slow."""
+
+    ERROR = "A.java:3: error: [argument] incompatible argument"
+    """A diagnostic that does not depend on the machine's load."""
+
+    def load_warning_text(self, output: str) -> str:
+        """Return the text that load_warning_text prints for the output of a command.
+
+        Args:
+            output: the output of a command
+
+        Returns:
+            the text, without the newlines at its start
+        """
+        names = ("classify_failed_tests", "comma_separated", "load_warning_text")
+        program = "".join(function_definition(name) for name in names)
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "output.txt"
+            file.write_text(output, encoding="utf-8")
+            return "\n".join(run_bash(program + 'load_warning_text "$1"', file)).lstrip("\n")
+
+    def test_some_tests_have_other_failures(self):
+        """The text names each test that failed for a reason other than the machine's load."""
+        text = self.load_warning_text(
+            failed_checker_test("GcTest", self.GC, self.GC)
+            + failed_checker_test("SlowTest", self.SLOW)
+            + failed_checker_test("ShortMessageTest", "A.java:1: warning: [slow.typechecking]")
+            + failed_checker_test("ErrorTest", self.GC, self.ERROR)
+            + failed_checker_test("MissingTest", self.GC, found=1)
+            + "CrashTest > crash FAILED\n    java.lang.NullPointerException\n"
+            "        at A.f(A.java:1)\n\n"
+            "6 tests completed, 6 failed\n\n> Task :checker:test FAILED\n"
+        )
+        self.assertIn("Of the 6 test failures", text)
+        self.assertIn("3 have no cause other than warnings", text)
+        self.assertIn("in these test classes:  GcTest, ShortMessageTest, SlowTest.", text)
+        self.assertEqual(
+            [
+                "  ErrorTest > [/r/tests/x] > run[/r/tests/x]",
+                "  MissingTest > [/r/tests/x] > run[/r/tests/x]",
+                "  CrashTest > crash",
+            ],
+            text.partition("another reason")[2].splitlines()[2:],
+        )
+
+    def test_every_failure_is_a_load_warning(self):
+        """The text says so if Gradle reports no test that failed for another reason."""
+        text = self.load_warning_text(failed_checker_test("GcTest", self.GC) + "FAILED: Foo.java\n")
+        # Another test tool, such as jtreg, can report a failure in the same output.
+        self.assertNotIn("No test failed for another reason", text)
+        self.assertIn("Gradle reports no other test failure in that file, but", text)
+
+    def test_several_exceptions(self):
+        """A test failed for another reason if any of its exceptions has another cause."""
+        gc_report = failed_checker_test("GcTest", self.GC).rstrip("\n")
+        # The report of an exception without the line that names the test.
+        gc_exception = gc_report.partition("\n")[2]
+        missing_exception = failed_checker_test("GcTest", self.GC, found=1).partition("\n")[2]
+        crash = "    java.lang.NullPointerException: x\n        at A.after(A.java:1)\n"
+        cause = "        Caused by:\n        java.io.IOException: x\n            at A.f(A.java:1)\n"
+        for later, expected in (
+            (gc_exception, "load"),
+            (crash, "other"),
+            (cause, "other"),
+            (missing_exception, "other"),
+            (f"{missing_exception}\n{gc_exception}", "other"),
+        ):
+            with self.subTest(later=later), tempfile.TemporaryDirectory() as directory:
+                file = Path(directory) / "output.txt"
+                file.write_text(
+                    f"{gc_report}\n\n{later}\n\n1 test completed, 1 failed\n    x\n",
+                    encoding="utf-8",
+                )
+                program = function_definition("classify_failed_tests")
+                self.assertEqual(
+                    [f"{expected}\tGcTest > [/r/tests/x] > run[/r/tests/x]"],
+                    run_bash(program + 'classify_failed_tests "$1"', file),
+                )
+
+    def test_no_load_warning(self):
+        """There is no text if no test failed only because of the machine's load."""
+        for output in (
+            "",
+            failed_checker_test("ErrorTest", self.ERROR),
+            failed_checker_test("ErrorTest", self.GC, self.ERROR),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual("", self.load_warning_text(output))
+
+    def test_rerun_failed_steps(self):
+        """The text for Claude Code about a failed script includes the text about its tests."""
+        report = failed_checker_test("GcTest", self.GC) + failed_checker_test("ETest", self.ERROR)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            write_files(toplevel, {"output.txt": report})
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            step = {
+                "job": "test",
+                "url": "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=1",
+                "step": "Run",
+                "shell": "bash {0}",
+                "script": "cat output.txt; exit 1",
+            }
+            status, output = run_rerun_failed_steps(
+                directory, toplevel, [step], "  test: not transient"
+            )
+        self.assertEqual(9, status, output)
+        self.assertIn("Of the 2 test failures that Gradle reports in that file, 1 have", output)
 
 
 class RunFailedTaskFirstTest(unittest.TestCase):
@@ -7443,6 +7785,315 @@ class MergedContextTest(unittest.TestCase):
         text = self.merged_context(self.MISSING)
         heading = "change the source file of a test that failed"
         self.assertIn(" Change ValueTest\n", text[text.index(heading) : text.index(self.TEXT)])
+
+
+class JavacContextTest(unittest.TestCase):
+    """Tests of set_javac_context, installed_javacs, and unexpected_diagnostics."""
+
+    INPUT_FILE = "tests/all-systems/Close.java"
+    """The path of a test's input file, which the pull request adds."""
+
+    UNEXPECTED = (
+        "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+        "    first test failure: ValueTest > run: java.lang.AssertionError: 6 out of 6 expected"
+        " diagnostics were found. 2 unexpected diagnostics were found:"
+        " Close.java:3: error: [incompatible types: int cannot be converted to String]"
+        " Close.java:7: warning: [unchecked] close() in A clashes with close() in B\n"
+    )
+    """Output of `rerun-failed-ci` for a test that found two unexpected diagnostics."""
+
+    ERROR = "error: incompatible types: int cannot be converted to String"
+    """What javac reports at line 3 of INPUT_FILE."""
+
+    WARNING = "warning: [unchecked] close() in A clashes with close() in B"
+    """What some versions of javac report at line 7 of INPUT_FILE."""
+
+    def setUp(self) -> None:
+        """Create a repository whose branch "feature" adds INPUT_FILE."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name).resolve()
+        self.repository = self.directory / "repository"
+        write_files(self.repository, {"tests/other/Other.java": "class Other {}"})
+        self.git("init", "-q", "-b", "main")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "Base")
+        self.git("checkout", "-q", "-b", "feature")
+        write_files(self.repository, {self.INPUT_FILE: "class Close {}"})
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "Add a test")
+
+    def git(self, *args: str) -> None:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "add" and "."
+        """
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run(
+            ["git", *identity, *args],
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            timeout=30,
+        )
+
+    def javac_context(
+        self,
+        diagnostics: dict[int, list[str]],
+        rerun_output: str = UNEXPECTED,
+        failures: Mapping[int, str] | None = None,
+    ) -> tuple[str, str]:
+        """Run set_javac_context with stubs of javac.
+
+        Args:
+            diagnostics: for each JDK version, what its javac prints after the name of the file
+                and a colon, such as "3: error: ';' expected"
+            rerun_output: the output of `rerun-failed-ci`
+            failures: for each other JDK version, the shell commands that its javac runs, such as
+                "exit 3"
+
+        Returns:
+            the value of variable javac_context, and the standard error
+        """
+        scripts = dict(failures or {})
+        for version, messages in diagnostics.items():
+            scripts[version] = "".join(
+                f"printf '%s:%s\\n    source line\\n' \"$file\" {shlex.quote(message)}\n"
+                for message in messages
+            ) + ("exit 1\n" if any(": error: " in message for message in messages) else "")
+        javacs = ""
+        for version, commands in sorted(scripts.items()):
+            javac = self.directory / f"javac-{version}"
+            javac.write_text(f"#!/bin/bash\nfile=${{*: -1}}\n{commands}", encoding="utf-8")
+            javac.chmod(0o755)
+            javacs += f"{version}\t{javac}\n"
+        return self.javac_context_of(javacs, rerun_output)
+
+    def javac_context_of(self, javacs: str, rerun_output: str) -> tuple[str, str]:
+        """Run set_javac_context.
+
+        Args:
+            javacs: the output of installed_javacs, each of whose lines is a JDK version, a tab,
+                and the path of its javac
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the value of variable javac_context, and the standard error
+        """
+        program = f"""
+            PROGRAM=fix-ci
+            rerun_output=$1
+            tmp_dir=$2
+            pr_base_oid=$(git rev-parse main)
+            set_pr_base() {{ return 0; }}
+            installed_javacs() {{ printf '%s' {shlex.quote(javacs)}; }}
+            {function_definition("unexpected_diagnostics")}
+            {function_definition("set_javac_context")}
+            javac_context=""
+            set_javac_context
+            printf '%s' "$javac_context"
+        """
+        result = subprocess.run(
+            ["bash", "-c", program, "bash", rerun_output, str(self.directory)],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        )
+        return result.stdout, result.stderr
+
+    def test_groups_jdks(self) -> None:
+        """The text groups the JDKs whose javac reports the same diagnostics."""
+        both = [f"3: {self.ERROR}", f"7: {self.WARNING}"]
+        context, message = self.javac_context({17: both, 25: both, 26: both[:1]})
+        self.assertIn(
+            f"The javac of JDK 17, 25 reports, in {self.INPUT_FILE}:\n\n"
+            f"  Close.java:3: {self.ERROR}\n  Close.java:7: {self.WARNING}\n\n"
+            f"The javac of JDK 26 reports, in {self.INPUT_FILE}:\n\n"
+            f"  Close.java:3: {self.ERROR}\n\n",
+            context,
+        )
+        self.assertNotIn("source line", context)
+        self.assertIn("the test's input might be incorrect Java", message)
+
+    def test_one_unexpected_diagnostic(self) -> None:
+        """The text appears if a test of another class found only one unexpected diagnostic."""
+        context, _ = self.javac_context(
+            {21: [f"3: {self.ERROR}"]},
+            "  junit: not transient; Gradle task :test failed; failed tests: ValueTest\n"
+            "    first failure of another test class: ValueTest > run: java.lang.AssertionError:"
+            " 1 unexpected diagnostic was found: Close.java:3: error: [incompatible types]\n",
+        )
+        self.assertIn("The javac of JDK 21 reports", context)
+
+    def test_diagnostic_after_bare_key(self) -> None:
+        """The text lists a diagnostic that follows one whose message is only a message key."""
+        context, _ = self.javac_context(
+            {21: [f"7: {self.ERROR}"]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError: 6 out of 6 expected"
+            " diagnostics were found. 2 unexpected diagnostics were found:"
+            " Close.java:3: error: [assignment]"
+            " Close.java:7: error: [incompatible types: int cannot be converted to String]\n",
+        )
+        self.assertIn(f"  Close.java:7: {self.ERROR}\n", context)
+
+    def test_omits_missing_diagnostics(self) -> None:
+        """The text omits an expected diagnostic that the test did not find."""
+        context, _ = self.javac_context(
+            {21: [f"3: {self.ERROR}", f"7: {self.WARNING}"]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError: 5 out of 6 expected"
+            " diagnostics were found. 1 unexpected diagnostic was found:"
+            " Close.java:3: error: [incompatible types: int cannot be converted to String]"
+            " 1 expected diagnostic was not found:"
+            " Close.java:7: warning: [unchecked] close() in A clashes with close() in B\n",
+        )
+        self.assertIn(f"  Close.java:3: {self.ERROR}\n", context)
+        self.assertNotIn("Close.java:7", context)
+
+    def test_no_text(self) -> None:
+        """No text appears unless javac reports an unexpected diagnostic of a test."""
+        error = [f"3: {self.ERROR}"]
+        missing = self.UNEXPECTED.replace("unexpected", "expected")
+        missing = missing.replace("were found:", "were not found:")
+        for description, diagnostics, rerun_output in (
+            ("javac reports nothing", {21: []}, self.UNEXPECTED),
+            ("javac reports another error", {8: ["3: error: ')' expected"]}, self.UNEXPECTED),
+            ("javac reports another line", {21: [f"33: {self.ERROR}"]}, self.UNEXPECTED),
+            ("no JDK is installed", {}, self.UNEXPECTED),
+            ("no test failed", {21: error}, ""),
+            (
+                "the diagnostics are missing rather than unexpected",
+                {21: error},
+                missing,
+            ),
+            (
+                "the pull request does not change the file",
+                {21: error},
+                self.UNEXPECTED.replace("Close.java", "Other.java"),
+            ),
+        ):
+            with self.subTest(description):
+                self.assertEqual(self.javac_context(diagnostics, rerun_output), ("", ""))
+
+    def test_missing_class(self) -> None:
+        """The text appears even if the file also uses a class that javac lacks."""
+        context, _ = self.javac_context(
+            {21: ["1: error: package org.junit does not exist", f"3: {self.ERROR}"]}
+        )
+        self.assertIn(
+            f"The javac of JDK 21 reports, in {self.INPUT_FILE}:\n\n"
+            f"  Close.java:3: {self.ERROR}\n\n",
+            context,
+        )
+
+    def test_missing_symbol(self) -> None:
+        """The text names each symbol that javac cannot find where the test found that error."""
+        nullable = "3: error: cannot find symbol\n@Nullable\n^\n  symbol:   class Nullable"
+        get_first = "3: error: cannot find symbol\nx\n^\n  symbol:   method getFirst()"
+        elsewhere = "5: error: cannot find symbol\nx\n^\n  symbol:   class Elsewhere"
+        context, _ = self.javac_context(
+            {17: [nullable, get_first, elsewhere], 21: [nullable, elsewhere]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError:"
+            " 1 unexpected diagnostic was found: Close.java:3: error: [cannot find symbol"
+            " symbol: method getFirst()]\n",
+        )
+        error = "  Close.java:3: error: cannot find symbol\n    symbol:   "
+        self.assertIn(
+            f"JDK 17 reports, in {self.INPUT_FILE}:\n\n"
+            f"{error}class Nullable\n{error}method getFirst()\n\n"
+            f"The javac of JDK 21 reports, in {self.INPUT_FILE}:\n\n{error}class Nullable\n\n",
+            context,
+        )
+
+    def test_javac_error_line(self) -> None:
+        """The text lists a javac error that the truncated failure message omits."""
+        context, _ = self.javac_context(
+            {21: [f"3: {self.ERROR}"]},
+            "    first test failure: ValueTest > run: java.lang.AssertionError: 65 out of 384"
+            " expected diagnostics were found. 9 unexpected diagnostics were found:"
+            " Other.java:3: error: [assignment] incompat...\n"
+            "    javac error Close.java:3: error: [incompatible types: int cannot be converted to"
+            " String] is not a checker's diagnostic, and only 65 of 384 expected diagnostics were"
+            " found; such an error can keep the checker from checking the test's files\n",
+        )
+        self.assertIn(f"  Close.java:3: {self.ERROR}\n", context)
+
+    def test_javac_cannot_run(self) -> None:
+        """The text and a message name each JDK whose javac failed without a diagnostic."""
+        failures = {
+            8: "echo 'Error occurred during initialization of VM'; exit 1",
+            11: "echo 'An exception has occurred in the compiler'; exit 3",
+            17: "exit 124",
+        }
+        failed = f"The javac of JDK 8, 11, 17 timed out or failed to run on {self.INPUT_FILE}"
+        other_error = ["9: error: ')' expected"]
+        context, message = self.javac_context(
+            {21: [f"3: {self.ERROR}"], 25: other_error, 26: []}, failures=failures
+        )
+        self.assertIn(failed, context)
+        self.assertIn(failed.replace("The", "the", 1), message)
+        context, message = self.javac_context({25: other_error}, failures=failures)
+        self.assertEqual(context, "")
+        self.assertIn(failed.replace("The", "the", 1), message)
+
+    def test_real_javac(self) -> None:
+        """A javac reports each kind of diagnostic in a file that is not ASCII."""
+        javacs = run_bash(f"{function_definition('installed_javacs')}\ninstalled_javacs")
+        if not javacs:
+            self.skipTest("no JDK is installed")
+        source = (
+            "import org.example.Missing;\n"
+            "class Close {  // caf\u00e9\n"
+            "  String s = 1;\n"
+            "  Object date = new java.util.Date(1, 2, 3);\n"
+            + "  Missing m;\n" * 120
+            + "  void m() { String t = 1; }\n}\n"
+        )
+        write_files(self.repository, {self.INPUT_FILE: source})
+        # The oldest JDK is the likeliest to read a file as ASCII by default.
+        context, _ = self.javac_context_of(
+            javacs[0] + "\n",
+            "    first test failure: ValueTest > run: java.lang.AssertionError:"
+            " 3 unexpected diagnostics were found:"
+            " Close.java:3: error: [incompatible types: int cannot be converted to String]"
+            " Close.java:4: warning: [deprecation] Date(int,int,int) in Date has been deprecated"
+            " Close.java:125: error: [incompatible types: int cannot be converted to String]\n",
+        )
+        self.assertIn(f"  Close.java:3: {self.ERROR}\n", context)
+        self.assertIn("  Close.java:4: warning: [deprecation] Date(int,int,int)", context)
+        self.assertIn(f"  Close.java:125: {self.ERROR}\n", context)
+
+    def test_installed_javacs_empty_variable(self) -> None:
+        """An empty variable such as JAVA98_HOME does not name the JDK in the root directory."""
+        lines = run_bash(
+            f"""
+            export JAVA98_HOME=
+            {function_definition("installed_javacs")}
+            installed_javacs
+            """
+        )
+        self.assertFalse([line for line in lines if line.startswith("98\t")])
+
+    def test_installed_javacs(self) -> None:
+        """A JDK that a variable such as JAVA98_HOME names is listed if it has a javac."""
+        javac = self.directory / "jdk" / "bin" / "javac"
+        write_files(self.directory, {"jdk/bin/javac": "#!/bin/sh"})
+        javac.chmod(0o755)
+        lines = run_bash(
+            f"""
+            export JAVA98_HOME=$1 JAVA99_HOME=/no/such/directory
+            {function_definition("installed_javacs")}
+            installed_javacs
+            """,
+            self.directory / "jdk",
+        )
+        self.assertIn(f"98\t{javac}", lines)
+        versions = [int(line.split("\t")[0]) for line in lines]
+        self.assertNotIn(99, versions)
+        self.assertEqual(versions, sorted(set(versions)))
 
 
 class HasOriginOfErrorTest(unittest.TestCase):

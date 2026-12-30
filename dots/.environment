@@ -308,6 +308,8 @@ export htp="$htpbase/$htpy"
 export s="$se"
 # export s="$gse"
 
+export aip="$HOME"/class/490a2/27wi
+
 export sbook="$gsebase"/program-analysis-book
 
 ###
