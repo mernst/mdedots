@@ -21,6 +21,7 @@ FIX_CI = Path(__file__).parent / "fix-ci"
 
 JOB_EXPORTS_FUNCTIONS = (
     "step_assignments",
+    "python_with_yaml",
     "config_exports",
     "job_exports",
 )
@@ -1687,6 +1688,7 @@ class ConfigExportsTest(unittest.TestCase):
     def setUpClass(cls):
         """Extract the code under test."""
         cls.program = shell_assignment("ci_config_py") + shell_assignment("config_exports_py")
+        cls.program += function_definition("python_with_yaml")
         cls.program += function_definition("config_exports")
 
     def config_exports(
@@ -2542,12 +2544,30 @@ class JobExportsTest(unittest.TestCase):
         self.assertEqual(self.job_exports({}, [failed_step]), ["A=1", "failed"])
 
     def test_no_yaml_module(self):
-        """job_exports fails if the Python program cannot run, as without the module yaml."""
+        """job_exports fails if no `python3` on the PATH has the module yaml."""
         files = {GITHUB_WORKFLOW: "jobs: {test: {steps: [{run: ./gradlew test}]}}"}
         self.assertEqual(self.job_exports(files, [FAILED_STEP]), [])
         self.assertEqual(
-            self.job_exports(files, [FAILED_STEP], "python3() { return 1; }; "), ["failed"]
+            self.job_exports(files, [FAILED_STEP], "python_with_yaml() { return 1; }; "), ["failed"]
         )
+
+    def test_first_python_lacks_yaml_module(self):
+        """job_exports uses a later `python3` on the PATH if the first one lacks the module yaml."""
+        files = {
+            GITHUB_WORKFLOW: """\
+                jobs:
+                  test:
+                    env: {ORG_GRADLE_PROJECT_v: 25}
+                    steps: [{run: ./gradlew test}]
+                """,
+            "bin/python3": f"""\
+                #!/bin/sh
+                case "$*" in *"import yaml"*) exit 1 ;; esac
+                exec {shutil.which("python3")} "$@"
+                """,
+        }
+        setup = "chmod +x bin/python3; PATH=$PWD/bin:$PATH; "
+        self.assertEqual(self.job_exports(files, [FAILED_STEP], setup), ["ORG_GRADLE_PROJECT_v=25"])
 
     def test_no_failed_steps_file(self):
         """job_exports fails if `rerun-failed-ci` did not write the failed steps."""
@@ -3297,6 +3317,7 @@ class GradleCommandsOfJobsNotRunTest(unittest.TestCase):
         )
         functions = (
             "step_assignments",
+            "python_with_yaml",
             "gradle_command_with_exports",
             "jobs_not_run",
             "gradle_commands_of_jobs_not_run",
@@ -3415,9 +3436,9 @@ class GradleCommandsOfJobsNotRunTest(unittest.TestCase):
         self.assertIn("`ORG_GRADLE_PROJECT_v` as the CI configuration sets it", line)
 
     def test_nothing_to_print(self):
-        """Nothing is printed without a CircleCI configuration or if the program cannot run."""
+        """Nothing is printed without a CircleCI configuration or a `python3` that has yaml."""
         self.assertEqual(self.commands({}, "test_jdk17"), [])
-        setup = "python3() { return 1; }; "
+        setup = "python_with_yaml() { return 1; }; "
         self.assertEqual(self.commands(self.FILES, "test_jdk17", setup), [])
 
 
