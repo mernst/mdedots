@@ -27,7 +27,7 @@
    '(0blayout adaptive-wrap atomic-chrome cargo claude-code dtrt-indent
               eat editorconfig eglot-booster erc faceup flycheck ggtags
               gnu-elpa-keyring-update groovy-mode idlwave kotlin-mode
-              lsp-ui peg python recompile-on-save rustic
+              lsp-ui magit peg python recompile-on-save rustic
               string-inflection track-changes treemacs treesit-auto
               vterm which-key whisper window-tool-bar yaml-mode
               yasnippet))
