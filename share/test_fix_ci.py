@@ -3898,6 +3898,161 @@ class UpstreamMergeTest(unittest.TestCase):
         self.environment["CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"] = ""
         self.assertIn("\nDISABLE_REAP=\n", self.run_claude())
 
+    def test_commit_pushed_while_steps_rerun(self):
+        """The prompt names a commit that someone else pushes while fix-ci reruns a step."""
+        output = self.run_fix_ci(
+            base={},
+            feature={
+                "a.py": "ugly",
+                # The step pushes a commit from another clone, then fails.
+                "build.sh": """
+                    git clone -q -b feature "$(git remote get-url origin)" ../other
+                    cd ../other
+                    echo good > config.txt
+                    git -c user.name=T -c user.email=t@example.com commit -q -a -m "Late fix"
+                    git push -q origin feature
+                    exit 1
+                """,
+            },
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\n`fix-ci` then")
+        self.assertIn("check whether it recurs at commit", prompt)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Late fix")
+
+    PUSH_LATE_FIX = """
+        git clone -q -b feature "$(git remote get-url origin)" ../other
+        echo good > ../other/config.txt
+        git -C ../other commit -q -a -m "Late fix"
+        git -C ../other push -q origin feature
+        """
+    """Shell commands that push a commit to the pull request's branch from another clone."""
+
+    def prepend_to_program(self, name: str, commands: str) -> None:
+        """Make a stub run additional commands before its own.
+
+        Args:
+            name: the name of a stub, such as "gh"
+            commands: the shell commands to run first
+        """
+        program = self.programs / name
+        shebang, body = program.read_text(encoding="utf-8").split("\n", 1)
+        program.write_text(f"{shebang}\n{textwrap.dedent(commands)}\n{body}", encoding="utf-8")
+
+    def test_commit_pushed_while_reformatting(self):
+        """The prompt describes a late commit even if the current branch has diverged from it."""
+        # Because the job "build" failed too, fix-ci commits the formatter's changes but does not
+        # push them.
+        self.prepend_to_program("compile-project", self.PUSH_LATE_FIX)
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE
+            + "  format: not transient; formatting check failed: :spotlessJavaCheck\n",
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Reformat", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertIn("have diverged", prompt)
+        self.assertRegex(
+            prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current branch"
+        )
+        self.assertIn("might fix some or all of the failures", prompt)
+        self.assertIn("started a new CI run, so rerun no job", prompt)
+
+    def test_commit_pushed_before_failed_read(self):
+        """The prompt does not say when a commit was pushed if fix-ci does not know."""
+        # The first time that fix-ci reads the name of the pull request's branch in order to
+        # fast-forward, the branch already holds a commit that the current branch lacks, and the
+        # read fails.
+        self.prepend_to_program(
+            "gh",
+            f"""
+        if [[ "$*" == "pr view --json headRefName --jq .headRefName" && ! -e ../other ]]; then
+        {self.PUSH_LATE_FIX}
+          exit 1
+        fi
+        """,
+        )
+        output = self.run_claude()
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Late fix", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertRegex(prompt, r"[0-9a-f]+ Late fix\n\n`fix-ci` then fast-forwarded")
+        self.assertIn("does not know when", prompt)
+        self.assertNotIn("While `fix-ci` ran, someone else", output)
+        self.assertNotIn("while this ran, someone else", output)
+
+    def test_commit_pushed_during_unfinished_merge(self):
+        """The prompt does not suggest setting an unfinished merge aside."""
+        # The merge of the default branch stops at a conflict in a.py.
+        self.prepend_to_program("git-pull-upstream", self.PUSH_LATE_FIX)
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"a.py": "upstream"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        merge_head = self.git("rev-parse", "--short=12", "MERGE_HEAD")
+        late_commit = self.git("rev-parse", "--short=12", "origin/feature")
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertIn("The current branch is behind branch feature", prompt)
+        self.assertIn(f"because a merge of commit {merge_head} is in progress", prompt)
+        self.assertIn(f"then run `git merge {late_commit}`", prompt)
+        self.assertNotIn("setting the uncommitted changes aside", prompt)
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current")
+
+    def test_commits_pushed_before_and_while_running(self):
+        """The prompt lists as late only the commit that was pushed while fix-ci ran."""
+        # Before fix-ci first fetches the pull request's branch, that branch holds a commit that
+        # conflicts with an uncommitted change, so fix-ci cannot fast-forward the current branch.
+        self.prepend_to_program(
+            "gh",
+            """
+            if [[ "$*" == "pr view --json headRefName --jq .headRefName" && ! -e ../other ]]; then
+              git clone -q -b feature "$(git remote get-url origin)" ../other
+              echo early > ../other/config.txt
+              git -C ../other commit -q -a -m "Early commit"
+              git -C ../other push -q origin feature
+              echo uncommitted > config.txt
+            fi
+            """,
+        )
+        self.prepend_to_program(
+            "git-pull-upstream",
+            """
+            echo late > ../other/late.txt
+            git -C ../other add late.txt
+            git -C ../other commit -q -m "Late fix"
+            git -C ../other push -q origin feature
+            """,
+        )
+        output = self.run_claude()
+        messages, prompt = output.split("CLAUDE RUNS")
+        self.assertIn("The current branch is behind branch feature", prompt)
+        self.assertRegex(messages, r"someone else pushed these commits.*:\n[0-9a-f]+ Late fix\n")
+        self.assertRegex(prompt, r"most recent first\):\n\n[0-9a-f]+ Late fix\n\nThe current")
+        self.assertNotIn("Early commit", output)
+
+    def test_no_commit_pushed_while_steps_rerun(self):
+        """The prompt mentions no late commit if only `git-pull-upstream` pushes."""
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={"c.py": "pretty"},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn("While `fix-ci` ran, someone else", output)
+
     def test_worktree_for_each_jdk(self):
         """The prompt says to use a worktree for each JDK version, if a Gradle task failed."""
         output = self.run_fix_ci(

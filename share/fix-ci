@@ -97,10 +97,12 @@
 # changes, this applies the changes of the remote commits to the uncommitted changes and
 # moves the current branch to the remote branch's head.  If the two branches have
 # diverged, or if those changes do not apply cleanly, this says so, tells Claude Code to
-# bring the current branch up to date before it commits, and continues.  If the branches
-# have diverged and a merge is in progress of a commit that the remote branch already
-# contains, this also tells Claude Code to abort that merge, unless Claude Code has
-# already resolved some of its conflicts, and to merge the remote branch's head instead.
+# bring the current branch up to date before it commits, and continues.  If those changes
+# do not apply because a merge is in progress, this tells Claude Code to finish that merge
+# and then to merge the remote branch's head.  If the branches have diverged and a merge is
+# in progress of a commit that the remote branch already contains, this also tells Claude
+# Code to abort that merge, unless Claude Code has already resolved some of its conflicts,
+# and to merge the remote branch's head instead.
 #
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
@@ -128,6 +130,18 @@
 #  * The pull request cannot be read, as when the current branch has no pull request.
 #  * HEAD is detached, or `git push` has no remote to push to.
 #  * The pull request's branch, in the remote that `git push` pushes to, cannot be read.
+#
+# This can take an hour, mostly to rerun the failed steps, and meanwhile someone else, such
+# as another AI agent, can push a fix to the pull request's branch.  So just before it runs
+# Claude Code, this fast-forwards the current branch to the pull request's branch again, in
+# the same way.  If the pull request's branch then holds new commits, this tells Claude Code
+# which commits they are, that they might fix some failures, and that they started a new CI
+# run, even if this could not fast-forward the current branch.  If the first attempt to
+# fast-forward could not read the pull request's branch, then this does not know whether CI
+# has already tested the commits, so it tells Claude Code to find out.  This does not
+# fast-forward again if this pushed a commit of the formatter's changes from a temporary
+# worktree (see below) and the current branch lacks that commit, because this already tells
+# Claude Code to bring the current branch up to date.
 #
 # Rerunning the failed steps:  When `git-pull-upstream` changes the pull request's
 # branch, the CI failure might not recur in the new CI run.  To learn sooner whether it
@@ -4430,6 +4444,11 @@ fast_forward_context=""
 # branches have diverged, or the empty string otherwise.
 diverged_commits_context=""
 
+# The full hash of the head commit of the pull request's branch that the most recent call of
+# fast_forward_to_pr_branch fetched, such as "3dc3d197d9b2857a5c87b22ab5c1e8cb9d71d79d", or
+# the empty string if that call could not read the branch.
+pr_branch_head=""
+
 # Sets diverged_commits_context to list the commits that only one of HEAD and commit $1
 # holds, the head of the branch that $2 names, such as "my-feature in remote origin".
 # Each list omits merge commits, and each commit that a remote-tracking branch of the
@@ -4490,11 +4509,12 @@ combine them, and describe how the two sides differ, before you resolve the conf
 # fast-forwards or applies.  If the two branches have diverged or the changes do not
 # apply cleanly, prints a message and sets fast_forward_context.  If the two branches
 # have diverged, also sets diverged_commits_context (see set_diverged_commits_context).
-# Does nothing if HEAD is
-# detached, if `git push` has no remote to push to, or if the pull request or its branch
-# cannot be read.
+# Sets pr_branch_head.  Does nothing else if HEAD is detached, if `git push` has no remote
+# to push to, or if the pull request or its branch cannot be read.
 fast_forward_to_pr_branch() {
   local branch_ref push_remote pr_branch tracking_ref remote_commit short_commit merge_output
+  local merge_head
+  pr_branch_head=""
   branch_ref=$(git symbolic-ref -q HEAD) || return 0
   push_remote=$(git for-each-ref --format='%(push:remotename)' "$branch_ref")
   [ -n "$push_remote" ] || return 0
@@ -4508,6 +4528,7 @@ fast_forward_to_pr_branch() {
     || ! remote_commit=$(git rev-parse --verify --quiet "$tracking_ref^{commit}"); then
     return 0
   fi
+  pr_branch_head=$remote_commit
   if git merge-base --is-ancestor "$remote_commit" HEAD; then
     return 0
   fi
@@ -4525,7 +4546,7 @@ the current branch, and resolve any conflicts."
     # earlier `git pull` of the remote branch stopped at a conflict, merges a subset of
     # the commits that merging the remote branch's head does.  Finishing it and then merging
     # the remote branch's head can mean resolving the same conflict twice.
-    local merge_head other_changes
+    local other_changes
     if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD) \
       && git merge-base --is-ancestor "$merge_head" "$remote_commit"; then
       # Each file that differs from HEAD but that the merge in progress does not change,
@@ -4564,6 +4585,21 @@ Instead, finish the merge in progress, then merge commit $short_commit."
   fi
   echo "$PROGRAM: could not fast-forward the current branch to $short_commit, the head of branch $pr_branch in remote $push_remote, nor apply the changes up to it to the uncommitted changes:" >&2
   printf '%s\n' "$merge_output" >&2
+  # Git refuses both `git merge --ff-only` and `git reset --soft` during a merge.  Setting the
+  # changes aside, as with `git stash`, deletes MERGE_HEAD, so a commit of the restored
+  # changes would not be a merge commit.
+  if merge_head=$(git rev-parse --verify --quiet MERGE_HEAD); then
+    fast_forward_context="
+
+The current branch is behind branch $pr_branch in remote $push_remote, whose head is \
+commit $short_commit.  \`fix-ci\` could not fast-forward the current branch to commit \
+$short_commit, because a merge of commit ${merge_head:0:12} is in progress.  First finish \
+that merge:  resolve any conflicts and commit the merge.  Before you commit anything else, \
+then run \`git merge $short_commit\`.  Do not set the changes of the merge in progress \
+aside, for example with \`git stash\`, because git would then forget that a merge is in \
+progress, and your commit would lack the history of commit ${merge_head:0:12}."
+    return 0
+  fi
   # Each file that has uncommitted changes and that the remote commits change, one per
   # line.
   local both_changed reason
@@ -4581,7 +4617,7 @@ $merge_output"
   fast_forward_context="
 
 The current branch is behind branch $pr_branch in remote $push_remote, whose head is \
-commit $short_commit, which is the commit that the CI tested.  \`fix-ci\` could not \
+commit $short_commit.  \`fix-ci\` could not \
 fast-forward the current branch to commit $short_commit, nor apply the changes up to it \
 cleanly to the uncommitted changes, because $reason
 
@@ -4589,6 +4625,94 @@ Before you commit anything, bring the current branch up to date with commit \
 $short_commit, for example by setting the uncommitted changes aside, running \
 \`git merge --ff-only $short_commit\`, and restoring the uncommitted changes, or by \
 committing the uncommitted changes and then running \`git merge $short_commit\`."
+}
+
+# Text for Claude Code that lists the commits that fast_forward_late_commits found on the
+# pull request's branch, or the empty string if it found none.
+late_commits_context=""
+
+# Calls fast_forward_to_pr_branch again, to obtain the commits that someone else pushed to
+# the pull request's branch after this command last read that branch.  If that branch holds
+# commits that the current branch lacked, and either some of them are new since the previous
+# call of fast_forward_to_pr_branch, that call could not read the branch, or this moves the
+# current branch, then prints a message and sets late_commits_context.  Does nothing if the
+# current branch lacks the commit that reformat_and_push pushed, because reformat_context
+# describes that.
+fast_forward_late_commits() {
+  if [ "$reformat_pushed" = true ] && [ "$reformat_pushed_to_current_branch" = false ]; then
+    return 0
+  fi
+  local old_head new_head commits late_commits="" head_text run_text
+  # The head of the pull request's branch before the steps that can take a long time, or the
+  # empty string if it could not be read.
+  local old_pr_branch_head=$pr_branch_head
+  old_head=$(git rev-parse --verify --quiet HEAD) || return 0
+  fast_forward_to_pr_branch
+  if [ -z "$pr_branch_head" ]; then
+    return 0
+  fi
+  commits=$(git log --first-parent --max-count=20 --format='%h %s' "$old_head..$pr_branch_head")
+  if [ -z "$commits" ]; then
+    return 0
+  fi
+  # True if someone else pushed some of the commits while this command ran.  Each commit that
+  # this command pushed is in $old_head.
+  local pushed_late=false
+  if [ -n "$old_pr_branch_head" ]; then
+    late_commits=$(git log --first-parent --max-count=20 --format='%h %s' \
+      "$pr_branch_head" "^$old_head" "^$old_pr_branch_head")
+  fi
+  if [ -n "$late_commits" ]; then
+    pushed_late=true
+    # Omit each commit that the pull request's branch already held, because CI might have
+    # tested that commit.
+    commits=$late_commits
+  fi
+  new_head=$(git rev-parse --verify --quiet HEAD)
+  if [ "$new_head" != "$old_head" ]; then
+    # An earlier call of fast_forward_to_pr_branch might have failed.  The current branch is
+    # now up to date.
+    fast_forward_context=""
+    diverged_commits_context=""
+    head_text="\`fix-ci\` then fast-forwarded the current branch, so HEAD is now commit \
+${new_head:0:12}.  Whatever these instructions say about HEAD is about commit \
+${old_head:0:12}, including the result of each script that \`fix-ci\` reran.  The new \
+commits might fix some or all of the failures, so read them first, and before you fix a \
+failure, check whether it recurs at commit ${new_head:0:12}."
+  elif [ "$pushed_late" = false ] && [ -n "$old_pr_branch_head" ]; then
+    # The earlier call of fast_forward_to_pr_branch already described these commits.
+    return 0
+  else
+    head_text="The current branch still lacks these commits:  HEAD is commit \
+${old_head:0:12}, and an instruction above says how to bring the current branch up to \
+date.  The new commits might fix some or all of the failures, so read them first.  Bring \
+the current branch up to date before you fix a failure, not only before you commit, and \
+then check whether the failure recurs."
+  fi
+  if [ "$pushed_late" = true ]; then
+    echo "$PROGRAM: while this ran, someone else pushed these commits to the pull request's branch:" >&2
+    late_commits_context="
+
+While \`fix-ci\` ran, someone else, such as another AI agent, pushed these commits to the \
+pull request's branch (at most 20, most recent first):"
+    run_text="The push of the new commits started a new CI run, so rerun no job."
+  else
+    echo "$PROGRAM: the pull request's branch holds these commits, which the current branch lacked:" >&2
+    late_commits_context="
+
+The pull request's branch holds these commits, which the current branch lacked while \
+\`fix-ci\` ran (at most 20, most recent first):"
+    run_text="\`fix-ci\` does not know when someone pushed the new commits.  Before you \
+decide whether to rerun a job, determine which commit the failed CI jobs tested.  If they \
+tested commit ${pr_branch_head:0:12}, then the new commits do not fix the failures.  \
+Otherwise, the push of the new commits started a new CI run, so rerun no job."
+  fi
+  printf '%s\n' "$commits" >&2
+  late_commits_context+="
+
+$commits
+
+$head_text  Do not undo or duplicate the new commits.  $run_text"
 }
 
 # The head commit of the pull request that CI tested, such as
@@ -12100,6 +12224,9 @@ elif [ -n "$saved_logs" ]; then
   set_failing_commit_context "$tmp_dir"/ci-logs/*.log
 fi
 
+# This is as late as possible, because the steps above can take a long time.
+fast_forward_late_commits
+
 # This file, for Claude Code's suggestions.
 fix_ci_file=$(realpath "$0" 2> /dev/null || printf '%s' "$0")
 
@@ -12203,6 +12330,7 @@ test then passes, ignore that failure.  If it fails again with the same warning,
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
 ${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
 ${rerun_steps_context}${failing_commit_context}\
+${late_commits_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\
 ${background_memory_context}\
 ${merged_context}${jtreg_context}${javac_context}
