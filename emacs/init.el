@@ -24,11 +24,13 @@
  ;; If there is more than one, they won't work right.
  '(jdee-server-dir (expand-file-name "~/.emacs.d/jdee-server"))
  '(package-selected-packages
-   '(0blayout adaptive-wrap atomic-chrome cargo eat editorconfig
-              eglot-booster erc faceup ggtags gnu-elpa-keyring-update
-              groovy-mode idlwave kotlin-mode lsp-ui peg python
-              recompile-on-save rustic string-inflection track-changes
-              treemacs which-key whisper window-tool-bar yasnippet))
+   '(0blayout adaptive-wrap atomic-chrome cargo claude-code dtrt-indent
+              eat editorconfig eglot-booster erc faceup flycheck ggtags
+              gnu-elpa-keyring-update groovy-mode idlwave kotlin-mode
+              lsp-ui peg python recompile-on-save rustic
+              string-inflection track-changes treemacs treesit-auto
+              vterm which-key whisper window-tool-bar yaml-mode
+              yasnippet))
  '(package-vc-selected-packages
    '((atomic-chrome :url "https://github.com/KarimAziev/atomic-chrome")))
  '(safe-local-variable-values
