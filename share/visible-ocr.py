@@ -1342,6 +1342,10 @@ def stamp_page(
     # Drawing uses the coordinates of the unrotated page, but each box is in the
     # coordinates of the displayed page.
     derotation = page.derotation_matrix
+    # Remove the page's rotation while drawing:  on a rotated page that has a CropBox,
+    # PyMuPDF misplaces each drawing and each text box by the CropBox's offset.
+    rotation = page.rotation
+    page.set_rotation(0)
     # Draw each line first, so that no line crosses a box.
     for anchor, _, rect in placed:
         start, end = leader_line(rect, anchor)
@@ -1351,7 +1355,8 @@ def stamp_page(
         unrotated = rect * derotation
         page.draw_rect(unrotated, color=color, fill=(1, 1, 1), width=0.5, overlay=True)
         inner = grow(unrotated, -TEXT_INSET)
-        page.insert_htmlbox(inner, text_html, css=css, scale_low=0, rotate=page.rotation)
+        page.insert_htmlbox(inner, text_html, css=css, scale_low=0, rotate=rotation)
+    page.set_rotation(rotation)
 
 
 class FileJob:
