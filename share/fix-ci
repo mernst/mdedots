@@ -892,6 +892,11 @@
 # If a Gradle build script of the repository mentions the Gradle property `jdkTestVersion`,
 # this also tells Claude Code to select the JDK that runs the tests with that property
 # rather than with JAVA_HOME, because the build can require a newer JDK than the tests.
+# For each such job of CircleCI that runs Gradle, this also gives Claude Code a command that
+# runs a Gradle task with each variable that the job sets, such as
+# `ORG_GRADLE_PROJECT_jdkTestVersion=17 ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew
+# TASK`, if python_with_yaml finds a program.  This does not determine whether CI executed
+# each assignment, so it tells Claude Code to correct the command if CI sets other variables.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
 # finds no JDK of that version in a directory such as /usr/lib/jvm/java-27-openjdk-amd64, then
 # this looks for the JDK through a variable such as JAVA27_HOME and in a directory such as
@@ -6583,11 +6588,12 @@ print_script_texts() {
   python3 -I -c "$script_texts_py$print_script_texts_py" "$1" "$2"
 }
 
-# A Python program that prints what config_exports prints.  Its arguments are the CI job's
-# name, the file that `rerun-failed-ci --failed-steps-file` wrote, and the top-level
-# directory of the working copy.
+# The start of a Python program that reads the CI configuration.  It defines the functions
+# script_steps and property_lines.  It contains no single quote, because this shell string
+# cannot.
 # shellcheck disable=SC2016 # The backticks are in Python comments.
-config_exports_py='
+ci_config_py='
+import functools
 import glob
 import json
 import os
@@ -6595,8 +6601,6 @@ import re
 import sys
 
 import yaml
-
-job_name, failed_steps_file, toplevel = sys.argv[1:]
 
 
 class AmbiguousText(str):
@@ -6662,43 +6666,7 @@ def sets_property_elsewhere(config, job, env_key):
     return "ORG_GRADLE_PROJECT_" in str(parts)
 
 
-# Matches text of a CI configuration file that sets a Gradle property other than in a script:  a
-# YAML key, as in "ORG_GRADLE_PROJECT_v: 25" but not "${ORG_GRADLE_PROJECT_v:-25}"; the name of a
-# variable of Azure Pipelines, as in "name: ORG_GRADLE_PROJECT_v"; or a command of Azure Pipelines
-# that sets a variable for later steps, "##vso[task.setvariable variable=ORG_GRADLE_PROJECT_v]25".
-PROPERTY_SETTING = (
-    r"ORG_GRADLE_PROJECT_[\w.-]*(?:[\"\x27]\s*:|\s*:(?=\s))"
-    r"|\bname[\"\x27]?\s*:\s*[\"\x27]?ORG_GRADLE_PROJECT_"
-    r"|\bvariable=ORG_GRADLE_PROJECT_"
-)
-
-
-def unrecognized_status(patterns):
-    """Return the exit status for a failed step that this program does not recognize.
-
-    The result is 3 if the configuration of the CI service can set a Gradle property for the step,
-    and 1 otherwise.  An assignment in a script, such as "export ORG_GRADLE_PROJECT_v=25", does not
-    count, because it affects only that script, unless its file mentions $GITHUB_ENV or $BASH_ENV.
-
-    `patterns` are glob patterns, relative to `toplevel`, that match the configuration files of the
-    CI service, including the files from which a program such as m4 generates the configuration.
-    """
-    for pattern in patterns:
-        for file in glob.glob(os.path.join(glob.escape(toplevel), pattern), recursive=True):
-            try:
-                with open(file, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-            except OSError:
-                # `file` is a directory, for example.
-                continue
-            if re.search(PROPERTY_SETTING, text) or (
-                "ORG_GRADLE_PROJECT_" in text and re.search("(GITHUB|BASH)_ENV", text)
-            ):
-                return 3
-    return 1
-
-
-def job_match(job_id, job):
+def job_match(job_name, job_id, job):
     """Return how well a job of the configuration matches `job_name`, the name of a job in CI.
 
     The result is 2 if `job_name` is the name of the job, which is its id by default, 1 if
@@ -6719,7 +6687,17 @@ def job_match(job_id, job):
     return 1 if re.fullmatch(pattern, job_name) else 0
 
 
-def script_steps(files, env_key):
+@functools.cache
+def load_config(file):
+    """Return the contents of a CI configuration file, as a dict that is empty if it is invalid."""
+    try:
+        with open(file, encoding="utf-8") as f:
+            return as_dict(yaml.load(f, Loader))
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+
+
+def script_steps(job_name, files, env_key):
     """Yield the name, script, and environment of each step of job `job_name` that runs a script.
 
     `files` are configuration files of a CI service.  `env_key` is the key, such as "env", whose
@@ -6733,14 +6711,10 @@ def script_steps(files, env_key):
     # Each element is how well a job matches, its configuration file, and the job.
     jobs = []
     for file in files:
-        try:
-            with open(file, encoding="utf-8") as f:
-                config = as_dict(yaml.load(f, Loader))
-        except (OSError, ValueError, yaml.YAMLError):
-            continue
+        config = load_config(file)
         for job_id, job in as_dict(config.get("jobs")).items():
             job = as_dict(job)
-            jobs.append((job_match(job_id, job), config, job))
+            jobs.append((job_match(job_name, job_id, job), config, job))
     best = max((match for match, _, _ in jobs), default=0)
     for match, config, job in jobs:
         steps = job.get("steps")
@@ -6765,6 +6739,72 @@ def script_steps(files, env_key):
                 env = {name: value if type(value) is str else None for name, value in items}
             name = step.get("name") or run
             yield str(name).strip(), run.strip(), env
+
+
+def property_lines(envs):
+    """Return a line for each Gradle property that steps have, sorted by the property.
+
+    `envs` is the environment of each step, as script_steps yields it, none of which is None.  A
+    line is an assignment, such as "ORG_GRADLE_PROJECT_v=25", or only the name of the property if
+    its value is unknown, if the steps differ in it, or if a shell command cannot set it.
+    """
+    lines = []
+    for name in sorted({name for env in envs for name in env}):
+        if name.startswith("ORG_GRADLE_PROJECT_"):
+            # A value is None if a step does not have the property or if the value is unknown.
+            values = {env.get(name) for env in envs}
+            value = values.pop() if len(values) == 1 else None
+            # A shell command cannot set a variable whose name contains, for example, "." or "-".
+            can_set = value is not None and re.fullmatch(r"\w+", name, re.ASCII)
+            if can_set and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value):
+                lines.append(f"{name}={value}")
+            else:
+                lines.append(name)
+    return lines
+'
+
+# The rest of a Python program that prints what config_exports prints.  It follows
+# ci_config_py.  Its arguments are the CI job's name, the file that `rerun-failed-ci
+# --failed-steps-file` wrote, and the top-level directory of the working copy.
+# shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
+config_exports_py='
+job_name, failed_steps_file, toplevel = sys.argv[1:]
+
+# Matches text of a CI configuration file that sets a Gradle property other than in a script:  a
+# YAML key, as in "ORG_GRADLE_PROJECT_v: 25" but not "${ORG_GRADLE_PROJECT_v:-25}"; the name of a
+# variable of Azure Pipelines, as in "name: ORG_GRADLE_PROJECT_v"; or a command of Azure Pipelines
+# that sets a variable for later steps, "##vso[task.setvariable variable=ORG_GRADLE_PROJECT_v]25".
+PROPERTY_SETTING = (
+    r"ORG_GRADLE_PROJECT_[\w.-]*(?:[\"\x27]\s*:|\s*:(?=\s))"
+    r"|\bname[\"\x27]?\s*:\s*[\"\x27]?ORG_GRADLE_PROJECT_"
+    r"|\bvariable=ORG_GRADLE_PROJECT_"
+)
+
+
+def unrecognized_status(patterns):
+    """Return the exit status for a failed step that this program does not recognize.
+
+    The result is 3 if the configuration of the CI service can set a Gradle property for the step,
+    and 4 otherwise.  (It is not 1, because Python exits with status 1 if a program crashes.)
+    An assignment in a script, such as "export ORG_GRADLE_PROJECT_v=25", does not count, because it
+    affects only that script, unless its file mentions $GITHUB_ENV or $BASH_ENV.
+
+    `patterns` are glob patterns, relative to `toplevel`, that match the configuration files of the
+    CI service, including the files from which a program such as m4 generates the configuration.
+    """
+    for pattern in patterns:
+        for file in glob.glob(os.path.join(glob.escape(toplevel), pattern), recursive=True):
+            try:
+                with open(file, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                # `file` is a directory, for example.
+                continue
+            if re.search(PROPERTY_SETTING, text) or (
+                "ORG_GRADLE_PROJECT_" in text and re.search("(GITHUB|BASH)_ENV", text)
+            ):
+                return 3
+    return 4
 
 
 with open(failed_steps_file, encoding="utf-8") as f:
@@ -6798,7 +6838,7 @@ for failed_step in failed_steps:
     # better match than one with only the same script, because several steps can run one script.
     matches = [
         ((name == failed_name, script == failed_script), env)
-        for name, script, env in script_steps(files, env_key)
+        for name, script, env in script_steps(job_name, files, env_key)
     ]
     best = max((match for match, _ in matches), default=(False, False))
     if not any(best):
@@ -6809,17 +6849,8 @@ if not envs:
 if None in envs:
     sys.exit(3)
 
-for name in sorted({name for env in envs for name in env}):
-    if name.startswith("ORG_GRADLE_PROJECT_"):
-        # A value is None if a step does not have the property or if the value is unknown.
-        values = {env.get(name) for env in envs}
-        value = values.pop() if len(values) == 1 else None
-        # A shell command cannot set a variable whose name contains, for example, "." or "-".
-        can_set = value is not None and re.fullmatch(r"\w+", name, re.ASCII)
-        if can_set and re.fullmatch(r"[A-Za-z0-9_./:=,+@%-]*", value):
-            print(f"{name}={value}")
-        else:
-            print(name)
+for line in property_lines(envs):
+    print(line)
 '
 
 # Prints the path of the first program `python3` on the PATH that has the module `yaml`, such
@@ -6858,15 +6889,18 @@ python_with_yaml() {
 #  * if the value is an unquoted YAML scalar that a parser can convert to other text, such as
 #    "on" (true) or "3.10" (3.1).
 #  * if the name is not a shell variable name, as in "ORG_GRADLE_PROJECT_jdk.version".
-# Prints nothing and returns a nonzero status if the properties are unknown:
+# Prints nothing and returns a nonzero status if this does not read the properties of every
+# failed step:
 #  * If this does not recognize every failed step, returns status 3 if some configuration
 #    file of the CI service of the first step that it does not recognize sets a Gradle
-#    property for any job, other than in a script, and returns status 1 otherwise.  Examples
+#    property for any job, other than in a script, and returns status 4 otherwise, in which
+#    case the configuration sets no property for that step.  Examples
 #    of a step that this does not recognize are a step of Azure Pipelines, a step whose URL
 #    is null (for which this examines the files of every CI service), a step that runs
 #    an action or is within a CircleCI reusable command, and a step of a job that a CircleCI
 #    workflow renames.
-#  * Returns status 1 if python_with_yaml finds no program.
+#  * Returns status 1 if python_with_yaml finds no program, if the Python program crashes, or
+#    if no failed step belongs to job $1.
 #  * Returns status 3 if this recognizes every failed step, but cannot read the properties of
 #    one:  an expression gives the whole environment, or the job sets a Gradle property in
 #    another way (in the environment of a Docker image or a CircleCI executor, or in the file
@@ -6875,7 +6909,7 @@ config_exports() {
   local python
   python=$(python_with_yaml) || return 1
   # failed_steps_file is set by the code that runs `rerun-failed-ci`.
-  "$python" -I -c "$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
+  "$python" -I -c "$ci_config_py$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
 }
 
 # Prints, one per line, the variables that can be set when the failed steps of CI job $1,
@@ -6906,6 +6940,25 @@ job_exports() {
   return "$status"
 }
 
+# Prints, in backticks, the command `./gradlew $1`, preceded by the assignments in $2, which
+# are the variables of CI job $3 as job_exports prints them, as in
+# "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew :systemTest`".  If `build-slot` is on the
+# PATH, the command runs `./gradlew` under it.  If $2 does not determine the value of some
+# variable, or if $4 is given and nonempty, a note in parentheses follows the command.  The
+# note tells Claude Code to do $4, if any, and to determine the value of each such variable.
+gradle_command_with_exports() {
+  # gradle_runner is set by the code that runs `rerun-failed-ci`.
+  local arguments=$1 exports=$2 job=$3 note=${4:-} assignments undetermined
+  assignments=$(grep -v '^`' <<< "$exports" | paste -s -d ' ' -)
+  # shellcheck disable=SC2016 # The backticks are in a regular expression.
+  undetermined=$(grep '^`' <<< "$exports" | paste -s -d ';' - | sed -e 's/;`/; `/g')
+  if [ -n "$undetermined" ]; then
+    note+="${note:+, and }determine which of these assignments, which are separated by \
+semicolons if they are to different variables, was in effect in CI job \`$job\`:  $undetermined"
+  fi
+  printf '%s\n' "\`$assignments${assignments:+ }${gradle_runner}./gradlew $arguments\`${note:+ (but first $note)}"
+}
+
 # Prints, in backticks, a command that runs the Gradle task that failed according to $1, a
 # line of the output of `rerun-failed-ci` such as "  build: not transient; Gradle task
 # :compileJava failed: ...", as in "`./gradlew :compileJava`".  gradle_task_arguments gives
@@ -6918,21 +6971,104 @@ job_exports() {
 # parentheses follows the command.  Prints nothing and returns status 1 if line $1 names no
 # such task.
 gradle_command() {
-  # gradle_runner is set by the code that runs `rerun-failed-ci`.
-  local arguments job exports assignments undetermined note=""
+  local arguments job exports note=""
   arguments=$(gradle_task_arguments "$1") || return 1
   [[ $1 =~ ^\ \ ([^ ].*):\ (timed\ out,\ )?not\ transient ]] || return 1
   job=${BASH_REMATCH[1]}
   exports=$(job_exports "$job") \
     || note="add each Gradle property that the CI configuration sets for CI job \`$job\`, which \`fix-ci\` could not determine"
-  assignments=$(grep -v '^`' <<< "$exports" | paste -s -d ' ' -)
-  # shellcheck disable=SC2016 # The backticks are in a regular expression.
-  undetermined=$(grep '^`' <<< "$exports" | paste -s -d ';' - | sed -e 's/;`/; `/g')
-  if [ -n "$undetermined" ]; then
-    note+="${note:+, and }determine which of these assignments, which are separated by \
-semicolons if they are to different variables, was in effect in CI job \`$job\`:  $undetermined"
+  gradle_command_with_exports "$arguments" "$exports" "$job" "$note"
+}
+
+# The rest of a Python program that prints a JSON list of the CircleCI jobs that run
+# Gradle.  It follows script_texts_py and ci_config_py.  Its arguments are the top-level
+# directory of the working copy and the names of CircleCI jobs.  Each element of the list is a
+# dict with these keys:
+#  * "job" is the name of one of those jobs, such as "systemTest-jdk17".
+#  * "script" is the scripts of each step of the job that runs `./gradlew`, directly or
+#    through a script of the repository.
+#  * "properties" is what property_lines returns for those steps.
+# The list omits a job that has no such step, a job that `.circleci/config.yml` does not
+# define under that name, and a job whose Gradle properties are unknown.
+# shellcheck disable=SC2016 # The backticks are in a Python program.
+circleci_gradle_jobs_py='
+import tempfile
+
+toplevel, *job_names = sys.argv[1:]
+
+
+def runs_gradle(script):
+    """Return True if a step\x27s script, or a script that it mentions, mentions `gradlew`."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
+        f.write(script)
+        f.flush()
+        return any(re.search(r"\bgradlew\b", t) for t in script_texts(f.name, toplevel).values())
+
+
+files = [os.path.join(toplevel, ".circleci", "config.yml")]
+result = []
+for job_name in job_names:
+    steps = [
+        (script, env)
+        for _, script, env in script_steps(job_name, files, "environment")
+        if runs_gradle(script)
+    ]
+    envs = [env for _, env in steps]
+    if steps and None not in envs:
+        script = "\n".join(script for script, _ in steps)
+        result.append({"job": job_name, "script": script, "properties": property_lines(envs)})
+print(json.dumps(result))
+'
+
+# Prints, one per line, the name of each CI job that did not run, such as
+# "systemTest-jdk27".  $1 is a file that holds the output of `rerun-failed-ci`, in which a
+# line such as "  Not run, because misc did not succeed: systemTest-jdk25, systemTest-jdk27"
+# names such jobs.
+jobs_not_run() {
+  sed -n -E 's/^  Not run, because .* did not succeed: //p' "$1" | sed 's/, /\n/g'
+}
+
+# Prints a Markdown list of the commands that run a Gradle task as the CI jobs that did not
+# run would, such as
+# "  * systemTest-jdk11, lint-jdk11:  `ORG_GRADLE_PROJECT_jdkTestVersion=11 ./gradlew TASK`",
+# in which "TASK" is literal text.  Each line gives the command for the jobs that it names.
+# $1 is a file that holds the output of `rerun-failed-ci`.  This omits a job for which it
+# finds no variable to set and a job that circleci_gradle_jobs_py omits.  A command does not
+# contain the `-P` options that the job's scripts pass to `./gradlew`.  Only CircleCI has
+# jobs that `rerun-failed-ci` reports as not run.  If python_with_yaml finds no program, prints
+# nothing to standard output and, if the top-level directory of the working copy contains
+# `gradlew`, prints a warning to standard error.
+gradle_commands_of_jobs_not_run() {
+  local toplevel python jobs=() job_json job exports command commands=()
+  local step_script=$tmp_dir/job-not-run-script
+  # The names of the jobs, separated by ", ", for each command.
+  local -A command_jobs=()
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  if ! python=$(python_with_yaml); then
+    if [ -e "$toplevel/gradlew" ]; then
+      echo "$PROGRAM: cannot give Claude Code a Gradle command for each CI job that did not run, because no \`python3\` on the PATH has the module \`yaml\`." >&2
+    fi
+    return 0
   fi
-  printf '%s\n' "\`$assignments${assignments:+ }${gradle_runner}./gradlew $arguments\`${note:+ (but first $note)}"
+  mapfile -t jobs < <(jobs_not_run "$1")
+  while IFS= read -r job_json; do
+    job=$(jq -r '.job' <<< "$job_json")
+    jq -r '.script' <<< "$job_json" > "$step_script"
+    exports=$(step_assignments "$step_script" "$toplevel" \
+      "$(jq -r '.properties[]' <<< "$job_json")") || continue
+    [ -n "$exports" ] || continue
+    command=$(gradle_command_with_exports TASK "$exports" "$job")
+    if [ -z "${command_jobs[$command]:-}" ]; then
+      commands+=("$command")
+      command_jobs[$command]=$job
+    else
+      command_jobs[$command]+=", $job"
+    fi
+  done < <("$python" -I -c "$script_texts_py$ci_config_py$circleci_gradle_jobs_py" \
+    "$toplevel" "${jobs[@]}" 2> /dev/null | jq -c '.[]')
+  for command in "${commands[@]}"; do
+    printf '%s\n' "  * ${command_jobs[$command]}:  $command"
+  done
 }
 
 # Reads commands, one per line, as gradle_command prints them, and prints the commands to
@@ -7049,14 +7185,11 @@ paragraph rather than the instructions below about a test that fails because of 
 # script.
 # Returns a nonzero status, and leaves the file unchanged, if `jq` cannot read the file.
 add_step_properties() {
-  local file=$1 toplevel=$2 count i job lines status described="" can_read_yaml=true
+  local file=$1 toplevel=$2 count i job lines status described=""
   # config_exports reads the failed step from this file.
   local failed_steps_file=$tmp_dir/step-properties-step.json
   count=$(jq 'length' "$file") || return 1
-  # Without the module `yaml`, config_exports returns the same status as when the CI
-  # configuration sets no property.
   if ! python_with_yaml > /dev/null; then
-    can_read_yaml=false
     echo "$PROGRAM: cannot determine which Gradle properties the CI configuration sets, because no \`python3\` on the PATH has the module \`yaml\`." >&2
   fi
   for ((i = 0; i < count; i++)); do
@@ -7064,7 +7197,7 @@ add_step_properties() {
     job=$(jq -r '.[0].job // ""' "$failed_steps_file")
     status=0
     lines=$(config_exports "$job" "$toplevel") || status=$?
-    if [ "$status" -eq 1 ] && [ "$can_read_yaml" = true ]; then
+    if [ "$status" -eq 4 ]; then
       # No configuration file of the CI service sets a property other than in a script.
       status=0
     fi
@@ -10758,11 +10891,10 @@ jdk_outside_usr_lib_jvm() {
 # Prints the version of each JDK that jdk_in_usr_lib_jvm does not find on this machine and
 # that the name of a CI job that did not run contains, one per line and each once, such as
 # "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
-# `rerun-failed-ci`, in which a line such as "  Not run, because misc did not succeed:
-# systemTest-jdk25, systemTest-jdk27" names such jobs.
+# `rerun-failed-ci`.
 other_jdks_of_jobs_not_run() {
   local jdk
-  sed -n -E 's/^  Not run, because .* did not succeed: //p' "$1" \
+  jobs_not_run "$1" \
     | grep -o -i -E 'jdk[ _-]?(1\.)?[0-9]+' | grep -o -E '[0-9]+$' | sort -n -u \
     | while IFS= read -r jdk; do
       if ! jdk_in_usr_lib_jvm "$jdk"; then
@@ -10953,6 +11085,12 @@ outage made fail, because the rerun would fail too until the outage ends, and do
 change code to work around the outage.  When you finish, tell me to run \
 \`rerun-failed-ci --after-outage\` after the outage ends."
   fi
+  # What precedes `./gradlew` in each command that gradle_command_with_exports
+  # prints:  "build-slot " if `build-slot` is on the PATH, or else the empty string.
+  gradle_runner=""
+  if command -v build-slot > /dev/null; then
+    gradle_runner="build-slot "
+  fi
   # Text about the CircleCI jobs that did not run because a job that they require failed,
   # from lines of the output of `rerun-failed-ci` such as "  Not run, because
   # systemTest-jdk25 did not succeed: systemTest-jdk11, systemTest-jdk17", or the empty
@@ -11020,15 +11158,33 @@ as \"must be built with Java 21+\".  Also pass each other Gradle property that t
 scripts set, such as \`-PuseJdk21Compiler=true\` for \
 \`export ORG_GRADLE_PROJECT_useJdk21Compiler=true\`."
     fi
+    # A Markdown list, or the empty string.
+    not_run_commands=$(gradle_commands_of_jobs_not_run "$output_file")
+    if [ -n "$not_run_commands" ]; then
+      not_run_context+="
+
+These commands run a Gradle task in the configuration of some of the jobs that did not run.  \
+In each command, replace TASK by the task and its options, such as \`:test --tests ATest\`.  \
+Each command sets every Gradle property for which \`fix-ci\` found an assignment in the CI \
+configuration or in the job's scripts, except a property that a note in parentheses after \
+the command names.  So do not add a \`-P\` option for a property that the command sets.  \
+A command omits each Gradle property that a script passes as a \`-P\` option, such as \
+\`-PnullnessAll\`, because the option can suit only one of the job's Gradle commands.  If a \
+script passes such an option when it runs the task that you run, add the option to your \
+command.  \`fix-ci\` does not determine whether CI executed each assignment, such as one in \
+an \`if\` statement, nor whether an assignment in one step's script affects the step that runs the task, and it does \
+not read a step that is within a \`when\` or \`unless\` step or a reusable command.  So if a \
+result is surprising, check in the scripts and the CI configuration which variables CI sets \
+for the task, and correct the command accordingly.  Omit an assignment to JAVA_HOME if this \
+machine does not have that directory or if the command sets \
+\`ORG_GRADLE_PROJECT_jdkTestVersion\`.  \
+The list can contain a job that does not run the task that failed.
+
+$not_run_commands"
+    fi
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
   rerun_output=$(< "$output_file")
-  # What precedes `./gradlew` in each command that gradle_command prints:  "build-slot " if
-  # `build-slot` is on the PATH, or else the empty string.
-  gradle_runner=""
-  if command -v build-slot > /dev/null; then
-    gradle_runner="build-slot "
-  fi
   # The commands that run each Gradle task that failed, as combine_gradle_commands prints
   # them, such as "`./gradlew :compileJava`, `A=1 ./gradlew :test --tests ATest.testFoo`",
   # or the empty string if no Gradle task failed.

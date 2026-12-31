@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -1752,7 +1753,7 @@ class ConfigExportsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Extract the code under test."""
-        cls.program = shell_assignment("config_exports_py")
+        cls.program = shell_assignment("ci_config_py") + shell_assignment("config_exports_py")
         cls.program += function_definition("python_with_yaml")
         cls.program += function_definition("config_exports")
 
@@ -2423,7 +2424,8 @@ class JobExportsTest(unittest.TestCase):
             the lines that job_exports prints, such as ["ORG_GRADLE_PROJECT_a=1", "B=2"], and then
             "failed" if it fails
         """
-        program = shell_assignment("config_exports_py") + shell_assignment("script_texts_py")
+        program = shell_assignment("ci_config_py") + shell_assignment("config_exports_py")
+        program += shell_assignment("script_texts_py")
         program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in JOB_EXPORTS_FUNCTIONS)
         with tempfile.TemporaryDirectory() as directory:
@@ -2710,7 +2712,8 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
             "gradle_task_arguments",
             "merge_task_arguments",
         )
-        program = shell_assignment("config_exports_py") + shell_assignment("risky_jq")
+        program = shell_assignment("ci_config_py") + shell_assignment("config_exports_py")
+        program += shell_assignment("risky_jq")
         program += shell_assignment("script_texts_py")
         program += shell_assignment("step_assignments_py")
         program += "".join(function_definition(name) for name in names)
@@ -3325,6 +3328,7 @@ class GradleCommandTest(unittest.TestCase):
         """
         program = function_definition("gradle_task_arguments")
         program += function_definition("gradle_command")
+        program += function_definition("gradle_command_with_exports")
         return run_bash(program + f'job_exports() {{ {job_exports}; }}; gradle_command "$1"', line)
 
     def test_gradle_command(self):
@@ -3354,6 +3358,160 @@ class GradleCommandTest(unittest.TestCase):
     def test_no_gradle_task(self):
         """gradle_command prints nothing for a line that names no failed Gradle task."""
         self.assertEqual(self.gradle_command("  build: not transient; tests failed", "true"), [])
+
+
+class GradleCommandsOfJobsNotRunTest(unittest.TestCase):
+    """Tests of gradle_commands_of_jobs_not_run."""
+
+    def commands(self, files: dict[str, str], jobs: str, setup: str = "") -> list[str]:
+        """Return the lines that gradle_commands_of_jobs_not_run prints.
+
+        Args:
+            files: the contents of each file of the repository, indexed by the file's path relative
+                to the top-level directory
+            jobs: the names of the jobs that did not run, separated by ", "
+            setup: shell commands to run before gradle_commands_of_jobs_not_run
+
+        Returns:
+            the lines, such as ["  * test:  `ORG_GRADLE_PROJECT_v=1 ./gradlew TASK`"]
+        """
+        variables = (
+            "script_texts_py",
+            "step_assignments_py",
+            "ci_config_py",
+            "circleci_gradle_jobs_py",
+        )
+        functions = (
+            "step_assignments",
+            "python_with_yaml",
+            "gradle_command_with_exports",
+            "jobs_not_run",
+            "gradle_commands_of_jobs_not_run",
+        )
+        program = "".join(shell_assignment(name) for name in variables)
+        program += "".join(function_definition(name) for name in functions)
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            write_files(toplevel, files)
+            subprocess.run(
+                ["git", "init", "--quiet", toplevel],
+                check=True,
+                env=environment_for_other_repository(),
+            )
+            output_file = Path(directory) / "output"
+            output_file.write_text(
+                "  build: not transient; tests failed\n"
+                f"  Not run, because build did not succeed: {jobs}\n",
+                encoding="utf-8",
+            )
+            return run_bash(
+                program + setup + 'tmp_dir=$1; gradle_commands_of_jobs_not_run "$2"',
+                directory,
+                output_file,
+                cwd=toplevel,
+            )
+
+    FILES: ClassVar[dict[str, str]] = {
+        "ci/test.sh": """\
+            source "$SCRIPT_DIR"/setup.sh
+            gradle_retry test
+            """,
+        "ci/setup.sh": """\
+            export ORG_GRADLE_PROJECT_compiler=21
+            gradle_retry() { ./gradlew "$@"; }
+            """,
+        CIRCLECI_CONFIG: """\
+            jobs:
+              test_jdk17:
+                steps:
+                  - run: cat gradle/wrapper/gradle-wrapper.properties
+                  - run: &test
+                      command: ./ci/test.sh
+                      environment:
+                        ORG_GRADLE_PROJECT_v: 17
+              lint_jdk17:
+                steps:
+                  - run: *test
+              test_jdk21:
+                steps:
+                  - run:
+                      command: ./ci/test.sh part1
+                      environment:
+                        ORG_GRADLE_PROJECT_v: 21
+              no_property:
+                steps:
+                  - run: ./gradlew test
+              no_gradle:
+                steps:
+                  - run:
+                      command: make
+                      environment:
+                        ORG_GRADLE_PROJECT_v: 21
+              two_versions:
+                steps:
+                  - run:
+                      command: ./gradlew a
+                      environment:
+                        ORG_GRADLE_PROJECT_v: 17
+                  - run:
+                      command: ./gradlew b
+                      environment:
+                        ORG_GRADLE_PROJECT_v: 21
+              unknown:
+                docker:
+                  - image: image
+                    environment:
+                      ORG_GRADLE_PROJECT_v: 17
+                steps:
+                  - run: ./gradlew test
+            """,
+    }
+    """A repository whose CircleCI jobs set Gradle properties in various ways."""
+
+    def test_properties_of_each_job(self):
+        """A command sets the properties of the configuration and of scripts; jobs can share it."""
+        self.assertEqual(
+            self.commands(self.FILES, "test_jdk17, test_jdk21, lint_jdk17"),
+            [
+                (
+                    "  * test_jdk17, lint_jdk17:  "
+                    "`ORG_GRADLE_PROJECT_v=17 ORG_GRADLE_PROJECT_compiler=21 ./gradlew TASK`"
+                ),
+                (
+                    "  * test_jdk21:  "
+                    "`ORG_GRADLE_PROJECT_v=21 ORG_GRADLE_PROJECT_compiler=21 ./gradlew TASK`"
+                ),
+            ],
+        )
+
+    def test_build_slot(self):
+        """A command uses `build-slot` as the command for a job that failed does."""
+        (line,) = self.commands(self.FILES, "test_jdk17", 'gradle_runner="build-slot "; ')
+        self.assertIn(" build-slot ./gradlew TASK`", line)
+
+    def test_omitted_jobs(self):
+        """A job is omitted if it sets no variable, runs no Gradle, or cannot be understood."""
+        jobs = "no_property, no_gradle, unknown, undefined, test_jdk21"
+        (line,) = self.commands(self.FILES, jobs)
+        self.assertTrue(line.startswith("  * test_jdk21:  "), line)
+
+    def test_undetermined_property(self):
+        """A note names a property whose value differs among the steps of a job."""
+        (line,) = self.commands(self.FILES, "two_versions")
+        self.assertRegex(line, r"`\./gradlew TASK` \(but first determine .* `two_versions`:  ")
+        self.assertIn("`ORG_GRADLE_PROJECT_v` as the CI configuration sets it", line)
+
+    def test_nothing_to_print(self):
+        """Nothing is printed without a CircleCI configuration or, if no `gradlew`, without yaml."""
+        self.assertEqual(self.commands({}, "test_jdk17"), [])
+        setup = "python_with_yaml() { return 1; }; "
+        self.assertEqual(self.commands(self.FILES, "test_jdk17", setup), [])
+
+    def test_no_yaml_module(self):
+        """A warning is the only output if a Gradle project lacks a `python3` that has yaml."""
+        setup = "exec 2>&1; PROGRAM=fix-ci; python_with_yaml() { return 1; }; "
+        (line,) = self.commands(self.FILES | {"gradlew": ""}, "test_jdk17", setup)
+        self.assertRegex(line, "^fix-ci: cannot give .* no `python3` .* has the module `yaml`")
 
 
 class CombineGradleCommandsTest(unittest.TestCase):
@@ -3763,6 +3921,11 @@ class UpstreamMergeTest(unittest.TestCase):
             if program_path is None:
                 self.skipTest(f"{name} is not on the PATH")
             (self.programs / name).symlink_to(program_path)
+        # The Python that runs the tests has the module yaml, but the one in /usr/bin might not.
+        # A symbolic link would not work, because Python would not find its virtual environment.
+        python = self.programs / "python3"
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        python.chmod(0o755)
         # The home directory and the PATH hide the configuration and the programs of the user.
         self.environment = environment_for_other_repository() | {
             "HOME": str(self.directory),
@@ -4579,6 +4742,27 @@ class UpstreamMergeTest(unittest.TestCase):
         output = self.run_with_job_not_run('providers.gradleProperty("jdkTestVersion")')
         self.assertIn("Some CI jobs did not run", output)
         self.assertIn("run Gradle with `-PjdkTestVersion=17`, and do not set JAVA_HOME", output)
+
+    def test_not_run_job_with_gradle_property(self):
+        """The prompt gives a command with the Gradle properties of a job that did not run."""
+        self.add_build_slot()
+        output = self.run_fix_ci(
+            base={
+                CIRCLECI_CONFIG: "jobs: {test_jdk17: {steps: [{run: {command: ./gradlew test,"
+                " environment: {ORG_GRADLE_PROJECT_v: 17}}}]}}"
+            },
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE + "  Not run, because build did not succeed: test_jdk17\n",
+        )
+        self.assertIn("in the configuration of some of the jobs that did not run", output)
+        self.assertIn(
+            "\n  * test_jdk17:  `ORG_GRADLE_PROJECT_v=17 build-slot ./gradlew TASK`", output
+        )
+        self.assertIn("does not determine whether CI executed each assignment", output)
+        self.assertIn("omits each Gradle property that a script passes as a `-P` option", output)
+        self.assertIn("Omit an assignment to JAVA_HOME if", output)
 
     def test_not_run_job_and_fix_without_run_time_effect(self):
         """The prompt says to defer other jobs' tests if a fix has no run-time effect."""
@@ -6392,6 +6576,26 @@ class StepPropertiesTest(unittest.TestCase):
     def test_unknown_properties(self) -> None:
         """If the properties are unknown, the text for Claude Code says so."""
         output = self.rerun_failed_steps({"jdk25": "25"}, [("jdk21", self.AZURE_URL)])
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn("`fix-ci` could not determine which it sets", output)
+
+    def test_crash(self) -> None:
+        """If the program that reads the CI configuration crashes, the properties are unknown."""
+        output = self.rerun_failed_steps(
+            {"jdk25": "25"},
+            [("jdk25", self.CIRCLECI_URL)],
+            setup="config_exports_py='raise AttributeError'\n",
+        )
+        self.assertEqual(["unset"], self.printed_versions(output))
+        self.assertIn("`fix-ci` could not determine which it sets", output)
+
+    def test_no_yaml_module(self) -> None:
+        """If no `python3` on the PATH has the module yaml, the properties are unknown."""
+        output = self.rerun_failed_steps(
+            {"jdk25": "25"},
+            [("jdk25", self.CIRCLECI_URL)],
+            setup="python_with_yaml() { return 1; }\n",
+        )
         self.assertEqual(["unset"], self.printed_versions(output))
         self.assertIn("`fix-ci` could not determine which it sets", output)
 
