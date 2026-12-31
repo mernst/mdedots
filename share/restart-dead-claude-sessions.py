@@ -25,15 +25,18 @@ This script skips each session that is already running, so it is safe to rerun.
 A session was running at the time of death if either of these is true:
  * Its transcript was last written at about the time of death.  Claude Code
    writes to the transcript when a signal such as SIGHUP or SIGTERM ends it.
- * Its transcript was last written during the desktop session that ended, and the
-   transcript lacks the "cost-state" record that Claude Code writes when it
-   exits.  This happens after a power loss or a SIGKILL.
+ * The journal does not record a logout, as after a power loss; the transcript was
+   last written during the desktop session that ended; and the transcript lacks
+   the "cost-state" record that Claude Code writes when it exits.
+   After a recorded logout, such a session is one that was killed earlier.
+The output shows when each transcript was last written.
 The transcript format is undocumented, so a new version of Claude Code might
 require changes to this script.
 """
 
 import argparse
 import getpass
+import itertools
 import json
 import re
 import subprocess
@@ -68,13 +71,27 @@ SESSION_END = re.compile(r"(?:Session (\w+) logged out|Removed session (\w+))\."
 
 
 @dataclass
+class SessionEnd:
+    """The end of a graphical login session.  Each time is in seconds since the epoch."""
+
+    time: float
+    """The time that the session ended.  It is too early if the machine lost power, because
+    the last few minutes of the journal might not have been written to disk."""
+    latest_time: float
+    """The latest time that the session might have ended."""
+    logged_out: bool
+    """True if the journal records that the session logged out, which also happens when the
+    desktop crashes."""
+
+
+@dataclass
 class DesktopSession:
     """A graphical login session."""
 
     start: float
     """The time that the session started, in seconds since the epoch."""
-    end: float | None
-    """The time that the session ended, or None if it has not ended."""
+    end: SessionEnd | None
+    """The end of the session, or None if it has not ended."""
 
 
 @dataclass
@@ -91,6 +108,10 @@ class ClaudeSession:
     """A model alias, such as "opus"."""
     permission_mode: str | None
     """A permission mode, such as "bypassPermissions", or None if unknown."""
+    effort: str | None
+    """An effort level, such as "high", or None if unknown."""
+    last_written: float
+    """The time that the transcript was last written, in seconds since the epoch."""
     first_prompt: str
     """The start of the first prompt that the user typed; used for diagnostics."""
 
@@ -100,7 +121,10 @@ class ClaudeSession:
         Returns:
             A one-line description of this session.
         """
-        return f"{self.session_id[:8]}  {self.directory}  ({self.first_prompt})"
+        return (
+            f"{self.session_id[:8]}  {format_time(self.last_written)}  {self.directory}"
+            f"  ({self.first_prompt})"
+        )
 
     def command(self, message: str | None) -> list[str]:
         """Return the command that resumes this session in a new window.
@@ -112,6 +136,8 @@ class ClaudeSession:
             The command that resumes this session in a new window.
         """
         claude = ["--model", self.model]
+        if self.effort is not None:
+            claude += ["--effort", self.effort]
         if self.permission_mode == "bypassPermissions":
             claude.append("--dangerously-skip-permissions")
         elif self.permission_mode not in (None, "default"):
@@ -140,6 +166,20 @@ class ClaudeSession:
             "bash",
             *claude,
         ]
+
+
+def format_time(time_in_seconds: float) -> str:
+    """Return a time in the local time zone, such as "2026-12-30 22:13:28".
+
+    Args:
+        time_in_seconds: a time, in seconds since the epoch.
+
+    Returns:
+        The time in the local time zone.
+    """
+    return (
+        datetime.fromtimestamp(time_in_seconds, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    )
 
 
 def continue_message(death_string: str) -> str:
@@ -187,8 +227,14 @@ def desktop_sessions() -> list[DesktopSession]:
         The current user's graphical login sessions, from oldest to newest.
     """
     boots = journal_json("--list-boots")[0]
-    last_boot_id = boots[-1]["boot_id"]
-    boot_ends = {boot["boot_id"]: boot["last_entry"] / 1e6 for boot in boots}
+    # Maps from the id of each boot but the current one to the end of a desktop session that
+    # was running when the boot ended.
+    boot_ends = {
+        boot["boot_id"]: SessionEnd(
+            boot["last_entry"] / 1e6, next_boot["first_entry"] / 1e6, logged_out=False
+        )
+        for boot, next_boot in itertools.pairwise(boots)
+    }
 
     result: list[DesktopSession] = []
     # Maps from a boot id and a session id to a session that has not ended.
@@ -208,11 +254,10 @@ def desktop_sessions() -> list[DesktopSession]:
         elif match := SESSION_END.match(message):
             ended = unfinished.pop((boot_id, match[1] or match[2]), None)
             if ended:
-                ended.end = timestamp
+                ended.end = SessionEnd(timestamp, timestamp, logged_out=True)
     # After a power loss, the journal does not record the end of the session.
     for (boot_id, _), session in unfinished.items():
-        if boot_id != last_boot_id and boot_id in boot_ends:
-            session.end = boot_ends[boot_id]
+        session.end = boot_ends.get(boot_id)
     return result
 
 
@@ -278,19 +323,18 @@ def read_transcript(transcript: Path) -> Iterator[dict[str, Any]]:
                 yield record
 
 
-def dead_session(config_dir: Path, transcript: Path, death_time: float) -> ClaudeSession | None:
-    """Return the session of `transcript`, or None if it was not running at `death_time`.
+def dead_session(config_dir: Path, transcript: Path, death: SessionEnd) -> ClaudeSession | None:
+    """Return the session of `transcript`, or None if it was not running at `death`.
 
     Also return None if the session is not interactive or has no conversation.
 
     Args:
         config_dir: the Claude Code configuration directory that contains `transcript`.
-        transcript: a transcript that was last written before or shortly after
-            `death_time`.
-        death_time: a time, in seconds since the epoch.
+        transcript: a transcript that was last written before or shortly after `death`.
+        death: the end of a desktop session.
 
     Returns:
-        The session of `transcript`, or None if it was not running at `death_time`.
+        The session of `transcript`, or None if it was not running at `death`.
     """
     interactive = False
     exited = False
@@ -298,6 +342,7 @@ def dead_session(config_dir: Path, transcript: Path, death_time: float) -> Claud
     directory = None
     model = "opus"
     permission_mode = None
+    effort = None
     first_prompt = ""
     for record in read_transcript(transcript):
         record_type = record.get("type")
@@ -319,12 +364,17 @@ def dead_session(config_dir: Path, transcript: Path, death_time: float) -> Claud
             permission_mode = record.get("permissionMode")
         elif record_type == "cost-state":
             exited = True
+        elif record_type == "session-owner":
+            # Claude Code writes this record when it resumes a session, even if the user
+            # then types no prompt.
+            exited = False
         elif record_type in ("user", "assistant"):
             has_conversation = True
             exited = False
             message = record.get("message") or {}
             if match := re.match(r"claude-([a-z]+)-", message.get("model") or ""):
                 model = match[1]
+            effort = record.get("effort") or effort
             content = message.get("content")
             if (
                 not first_prompt
@@ -335,28 +385,38 @@ def dead_session(config_dir: Path, transcript: Path, death_time: float) -> Claud
             ):
                 first_prompt = " ".join(content.split())[:60]
 
-    died = transcript.stat().st_mtime >= death_time - SECONDS_BEFORE_DEATH or not exited
+    last_written = transcript.stat().st_mtime
+    written_at_death = (
+        death.time - SECONDS_BEFORE_DEATH <= last_written <= death.time + SECONDS_AFTER_DEATH
+    )
+    died = written_at_death or not (exited or death.logged_out)
     if not (interactive and has_conversation and died):
         return None
     if directory is None:
         print(f"Cannot determine the directory of {transcript}", file=sys.stderr)
         return None
     return ClaudeSession(
-        config_dir, transcript.stem, directory, model, permission_mode, first_prompt
+        config_dir=config_dir,
+        session_id=transcript.stem,
+        directory=directory,
+        model=model,
+        permission_mode=permission_mode,
+        effort=effort,
+        last_written=last_written,
+        first_prompt=first_prompt,
     )
 
 
-def dead_sessions(start_time: float, death_time: float) -> list[ClaudeSession]:
-    """Return each Claude Code session that died at `death_time` and is not running.
+def dead_sessions(start_time: float, death: SessionEnd) -> list[ClaudeSession]:
+    """Return each Claude Code session that died at `death` and is not running.
 
     Args:
         start_time: the time that the desktop session started, in seconds since
             the epoch.
-        death_time: the time that the desktop session ended, in seconds since the
-            epoch.
+        death: the end of the desktop session.
 
     Returns:
-        Each Claude Code session that died at `death_time` and is not running.
+        Each Claude Code session that died at `death` and is not running.
     """
     result = []
     for config_dir in CONFIG_DIRS:
@@ -365,12 +425,36 @@ def dead_sessions(start_time: float, death_time: float) -> list[ClaudeSession]:
             if transcript.stem in running:
                 continue
             modified = transcript.stat().st_mtime
-            if not start_time <= modified <= death_time + SECONDS_AFTER_DEATH:
+            if not start_time <= modified <= death.latest_time + SECONDS_AFTER_DEATH:
                 continue
-            session = dead_session(config_dir, transcript, death_time)
+            session = dead_session(config_dir, transcript, death)
             if session:
                 result.append(session)
     return sorted(result, key=lambda session: str(session.directory))
+
+
+def start_ptyxis() -> None:
+    """Start the Ptyxis service if it is not running, without opening a window.
+
+    If the service were not running, then the first `ptyxis` command would become the service,
+    and would not exit until the user closed every window.
+
+    If the service does not start, then `subprocess.run` raises an exception.
+    """
+    subprocess.run(
+        [
+            "gdbus",
+            "call",
+            "--session",
+            "--dest=org.freedesktop.DBus",
+            "--object-path=/org/freedesktop/DBus",
+            "--method=org.freedesktop.DBus.StartServiceByName",
+            "org.gnome.Ptyxis",
+            "0",
+        ],
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
 
 
 def main() -> int:
@@ -411,10 +495,11 @@ def main() -> int:
 
     desktops = desktop_sessions()
     if args.at:
-        death_time = args.at.timestamp()
-        starts = [d.start for d in desktops if d.start <= death_time]
+        at = args.at.timestamp()
+        death = SessionEnd(at, at, logged_out=False)
+        starts = [d.start for d in desktops if d.start <= at]
         # If the journal does not go back far enough, look back 1 day.
-        start_time = starts[-1] if starts else death_time - 24 * 60 * 60
+        start_time = starts[-1] if starts else at - 24 * 60 * 60
     else:
         ended = [(d.end, d.start) for d in desktops if d.end is not None]
         if not ended:
@@ -423,17 +508,20 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        death_time, start_time = max(ended)
+        death, start_time = max(ended, key=lambda end_and_start: end_and_start[0].time)
 
-    death_string = (
-        datetime.fromtimestamp(death_time, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    )
+    death_string = format_time(death.time)
     sessions = [
-        session
-        for session in dead_sessions(start_time, death_time)
-        if args.pattern.search(str(session))
+        session for session in dead_sessions(start_time, death) if args.pattern.search(str(session))
     ]
     print(f"Sessions that died at {death_string} and are not running: {len(sessions)}")
+
+    if sessions and not args.dry_run:
+        try:
+            start_ptyxis()
+        except (OSError, subprocess.CalledProcessError) as e:
+            print(f"Cannot start Ptyxis: {e}", file=sys.stderr)
+            return 1
 
     message = None if args.no_message else continue_message(death_string)
     status = 0
@@ -445,7 +533,12 @@ def main() -> int:
         print(session, flush=True)
         if args.dry_run:
             continue
-        subprocess.run(session.command(message), stdin=subprocess.DEVNULL, check=True)
+        try:
+            subprocess.run(session.command(message), stdin=subprocess.DEVNULL, check=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            # Do not print `e`, which contains the whole command, including the message.
+            print(f"Cannot restart {session.session_id}: {type(e).__name__}", file=sys.stderr)
+            status = 1
         time.sleep(START_DELAY)
     return status
 

@@ -76,8 +76,16 @@ class RestartTestCase(unittest.TestCase):
         self.work_dir = self.tmp / "work_dir.1"
         self.work_dir.mkdir()
         self.boots: list[dict[str, Any]] = [
-            {"boot_id": "old", "last_entry": int((DEATH + 5) * 1e6)},
-            {"boot_id": "current", "last_entry": int((DEATH + 900) * 1e6)},
+            {
+                "boot_id": "old",
+                "first_entry": int((START - 50) * 1e6),
+                "last_entry": int((DEATH + 5) * 1e6),
+            },
+            {
+                "boot_id": "current",
+                "first_entry": int((DEATH + 90) * 1e6),
+                "last_entry": int((DEATH + 900) * 1e6),
+            },
         ]
         self.entries = [
             logind("old", START, login("2")),
@@ -113,6 +121,7 @@ class RestartTestCase(unittest.TestCase):
         entrypoint: str = "cli",
         model: str = "claude-opus-5-6",
         mode: str = "bypassPermissions",
+        effort: str | None = None,
     ) -> None:
         """Create a transcript whose session ran in `self.work_dir`.
 
@@ -123,6 +132,7 @@ class RestartTestCase(unittest.TestCase):
             entrypoint: how the session was started:  "cli" if it is interactive.
             model: a model id.
             mode: a permission mode.
+            effort: an effort level, or None to omit it from the transcript.
         """
         cwd = str(self.work_dir)
         records = [
@@ -133,7 +143,12 @@ class RestartTestCase(unittest.TestCase):
                 "cwd": cwd,
                 "message": {"content": "Fix  the\nbug"},
             },
-            {"type": "assistant", "cwd": f"{cwd}/subdirectory", "message": {"model": model}},
+            {
+                "type": "assistant",
+                "cwd": f"{cwd}/subdirectory",
+                "message": {"model": model},
+                **({"effort": effort} if effort else {}),
+            },
             *end,
         ]
         project = "".join(c if c.isascii() and c.isalnum() else "-" for c in cwd)
@@ -154,53 +169,80 @@ class RestartTestCase(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(json.dumps({"pid": pid, "sessionId": session_id, "procStart": start_time}))
 
-    def dead_ids(self) -> set[str]:
+    def dead_ids(self, *, latest: float = DEATH, logged_out: bool = False) -> set[str]:
         """Return the id of each session that the script finds to be dead.
+
+        Args:
+            latest: the latest time that the desktop session might have ended.
+            logged_out: True if the journal records that the desktop session logged out.
 
         Returns:
             The id of each session that died at `DEATH`.
         """
-        return {session.session_id for session in restart.dead_sessions(START, DEATH)}
+        death = restart.SessionEnd(DEATH, latest, logged_out)
+        return {session.session_id for session in restart.dead_sessions(START, death)}
 
-    def run_main(self, *args: str) -> tuple[int, str, list[list[str]]]:
+    def run_main(
+        self, *args: str, failures: Sequence[Exception | None] = ()
+    ) -> tuple[int, str, list[list[str]]]:
         """Run the script, without starting any program.
 
         Args:
             args: the script's command-line arguments.
+            failures: for each `ptyxis` command, the exception that running it raises, or None if
+                it succeeds.  Each later command succeeds.
 
         Returns:
-            The exit status, the standard output, and each command that the script would run.
+            The exit status, the standard output, and each `ptyxis` command that the script would
+            run.
         """
+        commands: list[list[str]] = []
+
+        def run(command: list[str], **_kwargs: object) -> None:
+            """Record a `ptyxis` command, and raise the corresponding exception, if any.
+
+            Args:
+                command: a command.
+            """
+            if command[0] != "ptyxis":
+                return
+            commands.append(command)
+            failure = failures[len(commands) - 1] if len(commands) <= len(failures) else None
+            if failure:
+                raise failure
+
         output = io.StringIO()
         with (
             mock.patch.object(sys, "argv", ["restart-dead-claude-sessions.py", *args]),
-            mock.patch.object(subprocess, "run") as run,
+            mock.patch.object(subprocess, "run", run),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(io.StringIO()),
         ):
             status = restart.main()
-        return status, output.getvalue(), [call.args[0] for call in run.call_args_list]
+        return status, output.getvalue(), commands
 
 
 class DesktopSessionsTest(RestartTestCase):
     """Tests for desktop_sessions."""
 
-    def ends(self) -> list[float | None]:
+    def ends(self) -> list[Any]:
         """Return the end of each desktop session.
 
         Returns:
-            The end of each desktop session, or None for a session that has not ended.
+            The `SessionEnd` of each desktop session, or None for a session that has not ended.
         """
         return [session.end for session in restart.desktop_sessions()]
 
     def test_logout(self) -> None:
         """A session ends when systemd-logind says that it logged out."""
-        self.assertEqual(self.ends(), [DEATH, None])
+        self.assertEqual(self.ends(), [restart.SessionEnd(DEATH, DEATH, logged_out=True), None])
 
     def test_power_loss(self) -> None:
-        """A session whose end is not in the journal ends at the last entry of its boot."""
+        """A session whose end is not in the journal ends between its boot and the next one."""
         del self.entries[1:3]
-        self.assertEqual(self.ends(), [DEATH + 5, None])
+        self.assertEqual(
+            self.ends(), [restart.SessionEnd(DEATH + 5, DEATH + 90, logged_out=False), None]
+        )
 
     def test_other_sessions_are_ignored(self) -> None:
         """A remote login and another user's login are not the user's desktop sessions."""
@@ -225,6 +267,18 @@ class DeadSessionsTest(RestartTestCase):
         self.make_transcript("idle", DEATH - 20_000)
         self.assertEqual(self.dead_ids(), {"idle"})
 
+    def test_killed_before_logout(self) -> None:
+        """A session that was killed long before a recorded logout is not dead."""
+        self.make_transcript("killed", DEATH - 20_000)
+        self.make_transcript("logout", DEATH + 1, EXIT_RECORDS)
+        self.assertEqual(self.dead_ids(logged_out=True), {"logout"})
+
+    def test_written_after_last_journal_entry(self) -> None:
+        """After a power loss, a session is dead if it was active after the last journal entry."""
+        self.make_transcript("active", DEATH + 200)
+        self.make_transcript("exited", DEATH + 200, EXIT_RECORDS)
+        self.assertEqual(self.dead_ids(latest=DEATH + 300), {"active"})
+
     def test_exited_earlier(self) -> None:
         """A session that the user exited before the time of death is not dead."""
         self.make_transcript("exited", DEATH - 300, EXIT_RECORDS)
@@ -234,6 +288,13 @@ class DeadSessionsTest(RestartTestCase):
         """A session that was resumed after it exited, and then never exited, is dead."""
         end = [*EXIT_RECORDS, {"type": "user", "message": {"content": "Continue"}}]
         self.make_transcript("resumed", DEATH - 300, end)
+        self.assertEqual(self.dead_ids(), {"resumed"})
+
+    def test_resumed_without_prompt(self) -> None:
+        """A session that was resumed, but that received no prompt, is dead."""
+        end = [*EXIT_RECORDS, {"type": "session-owner"}, {"type": "api-request-route"}]
+        self.make_transcript("resumed", DEATH - 300, end)
+        self.make_transcript("resumed-and-exited", DEATH - 300, [*end, *EXIT_RECORDS])
         self.assertEqual(self.dead_ids(), {"resumed"})
 
     def test_outside_desktop_session(self) -> None:
@@ -275,7 +336,7 @@ class MainTest(RestartTestCase):
         """The script resumes the session in its original directory, and sends it a message."""
         status, output, commands = self.run_main()
         self.assertEqual(status, 0)
-        self.assertIn(f"dead  {self.work_dir}  (Fix the bug)", output)
+        self.assertIn(f"dead  {restart.format_time(DEATH)}  {self.work_dir}  (Fix the bug)", output)
         self.assertEqual(len(commands), 1)
         command = commands[0]
         self.assertEqual(command[0], "ptyxis")
@@ -301,6 +362,29 @@ class MainTest(RestartTestCase):
             commands[0][-6:],
             ["--model", "fable", "--permission-mode", "plan", "--resume", "dead"],
         )
+
+    def test_effort(self) -> None:
+        """A session resumes with the effort level that it had."""
+        self.make_transcript("dead", DEATH, EXIT_RECORDS, effort="max")
+        _, _, commands = self.run_main("--no-message")
+        command = commands[0]
+        self.assertEqual(command[command.index("--effort") + 1], "max")
+
+    def test_failed_restart(self) -> None:
+        """If a session cannot be restarted, the script restarts the others and reports failure."""
+        self.make_transcript("dead2", DEATH, EXIT_RECORDS)
+        self.make_transcript("dead3", DEATH, EXIT_RECORDS)
+        failures = [subprocess.CalledProcessError(1, "ptyxis"), FileNotFoundError("ptyxis")]
+        status, _, commands = self.run_main("--no-message", failures=failures)
+        self.assertEqual(status, 1)
+        self.assertEqual({command[-1] for command in commands}, {"dead", "dead2", "dead3"})
+
+    def test_ptyxis_does_not_start(self) -> None:
+        """If the Ptyxis service cannot be started, the script restarts nothing."""
+        error = subprocess.CalledProcessError(1, "gdbus")
+        with mock.patch.object(restart, "start_ptyxis", side_effect=error):
+            status, _, commands = self.run_main()
+        self.assertEqual((status, commands), (1, []))
 
     def test_dry_run(self) -> None:
         """With --dry-run, the script lists the session but runs no command."""
