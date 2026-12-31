@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -3437,10 +3438,16 @@ class GradleCommandsOfJobsNotRunTest(unittest.TestCase):
         self.assertIn("`ORG_GRADLE_PROJECT_v` as the CI configuration sets it", line)
 
     def test_nothing_to_print(self):
-        """Nothing is printed without a CircleCI configuration or a `python3` that has yaml."""
+        """Nothing is printed without a CircleCI configuration or, if no `gradlew`, without yaml."""
         self.assertEqual(self.commands({}, "test_jdk17"), [])
         setup = "python_with_yaml() { return 1; }; "
         self.assertEqual(self.commands(self.FILES, "test_jdk17", setup), [])
+
+    def test_no_yaml_module(self):
+        """A warning is the only output if a Gradle project lacks a `python3` that has yaml."""
+        setup = "exec 2>&1; PROGRAM=fix-ci; python_with_yaml() { return 1; }; "
+        (line,) = self.commands(self.FILES | {"gradlew": ""}, "test_jdk17", setup)
+        self.assertRegex(line, "^fix-ci: cannot give .* no `python3` .* has the module `yaml`")
 
 
 class CombineGradleCommandsTest(unittest.TestCase):
@@ -3850,6 +3857,11 @@ class UpstreamMergeTest(unittest.TestCase):
             if program_path is None:
                 self.skipTest(f"{name} is not on the PATH")
             (self.programs / name).symlink_to(program_path)
+        # The Python that runs the tests has the module yaml, but the one in /usr/bin might not.
+        # A symbolic link would not work, because Python would not find its virtual environment.
+        python = self.programs / "python3"
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        python.chmod(0o755)
         # The home directory and the PATH hide the configuration and the programs of the user.
         self.environment = environment_for_other_repository() | {
             "HOME": str(self.directory),
@@ -4685,6 +4697,7 @@ class UpstreamMergeTest(unittest.TestCase):
             "\n  * test_jdk17:  `ORG_GRADLE_PROJECT_v=17 build-slot ./gradlew TASK`", output
         )
         self.assertIn("does not determine whether CI executed each assignment", output)
+        self.assertIn("omits each Gradle property that a script passes as a `-P` option", output)
         self.assertIn("Omit an assignment to JAVA_HOME if", output)
 
     def test_not_run_job_and_fix_without_run_time_effect(self):

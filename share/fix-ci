@@ -7018,16 +7018,23 @@ jobs_not_run() {
 # "  * systemTest-jdk11, lint-jdk11:  `ORG_GRADLE_PROJECT_jdkTestVersion=11 ./gradlew TASK`",
 # in which "TASK" is literal text.  Each line gives the command for the jobs that it names.
 # $1 is a file that holds the output of `rerun-failed-ci`.  This omits a job for which it
-# finds no variable to set and a job that circleci_gradle_jobs_py omits.  Only CircleCI has
-# jobs that `rerun-failed-ci` reports as not run.  Prints nothing if python_with_yaml finds no
-# program.
+# finds no variable to set and a job that circleci_gradle_jobs_py omits.  A command does not
+# contain the `-P` options that the job's scripts pass to `./gradlew`.  Only CircleCI has
+# jobs that `rerun-failed-ci` reports as not run.  If python_with_yaml finds no program, prints
+# nothing to standard output and, if the top-level directory of the working copy contains
+# `gradlew`, prints a warning to standard error.
 gradle_commands_of_jobs_not_run() {
   local toplevel python jobs=() job_json job exports command commands=()
   local step_script=$tmp_dir/job-not-run-script
   # The names of the jobs, separated by ", ", for each command.
   local -A command_jobs=()
   toplevel=$(git rev-parse --show-toplevel) || return 0
-  python=$(python_with_yaml) || return 0
+  if ! python=$(python_with_yaml); then
+    if [ -e "$toplevel/gradlew" ]; then
+      echo "$PROGRAM: cannot give Claude Code a Gradle command for each CI job that did not run, because no \`python3\` on the PATH has the module \`yaml\`." >&2
+    fi
+    return 0
+  fi
   mapfile -t jobs < <(jobs_not_run "$1")
   while IFS= read -r job_json; do
     job=$(jq -r '.job' <<< "$job_json")
@@ -11143,11 +11150,14 @@ scripts set, such as \`-PuseJdk21Compiler=true\` for \
 
 These commands run a Gradle task in the configuration of some of the jobs that did not run.  \
 In each command, replace TASK by the task and its options, such as \`:test --tests ATest\`.  \
-Each command sets every Gradle property that \`fix-ci\` found in the CI configuration and in \
-the job's scripts, except a property that a note in parentheses after the command names.  So \
-do not add a \`-P\` option for a property that the command sets.  \`fix-ci\` does not \
-determine whether CI executed each assignment, such as one in an \`if\` statement, nor \
-whether an assignment in one step's script affects the step that runs the task, and it does \
+Each command sets every Gradle property for which \`fix-ci\` found an assignment in the CI \
+configuration or in the job's scripts, except a property that a note in parentheses after \
+the command names.  So do not add a \`-P\` option for a property that the command sets.  \
+A command omits each Gradle property that a script passes as a \`-P\` option, such as \
+\`-PnullnessAll\`, because the option can suit only one of the job's Gradle commands.  If a \
+script passes such an option when it runs the task that you run, add the option to your \
+command.  \`fix-ci\` does not determine whether CI executed each assignment, such as one in \
+an \`if\` statement, nor whether an assignment in one step's script affects the step that runs the task, and it does \
 not read a step that is within a \`when\` or \`unless\` step or a reusable command.  So if a \
 result is surprising, check in the scripts and the CI configuration which variables CI sets \
 for the task, and correct the command accordingly.  Omit an assignment to JAVA_HOME if this \
