@@ -1245,10 +1245,12 @@
 # If this commits the changes of the formatter or of hooks (described above) and does not undo
 # the commit, then it names, for each file that the commit changes, each other open pull
 # request whose branch still has a passage that the commit changes, because that pull request
-# probably fails the formatting check too.  It lists each pull request after those that it
-# builds on.  So fix the first one, and then merge its branch into the others.  If this then
-# runs Claude Code, it gives Claude Code the list.  It omits a passage that the default branch
-# has.
+# probably fails the formatting check too.  It usually lists each pull request after those
+# that it builds on, but the commit history does not always show which of two pull requests
+# builds on the other.  Of the listed pull requests and the current one, fix the one that the
+# others build on, and then merge its branch into them.  If that is the current pull request,
+# it already has the fix.  Fix each unrelated pull request separately.  If this then runs
+# Claude Code, it gives Claude Code the list.  It omits a passage that the default branch has.
 #
 # This does not reformat if any of the following holds:
 #  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
@@ -5460,7 +5462,9 @@ unformatted_prs_context=""
 # This disregards a passage that the default branch has, because then many unrelated pull
 # requests have it, and one that is also elsewhere in the commit's version of the file,
 # because the commit then shows that the passage need not change.  It also disregards a change
-# that only adds the newline at the end of a file.
+# that only adds the newline at the end of a file, and a hunk that removes no line and adds a
+# nonblank line, such as an import that the formatter moved from elsewhere in the file, because
+# the lines around the added line can be correct in a pull request that lacks the added line.
 # shellcheck disable=SC2016 # The backticks are in a Python program.
 old_passages_py='
 import subprocess
@@ -5473,16 +5477,25 @@ def git(*args):
 
 
 def passages(commit, file):
-    """Return each passage of `file` that `commit` changed, as bytes that start and end with a newline."""
+    """Return each passage of `file` that `commit` changed, as bytes that start and end with a newline.
+
+    Omit a hunk that removes no line and adds a nonblank line.
+    """
     diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U1",
                commit + "~1", commit, "--", ":(top,literal)" + file)
-    result = []
+    # Each hunk is a list of its lines, each of which starts with " ", "-", or "+".
+    hunks = []
     for line in diff.split(b"\n"):
         if line.startswith(b"@@ "):
-            result.append(b"\n")
-        elif result and line[:1] in (b" ", b"-"):
-            result[-1] += line[1:] + b"\n"
-    return result
+            hunks.append([])
+        elif hunks and line[:1] in (b" ", b"-", b"+"):
+            hunks[-1].append(line)
+    return [
+        b"\n" + b"".join(line[1:] + b"\n" for line in hunk if line[:1] != b"+")
+        for hunk in hunks
+        if any(line[:1] == b"-" for line in hunk)
+        or not any(line[:1] == b"+" and line[1:].strip() for line in hunk)
+    ]
 
 
 def main():
@@ -5494,14 +5507,20 @@ def main():
                               stdout=subprocess.PIPE)
 
     def contents(revision, file):
-        """Return a newline, the contents of `file` in `revision`, and a newline, or b"" if there is no such file."""
+        """Return a newline and then the contents of `file` in `revision`, or b"" if there is no such file.
+
+        If the contents do not end with a newline, add one.
+        """
         reader.stdin.write((revision + ":" + file + "\n").encode("utf-8", "surrogateescape"))
         reader.stdin.flush()
         header = reader.stdout.readline().split()
         if len(header) != 3 or not header[2].isdigit():
             return b""
-        text = reader.stdout.read(int(header[2]) + 1)
-        return b"\n" + text if header[1] == b"blob" else b""
+        # `git cat-file --batch` prints a newline after the contents.
+        text = reader.stdout.read(int(header[2]) + 1)[:-1]
+        if header[1] != b"blob":
+            return b""
+        return b"\n" + text + (b"" if text.endswith(b"\n") else b"\n")
 
     for file in names.decode("utf-8", "surrogateescape").split("\0"):
         # `git cat-file --batch` reads one file name per line.
@@ -5525,9 +5544,12 @@ main()
 # Reports on standard error, and in unformatted_prs_context, each other open pull request
 # whose branch still has some passage that $formatting_commit reformats, for each file.  A
 # formatting check probably fails for that pull request too.  Each pull request follows those
-# that it builds on.  Prints nothing if formatting_commit is empty or if there is no such pull
-# request.  old_passages_py says what a passage is.  Unlike report_unformatted_prs, this finds
-# a pull request whose version of the file differs elsewhere.
+# that it builds on, except that the order of two pull requests is arbitrary if each one's
+# branch contains some of the other's own commits, as when one branch started at the other's
+# head and the other then gained commits.  This does not say how the current pull request is
+# related to the others.  Prints nothing if formatting_commit is empty or if there is no such
+# pull request.  old_passages_py says what a passage is.  Unlike report_unformatted_prs, this
+# finds a pull request whose version of the file differs elsewhere.
 # Call it only after pull_upstream, for the reason that set_pr_base gives.
 report_prs_with_old_passages() {
   local skipped="so this does not say which of them need the changes of the formatter."
@@ -5542,6 +5564,7 @@ report_prs_with_old_passages() {
     return 0
   fi
   read_open_prs "$skipped" || return 0
+  [ -n "$open_prs" ] || return 0
   if ! found=$({
     echo "default $default_branch_oid"
     cut -d ' ' -f 1,2 <<< "$open_prs"
@@ -5566,18 +5589,21 @@ report_prs_with_old_passages() {
       | sed 's/^/#/' | paste -s -d , - | sed 's/,/, /g')
     report+="  $file: $numbers"$'\n'
   done < <(cut -f 1 <<< "$found" | sort -u)
-  echo "$PROGRAM: commit ${formatting_commit:0:10} reformats passages that the branches of these other open pull requests still have, so they need the fix too.  Each pull request follows those that it builds on.  Fix the first one, then merge its branch into each branch that builds on it:" >&2
+  echo "$PROGRAM: commit ${formatting_commit:0:10} reformats passages that the branches of these other open pull requests still have, so they need the fix too.  Of these pull requests and the current one, fix the one that the others build on, then merge its branch into them.  If that is the current one, it already has the fix.  Fix each unrelated pull request separately.  Each pull request usually follows those that it builds on:" >&2
   printf '%s' "$report" >&2
   unformatted_prs_context="
 
 Commit ${formatting_commit:0:10} reformats passages that the branches of these other open \
-pull requests still have, so they need its changes too.  Each pull request follows those \
-that it builds on:
+pull requests still have, so they need its changes too.  Each pull request usually follows \
+those that it builds on:
 
 ${report%$'\n'}
 
 So you need not examine other pull requests for those formatting failures.  Tell me this \
-list, and that the first pull request for each file is the best place for the fix."
+list.  Also tell me that, of these pull requests and the current one, the best place for the \
+fix is the one that the others build on, whose branch I should then merge into them; that if \
+that is the current one, it already has the fix; and that each unrelated pull request needs \
+its own fix."
 }
 
 # Deletes each jtreg work directory of the working copy, which is a directory named

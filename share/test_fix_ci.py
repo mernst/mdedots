@@ -7828,11 +7828,61 @@ class OldPassagesTest(unittest.TestCase):
 
     def test_passage_remains(self) -> None:
         """No pull request is named for a passage that the formatted file still contains."""
-        self.branch("other", "main", "a\nb\n")
-        self.branch("before", "main", "a\nb\n\na\nb\nc\n")
+        self.branch("other", "main", "a\nb\nc\n")
+        self.branch("before", "main", "a\nb\nc\n\na\nb\nc\n")
         self.git("checkout", "-q", "-b", "feature")
-        self.commit("a.txt", "a\nb\n\na\nx\nb\nc\n")
+        self.commit("a.txt", "a\nb\nc\n\na\nx\nc\n")
         self.assertEqual(self.report({1: "other"}), "CONTEXT")
+
+    def test_no_other_pull_request(self) -> None:
+        """Nothing is printed if no other pull request is open."""
+        self.branch("feature", "main", self.OLD)
+        self.commit("a.txt", self.OLD.replace("ugly", "pretty"))
+        self.assertEqual(self.report({}), "CONTEXT")
+
+    def test_moved_line(self) -> None:
+        """No pull request is named for the lines around the new location of a moved line."""
+        self.branch("other", "main", "a\nb\nd\ne\nf\ng\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\nb\nd\ne\nf\ng\nc\n")
+        self.commit("a.txt", "a\nb\nc\nd\ne\nf\ng\n")
+        self.assertEqual(self.report({7: "other"}), "CONTEXT")
+
+    def test_added_blank_line(self) -> None:
+        """A pull request is named if it lacks a blank line that the formatter adds."""
+        self.branch("other", "main", "a\nb\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\n\nb\n")
+        self.assertIn("  a.txt: #7\n", self.report({7: "other"}))
+
+    def test_blank_line_at_end(self) -> None:
+        """A pull request is named if its file ends with a blank line that the commit removes."""
+        self.branch("other", "main", "a\nb\n\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\nb\n")
+        self.assertIn("  a.txt: #7\n", self.report({7: "other"}))
+
+    def test_newline_at_end(self) -> None:
+        """No pull request is named for a commit that only adds the newline at the end of a file."""
+        self.branch("other", "main", "a\nb")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\nb\n")
+        self.assertEqual(self.report({7: "other"}), "CONTEXT")
+
+    def test_advice_for_dependent_pull_request(self) -> None:
+        """The advice does not say to fix a pull request that builds on the current one."""
+        self.branch("feature", "main", self.OLD)
+        self.git("checkout", "-q", "-b", "dependent")
+        self.commit("other.txt", "more\n")
+        self.git("checkout", "-q", "feature")
+        self.commit("a.txt", self.OLD.replace("ugly", "pretty"))
+        messages, context = self.report({7: "dependent"}).split("CONTEXT")
+        for text in (messages, context):
+            with self.subTest(text=text):
+                self.assertIn("  a.txt: #7\n", text)
+                self.assertIn("f these pull requests and the current one, ", text)
+                self.assertIn("the current one, it already has the fix", text)
+                self.assertNotIn("first", text)
 
 
 class MergedContextTest(unittest.TestCase):
