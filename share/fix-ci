@@ -1133,9 +1133,10 @@
 # diagnostics name, and read every other class of the project from its class file.  The
 # initialization script does not affect any other task, nor a task whose sources include
 # none of those files, nor a task with the compiler argument
-# `-AuseConservativeDefaultsForUncheckedCode=source`.  That argument makes a checker treat
-# a class that it reads from source code differently than one that it reads from a class
-# file, so the faster version could fail to report an error.
+# `-AuseConservativeDefaultsForUncheckedCode=VALUE`, where VALUE is any value, such as
+# "source" or "source,bytecode".  That argument can make a checker treat a class that it
+# reads from source code differently than one that it reads from a class file, so the
+# faster version could fail to report an error, or could report a false one.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
@@ -4052,15 +4053,20 @@ gradle.projectsEvaluated { g ->
           || sourceSets.any { it.compileJavaTaskName == task.name }) {
         return
       }
-      // With this argument, a checker uses conservative defaults for an unannotated class only if
-      // it reads the class from source code.  If it read the class from a class file, it could
-      // fail to report an error.
-      if (task.options.compilerArgs.contains("-AuseConservativeDefaultsForUncheckedCode=source")) {
+      // With this argument, the defaults that a checker uses for an unannotated class can depend on
+      // whether it reads the class from source code or from a class file.  If it read the class
+      // from a class file, it could fail to report an error or could report a false one.  The value
+      // is a comma-separated list, such as "source,bytecode".
+      if (task.options.compilerArgs.any {
+            it.toString().startsWith("-AuseConservativeDefaultsForUncheckedCode=") }) {
         return
       }
       def selected = task.source.files.findAll { namedFiles.contains(it) }
       if (!selected.isEmpty()) {
         task.source = selected
+        // If the task has already run with all its sources, then an incremental compilation can fail
+        // with "Could not store compilation result".
+        task.options.incremental = false
         // The class files of the other classes of the project.  They come first because the
         // classpath might contain an older release of the project.
         task.classpath = main.output + task.classpath
@@ -4223,7 +4229,7 @@ tasks only for the projects that hold the files that the diagnostics name, and r
 The option \`-I $init_script\` makes each Gradle task that only runs annotation \
 processors, such as a type-checking task of the Checker Framework, process only the \
 files that the diagnostics name, unless the task has the compiler argument \
-\`-AuseConservativeDefaultsForUncheckedCode=source\`.  So if your fix changes \
+\`-AuseConservativeDefaultsForUncheckedCode\`.  So if your fix changes \
 another file, or changes a declaration that another file uses, then also run the command \
 without that option before you commit.
 
