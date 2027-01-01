@@ -3796,6 +3796,11 @@ class RecordRerunHookChangesTest(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertEqual(self.record(rerun_output=self.JOB_LINE + suffix), [])
 
+    def test_same_failure_in_other_build(self):
+        """A note that another build's job failed in the same way does not report a failure."""
+        note = "; same failure as prek in GitHub Actions workflow run CI"
+        self.assertEqual(self.record(rerun_output=self.JOB_LINE + note)[2:3], ["ruff-format"])
+
 
 UPSTREAM_MERGE_PROGRAMS = {
     "gh": """
@@ -4095,6 +4100,62 @@ class UpstreamMergeTest(unittest.TestCase):
             output: everything that fix-ci printed
         """
         self.assertIn("did not commit the changes of hook ruff-format", output)
+        self.assertEqual(self.pushed_file("a.py"), "ugly", output)
+        self.assertIn("CLAUDE RUNS", output)
+
+    def run_with_two_hook_jobs(self, second_job_diff_file: str) -> str:
+        """Run fix-ci on a pull request on which two jobs named "prek" failed in the same way.
+
+        The hook modified a.py in the first job.
+
+        Args:
+            second_job_diff_file: the file that the hook modified in the second job
+
+        Returns:
+            everything that fix-ci prints
+        """
+        self.prepend_to_program(
+            "gh",
+            f"""
+            if [[ "$1 $2" == "run view" && " $* " == *" 5 "* ]]; then
+              echo "diff --git a/{second_job_diff_file} b/{second_job_diff_file}"
+              exit
+            fi
+            """,
+        )
+        run = "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs"
+        return self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="a.py",
+            rerun_output=f"{run}/1 (commit 0123456)\n"
+            + self.HOOK_LINE
+            + f"{run}/4 (commit 0123456)\n"
+            + RecordRerunHookChangesTest.JOB_LINE
+            + f"; same failure as prek in {run}/1\n",
+            failed_steps=[
+                {
+                    "job": "prek",
+                    "url": "https://github.com/ORG/REPO/actions/runs/4/job/5",
+                    "step": "Run j178/prek-action@v3.1.2",
+                    "shell": None,
+                    "script": None,
+                }
+            ],
+        )
+
+    def test_same_hook_failure_in_two_builds(self):
+        """fix-ci pushes the formatter's changes if they fix the hook's failure in each build."""
+        output = self.run_with_two_hook_jobs("a.py")
+        self.assertEqual(self.pushed_message(), "Reformat", output)
+        self.assertEqual(self.pushed_file("a.py"), "pretty", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+
+    def test_hook_modified_other_file_in_second_build(self):
+        """Claude Code runs if the hook modified another file in only the second build."""
+        output = self.run_with_two_hook_jobs("b.py")
+        self.assertIn("modified these files in CI, which commit", output)
         self.assertEqual(self.pushed_file("a.py"), "ugly", output)
         self.assertIn("CLAUDE RUNS", output)
 

@@ -600,7 +600,8 @@
 # `git-pull-upstream` did not fail, the rerunning of the failed steps left nothing for
 # Claude Code to do, and for each job that a rerun does not fix, `rerun-failed-ci`
 # reports only failed hooks that are among those hooks (with a line such as "  prek: not
-# transient; failed hooks: markdownlint-cli2" and no other suffix), and no other run of
+# transient; failed hooks: markdownlint-cli2" and no other suffix, except a note such as
+# "; same failure as prek in GitHub Actions workflow run CI"), and no other run of
 # the failed hooks shows a failure of a markdownlint or ruff hook, then this exits
 # without running Claude Code, and you can run this command again after the new CI run
 # finishes.  This does not rewrap if a hook also fails on the default branch, nor under the
@@ -1227,7 +1228,9 @@
 #  * For each job that a rerun does not fix, `rerun-failed-ci` reports either a failed
 #    formatting check that the formatter fixes (described above), or a hook that
 #    modified files and the failed hooks, with no other failure and no timeout, as in
-#    the example.  The failed hooks must be only the hook that modified files, because
+#    the example.  The line can end with a note that a job of the same name failed in the
+#    same way in another build, as in "; same failure as prek in GitHub Actions workflow
+#    run CI".  The failed hooks must be only the hook that modified files, because
 #    a hook that checks files but modifies none, such as shellcheck, can fail in CI and
 #    succeed on this machine, as when CI runs a newer version of it.
 #  * For each job of the second kind, the run of its failed hooks on HEAD succeeded and
@@ -1236,7 +1239,8 @@
 #    file (a line that contains "diff --git a/FILE b/FILE", which
 #    `--show-diff-on-failure` prints), and the path of each such line contains no space
 #    and no double quote, as git's quoted path for a non-ASCII file name does; and the
-#    commit changes each file that the log's diffs name.
+#    commit changes each file that the log's diffs name.  If several failed jobs have the
+#    same name, this holds for the log of each.
 #  * The pull request's branch, in the remote that `git push` pushes to, is at the
 #    parent of the commit.
 # If the push fails, this asks the push remote for the pull request's branch.  Unless the
@@ -11051,7 +11055,8 @@ push.$unfixed_context"
 # reported a failure that rewrap_long_lines can fix ($rewrap_failed_runs equals
 # $rewrap_used_runs), each line that not_transient_line_re matches, and there is
 # at least one, has the form "  JOB: not transient; failed hooks: HOOK, HOOK", with no
-# other suffix, and each HOOK is in $rewrap_fixed_hooks.  Returns 1 otherwise.
+# other suffix except a note such as "; same failure as JOB in BUILD", and each HOOK is in
+# $rewrap_fixed_hooks.  Returns 1 otherwise.
 only_rewrapped_failures() {
   local line id ids=() found=false
   # Another run, as of a job with another configuration, can fail for another reason.
@@ -11059,7 +11064,7 @@ only_rewrapped_failures() {
     return 1
   fi
   while IFS= read -r line; do
-    if ! [[ $line =~ ^\ \ [^\ ].*:\ not\ transient\;\ failed\ hooks:\ ([^\;]*)$ ]] \
+    if ! [[ $line =~ ^\ \ [^\ ].*:\ not\ transient\;\ failed\ hooks:\ ([^\;]*)(\;\ same\ failure\ as\ .*)?$ ]] \
       || [[ ${BASH_REMATCH[1]} == *", and "*" more" ]]; then
       return 1
     fi
@@ -11787,8 +11792,11 @@ each_failure_satisfies() {
 # failed hooks: gradle-spotless".  Captures the job's name, such as "prek", as
 # BASH_REMATCH[1], the id of the hook that modified files, such as "gradle-spotless", as
 # BASH_REMATCH[2], and the list of failed hooks, such as "gradle-spotless" or
-# "gradle-spotless, shellcheck", as BASH_REMATCH[3].
-hook_only_formatting_line_re='^  ([^ ].*): not transient; formatting check failed: hook ([^ ;]+) modified files; failed hooks: ([^;]*)$'
+# "gradle-spotless, shellcheck", as BASH_REMATCH[3].  The line can end with a note such as
+# "; same failure as prek in GitHub Actions workflow run Style checks: https://...", which
+# `rerun-failed-ci` writes if a job of the same name failed in the same way in another build,
+# as when a workflow runs on both push and pull_request.
+hook_only_formatting_line_re='^  ([^ ].*): not transient; formatting check failed: hook ([^ ;]+) modified files; failed hooks: ([^;]*)(; same failure as .*)?$'
 
 # Prints, one per line and sorted, each file that the log of the GitHub Actions job at
 # URL $1 names in a line of a diff that ends with "diff --git a/FILE b/FILE", such as
@@ -11813,6 +11821,26 @@ ci_log_diff_files() {
     return 1
   fi
   sed -E 's|^diff --git a/([^ ]+) b/.*$|\1|' <<< "$diff_lines" | sort -u
+}
+
+# Prints, one per line and sorted, each file that hooks modified in CI in some job named $1,
+# such as "prek", according to ci_log_diff_files.  Two failed jobs can have the same name, as
+# when a workflow runs on both push and pull_request; the hooks can modify different files in
+# them, because one job tests the branch and the other tests a merge of it.  Returns 1, and
+# prints nothing, if $failed_steps_file names no job $1, or if the log of some job named $1
+# cannot be read or parsed or shows no diff.
+ci_hook_modified_files() {
+  local urls url files all_files=""
+  if [ -z "$failed_steps_file" ] || [ ! -f "$failed_steps_file" ]; then
+    return 1
+  fi
+  urls=$(jq -r --arg job "$1" '[.[] | select(.job == $job) | .url // ""] | unique | .[]' \
+    "$failed_steps_file" 2> /dev/null) || return 1
+  while IFS= read -r url; do
+    files=$(ci_log_diff_files "$url") && [ -n "$files" ] || return 1
+    all_files+=$files$'\n'
+  done <<< "$urls"
+  sort -u <<< "${all_files%$'\n'}"
 }
 
 # The most GitHub Actions jobs whose logs save_failed_job_logs saves.
@@ -11866,7 +11894,8 @@ push_held_reformat() {
     || [ -n "$rerun_steps_context" ]; then
     return 0
   fi
-  local short_commit commit_files line job url log_files missing hook_jobs=0
+  # checked_jobs is the names of the jobs whose logs this has examined, one per line.
+  local short_commit commit_files line job log_files missing checked_jobs=""
   short_commit=$(git rev-parse --short HEAD)
   commit_files=$(git diff --name-only HEAD~1 HEAD | sort -u)
   while IFS= read -r line; do
@@ -11885,12 +11914,12 @@ push_held_reformat() {
       echo "$PROGRAM: the hooks that failed in job $job did not succeed on HEAD without changing files, so this does not push commit $short_commit." >&2
       return 0
     fi
-    url=""
-    if [ -n "$failed_steps_file" ] && [ -f "$failed_steps_file" ]; then
-      url=$(jq -r --arg job "$job" 'first(.[] | select(.job == $job) | .url) // ""' \
-        "$failed_steps_file" 2> /dev/null)
+    # Another line can report another job of the same name.
+    if grep -q -x -F -e "$job" <<< "$checked_jobs"; then
+      continue
     fi
-    if ! log_files=$(ci_log_diff_files "$url") || [ -z "$log_files" ]; then
+    checked_jobs+=$job$'\n'
+    if ! log_files=$(ci_hook_modified_files "$job"); then
       echo "$PROGRAM: could not read or parse from the log of job $job which files its hooks modified in CI, so this does not push commit $short_commit." >&2
       return 0
     fi
@@ -11900,9 +11929,8 @@ push_held_reformat() {
       printf '%s\n' "$missing" >&2
       return 0
     fi
-    hook_jobs=$((hook_jobs + 1))
   done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
-  if [ "$hook_jobs" -eq 0 ]; then
+  if [ -z "$checked_jobs" ]; then
     return 0
   fi
   if [ "$(remote_branch_commit "$reformat_held_remote" "$reformat_held_branch")" \
@@ -11952,7 +11980,7 @@ hook_change_fixed_jobs=""
 #    on the default branch, so the pull request should not fix it.
 hook_changes_mismatch() {
   local jobs=$1 head_files=$2
-  local job url log_files missing extra ci_files="" merged_files="" pr_files=""
+  local job log_files missing extra ci_files="" merged_files="" pr_files=""
   if [ -n "$ci_tested_commit" ]; then
     # With --no-renames, the output names the old path of a renamed file too.  If a
     # command fails, its list is empty, so this can only report more mismatches.
@@ -11964,12 +11992,7 @@ hook_changes_mismatch() {
   fi
   while IFS= read -r job; do
     [ -n "$job" ] || continue
-    url=""
-    if [ -n "$failed_steps_file" ] && [ -f "$failed_steps_file" ]; then
-      url=$(jq -r --arg job "$job" 'first(.[] | select(.job == $job) | .url) // ""' \
-        "$failed_steps_file" 2> /dev/null)
-    fi
-    if ! log_files=$(ci_log_diff_files "$url") || [ -z "$log_files" ]; then
+    if ! log_files=$(ci_hook_modified_files "$job"); then
       echo "it could not read or parse from the log of job $job which files its hooks modified in CI"
       return
     fi
