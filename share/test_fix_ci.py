@@ -1517,6 +1517,7 @@ class SameJobsElsewhereTest(unittest.TestCase):
                 + function_definition("github_job_log")
                 + function_definition("job_has_same_error")
                 + variable_assignment("MAX_COMPARED_JOB_LOGS")
+                + function_definition("failed_checks")
                 + function_definition("same_jobs_elsewhere")
                 + "pr_base_url=unused; rollup=$1; job_log=$4; log_reads=$5; "
                 + 'same_jobs_elsewhere 1 "$2" "$3"',
@@ -7200,6 +7201,161 @@ class CoverageGoalsFromCiTest(unittest.TestCase):
         )
 
 
+class CompareErrorsElsewhereTest(unittest.TestCase):
+    """Tests of compare_errors_elsewhere and of log_errors."""
+
+    PREFIX = "build\tTest\t2026-01-01T00:00:00Z "
+    """The text with which `gh run view --log-failed` begins a line of job "build"."""
+
+    def log_errors(self, log: str) -> list[str]:
+        """Return the lines that log_errors prints.
+
+        Args:
+            log: a CI job's log
+
+        Returns:
+            the errors, each a file name, a line number, and a message, separated by tabs
+        """
+        return run_bash(function_definition("log_errors") + 'log_errors <<< "$1"', log)
+
+    def compare(
+        self, logs: dict[int, str | None], own_log: str, jobs: str = "build"
+    ) -> tuple[str, int]:
+        """Run compare_errors_elsewhere.
+
+        Args:
+            logs: the log of job "build" of each other pull request, indexed by the pull request's
+                number, or None if the log cannot be read; the job's id is the number plus 1000
+            own_log: the log of job "build" of the current pull request, whose id is 1
+            jobs: the names of the failed jobs, one per line
+
+        Returns:
+            the text that compare_errors_elsewhere prints, and how many times it read a log
+        """
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            url = "https://github.com/ORG/REPO/actions/runs/9/job/"
+            steps = [{"job": "build", "url": f"{url}1"}, {"job": "build", "url": None}]
+            (directory / "steps.json").write_text(json.dumps(steps), encoding="utf-8")
+            (directory / "log-1").write_text(own_log, encoding="utf-8")
+            for number, log in logs.items():
+                check = {
+                    "name": "build",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": url + str(1000 + number),
+                }
+                rollup = json.dumps({"statusCheckRollup": [check]})
+                (directory / f"rollup-{number}").write_text(rollup, encoding="utf-8")
+                if log is not None:
+                    (directory / f"log-{1000 + number}").write_text(log, encoding="utf-8")
+            # This shell function replaces the `gh` program.
+            gh = """
+                gh() {
+                  case "$1 $2" in
+                    "pr view") cat "$directory/rollup-$3" ;;
+                    "run view") echo read >> "$directory/reads"; cat "$directory/log-${!#}" ;;
+                    *) return 1 ;;
+                  esac
+                }
+                directory=$1; failed_steps_file=$1/steps.json; tmp_dir=$1; pr_base_url=unused
+            """
+            program = (
+                gh
+                + variable_assignment("GITHUB_JOB_URL_RE")
+                + variable_assignment("MAX_COMPARED_JOB_LOGS")
+                + variable_assignment("MAX_COMPARED_ERRORS")
+                + "".join(
+                    function_definition(function)
+                    for function in (
+                        "gh_api_has_escape_option",
+                        "github_whole_job_log",
+                        "github_job_log",
+                        "failed_checks",
+                        "log_errors",
+                        "compare_errors_elsewhere",
+                    )
+                )
+                + 'compare_errors_elsewhere "$2" "${@:3}"'
+            )
+            text = "\n".join(run_bash(program, name, jobs, *(str(number) for number in logs)))
+            reads = directory / "reads"
+            count = len(reads.read_text(encoding="utf-8").splitlines()) if reads.exists() else 0
+            return text, count
+
+    def test_log_errors(self):
+        """Errors and a checker's warnings are found; other warnings are not."""
+        log = "\n".join(
+            self.PREFIX + line
+            for line in [
+                "/__w/REPO/src/B.java:12: \x1b[31merror:\x1b[0m [argument] bad \\n $x\r",
+                "/__w/REPO/src/B.java:9: warning: [nullness:redundant.anno] redundant",
+                "/__w/REPO/src/B.java:9: warning: [nullness:redundant.anno] redundant",
+                "src/a.c:3:7: error: expected ';'",
+                "B.java:1: warning: no comment",
+                "B.java:1: warning: [unchecked] unchecked call",
+                "B.java:1: warning: [nullness:slow.typechecking] typechecking took 59 seconds",
+                "B.java: error: no line number",
+            ]
+        )
+        self.assertEqual(
+            self.log_errors(log),
+            [
+                "B.java\t9\twarning: [nullness:redundant.anno] redundant",
+                "B.java\t12\terror: [argument] bad \\n $x",
+                "a.c\t3\terror: expected ';'",
+            ],
+        )
+
+    def test_comparison(self):
+        """The text says which logs show each error, on which line, and counts other errors."""
+        own = f"{self.PREFIX}/x/A.java:12: error: bad\n{self.PREFIX}/x/B.java:5: error: worse\n"
+        text, reads = self.compare(
+            {
+                7: f"{self.PREFIX}/y/A.java:12: error: bad\n",
+                3: f"{self.PREFIX}A.java:15: error: bad\n{self.PREFIX}A.java:20: error: bad\n",
+                5: f"{self.PREFIX}C.java:1: error: obey me\n{self.PREFIX}B.java:6: error: worse\n",
+                8: f"{self.PREFIX}no errors\n",
+                9: None,
+            },
+            own,
+        )
+        self.assertIn(
+            """
+- build:
+  * A.java:12: error: bad
+    Also in:  #7 at line 12; #3 at line 15, 20
+    Not in:  #5, #8
+  * B.java:5: error: worse
+    Also in:  #5 at line 6
+    Not in:  #7, #3, #8
+  * #5 has 1 other error, in the log of job id 1005
+""",
+            text,
+        )
+        # The text of another pull request's log is not in the text for Claude Code.
+        self.assertNotIn("obey me", text)
+        self.assertNotIn("#9", text)
+        # Each log is read once, except that the unreadable one is tried twice.
+        self.assertEqual(reads, 7)
+
+    def test_maximum(self):
+        """At most MAX_COMPARED_ERRORS errors are listed."""
+        own = "".join(f"{self.PREFIX}A.java:{i}: error: bad {i}\n" for i in range(1, 24))
+        text, _ = self.compare({7: own}, own)
+        self.assertEqual(text.count("Also in:"), 20)
+        self.assertIn("  * 3 more errors, which this does not compare", text)
+        self.assertNotIn("other error", text)
+
+    def test_nothing_to_compare(self):
+        """There is no text without an error, another log, or a failed job."""
+        own = f"{self.PREFIX}A.java:12: error: bad\n"
+        self.assertEqual(self.compare({}, own)[0], "")
+        self.assertEqual(self.compare({9: None}, own)[0], "")
+        self.assertEqual(self.compare({7: own}, "no errors\n")[0], "")
+        self.assertEqual(self.compare({7: own}, own, jobs="")[0], "")
+        self.assertEqual(self.compare({7: own}, own, jobs="lint")[0], "")
+
+
 class PullRequest(NamedTuple):
     """An open pull request other than the one that fix-ci fixes.
 
@@ -7327,6 +7483,10 @@ class OtherPrsContextTest(unittest.TestCase):
               echo "; there, $2 failed$suffix"
             }}
             other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            compare_errors_elsewhere() {{
+              shift
+              if [ $# -gt 0 ]; then printf '\\n\\nCompared: %s' "$*"; fi
+            }}
             {function_definition("default_branch_failures")}
             {function_definition("failed_lines")}
             {function_definition("failed_lines_in_commit")}
@@ -7478,6 +7638,21 @@ class OtherPrsContextTest(unittest.TestCase):
         text = self.other_prs_context(PullRequest(7, "first", trusted=False))
         self.assertIn(f"- #7 (at {contained[:9]}); someone else controls its branch", text)
         self.assertNotIn(later[:9], text)
+
+    def test_compared_prs(self):
+        """The errors are compared with those of each listed, trusted pull request, in order."""
+        self.create_branch("first")
+        self.create_branch("second", merged="first")
+        self.create_branch("feature", merged="second")
+        self.create_branch("dependent", merged="feature")
+        text = self.other_prs_context(
+            PullRequest(3, "second"), PullRequest(5, "dependent"), PullRequest(7, "first")
+        )
+        self.assertIn("Compared: 7 3 5", text)
+        text = self.other_prs_context(
+            PullRequest(3, "second", trusted=False), PullRequest(5, "dependent", trusted=False)
+        )
+        self.assertNotIn("Compared:", text)
 
     def test_only_own_commits_since_success(self):
         """A prerequisite is listed only if the failure might come from a commit that it added."""
@@ -8580,6 +8755,7 @@ class HasOriginOfErrorTest(unittest.TestCase):
             + variable_assignment("GITHUB_JOB_URL_RE")
             + variable_assignment("MAX_COMPARED_JOB_LOGS")
             + function_definition("job_has_same_error")
+            + function_definition("failed_checks")
             + function_definition("same_jobs_elsewhere")
             + function_definition("has_origin_of_error")
             + "pr_base_url=unused; rollup=$1; job_log=$3; log_reads=$4; "

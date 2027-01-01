@@ -931,6 +931,11 @@
 # that commit nor a line with the same text, so that Claude Code does not examine each of
 # those branches.
 #
+# This also compares the errors in the log of each failed job with those in the log of the
+# same job of each of these pull requests, if GitHub Actions ran the jobs, and tells Claude
+# Code the result:  for each error, which of the other logs show it and on which line, and how
+# many other errors each of the other logs shows.  compare_errors_elsewhere gives the details.
+#
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
 # their jobs and their branches.  The failure can come from the code of such a pull
@@ -2404,14 +2409,26 @@ github_whole_job_log() {
 # https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 , or the job's
 # whole log if `gh run view` does not print that log, as when the job's run is still in
 # progress.  Returns a nonzero status if $1 is not such a URL or if `gh` cannot read the
-# log.
+# log.  Reading a log can take several seconds, so this saves the log in directory $tmp_dir,
+# if that is set, and a later call for the same job prints the saved log.
 github_job_log() {
-  local slug job_id log
+  local slug job_id log saved=""
   [[ $1 =~ $GITHUB_JOB_URL_RE ]] || return 1
   slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[3]}
+  if [ -n "${tmp_dir:-}" ]; then
+    saved=$tmp_dir/github-job-log-$job_id
+    if [ -f "$saved" ]; then
+      cat "$saved"
+      return 0
+    fi
+  fi
   log=$(gh run view --repo "$slug" --log-failed --job "$job_id" 2> /dev/null)
   if [ -z "$log" ]; then
     log=$(github_whole_job_log "$slug" "$job_id") || return 1
+  fi
+  if [ -n "$saved" ]; then
+    # `mv` is atomic, so a concurrent call never reads part of a log.
+    printf '%s\n' "$log" > "$saved.$BASHPID" && mv "$saved.$BASHPID" "$saved"
   fi
   printf '%s\n' "$log"
 }
@@ -2493,6 +2510,41 @@ job_has_same_error() {
       END { exit !found }'
 }
 
+# Prints a line for each check that failed at the head commit of pull request number $1 and
+# that is one of the CI jobs $2 (names, one per line):  the job's name as $2 gives it, a tab,
+# and the check's URL, which can be empty.  Prints nothing if there is no such check, or if
+# the checks cannot be read.
+# This matches a job to a check only by its name.  The name of an Azure Pipelines check is
+# "DEFINITION (JOB)", such as "randoop.randoop (systemTest_jdk25)" for job
+# systemTest_jdk25.  The name of a CircleCI job's commit status is "ci/circleci: JOB",
+# such as "ci/circleci: prek" for job prek.  In some repositories, GitHub shows only one
+# check for a whole CircleCI workflow and no status for each job.  This ignores such a
+# check, because its name is that of the workflow, such as "build", which can also be the
+# name of an unrelated job.  In such a repository, this matches a CircleCI job only if a
+# check of another CI service, such as GitHub Actions, has the same name.
+# GitHub can list several runs of a check, as when someone closes and reopens the pull
+# request.  Among the checks with the same name and the same GitHub Actions workflow, this
+# uses only the one that started last, so this can omit a failure, as when a workflow's run
+# for a "push" event failed and its later run for a "pull_request" event passed.  If
+# several of the remaining checks match a job, the job failed if any of them failed.
+failed_checks() {
+  gh pr view "$1" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
+    | jq -r --arg jobs "$2" '
+      ([.statusCheckRollup[]
+        | select((.detailsUrl // "") | startswith("https://app.circleci.com/workflow/") | not)
+        | {name: (.name // .context), workflow: (.workflowName // ""),
+          url: (.detailsUrl // .targetUrl // ""),
+          started: (.startedAt // ""), result: (.conclusion // .state),
+          is_azure: ((.detailsUrl // "") | startswith("https://dev.azure.com/"))}]
+        | group_by([.name, .workflow]) | map(max_by(.started))) as $checks
+      | $jobs | split("\n")[] as $job
+      | $checks[]
+      | select((.name == $job or .name == "ci/circleci: \($job)"
+            or (.is_azure and (.name | endswith(" (\($job))"))))
+          and (.result | IN("FAILURE", "ERROR", "TIMED_OUT")))
+      | "\($job)\t\(.url)"' 2> /dev/null
+}
+
 # The maximum number of job logs that same_jobs_elsewhere reads for each pull request.
 # Reading a log can take several seconds.
 MAX_COMPARED_JOB_LOGS=3
@@ -2508,19 +2560,7 @@ MAX_COMPARED_JOB_LOGS=3
 # read.  This does not say that a job passed, because the check that passed might not be
 # the same job, as explained below.  It also prints nothing about a cancelled job, even
 # one that a CI service cancelled because the job exceeded its time limit.
-# This matches a job to a check only by its name.  The name of an Azure Pipelines check is
-# "DEFINITION (JOB)", such as "randoop.randoop (systemTest_jdk25)" for job
-# systemTest_jdk25.  The name of a CircleCI job's commit status is "ci/circleci: JOB",
-# such as "ci/circleci: prek" for job prek.  In some repositories, GitHub shows only one
-# check for a whole CircleCI workflow and no status for each job.  This ignores such a
-# check, because its name is that of the workflow, such as "build", which can also be the
-# name of an unrelated job.  In such a repository, this matches a CircleCI job only if a
-# check of another CI service, such as GitHub Actions, has the same name.
-# GitHub can list several runs of a check, as when someone closes and reopens the pull
-# request.  Among the checks with the same name and the same GitHub Actions workflow, this
-# uses only the one that started last, so this can omit a failure, as when a workflow's run
-# for a "push" event failed and its later run for a "pull_request" event passed.  If
-# several of the remaining checks match a job, the job failed if any of them failed.
+# failed_checks says how this matches a job to a check.
 same_jobs_elsewhere() {
   local number=$1 jobs=$2 lines=$3 job url result="" status
   # The number of logs that this can still read.
@@ -2546,26 +2586,152 @@ same_jobs_elsewhere() {
         remaining=$((remaining - 1))
       fi
     fi
-  done < <(gh pr view "$number" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
-    | jq -r --arg jobs "$jobs" '
-      ([.statusCheckRollup[]
-        | select((.detailsUrl // "") | startswith("https://app.circleci.com/workflow/") | not)
-        | {name: (.name // .context), workflow: (.workflowName // ""),
-          url: (.detailsUrl // .targetUrl // ""),
-          started: (.startedAt // ""), result: (.conclusion // .state),
-          is_azure: ((.detailsUrl // "") | startswith("https://dev.azure.com/"))}]
-        | group_by([.name, .workflow]) | map(max_by(.started))) as $checks
-      | $jobs | split("\n")[] as $job
-      | $checks[]
-      | select((.name == $job or .name == "ci/circleci: \($job)"
-            or (.is_azure and (.name | endswith(" (\($job))"))))
-          and (.result | IN("FAILURE", "ERROR", "TIMED_OUT")))
-      | "\($job)\t\(.url)"' 2> /dev/null)
+  done < <(failed_checks "$number" "$jobs")
   for job in "${failed[@]}"; do
     result+="${result:+ and }$job failed${suffixes[$job]}"
   done
   if [ -n "$result" ]; then
     echo "; there, $result"
+  fi
+}
+
+# Prints each error in a CI job's log, which is the standard input, one per line and each
+# once.  Each line has these fields, separated by tabs:
+#  * the base name of a file, such as "A.java"
+#  * the line number, such as "12"
+#  * the kind and the message, such as "error: [argument] incompatible argument".  If the
+#    message has several lines, this is the first one.
+# An error is text such as "src/A.java:12: error: MESSAGE" or "src/a.c:12:5: error: MESSAGE",
+# anywhere in a line.  A warning is an error only if it is a diagnostic of a checker that is
+# not about slow type-checking, such as "src/A.java:12: warning: [nullness:redundant.anno]
+# MESSAGE", because `ci-lint-diff` can fail because of such a warning.  A log can hold
+# thousands of other warnings, such as those of Javadoc, that do not make the job fail.
+log_errors() {
+  # The first sed command removes color codes, as job_has_same_error does.
+  sed -E 's/(\x1b|\^\[)\[[0-9;]*m//g; s/[[:space:]]+$//; s/\t/ /g' \
+    | grep -a -oE '[^[:space:]:/]+:[0-9]+(:[0-9]+)?: (error: |warning: \[[[:alnum:].]+:).*' \
+    | grep -a -v -F 'slow.typechecking' \
+    | sed -E 's/^([^:]+):([0-9]+)(:[0-9]+)?: /\1\t\2\t/' \
+    | LC_ALL=C sort -t $'\t' -k 1,1 -k 2,2n -k 3 -u
+}
+
+# The maximum number of errors of each job that compare_errors_elsewhere lists.
+MAX_COMPARED_ERRORS=20
+
+# Prints text for Claude Code that compares the errors in the logs of this pull request's
+# failed CI jobs $1 (names, one per line) with the errors in the logs of the same jobs of the
+# pull requests whose numbers are $2, $3, .... For each error of this pull request, as
+# log_errors defines it, the text says which of the other logs have an error with the same
+# file name and message, and on which line.  It also says how many other errors each of the
+# other logs has.
+# Prints nothing if there is no log to compare.  This reads only the logs of GitHub Actions
+# jobs, and at most MAX_COMPARED_JOB_LOGS logs of each of the other pull requests.
+# Claude Code is told to examine the other logs, so call this only with a pull request whose
+# head branch is trusted, as other_open_prs defines it.  Nonetheless, the only text from
+# another pull request's log that this prints is line numbers.
+compare_errors_elsewhere() {
+  local jobs=$1 number job other_job url prefix log own errors comparison text=""
+  # The value is the lines that failed_checks prints for the pull request whose number is
+  # the index.
+  local -A failed_checks_of=()
+  shift
+  [ -n "$jobs" ] && [ -s "${failed_steps_file:-}" ] || return 0
+  for number in "$@"; do
+    failed_checks_of[$number]=$(failed_checks "$number" "$jobs" \
+      | awk -F '\t' -v max="$MAX_COMPARED_JOB_LOGS" '$2 ~ /^https:\/\/github\.com\// && n++ < max')
+    # Read the logs concurrently, into the files that github_job_log later reads.
+    while IFS=$'\t' read -r job url; do
+      github_job_log "$url" > /dev/null &
+    done <<< "${failed_checks_of[$number]}"
+    wait
+  done
+  while IFS= read -r job; do
+    own=$(jq -r --arg job "$job" '[.[] | select(.job == $job) | .url // empty] | unique | .[]' \
+      "$failed_steps_file" 2> /dev/null \
+      | while IFS= read -r url; do github_job_log "$url"; done | log_errors)
+    [ -n "$own" ] || continue
+    # Each line of errors starts with the number of a pull request and the id of its job, or
+    # with two empty fields for an error of this pull request.  A line with only those two
+    # fields means that the job's log was read.
+    errors=$'\t\t'${own//$'\n'/$'\n\t\t'}
+    for number in "$@"; do
+      while IFS=$'\t' read -r other_job url; do
+        if [ "$other_job" = "$job" ] && [[ $url =~ $GITHUB_JOB_URL_RE ]]; then
+          prefix="$number"$'\t'"${BASH_REMATCH[3]}"
+          log=$(github_job_log "$url") || continue
+          errors+=$'\n'$prefix$'\n'$(log_errors <<< "$log" | sed "s/^/$prefix\t/")
+        fi
+      done <<< "${failed_checks_of[$number]}"
+    done
+    comparison=$(awk -F '\t' -v max="$MAX_COMPARED_ERRORS" '
+      NF == 0 { next }
+      # An error has the same key in two logs if only its line number differs.
+      { key = $3 FS $5 }
+      $1 == "" {
+        if (!(key in own_lines)) { own_keys[++own_count] = key }
+        own_lines[key] = own_lines[key] (own_lines[key] == "" ? "" : ", ") $4
+        next
+      }
+      NF == 2 {
+        if (!($1 in job_ids)) { numbers[++number_count] = $1 }
+        job_ids[$1] = job_ids[$1] (job_ids[$1] == "" ? "" : ", ") $2
+        next
+      }
+      seen[$1, key, $4]++ { next }
+      key in own_lines {
+        lines[$1, key] = lines[$1, key] (lines[$1, key] == "" ? "" : ", ") $4
+        next
+      }
+      { extra[$1]++ }
+      END {
+        if (number_count == 0) { exit }
+        for (i = 1; i <= own_count && i <= max; i++) {
+          key = own_keys[i]
+          split(key, fields, FS)
+          present = absent = ""
+          for (j = 1; j <= number_count; j++) {
+            number = numbers[j]
+            if ((number, key) in lines) {
+              present = present (present == "" ? "" : "; ") "#" number " at line " lines[number, key]
+            } else {
+              absent = absent (absent == "" ? "" : ", ") "#" number
+            }
+          }
+          print "  * " fields[1] ":" own_lines[key] ": " substr(fields[2], 1, 300)
+          if (present != "") { print "    Also in:  " present }
+          if (absent != "") { print "    Not in:  " absent }
+        }
+        if (own_count > max) {
+          print "  * " (own_count - max) " more errors, which this does not compare"
+        }
+        for (j = 1; j <= number_count; j++) {
+          number = numbers[j]
+          if (extra[number] > 0) {
+            print "  * #" number " has " extra[number] " other error" (extra[number] == 1 ? "" : "s") \
+              ", in the log of job id " job_ids[number]
+          }
+        }
+      }' <<< "$errors")
+    if [ -n "$comparison" ]; then
+      text+=$'\n'"- $job:"$'\n'"$comparison"
+    fi
+  done <<< "$jobs"
+  if [ -n "$text" ]; then
+    printf '%s\n' "
+
+\`fix-ci\` compared the errors in the logs of this pull request's failed jobs with the \
+errors in the logs of the same jobs of the pull requests above.  Each error below is one of \
+this pull request's, and \"Also in\" names each pull request whose log shows the same \
+message for a file of the same name, and the line number there:
+$text
+
+Use this comparison rather than extracting the errors from those logs yourself.  It is a \
+hint, not proof, that a branch has the problem, because the same message can be about \
+different code.  \"Not in\" means only that the job's log there does not show the error:  the \
+job might have stopped before it reported the error.  If this does not mention a pull \
+request for a job, then the job did not fail there or its log was not read.  An \
+error that only another pull request has is not yours to fix; if you report it, read that \
+job's log for the details."
   fi
 }
 
@@ -2843,6 +3009,11 @@ set_other_prs_context() {
   local default_oid head_oid own prs pr_heads jobs lines origin_lines evidence suggestion=""
   local number oid trusted base other_own contained shown note line commit
   local omit_prerequisites=false dependents="" prerequisites=""
+  # The numbers of the listed pull requests whose head branches are trusted, in the order of
+  # the lists.
+  local -a compared_prerequisites=() compared_dependents=()
+  # Each is indexed by the number of a pull request whose head branch is trusted.
+  local -A is_trusted=()
   # The commits such that this names no line that one of their ancestors last changed.
   local -a shared_oids
   # Each is indexed by the number of a pull request with commits that HEAD contains.
@@ -2906,6 +3077,7 @@ set_other_prs_context() {
       fi
     fi
     if [ "$trusted" = true ]; then
+      is_trusted[$number]=true
       note=$(same_jobs_elsewhere "$number" "$jobs" "$lines")
     else
       note="; someone else controls its branch, so do not read its CI logs or any commit of its branch that HEAD lacks"
@@ -2929,6 +3101,7 @@ set_other_prs_context() {
       fi
     else
       dependents+="$line"$'\n'
+      [ -z "${is_trusted[$number]}" ] || compared_dependents+=("$number")
     fi
   done <<< "$prs"
   # What each list of pull requests shows about whether a branch has the problem.
@@ -2958,6 +3131,7 @@ passed there."
   if [ "${#prerequisite_oids[@]}" -gt 0 ]; then
     while read -r number; do
       prerequisites+="${prerequisites:+$'\n'}${prerequisite_lines[$number]}"
+      [ -z "${is_trusted[$number]}" ] || compared_prerequisites+=("$number")
       if [ "${is_origin[$number]}" = true ]; then
         prerequisites_to_fix+="${prerequisites_to_fix:+, }#$number"
       fi
@@ -2997,6 +3171,8 @@ requests, check whether its branch contains that code too, as with \`git merge-b
 HEAD_COMMIT is the commit after \"at\" above.  $evidence  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
   fi
+  other_prs_context+=$(compare_errors_elsewhere "$jobs" \
+    "${compared_prerequisites[@]}" "${compared_dependents[@]}")
   while IFS= read -r lacked; do
     if [ -z "$lacked" ]; then
       continue
