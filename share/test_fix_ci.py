@@ -3267,7 +3267,11 @@ class LintDiffScriptTest(unittest.TestCase):
     """
 
     def rerun_failed_steps(
-        self, gradle_output: str, clause: str = "|| true", redirection: str = "2>&1"
+        self,
+        gradle_output: str,
+        clause: str = "|| true",
+        redirection: str = "2>&1",
+        other_commands: str = "",
     ) -> tuple[int, str]:
         """Run rerun_failed_steps for a job that failed only because of `ci-lint-diff`.
 
@@ -3277,6 +3281,8 @@ class LintDiffScriptTest(unittest.TestCase):
             clause: what follows the command that runs `gradlew`
             redirection: the redirection of the standard error of `gradlew`, or the empty string,
                 in which case `gradlew` prints `gradle_output` to its standard error
+            other_commands: the lines of the CI script after the command that runs `gradlew
+                javadoc`; `gradlew assemble` fails, and `gradlew spotlessCheck` succeeds
 
         Returns:
             the exit status, which is 0 if the function exits because every script succeeded and 9
@@ -3291,8 +3297,18 @@ class LintDiffScriptTest(unittest.TestCase):
             write_files(
                 toplevel,
                 {
-                    "test.sh": f"(./gradlew javadoc > {self.DIAGNOSTICS} {redirection}) {clause}",
-                    "gradlew": f"#!/bin/sh\ncat {stream} <<'EOF'\n{gradle_output}EOF\nexit 1",
+                    "test.sh": (
+                        f"(./gradlew javadoc > {self.DIAGNOSTICS} {redirection}) {clause}\n"
+                        f"{other_commands}"
+                    ),
+                    "gradlew": (
+                        "#!/bin/sh\n"
+                        'case "$1" in\n'
+                        "  assemble) echo 'T.java:1: error: duplicate'; exit 1 ;;\n"
+                        "  spotlessCheck) echo 'checked the format'; exit 0 ;;\n"
+                        "esac\n"
+                        f"cat {stream} <<'EOF'\n{gradle_output}EOF\nexit 1"
+                    ),
                 },
             )
             (toplevel / "gradlew").chmod(0o755)
@@ -3368,6 +3384,68 @@ class LintDiffScriptTest(unittest.TestCase):
         self.assertIn("The script also fails if the command fails.", output)
         self.assertNotIn("Gradle failed before", output)
         self.assertNotIn("B.java:1: error: x", output)
+
+    def test_other_quick_commands(self) -> None:
+        """Each quick Gradle command of the CI script runs, and Claude Code runs if one fails."""
+        gradle_output = "> Task :javadoc\nB.java:1: warning: x\n"
+        commands = "./gradlew assemble\n./gradlew spotlessCheck || failures+=(format)\n"
+        status, output = self.rerun_failed_steps(gradle_output, other_commands=commands)
+        self.assertEqual(9, status, output)
+        self.assertIn("2 distinct scripts, 1 failed", output)
+        self.assertIn("T.java:1: error: duplicate", output.partition("The end of its output")[2])
+        self.assertIn("checked the format", output)
+        self.assertIn("A failure of this script is not the CI failure", output)
+        self.assertNotIn("Gradle failed before", output)
+
+        status, output = self.rerun_failed_steps(
+            gradle_output, other_commands="./gradlew spotlessCheck\n"
+        )
+        self.assertEqual(0, status, output)
+        self.assertIn("checked the format", output)
+        self.assertIn("each succeeded", output)
+
+    def test_quick_commands_when_diagnostic_selected(self) -> None:
+        """Claude Code learns of both failures if the shorter script and a quick command fail."""
+        status, output = self.rerun_failed_steps(
+            "> Task :javadoc\nA.java:1: warning: x\n", other_commands="./gradlew assemble\n"
+        )
+        self.assertEqual(9, status, output)
+        self.assertIn("2 distinct scripts, 2 failed", output)
+
+    def test_quick_gradle_commands(self) -> None:
+        """Only a whole command whose tasks are all quick is selected, and only once."""
+        script = r"""
+            ./gradlew assemble
+            (./gradlew help --dry-run || (sleep 60 && ./gradlew help))
+            ./gradlew :framework:javadoc --console=plain || failures+=("gradlew javadoc")
+            if true; then
+              ./gradlew spotlessCheck || failures="spotlessCheck $failures"
+            fi
+            ./gradlew assemble
+            ./gradlew compileJava || true
+            ./gradlew compileJava > /tmp/warnings.txt 2>&1
+            ./gradlew assemble test
+            ./gradlew assemble -Dorg.gradle.java.home="${JAVA_HOME}"
+            ./gradlew manual || failures="manual $failures"
+            ./gradlew --stop
+            # ./gradlew classes
+            ./gradlew classes \
+              --info
+            """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.sh"
+            path.write_text(script, encoding="utf-8")
+            program = (
+                function_definition("quick_gradle_commands") + '\nquick_gradle_commands "$1"\n'
+            )
+            self.assertEqual(
+                [
+                    "./gradlew assemble",
+                    "./gradlew :framework:javadoc --console=plain",
+                    "./gradlew spotlessCheck",
+                ],
+                run_bash(program, path),
+            )
 
     def test_diagnostic_on_changed_line(self) -> None:
         """The script fails if `lint-diff.py` selects a diagnostic."""
