@@ -2381,6 +2381,30 @@ added_files_in_commit() {
   fi
 }
 
+# Prints text, such as "; commit 9f51fe10f contains the failing test, ATest.testA", that
+# names each test that $2, the output of `rerun-failed-ci`, says that the pull request added,
+# and that is also in commit $1, a full hash:  $1 contains the commit that added the test,
+# and a file in $1 that is named for the test's class, such as ATest.java, declares the
+# test's method.  `rerun-failed-ci` names such a test in a line such as "    ATest.testA was
+# added by commit 28a43d2b9 (Test a crash), which the base branch does not hold".  Prints
+# nothing if there is no such test.
+added_tests_in_commit() {
+  local line class method commit found=""
+  while IFS= read -r line; do
+    # Unlike the path of an input file, the name of a test contains no "/".
+    [[ $line =~ ^\ {4}([A-Za-z0-9_$]+)\.([A-Za-z0-9_$]+)\ was\ added\ by\ commit\ ([0-9a-f]+)\ \( ]] || continue
+    class=${BASH_REMATCH[1]} method=${BASH_REMATCH[2]} commit=${BASH_REMATCH[3]}
+    if git merge-base --is-ancestor "$commit" "$1" 2> /dev/null \
+      && git grep -q -F -e "void $method(" "$1" -- ":(top,glob)**/$class.java" 2> /dev/null \
+      && [[ "$found and " != *" $class.$method and "* ]]; then
+      found+="${found:+ and} $class.$method"
+    fi
+  done <<< "$2"
+  if [ -n "$found" ]; then
+    echo "; commit ${1:0:9} contains the failing test,$found"
+  fi
+}
+
 # Returns 0 if `gh api` has the option --allow-escape-sequences, which `gh` 2.97.0
 # introduced.  Without that option, such a `gh api` refuses to print a log that holds
 # terminal escape sequences, such as the color codes that Gradle writes.  An earlier version
@@ -2825,8 +2849,9 @@ has_origin_of_error() {
 # failed_job_names prints them, whose name is that of a check of the other pull request
 # that failed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".  It then names
 # each line of an error that is also in the commit after "at", as failed_lines_in_commit
-# prints them, and each input file of a failed test that is also in that commit, as
-# added_files_in_commit prints them.
+# prints them, each input file of a failed test that is also in that commit, as
+# added_files_in_commit prints them, and each failed test that is also in that commit, as
+# added_tests_in_commit prints them.
 # That text leads Claude Code to read the job's log, and whoever can push to the other
 # pull request's head branch can put instructions in the log.  So this gives that text
 # only if other_open_prs says that the head branch is trusted.  For any
@@ -2915,6 +2940,7 @@ set_other_prs_context() {
     fi
     line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
     line+=$(added_files_in_commit "$shown" "$rerun_output")
+    line+=$(added_tests_in_commit "$shown" "$rerun_output")
     # This examines the pull request's head commit even if someone else controls the head
     # branch, because the text for Claude Code contains nothing from that commit.
     while IFS= read -r lacked; do
@@ -2943,7 +2969,11 @@ the branch, then a commit that you must not read might fix the problem; say so w
 report that pull request.  If the list says that a commit contains the failing test's \
 input file, then the commit's history contains the commit that added the file, and the \
 commit has a file of that name.  That is also a hint, not proof, because the commit \
-might contain a fix or a different version of the file.  If the list says that a job \
+might contain a fix or a different version of the file.  If the list says that a commit \
+contains the failing test, then the commit's history contains the commit that added the \
+test, and the commit has a test of that name.  That is also a hint, not proof, because \
+the commit might contain a fix or a different version of the test, or might lack the \
+change that makes the test fail.  If the list says that a job \
 failed there with the same error, then the job's log there shows the same message for \
 the same file.  That is also a hint, not proof, because the message can be about \
 different code in that file, so compare the source lines that the two logs show.  The \
@@ -2951,8 +2981,8 @@ list says this of at most one job of each pull request, even if the same error m
 other jobs fail there.  If the list says only that jobs of a pull request failed there, \
 that is only weak evidence, because a job can fail for another reason, so compare the \
 errors in the two logs of a job.  The list does not give every such hint.  If it does \
-not say that a commit contains the failing line or the failing test's input file, or \
-that a job failed there with the same error, do not conclude that the branch lacks the \
+not say that a commit contains the failing line, the failing test, or the failing test's \
+input file, or that a job failed there with the same error, do not conclude that the branch lacks the \
 problem.  If it does not say that a job failed there, do not conclude that the job \
 passed there."
   if [ "${#prerequisite_oids[@]}" -gt 0 ]; then
