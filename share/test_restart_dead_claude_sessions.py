@@ -4,6 +4,7 @@ import contextlib
 import getpass
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -235,7 +236,27 @@ class DesktopSessionsTest(RestartTestCase):
 
     def test_logout(self) -> None:
         """A session ends when systemd-logind says that it logged out."""
-        self.assertEqual(self.ends(), [restart.SessionEnd(DEATH, DEATH, logged_out=True), None])
+        self.assertEqual(
+            self.ends(), [restart.SessionEnd(DEATH, DEATH + 100, logged_out=True), None]
+        )
+
+    def test_logout_without_later_login(self) -> None:
+        """After the last logout, a process of the session might end at any later time."""
+        del self.entries[3]
+        self.assertEqual(self.ends(), [restart.SessionEnd(DEATH, math.inf, logged_out=True)])
+
+    def test_delayed_journal(self) -> None:
+        """The time of an event is when systemd-logind logged it, not when journald received it."""
+        for entry in self.entries:
+            time = int(entry["__REALTIME_TIMESTAMP"])
+            entry["_SOURCE_REALTIME_TIMESTAMP"] = str(time)
+            entry["__REALTIME_TIMESTAMP"] = str(time + 53_000_000)
+        self.assertEqual(
+            [session.start for session in restart.desktop_sessions()], [START, DEATH + 100]
+        )
+        self.assertEqual(
+            self.ends(), [restart.SessionEnd(DEATH, DEATH + 100, logged_out=True), None]
+        )
 
     def test_power_loss(self) -> None:
         """A session whose end is not in the journal ends between its boot and the next one."""
@@ -273,6 +294,12 @@ class DeadSessionsTest(RestartTestCase):
         self.make_transcript("logout", DEATH + 1, EXIT_RECORDS)
         self.assertEqual(self.dead_ids(logged_out=True), {"logout"})
 
+    def test_died_slowly_after_logout(self) -> None:
+        """A session that exited between a recorded logout and the next login is dead."""
+        self.make_transcript("slow", DEATH + 200, EXIT_RECORDS)
+        self.make_transcript("after-login", DEATH + 1000, EXIT_RECORDS)
+        self.assertEqual(self.dead_ids(latest=DEATH + 300, logged_out=True), {"slow"})
+
     def test_written_after_last_journal_entry(self) -> None:
         """After a power loss, a session is dead if it was active after the last journal entry."""
         self.make_transcript("active", DEATH + 200)
@@ -307,6 +334,15 @@ class DeadSessionsTest(RestartTestCase):
         """A session that `claude -p` started is not included."""
         self.make_transcript("print", DEATH, EXIT_RECORDS, entrypoint="sdk-cli")
         self.assertEqual(self.dead_ids(), set())
+
+    def test_entrypoint_changed(self) -> None:
+        """A session is interactive if its most recent use was interactive."""
+        prompt = {"type": "user", "message": {"content": "Continue"}}
+        cli = [{**prompt, "entrypoint": "cli"}, *EXIT_RECORDS]
+        sdk_cli = [{**prompt, "entrypoint": "sdk-cli"}, *EXIT_RECORDS]
+        self.make_transcript("now-interactive", DEATH, cli, entrypoint="sdk-cli")
+        self.make_transcript("now-noninteractive", DEATH, sdk_cli, entrypoint="cli")
+        self.assertEqual(self.dead_ids(), {"now-interactive"})
 
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "requires /proc")
     def test_running(self) -> None:

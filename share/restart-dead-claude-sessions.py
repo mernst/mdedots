@@ -17,6 +17,9 @@ Usage:
   --at TIME      Use TIME, such as "2026-12-30 22:13:28", as the time that the
                  sessions died.  This is useful if the sessions died but the
                  desktop session did not, as when the terminal emulator crashes.
+                 The script also restarts each session that was killed earlier in
+                 the desktop session, because the script cannot tell when a
+                 session was killed.
   PATTERN        Restart only each session whose line of output matches this
                  Python regular expression, such as "randoop".
 
@@ -25,6 +28,9 @@ This script skips each session that is already running, so it is safe to rerun.
 A session was running at the time of death if either of these is true:
  * Its transcript was last written at about the time of death.  Claude Code
    writes to the transcript when a signal such as SIGHUP or SIGTERM ends it.
+   If the journal records a logout, then the transcript can instead have been last
+   written at any time between the logout and the next login, because a process can
+   take minutes to end if the machine is short of memory.
  * The journal does not record a logout, as after a power loss; the transcript was
    last written during the desktop session that ended; and the transcript lacks
    the "cost-state" record that Claude Code writes when it exits.
@@ -38,6 +44,7 @@ import argparse
 import getpass
 import itertools
 import json
+import math
 import re
 import subprocess
 import sys
@@ -52,7 +59,8 @@ from typing import Any
 CONFIG_DIRS = [Path.home() / ".claude-cse", Path.home() / ".claude-personal"]
 
 # A transcript that was last written within this many seconds before or after the
-# time of death was written because its session was dying.
+# time of death was written because its session was dying.  After a recorded logout,
+# SECONDS_AFTER_DEATH is instead relative to the next login.
 SECONDS_BEFORE_DEATH = 10
 SECONDS_AFTER_DEATH = 60
 
@@ -78,7 +86,9 @@ class SessionEnd:
     """The time that the session ended.  It is too early if the machine lost power, because
     the last few minutes of the journal might not have been written to disk."""
     latest_time: float
-    """The latest time that the session might have ended."""
+    """The latest time that the session, including each of its processes, might have ended.
+    After a recorded logout, it is the start of the next graphical login session, or infinity
+    if there is none."""
     logged_out: bool
     """True if the journal records that the session logged out, which also happens when the
     desktop crashes."""
@@ -246,7 +256,11 @@ def desktop_sessions() -> list[DesktopSession]:
         if not isinstance(message, str):
             continue
         boot_id = entry["_BOOT_ID"]
-        timestamp = int(entry["__REALTIME_TIMESTAMP"]) / 1e6
+        # Prefer the time that systemd-logind sent the message.  The time that journald received
+        # it can be much later, if the machine is short of memory.
+        timestamp = (
+            int(entry.get("_SOURCE_REALTIME_TIMESTAMP") or entry["__REALTIME_TIMESTAMP"]) / 1e6
+        )
         if (match := SESSION_START.match(message)) and match[2] == user:
             session = DesktopSession(timestamp, None)
             result.append(session)
@@ -254,7 +268,10 @@ def desktop_sessions() -> list[DesktopSession]:
         elif match := SESSION_END.match(message):
             ended = unfinished.pop((boot_id, match[1] or match[2]), None)
             if ended:
-                ended.end = SessionEnd(timestamp, timestamp, logged_out=True)
+                ended.end = SessionEnd(timestamp, math.inf, logged_out=True)
+    for session, next_session in itertools.pairwise(result):
+        if session.end:
+            session.end.latest_time = max(session.end.time, next_session.start)
     # After a power loss, the journal does not record the end of the session.
     for (boot_id, _), session in unfinished.items():
         session.end = boot_ends.get(boot_id)
@@ -346,11 +363,10 @@ def dead_session(config_dir: Path, transcript: Path, death: SessionEnd) -> Claud
     first_prompt = ""
     for record in read_transcript(transcript):
         record_type = record.get("type")
-        if record.get("entrypoint") == "cli":
-            interactive = True
-        elif record.get("entrypoint") and not interactive:
-            # A noninteractive session, such as one that `claude -p` started.
-            return None
+        if entrypoint := record.get("entrypoint"):
+            # The entrypoint changes if, for example, the user interactively resumes a session
+            # that `claude -p` started.
+            interactive = entrypoint == "cli"
         cwd = record.get("cwd")
         # A session can change its directory, but it can be resumed only from the
         # directory for which its transcript's directory is named.
@@ -386,8 +402,11 @@ def dead_session(config_dir: Path, transcript: Path, death: SessionEnd) -> Claud
                 first_prompt = " ".join(content.split())[:60]
 
     last_written = transcript.stat().st_mtime
+    # After a logout, a process can take minutes to end.  After a power loss, a session that
+    # exited after the last journal entry might have exited normally.
+    latest_time = death.latest_time if death.logged_out else death.time
     written_at_death = (
-        death.time - SECONDS_BEFORE_DEATH <= last_written <= death.time + SECONDS_AFTER_DEATH
+        death.time - SECONDS_BEFORE_DEATH <= last_written <= latest_time + SECONDS_AFTER_DEATH
     )
     died = written_at_death or not (exited or death.logged_out)
     if not (interactive and has_conversation and died):
