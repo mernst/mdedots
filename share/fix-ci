@@ -5608,13 +5608,13 @@ report_prs_with_old_passages() {
       | sed 's/^/#/' | paste -s -d , - | sed 's/,/, /g')
     report+="  $file: $numbers"$'\n'
   done < <(cut -f 1 <<< "$found" | sort -u)
-  echo "$PROGRAM: commit ${formatting_commit:0:10} reformats passages that the branches of these other open pull requests still have, so they need the fix too.  Of these pull requests and the current one, fix the one that the others build on, then merge its branch into them.  If that is the current one, it already has the fix.  Fix each unrelated pull request separately.  Each pull request usually follows those that it builds on:" >&2
+  echo "$PROGRAM: commit ${formatting_commit:0:10} reformats passages that the branches of these other open pull requests still have, so they probably need the fix too.  Of these pull requests and the current one, fix the one that the others build on, then merge its branch into them.  If that is the current one, it already has the fix.  Fix each unrelated pull request separately.  Each pull request usually follows those that it builds on:" >&2
   printf '%s' "$report" >&2
   unformatted_prs_context="
 
 Commit ${formatting_commit:0:10} reformats passages that the branches of these other open \
-pull requests still have, so they need its changes too.  Each pull request usually follows \
-those that it builds on:
+pull requests still have, so they probably need its changes too.  Each pull request usually \
+follows those that it builds on:
 
 ${report%$'\n'}
 
