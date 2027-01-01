@@ -7324,7 +7324,11 @@ class CompareErrorsElsewhereTest(unittest.TestCase):
         return run_bash(function_definition("log_errors") + 'log_errors <<< "$1"', log)
 
     def compare(
-        self, logs: dict[int, str | None], own_log: str, jobs: str = "build"
+        self,
+        logs: dict[int, str | None],
+        own_log: str,
+        jobs: str = "build",
+        quiet_jobs: dict[str, bool] | None = None,
     ) -> tuple[str, int]:
         """Run compare_errors_elsewhere.
 
@@ -7333,6 +7337,9 @@ class CompareErrorsElsewhereTest(unittest.TestCase):
                 number, or None if the log cannot be read; the job's id is the number plus 1000
             own_log: the log of job "build" of the current pull request, whose id is 1
             jobs: the names of the failed jobs, one per line
+            quiet_jobs: additional failed jobs of the current pull request, which precede `jobs`
+                and whose logs contain no error.  Each key is a job's name.  Each value is true if
+                the job also failed in each of the other pull requests.
 
         Returns:
             the text that compare_errors_elsewhere prints, and how many times it read a log
@@ -7341,6 +7348,15 @@ class CompareErrorsElsewhereTest(unittest.TestCase):
             directory = Path(name)
             url = "https://github.com/ORG/REPO/actions/runs/9/job/"
             steps = [{"job": "build", "url": f"{url}1"}, {"job": "build", "url": None}]
+            quiet_checks = []
+            for job_id, (job, is_shared) in enumerate((quiet_jobs or {}).items(), start=5000):
+                steps.append({"job": job, "url": f"{url}{job_id}"})
+                (directory / f"log-{job_id}").write_text("no errors\n", encoding="utf-8")
+                if is_shared:
+                    quiet_checks.append(
+                        {"name": job, "conclusion": "FAILURE", "detailsUrl": f"{url}{job_id}"}
+                    )
+            jobs = "\n".join([*(quiet_jobs or {}), jobs])
             (directory / "steps.json").write_text(json.dumps(steps), encoding="utf-8")
             (directory / "log-1").write_text(own_log, encoding="utf-8")
             for number, log in logs.items():
@@ -7349,7 +7365,7 @@ class CompareErrorsElsewhereTest(unittest.TestCase):
                     "conclusion": "FAILURE",
                     "detailsUrl": url + str(1000 + number),
                 }
-                rollup = json.dumps({"statusCheckRollup": [check]})
+                rollup = json.dumps({"statusCheckRollup": [*quiet_checks, check]})
                 (directory / f"rollup-{number}").write_text(rollup, encoding="utf-8")
                 if log is not None:
                     (directory / f"log-{1000 + number}").write_text(log, encoding="utf-8")
@@ -7405,10 +7421,41 @@ class CompareErrorsElsewhereTest(unittest.TestCase):
         self.assertEqual(
             self.log_errors(log),
             [
-                "B.java\t9\twarning: [nullness:redundant.anno] redundant",
                 "B.java\t12\terror: [argument] bad \\n $x",
                 "a.c\t3\terror: expected ';'",
+                "B.java\t9\twarning: [nullness:redundant.anno] redundant",
             ],
+        )
+
+    def test_expected_but_not_found(self):
+        """A diagnostic that a test expected but did not find differs from an unexpected one."""
+        unexpected = (
+            f"{self.PREFIX}    1 unexpected diagnostic was found:\n"
+            f"{self.PREFIX}      A.java:12: error: [argument]\n"
+        )
+        missing = (
+            f"{self.PREFIX}    2 expected diagnostics were not found:\n"
+            f"{self.PREFIX}      A.java:12: error: [argument]\n"
+            f"{self.PREFIX}      A.java:14: error: [assignment]\n"
+            f"{self.PREFIX}        at org.junit.Assert.fail(Assert.java:89)\n"
+        )
+        self.assertEqual(
+            self.log_errors(f"{missing}{self.PREFIX}B.java:5: error: bad\n"),
+            [
+                "A.java\t12\texpected but not found: error: [argument]",
+                "A.java\t14\texpected but not found: error: [assignment]",
+                "B.java\t5\terror: bad",
+            ],
+        )
+        text, _ = self.compare({7: missing, 8: unexpected}, unexpected)
+        self.assertIn(
+            """
+  * A.java:12: error: [argument]
+    Also in:  #8 at line 12
+    Not in:  #7
+  * #7 has 2 other errors, in the log of job id 1007
+""",
+            text,
         )
 
     def test_comparison(self):
@@ -7450,6 +7497,33 @@ class CompareErrorsElsewhereTest(unittest.TestCase):
         self.assertEqual(text.count("Also in:"), 20)
         self.assertIn("  * 3 more errors, which this does not compare", text)
         self.assertNotIn("other error", text)
+
+    def test_errors_precede_warnings(self):
+        """Warnings do not displace an error from the list."""
+        own = "".join(
+            f"{self.PREFIX}A.java:{i}: warning: [nullness:key{i}] bad\n" for i in range(1, 26)
+        )
+        own += f"{self.PREFIX}Z.java:12: error: worse\n"
+        text, _ = self.compare({7: own}, own)
+        self.assertIn("\n- build:\n  * Z.java:12: error: worse\n", text)
+        self.assertIn("  * 6 more errors, which this does not compare", text)
+
+    def test_jobs_without_errors(self):
+        """A job whose log has no error does not count toward the maximum number of logs."""
+        own = f"{self.PREFIX}A.java:12: error: bad\n"
+        quiet_jobs = {"a1": True, "a2": True, "a3": True}
+        text, reads = self.compare({7: own}, own, quiet_jobs=quiet_jobs)
+        self.assertIn("\n- build:\n  * A.java:12: error: bad\n    Also in:  #7", text)
+        # The 4 logs of this pull request, and the other pull request's log of job "build".
+        self.assertEqual(reads, 5)
+
+    def test_unneeded_logs_are_not_read(self):
+        """No log is read of a job that failed in no other pull request."""
+        own = f"{self.PREFIX}A.java:12: error: bad\n"
+        self.assertEqual(self.compare({}, own), ("", 0))
+        text, reads = self.compare({7: own}, own, quiet_jobs={"a1": False, "a2": False})
+        self.assertIn("Also in:  #7", text)
+        self.assertEqual(reads, 2)
 
     def test_nothing_to_compare(self):
         """There is no text without an error, another log, or a failed job."""
