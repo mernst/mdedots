@@ -20,7 +20,7 @@ admitted only if both of these are true:
 
 The unreserved memory is MemAvailable minus a reservation for each command that holds a slot.  A
 build uses little memory at first, so MemAvailable alone does not show how much the builds that
-started recently will use.  A reservation starts at $BUILD_RESERVE_MB (default 15000).  The
+started recently will use.  A reservation starts at $BUILD_RESERVE_MB (default 10000).  The
 reservation is at most $BUILD_RESERVE_MB minus the memory that the command's processes already
 use, and it also shrinks steadily to 0 during the $BUILD_GROWTH_SECONDS (default 300) after the
 command starts.  The latter matters for a build that reuses a Gradle daemon, whose memory
@@ -203,7 +203,7 @@ class Settings(NamedTuple):
             slots=integer_setting(environ, "BUILD_SLOTS", 6, 1),
             min_free_mb=integer_setting(environ, "BUILD_MIN_FREE_MB", 10000, 0),
             pressure_limit_percent=integer_setting(environ, "BUILD_PRESSURE_LIMIT", 5, 0),
-            reserve_mb=integer_setting(environ, "BUILD_RESERVE_MB", 15000, 0),
+            reserve_mb=integer_setting(environ, "BUILD_RESERVE_MB", 10000, 0),
             growth_seconds=integer_setting(environ, "BUILD_GROWTH_SECONDS", 300, 0),
             worker_mb=integer_setting(environ, "BUILD_WORKER_MB", 1500, 1),
             lock_dir=lock_dir,

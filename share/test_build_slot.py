@@ -75,7 +75,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.slots, 6)
         self.assertEqual(settings.min_free_mb, 10000)
         self.assertEqual(settings.pressure_limit_percent, 5)
-        self.assertEqual(settings.reserve_mb, 15000)
+        self.assertEqual(settings.reserve_mb, 10000)
         self.assertEqual(settings.growth_seconds, 300)
         self.assertEqual(settings.worker_mb, 1500)
         self.assertEqual(settings.lock_dir, Path(f"/tmp/build-slots-{os.geteuid()}"))
@@ -126,13 +126,13 @@ class ReservationTest(unittest.TestCase):
         """A reservation shrinks as the command uses memory and as time passes."""
         settings = build_slot.Settings.from_environment({})
         for used_mb, age_seconds, expected in [
-            (0, 0, 15000),
-            (0, -5, 15000),
-            (4000, 0, 11000),
-            (0, 150, 7500),
-            # The smaller of 11000 and 7500, not their combination.
-            (4000, 150, 7500),
-            (12000, 150, 3000),
+            (0, 0, 10000),
+            (0, -5, 10000),
+            (4000, 0, 6000),
+            (0, 150, 5000),
+            # The smaller of 6000 and 5000, not their combination.
+            (4000, 150, 5000),
+            (8000, 150, 2000),
             (20000, 0, 0),
             (0, 300, 0),
         ]:
@@ -324,17 +324,18 @@ class LockDirTest(unittest.TestCase):
             return self.admit()
 
     def test_idle_machine_admits_several_commands(self):
-        """With 57 GB available, 3 commands start at once, and the first has every CPU."""
+        """With 57 GB available, 5 commands start at once, and the first 3 can use every CPU."""
         build_slot.prepare_lock_dir(self.lock_dir)
         workers = []
-        for slot in [1, 2, 3]:
+        for slot in [1, 2, 3, 4, 5]:
             result = self.admit_with_memory(57000)
             assert isinstance(result, build_slot.Admission)
             self.assertEqual(result.slot, slot)
             workers.append(result.workers)
             self.hold(f"slot{slot}.lock")
-        self.assertEqual(workers[:2], [16, 16])
-        self.assertIn(workers[2], [11, 12])
+        self.assertEqual(workers[:3], [16, 16, 16])
+        self.assertIn(workers[3], [11, 12])
+        self.assertIn(workers[4], [4, 5])
         result = self.admit_with_memory(57000)
         assert isinstance(result, build_slot.Reason)
         self.assertEqual(result.kind, "memory")
