@@ -17,6 +17,7 @@ import unittest
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
@@ -74,7 +75,9 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.slots, 6)
         self.assertEqual(settings.min_free_mb, 10000)
         self.assertEqual(settings.pressure_limit_percent, 5)
-        self.assertEqual(settings.ramp_seconds, 60)
+        self.assertEqual(settings.reserve_mb, 15000)
+        self.assertEqual(settings.growth_seconds, 600)
+        self.assertEqual(settings.worker_mb, 1500)
         self.assertEqual(settings.lock_dir, Path(f"/tmp/build-slots-{os.geteuid()}"))
 
     def test_invalid_values(self):
@@ -84,8 +87,9 @@ class SettingsTest(unittest.TestCase):
             ("BUILD_SLOTS", "08"),
             ("BUILD_MIN_FREE_MB", "10G"),
             ("BUILD_PRESSURE_LIMIT", "5%"),
-            ("BUILD_RAMP_SECONDS", "-1"),
-            ("BUILD_RAMP_SECONDS", "1" * 20),
+            ("BUILD_GROWTH_SECONDS", "-1"),
+            ("BUILD_GROWTH_SECONDS", "1" * 20),
+            ("BUILD_WORKER_MB", "0"),
         ]:
             with self.subTest(name=name, value=value), self.assertRaises(build_slot.SettingsError):
                 build_slot.Settings.from_environment({name: value})
@@ -115,6 +119,43 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(build_slot.memory_pressure_percent(""), 0)
 
 
+class ReservationTest(unittest.TestCase):
+    """Tests of computing how much memory to reserve, and of limiting Gradle's workers."""
+
+    def test_reservation_mb(self):
+        """A reservation shrinks as the command uses memory and as time passes."""
+        settings = build_slot.Settings.from_environment({})
+        for used_mb, age_seconds, expected in [
+            (0, 0, 15000),
+            (0, -5, 15000),
+            (4000, 0, 11000),
+            (0, 300, 7500),
+            # The smaller of 11000 and 7500, not their combination.
+            (4000, 300, 7500),
+            (12000, 300, 3000),
+            (20000, 0, 0),
+            (0, 600, 0),
+        ]:
+            with self.subTest(used_mb=used_mb, age_seconds=age_seconds):
+                self.assertEqual(
+                    build_slot.reservation_mb(settings, used_mb, age_seconds), expected
+                )
+
+    def test_no_reservation(self):
+        """If BUILD_GROWTH_SECONDS is 0, no memory is reserved."""
+        settings = build_slot.Settings.from_environment({"BUILD_GROWTH_SECONDS": "0"})
+        self.assertEqual(build_slot.reservation_mb(settings, 0, 0), 0)
+
+    def test_limited_gradle_opts(self):
+        """GRADLE_OPTS changes only if the limit is new and is less than Gradle's default."""
+        with mock.patch.object(os, "sched_getaffinity", return_value=set(range(16))):
+            limit = build_slot.limited_gradle_opts
+            self.assertEqual(limit("", 6), "-Dorg.gradle.workers.max=6")
+            self.assertEqual(limit("-Xmx64m", 6), "-Xmx64m -Dorg.gradle.workers.max=6")
+            self.assertIsNone(limit("-Dorg.gradle.workers.max=9", 6))
+            self.assertIsNone(limit("", 16))
+
+
 class LockDirTest(unittest.TestCase):
     """Tests of the lock directory checks and of admission."""
 
@@ -127,7 +168,9 @@ class LockDirTest(unittest.TestCase):
             slots=2,
             min_free_mb=0,
             pressure_limit_percent=101,
-            ramp_seconds=60,
+            reserve_mb=0,
+            growth_seconds=600,
+            worker_mb=1,
             lock_dir=self.lock_dir,
         )
 
@@ -213,7 +256,7 @@ class LockDirTest(unittest.TestCase):
         self.assertEqual(
             self.admit(),
             build_slot.Reason(
-                "admission", f"build-slot process {os.getpid()} started a build recently"
+                "admission", f"build-slot process {os.getpid()} holds the admission lock"
             ),
         )
 
@@ -260,6 +303,68 @@ class LockDirTest(unittest.TestCase):
         result = self.admit()
         assert isinstance(result, build_slot.Reason)
         self.assertEqual(result.kind, "pressure")
+
+    def admit_with_memory(self, available_mb: int, cpus: int = 16) -> Any:
+        """Return the result of try_admit on a machine that has the default memory settings.
+
+        Args:
+            available_mb: the memory that is available, in MB
+            cpus: the number of CPUs
+
+        Returns:
+            the result of try_admit
+        """
+        self.settings = build_slot.Settings.from_environment(
+            {"BUILD_SLOT_LOCK_DIR": str(self.lock_dir), "BUILD_PRESSURE_LIMIT": "101"}
+        )
+        with (
+            mock.patch.object(build_slot, "mem_available_mb", return_value=available_mb),
+            mock.patch.object(os, "sched_getaffinity", return_value=set(range(cpus))),
+        ):
+            return self.admit()
+
+    def test_idle_machine_admits_several_commands(self):
+        """With 57 GB available, 3 commands start at once, and the first has every CPU."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        workers = []
+        for slot in [1, 2, 3]:
+            result = self.admit_with_memory(57000)
+            assert isinstance(result, build_slot.Admission)
+            self.assertEqual(result.slot, slot)
+            workers.append(result.workers)
+            self.hold(f"slot{slot}.lock")
+        self.assertEqual(workers[:2], [16, 16])
+        self.assertIn(workers[2], [11, 12])
+        result = self.admit_with_memory(57000)
+        assert isinstance(result, build_slot.Reason)
+        self.assertEqual(result.kind, "memory")
+
+    def test_reservation_ends(self):
+        """No memory is reserved for a command that has run for a long time."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        self.hold("slot1.lock")
+        self.assertIsInstance(self.admit_with_memory(20000), build_slot.Reason)
+        old = time.time() - 600
+        os.utime(self.lock_dir / "slot1.lock", (old, old))
+        result = self.admit_with_memory(20000)
+        assert isinstance(result, build_slot.Admission)
+        self.assertEqual(result.workers, 6)
+
+    def test_workers_of_only_command(self):
+        """While no slot is busy, a command gets at least 4 workers, or 1 per CPU if fewer."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        for available_mb, cpus, workers in [(1000, 16, 4), (1000, 2, 2), (50000, 2, 2)]:
+            with self.subTest(available_mb=available_mb, cpus=cpus):
+                result = self.admit_with_memory(available_mb, cpus)
+                assert isinstance(result, build_slot.Admission)
+                self.assertEqual(result.workers, workers)
+
+    def test_taking_slot_erases_previous_process_id(self):
+        """Taking a slot erases the process id of the slot's previous command."""
+        build_slot.prepare_lock_dir(self.lock_dir)
+        (self.lock_dir / "slot1.lock").write_text("999999999\n", encoding="utf-8")
+        self.assertIsInstance(self.admit(), build_slot.Admission)
+        self.assertEqual((self.lock_dir / "slot1.lock").read_text(encoding="utf-8"), "")
 
     def test_touches_lock_files(self):
         """Taking a slot marks its lock file and the admission lock file as modified."""
@@ -310,6 +415,21 @@ class ForwarderTest(unittest.TestCase):
         self.assertIn("build-slot: cannot send SIGCONT to COMMAND", stderr.getvalue())
 
 
+class RunCommandTest(unittest.TestCase):
+    """Tests of run_command."""
+
+    def test_process_id_cannot_be_written(self):
+        """build-slot waits for the command even if the command's process id cannot be written."""
+        admit_fd = os.open(os.devnull, os.O_WRONLY)
+        # Each write to /dev/full fails with ENOSPC, like a write to a full file system.
+        slot_fd = os.open("/dev/full", os.O_WRONLY)
+        self.addCleanup(os.close, slot_fd)
+        admission = build_slot.Admission(1, admit_fd, slot_fd, 1)
+        with self.assertRaises(SystemExit) as raised:
+            build_slot.run_command(["sh", "-c", "exit 3"], admission, [], False)
+        self.assertEqual(raised.exception.code, 3)
+
+
 class CommandTest(unittest.TestCase):
     """Tests that run build-slot."""
 
@@ -323,7 +443,8 @@ class CommandTest(unittest.TestCase):
             "BUILD_SLOTS": "6",
             "BUILD_MIN_FREE_MB": "0",
             "BUILD_PRESSURE_LIMIT": "101",
-            "BUILD_RAMP_SECONDS": "30",
+            "BUILD_RESERVE_MB": "0",
+            "BUILD_WORKER_MB": "1",
         }
 
     def run_build_slot(self, *command: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
@@ -459,25 +580,44 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("BUILD_SLOTS", result.stderr)
 
-    def test_ramp_ends_when_command_exits(self):
-        """The next command is admitted as soon as the previous command exits."""
-        self.run_build_slot("true")
+    def test_next_command_does_not_wait(self):
+        """If memory permits, a command is admitted immediately after another one starts."""
+        first = self.start_ready("sh", "-c", "echo ready; sleep 4")
         start = time.monotonic()
-        self.assertEqual(self.run_build_slot("true").returncode, 0)
-        self.assertLess(time.monotonic() - start, 5)
-
-    def test_ramp_delays_next_admission(self):
-        """While the ramp lasts, the next command waits for the admission lock."""
-        first = self.start_ready("sh", "-c", "echo ready; sleep 2")
-        start = time.monotonic()
-        self.assertEqual(self.run_build_slot("true").returncode, 0)
-        self.assertGreater(time.monotonic() - start, 1)
+        result = self.run_build_slot("true")
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("got slot 2 of 6", result.stderr)
         self.assertEqual(first.wait(timeout=10), 0)
+
+    def test_records_command_process_id(self):
+        """The slot's lock file contains the process id of the command."""
+        process = self.start_ready("sh", "-c", "echo ready; echo $$; sleep 1")
+        assert process.stdout is not None
+        pid = process.stdout.readline()
+        slot_lock = self.directory / "locks" / "slot1.lock"
+        self.assertEqual(slot_lock.read_text(encoding="utf-8"), pid)
+
+    def test_limits_gradle_workers(self):
+        """The command's GRADLE_OPTS limits the number of workers if memory is scarce."""
+        if len(os.sched_getaffinity(0)) <= build_slot.MIN_WORKERS:
+            self.skipTest("Gradle's default is no greater than the smallest limit")
+        self.env["BUILD_MIN_FREE_MB"] = "999999999"
+        self.env["GRADLE_OPTS"] = "-Xmx64m"
+        result = self.run_build_slot("sh", "-c", 'echo "$GRADLE_OPTS"')
+        self.assertEqual(result.stdout, "-Xmx64m -Dorg.gradle.workers.max=4\n")
+        self.assertIn("; a Gradle build is limited to 4 workers\n", result.stderr)
+
+    def test_does_not_limit_gradle_workers(self):
+        """The command's GRADLE_OPTS is unchanged if memory is plentiful."""
+        self.env["GRADLE_OPTS"] = "-Xmx64m"
+        result = self.run_build_slot("sh", "-c", 'echo "$GRADLE_OPTS"')
+        self.assertEqual(result.stdout, "-Xmx64m\n")
+        self.assertNotIn("workers", result.stderr)
 
     def test_waiting_signal_kills(self):
         """A signal that arrives while build-slot waits for a slot kills it promptly."""
         self.env["BUILD_SLOTS"] = "1"
-        self.env["BUILD_RAMP_SECONDS"] = "0"
         lock_dir = self.directory / "locks"
         build_slot.prepare_lock_dir(lock_dir)
         fd = os.open(lock_dir / "slot1.lock", os.O_WRONLY | os.O_CREAT, 0o600)
@@ -519,7 +659,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
 
     def test_stopped_build_slot_releases_admission_lock(self):
-        """While the ramp lasts, stopping build-slot lets the next command be admitted."""
+        """While build-slot is stopped, the next command can be admitted."""
         first = self.start_ready("sh", "-c", "echo ready; sleep 3")
         first.send_signal(signal.SIGTSTP)
         start = time.monotonic()
@@ -649,7 +789,8 @@ class ScopeTest(unittest.TestCase):
             "BUILD_SLOTS": "6",
             "BUILD_MIN_FREE_MB": "0",
             "BUILD_PRESSURE_LIMIT": "101",
-            "BUILD_RAMP_SECONDS": "0",
+            "BUILD_RESERVE_MB": "0",
+            "BUILD_WORKER_MB": "1",
         }
 
     def show_cgroups(self) -> tuple[str, str]:
@@ -706,6 +847,39 @@ class ScopeTest(unittest.TestCase):
         self.assertRegex(command_cgroup, r"/run-[^/]+\.scope$")
         self.assertNotEqual(command_cgroup, cgroup("self"))
         self.assertEqual(daemon_cgroup, command_cgroup)
+
+    def test_scope_memory_mb(self):
+        """The memory of a command in its own scope is measured, and that of others is not."""
+        if not build_slot.is_user_scope_available(os.environ):
+            self.skipTest("no user systemd scope is available")
+        program = "x = b'x' * 200_000_000; print('ready', flush=True); input()"
+        for in_scope in [True, False]:
+            if not in_scope:
+                self.env.pop("XDG_RUNTIME_DIR", None)
+            with (
+                self.subTest(in_scope=in_scope),
+                subprocess.Popen(
+                    [str(SCRIPT), sys.executable, "-c", program],
+                    env=self.env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ) as process,
+            ):
+                assert process.stdout is not None
+                self.assertEqual(process.stdout.readline(), "ready\n")
+                slot_lock = self.directory / "locks" / "slot1.lock"
+                pid = int(slot_lock.read_text(encoding="utf-8"))
+                memory_mb = build_slot.scope_memory_mb(pid)
+                process.communicate("\n", timeout=10)
+                if in_scope:
+                    self.assertGreater(memory_mb, 150)
+                    self.assertLess(memory_mb, 400)
+                else:
+                    self.assertEqual(memory_mb, 0)
+                # The command has exited.
+                self.assertEqual(build_slot.scope_memory_mb(pid), 0)
 
     def test_command_runs_directly_without_user_bus(self):
         """Without a user D-Bus session, the command runs in build-slot's cgroup."""
