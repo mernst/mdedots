@@ -117,13 +117,15 @@
 # shows such a change, which can be what fixes the CI failure.  It gives the list to Claude
 # Code too.  This also tells Claude Code which Azure Pipelines builds tested the same files as
 # HEAD, as when CI tested the merge that `git-pull-upstream` then made, because the results of
-# those builds apply to that commit.  If that branch cannot be read after
-# `git-pull-upstream` runs, this exits with a failure status, without running Claude
-# Code.  If `git-pull-upstream` fails, as when the working copy has uncommitted changes, or when
-# the merge conflicts or the build fails and the AI agent that `git-pull-upstream` asks
-# does not fix the problem, this runs Claude Code and gives it the end of the output of
-# `git-pull-upstream`, so that Claude Code can finish a merge that `git-pull-upstream`
-# left unfinished.  This does not run `git-pull-upstream` if any of the following holds:
+# those builds apply to that commit.  It also tells Claude Code the number at HEAD of each
+# line that failed_lines finds in the output of `rerun-failed-ci`, if the line moved.  If
+# that branch cannot be read after `git-pull-upstream` runs, this exits with a failure
+# status, without running Claude Code.  If `git-pull-upstream` fails, as when the working
+# copy has uncommitted changes, or when the merge conflicts or the build fails and the AI
+# agent that `git-pull-upstream` asks does not fix the problem, this runs Claude Code and
+# gives it the end of the output of `git-pull-upstream`, so that Claude Code can finish a
+# merge that `git-pull-upstream` left unfinished.  This does not run `git-pull-upstream`
+# if any of the following holds:
 #  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
 #    would cancel the CI run that a push starts.
 #  * `git-pull-upstream` is not on the PATH.
@@ -898,6 +900,8 @@
 # `ORG_GRADLE_PROJECT_jdkTestVersion=17 ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew
 # TASK`, if python_with_yaml finds a program.  This does not determine whether CI executed
 # each assignment, so it tells Claude Code to correct the command if CI sets other variables.
+# This also lists the Gradle tasks that the scripts of each such job name, so that Claude Code
+# need not guess the name of a task or the project that has it.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
 # finds no JDK of that version in a directory such as /usr/lib/jvm/java-27-openjdk-amd64, then
 # this looks for the JDK through a variable such as JAVA27_HOME and in a directory such as
@@ -1102,10 +1106,12 @@
 # an option follows an option that might take a separate value, such as "javadoc" in
 # "-x javadoc".  An option might take a separate value unless it contains "=", is a short
 # option with its value attached (as in "-PnullnessAll"), or is a well-known Gradle
-# option that takes no value, such as "--info".  The faster version is wrong when the
-# task that reports a diagnostic belongs to a project other than the one that holds the
-# file, such as a task that documents the sources of several projects, so the message to
-# Claude Code says what to do then.
+# option that takes no value, such as "--info".  This also gives no faster version if the
+# command's output shows that Gradle ran a task, but not in each of those projects, as when
+# only the root project has the task `javadocDoclintAll`, which documents the sources of
+# every project.  The output might not show which tasks Gradle ran, as when the command has
+# the option "-q", so the message to Claude Code says what to do if the faster version is
+# wrong.
 #
 # The faster version also has the option "-I INIT_SCRIPT", where INIT_SCRIPT is a Gradle
 # initialization script in the temporary directory that makes each task that only runs
@@ -2364,6 +2370,41 @@ failed_lines_lacked_by_commit() {
   done <<< "$2" | sort -u
 }
 
+# Prints a line for each line in $2, the output of failed_lines, whose number in commit $1, a
+# full hash, differs from its number in the commit that the job built, as in
+# "  src/A.java:12 is src/A.java:15".  Prints each line only once.  Omits a line that the
+# changes between the two commits replace or delete, and a line if $2 does not give its
+# file's path relative to the top-level directory.
+moved_failed_lines() {
+  local path number tested new_number
+  while IFS=$'\t' read -r _ _ number _ tested path _; do
+    if [ -z "$tested" ] || ! git cat-file -e "$1:$path" 2> /dev/null; then
+      continue
+    fi
+    # The header of a hunk, such as "@@ -10,2 +12,3 @@", gives the first line and the number
+    # of lines, by default 1, of the hunk in each commit.  If the hunk only adds lines, its
+    # first number is instead that of the line before the added lines.
+    new_number=$(git diff --no-ext-diff --no-color -U0 "$tested" "$1" -- ":(top,literal)$path" \
+      2> /dev/null \
+      | awk -v number="$number" '
+        /^@@ / {
+          split(substr($2, 2), old, ",")
+          split(substr($3, 2), new, ",")
+          old_count = ($2 ~ /,/) ? old[2] : 1
+          new_count = ($3 ~ /,/) ? new[2] : 1
+          if (old_count > 0 && old[1] <= number && number < old[1] + old_count) {
+            changed = 1
+          } else if (old[1] < number) {
+            offset += new_count - old_count
+          }
+        }
+        END { if (!changed) print number + offset }')
+    if [ -n "$new_number" ] && [ "$new_number" -ne "$number" ]; then
+      printf '  %s is %s\n' "$path:$number" "$path:$new_number"
+    fi
+  done <<< "$2" | sort -u
+}
+
 # Prints text, such as "; commit 9f51fe10f contains the failing test's input file,
 # checker/tests/nullness/A.java", that names each input file that $2, the output of
 # `rerun-failed-ci`, says that the pull request added, and that is also in commit $1, a
@@ -3536,10 +3577,12 @@ named_files_init_script() {
 # if there is no faster version, prints nothing, writes no file, and returns status 1.
 # $1 is a command that writes a file of diagnostics, such as "(./gradlew checkNullness
 # -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that `lint-diff.py`
-# selected from the command's output, such as "/src/checker/A.java:12: error: ..."; and
-# $3 is the top-level directory of the working copy.
+# selected from the command's output, such as "/src/checker/A.java:12: error: ..."; $3 is
+# the top-level directory of the working copy; and the arguments after $4 are the files
+# that hold the command's output.
 narrowed_gradle_command() {
   local command=$1 selected=$2 toplevel=$3 init_script=$4
+  shift 4
   # The command's prefix through "./gradlew ", its arguments, and the rest, which starts
   # with a redirection, such as " > /tmp/out.txt 2>&1) || true".
   local command_re='^(\(?\./gradlew )([^<>|&;()]*[^<>|&;() ])( +[0-9]*>.*)$'
@@ -3595,6 +3638,14 @@ narrowed_gradle_command() {
   if [ ${#projects[@]} -eq 0 ]; then
     return 1
   fi
+  # The Gradle path of each task that the output says Gradle ran, such as
+  # ":checker:javadoc", one per line.  The `echo` ends the last line of a file that does
+  # not end with a newline.
+  local output_file tasks_run
+  tasks_run=$(for output_file in "$@"; do
+    strip_ansi "$output_file"
+    echo
+  done | sed -n -E 's/^> Task (:[^[:space:]]+).*/\1/p')
   local argument narrowed=() tasks=0 value_might_follow=false
   # Matches an option that might take a separate value:  a short option such as "-x" or a
   # long option without "=", such as "--exclude-task".
@@ -3616,6 +3667,12 @@ narrowed_gradle_command() {
     else
       tasks=$((tasks + 1))
       for project in "${projects[@]}"; do
+        # If Gradle ran the task, but not in this project, then the project probably does
+        # not have the task.
+        if [[ $'\n'$tasks_run$'\n' == *":$argument"$'\n'* ]] \
+          && [[ $'\n'$tasks_run$'\n' != *$'\n'"$project:$argument"$'\n'* ]]; then
+          return 1
+        fi
         narrowed+=("$project:$argument")
       done
     fi
@@ -3631,11 +3688,14 @@ narrowed_gradle_command() {
 # in place of $3, if there is one, as the header comment of this file describes.  $1 is
 # a command that writes the file of diagnostics $3, such as "/tmp/out.txt"; $2 is a file
 # in the temporary directory; $4 is the lines that `lint-diff.py` selected from the
-# command's output; and $5 is the top-level directory of the working copy.
+# command's output; $5 is the top-level directory of the working copy; and the other
+# arguments are the files that hold the command's output.
 append_narrowed_gradle_command() {
   local command=$1 output_file=$2 path=$3 selected=$4 toplevel=$5 narrowed
   local init_script=${output_file%.txt}.init.gradle
-  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel" "$init_script"); then
+  shift 5
+  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel" \
+    "$init_script" "$@"); then
     return 0
   fi
   narrowed=${narrowed//"$path"/"$(printf '%q' "$output_file")"}
@@ -3850,7 +3910,7 @@ on this machine, and \`fix-ci\` copied it to $copy.  "
     if append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file" "$command" \
       && [ -n "$lint_diff_selected" ] && [ -n "$command" ]; then
       append_narrowed_gradle_command "$command" "$tmp_dir/lint-diff-check-rerun-$n.txt" \
-        "$original_path" "$lint_diff_selected" "$toplevel"
+        "$original_path" "$lint_diff_selected" "$toplevel" "$copy"
     fi
   done <<< "$lint_diff_paths"
   if [ "$n" -eq 0 ]; then
@@ -4165,7 +4225,7 @@ to $output_file.  "
     elif [ -n "$lint_diff_selected" ]; then
       all_selected+=$lint_diff_selected$'\n'
       append_narrowed_gradle_command "$text" "$tmp_dir/lint-diff-check-$n.txt" "$path" \
-        "$lint_diff_selected" "$toplevel"
+        "$lint_diff_selected" "$toplevel" "$output_file" "$log_file"
     fi
   done <<< "$lint_diff_paths"
   # fix_simple_diagnostics edits and commits the working copy, so it needs one
@@ -7374,6 +7434,126 @@ gradle_commands_of_jobs_not_run() {
   done
 }
 
+# The rest of a Python program that prints what gradle_tasks_of_jobs_not_run prints.  It follows
+# script_texts_py and ci_config_py.  Its arguments are the top-level directory of the working
+# copy and the names of CircleCI jobs.
+# shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
+gradle_tasks_py='
+import tempfile
+
+toplevel, *job_names = sys.argv[1:]
+
+# Matches a command that runs Gradle, and captures its arguments.  The command is `gradlew` or a
+# shell function whose name starts with "gradle", such as `gradle_retry`.
+GRADLE_COMMAND = re.compile(
+    r"(?:^|[;&|({!]|\b(?:if|then|else|do|while|until)\s)\s*(?:\w+=\S*[ \t]+)*"
+    r"(?:[^\s;&|(){}]*/gradlew\"?|gradle\w*)[ \t]+([^;&|<>()\n]*)",
+    re.MULTILINE,
+)
+
+# Matches the name of a Gradle task, such as "javadoc" or ":checker:test".
+TASK = re.compile(r":?[A-Za-z][\w.-]*(?::[A-Za-z][\w.-]*)*")
+
+# Gradle options whose value is the next argument, other than `-p` and `--project-dir`.
+OPTIONS_WITH_VALUE = {
+    "--build-file",
+    "--configuration-cache-problems",
+    "--console",
+    "--console-unicode",
+    "--dependency-verification",
+    "--exclude-task",
+    "--gradle-user-home",
+    "--include-build",
+    "--init-script",
+    "--max-workers",
+    "--priority",
+    "--project-cache-dir",
+    "--project-prop",
+    "--settings-file",
+    "--system-prop",
+    "--tests",
+    "--update-locks",
+    "--warning-mode",
+    "--write-verification-metadata",
+    "-D",
+    "-F",
+    "-I",
+    "-M",
+    "-P",
+    "-b",
+    "-c",
+    "-g",
+    "-x",
+}
+
+# Matches a line that starts with a `cd` command, and captures the rest of the line.
+CD_LINE = re.compile(r"^[ \t]*cd[ \t]+(.*)", re.MULTILINE)
+
+# Matches the start of the name of a sibling directory, such as "../daikon" or "../$NAME".
+SIBLING_DIRECTORY = re.compile(r"\"?\.\./[\w$]")
+
+
+def gradle_tasks(text):
+    """Yield the name of each Gradle task that `text`, the text of a script, runs.
+
+    This omits `help` and `tasks`, which test nothing.  It also omits each task that can belong to
+    another repository:  a task of a command that follows `cd` on the same line, that has the
+    option `-p` or `--project-dir`, or for which the most recent earlier line that starts with
+    `cd` changes to a sibling directory, such as `cd ../daikon`.
+    """
+    for match in GRADLE_COMMAND.finditer(text):
+        line_start = text.rfind("\n", 0, match.start(1)) + 1
+        if re.search(r"\bcd\s", text[line_start : match.start(1)]):
+            continue
+        cd_arguments = CD_LINE.findall(text[:line_start])
+        if cd_arguments and SIBLING_DIRECTORY.match(cd_arguments[-1]):
+            continue
+        words = match[1].split()
+        if any(word.startswith(("-p", "--project-dir")) for word in words):
+            continue
+        previous = ""
+        for word in words:
+            is_value = previous in OPTIONS_WITH_VALUE
+            previous = word
+            if not is_value and TASK.fullmatch(word) and word not in ("help", "tasks"):
+                yield word
+
+
+files = [os.path.join(toplevel, ".circleci", "config.yml")]
+# The names of the jobs that run each list of tasks.
+jobs_of_tasks = {}
+for job_name in job_names:
+    # A dict rather than a set, to retain the order.
+    tasks = {}
+    for _, script, _ in script_steps(job_name, files, "environment"):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
+            f.write(script)
+            f.flush()
+            for text in script_texts(f.name, toplevel).values():
+                # A backslash at the end of a line continues a command onto the next line.
+                tasks.update(dict.fromkeys(gradle_tasks(text.replace("\\\n", " "))))
+    if tasks:
+        jobs_of_tasks.setdefault(tuple(tasks), []).append(job_name)
+for tasks, jobs in jobs_of_tasks.items():
+    print("  * " + ", ".join(jobs) + ":  " + ", ".join(f"`{task}`" for task in tasks))
+'
+
+# Prints a Markdown list of the Gradle tasks that the scripts of the CI jobs that did not run
+# name, such as "  * lint-jdk11, lint-jdk17:  `spotlessCheck`, `buildSrc:javadoc`".  Each line
+# gives the tasks of the jobs that it names, as the scripts write them.  $1 is a file that holds
+# the output of `rerun-failed-ci`.  This omits a job for which it finds no task, and a job that
+# `.circleci/config.yml` does not define under that name.  It does not determine whether CI runs
+# each task, as when a command is in an `if` statement.  Only CircleCI has jobs that
+# `rerun-failed-ci` reports as not run.  Prints nothing if python_with_yaml finds no program.
+gradle_tasks_of_jobs_not_run() {
+  local toplevel python jobs=()
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  python=$(python_with_yaml) || return 0
+  mapfile -t jobs < <(jobs_not_run "$1")
+  "$python" -I -c "$script_texts_py$ci_config_py$gradle_tasks_py" \
+    "$toplevel" "${jobs[@]}" 2> /dev/null || return 0
+}
+
 # Reads commands, one per line, as gradle_command prints them, and prints the commands to
 # run instead, one per line.  Combines the commands that have no note and that differ only in
 # their tasks and tests, as in "`A=1 ./gradlew --continue :a:test --tests ATest.x :b:test`"
@@ -8196,6 +8376,21 @@ $changed"
     exit 0
   fi
   local pushed="$changed  Commit ${branch_commit:0:12} is HEAD."
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  local moved_lines
+  moved_lines=$(moved_failed_lines "$branch_commit" "$(failed_lines "$rerun_output")")
+  if [ -n "$moved_lines" ]; then
+    # This gives the hash of HEAD rather than calling it "HEAD", because `fix-ci` can commit,
+    # as when it reformats, before Claude Code reads the text.
+    pushed="$changed
+
+Each of these lines, which the output of \`rerun-failed-ci\` names, has a different number in \
+commit ${branch_commit:0:12}:
+
+$moved_lines
+
+Commit ${branch_commit:0:12} is HEAD."
+  fi
   # quick_jobs_note is set only by wait_for_quick_jobs, below.
   quick_jobs_note=""
   local toplevel
@@ -11485,6 +11680,22 @@ machine does not have that directory or if the command sets \
 The list can contain a job that does not run the task that failed.
 
 $not_run_commands"
+    fi
+    # A Markdown list, or the empty string.
+    not_run_tasks=$(gradle_tasks_of_jobs_not_run "$output_file")
+    if [ -n "$not_run_tasks" ]; then
+      not_run_context+="
+
+The scripts of some of the jobs that did not run name these Gradle tasks.  When you run a quick \
+check, such as compilation, lint, or Javadoc, choose its name from this list rather than guessing \
+the name.  Given a name that contains no colon, Gradle runs the task in each project that has \
+it.  Before you restrict a task to one \
+project, as in \`:PROJECT:javadoc\`, run \`./gradlew -q help --task javadoc\`, which prints the \
+path of each task with that name:  a task can exist only in the root project, and if a command \
+names a task that does not exist, then Gradle runs none of the command's tasks.  \`fix-ci\` does \
+not determine whether CI executes each task, such as one in an \`if\` statement.
+
+$not_run_tasks"
     fi
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2

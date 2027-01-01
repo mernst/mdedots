@@ -3244,13 +3244,21 @@ class NarrowedGradleCommandTest(unittest.TestCase):
     COMMAND = "(./gradlew checkNullness -PnullnessAll > /tmp/w.txt 2>&1) || true"
     """A command that writes a file of diagnostics."""
 
-    def narrowed(self, command: str, files: Sequence[str]) -> tuple[list[str], str | None]:
-        """Return the output of narrowed_gradle_command for a working copy with project "a/b".
+    FASTER = COMMAND.replace("checkNullness", "-I TOP/x.init.gradle :a:b:checkNullness")
+    """The version of COMMAND that runs the task only for the project "a/b"."""
+
+    def narrowed(
+        self, command: str, files: Sequence[str], outputs: Sequence[str] = ()
+    ) -> tuple[list[str], str | None]:
+        """Return the output of narrowed_gradle_command for a working copy.
+
+        The working copy contains the projects "a/b" and "c".
 
         Args:
             command: a command that writes a file of diagnostics
             files: the path, relative to the working copy, of the file that each selected
                 diagnostic names
+            outputs: the contents of each file that holds the output of `command`
 
         Returns:
             the lines that narrowed_gradle_command prints, in which "TOP" replaces the working
@@ -3259,14 +3267,20 @@ class NarrowedGradleCommandTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as directory:
             top = Path(directory)
-            write_files(top, {"a/b/build.gradle": ""})
+            write_files(top, {"a/b/build.gradle": "", "c/build.gradle": ""})
+            output_files = []
+            for i, output in enumerate(outputs):
+                output_file = top / f"output{i}.txt"
+                output_file.write_text(output, encoding="utf-8")
+                output_files.append(output_file)
             init_script = top / "x.init.gradle"
             selected = "".join(f"{top}/{file}:3: error: [k] bad\n    code\n" for file in files)
             program = shell_assignment("named_files_init_gradle")
             program += function_definition("named_files_init_script")
+            program += function_definition("strip_ansi")
             program += function_definition("narrowed_gradle_command")
             program += 'narrowed_gradle_command "$@" || true'
-            lines = run_bash(program, command, selected, directory, str(init_script))
+            lines = run_bash(program, command, selected, directory, str(init_script), *output_files)
             script = init_script.read_text(encoding="utf-8") if init_script.exists() else None
             return (
                 [line.replace(directory, "TOP") for line in lines],
@@ -3278,7 +3292,7 @@ class NarrowedGradleCommandTest(unittest.TestCase):
         lines, script = self.narrowed(self.COMMAND, ["a/b/src/A.java", "a/b/src/it's.java"])
         self.assertEqual(
             lines,
-            [self.COMMAND.replace("checkNullness", "-I TOP/x.init.gradle :a:b:checkNullness")],
+            [self.FASTER],
         )
         assert script is not None
         self.assertTrue(
@@ -3297,6 +3311,51 @@ class NarrowedGradleCommandTest(unittest.TestCase):
         ):
             with self.subTest(command=command, file=file):
                 self.assertEqual(self.narrowed(command, [file]), ([], None))
+
+    def test_project_has_task(self):
+        """The command runs the task of the project that holds the file."""
+        for outputs in (
+            ("> Task :c:checkNullness\n> Task :a:b:checkNullness FAILED\n",),
+            ("> Task :checkNullness\n> Task :a:b:checkNullness\n",),
+            ("\x1b[1m> Task :a:b:checkNullness\x1b[m\n",),
+            # The output is in two files, the first of which does not end with a newline.
+            ("> Task :c:checkNullness", "> Task :a:b:checkNullness UP-TO-DATE"),
+        ):
+            with self.subTest(outputs=outputs):
+                lines, script = self.narrowed(self.COMMAND, ["a/b/src/A.java"], outputs)
+                self.assertEqual(lines, [self.FASTER])
+                self.assertIsNotNone(script)
+
+    def test_project_lacks_task(self):
+        """There is no faster version if Gradle ran the task only in other projects."""
+        for output in (
+            "> Task :a:b:compileJava\n> Task :checkNullness\n",
+            "> Task :c:checkNullness FAILED\n",
+            "> Task :a:b:checkNullnessAll\n> Task :checkNullness\n",
+            "> Task :sub:a:b:checkNullness\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(
+                    self.narrowed(self.COMMAND, ["a/b/src/A.java"], [output]), ([], None)
+                )
+
+    def test_one_of_two_projects_lacks_task(self):
+        """There is no faster version if only one of the projects has the task."""
+        files = ["a/b/src/A.java", "c/src/C.java"]
+        output = "> Task :a:b:checkNullness\n"
+        self.assertEqual(self.narrowed(self.COMMAND, files, [output]), ([], None))
+        lines, _ = self.narrowed(self.COMMAND, files, [output + "> Task :c:checkNullness\n"])
+        self.assertEqual(
+            lines,
+            [self.FASTER.replace(":a:b:checkNullness", ":a:b:checkNullness :c:checkNullness")],
+        )
+
+    def test_output_does_not_show_task(self):
+        """There is a faster version if the output does not show that Gradle ran the task."""
+        for output in ("", "> Task :compileJava\n> Task :a:b:checkNullnessAll\n"):
+            with self.subTest(output=output):
+                lines, _ = self.narrowed(self.COMMAND, ["a/b/src/A.java"], [output])
+                self.assertEqual(lines, [self.FASTER])
 
 
 class LintDiffScriptTest(unittest.TestCase):
@@ -3635,6 +3694,111 @@ class GradleCommandsOfJobsNotRunTest(unittest.TestCase):
         setup = "exec 2>&1; PROGRAM=fix-ci; python_with_yaml() { return 1; }; "
         (line,) = self.commands(self.FILES | {"gradlew": ""}, "test_jdk17", setup)
         self.assertRegex(line, "^fix-ci: cannot give .* no `python3` .* has the module `yaml`")
+
+
+class GradleTasksOfJobsNotRunTest(unittest.TestCase):
+    """Tests of gradle_tasks_of_jobs_not_run."""
+
+    def tasks(self, scripts: dict[str, str], setup: str = "") -> list[str]:
+        """Return the lines that gradle_tasks_of_jobs_not_run prints.
+
+        Args:
+            scripts: the script of the only step of each CircleCI job, indexed by the job's name;
+                the output of `rerun-failed-ci` names each of these jobs as one that did not run
+            setup: shell commands to run before gradle_tasks_of_jobs_not_run
+
+        Returns:
+            the lines, such as ["  * lint:  `javadoc`, `spotlessCheck`"]
+        """
+        variables = ("script_texts_py", "ci_config_py", "gradle_tasks_py")
+        functions = ("python_with_yaml", "jobs_not_run", "gradle_tasks_of_jobs_not_run")
+        program = "".join(shell_assignment(name) for name in variables)
+        program += "".join(function_definition(name) for name in functions)
+        # JSON is a subset of YAML.
+        config = {"jobs": {job: {"steps": [{"run": run}]} for job, run in scripts.items()}}
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            files = {
+                CIRCLECI_CONFIG: json.dumps(config),
+                "ci/setup.sh": 'gradle_retry() { ./gradlew "$@"; }',
+                "ci/misc.sh": """\
+                    source "$SCRIPT_DIR"/setup.sh
+                    # ./gradlew commentedOut
+                    gradle_retry buildSrc:javadoc --warning-mode=all || failures+=("gradlew other")
+                    (./gradlew requireJavadoc --continue > /tmp/warnings.txt 2>&1) || true
+                    """,
+            }
+            write_files(toplevel, files)
+            subprocess.run(
+                ["git", "init", "--quiet", toplevel],
+                check=True,
+                env=environment_for_other_repository(),
+            )
+            output_file = Path(directory) / "output"
+            output_file.write_text(
+                f"  Not run, because build did not succeed: {', '.join(scripts)}\n",
+                encoding="utf-8",
+            )
+            return run_bash(
+                program + setup + 'tmp_dir=$1; gradle_tasks_of_jobs_not_run "$2"',
+                directory,
+                output_file,
+                cwd=toplevel,
+            )
+
+    def test_tasks_of_scripts(self):
+        """Tasks come from each script that a step mentions; jobs can share a line."""
+        self.assertEqual(
+            self.tasks(
+                {
+                    "misc_jdk17": "./ci/misc.sh",
+                    "test": "./gradlew :a:test",
+                    "misc_jdk21": "./ci/misc.sh",
+                }
+            ),
+            [
+                "  * misc_jdk17, misc_jdk21:  `buildSrc:javadoc`, `requireJavadoc`",
+                "  * test:  `:a:test`",
+            ],
+        )
+
+    def test_forms_of_command(self):
+        """A task is found in each form of command, once, and an option's value is not a task."""
+        for script in (
+            "./gradlew a b",
+            "./gradlew a && ./gradlew a b",
+            "A=1 ./gradlew a -x c --tests CTest -Pd=e b",
+            "if ./gradlew a; then ./gradlew b; fi",
+            "./gradlew a \\\n  --continue \\\n  b",
+            '"$TOP/gradlew" a b > log 2>&1',
+            "./gradlew --console plain -g home a --include-build other b",
+            'cd "$SCRIPT_DIR"/..\n./gradlew a b',
+            'cd ../other\nmake\ncd "$TOP"\n./gradlew a b',
+            "./gradlew a b\ncd ../other\n./gradlew c",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.tasks({"job": script}), ["  * job:  `a`, `b`"])
+
+    def test_no_task(self):
+        """Nothing is printed for a script that runs no task of this repository."""
+        for script in (
+            "make",
+            'echo "About to run ./gradlew a"',
+            "cat gradle/wrapper/gradle-wrapper.properties",
+            "(cd ../other && ./gradlew a)",
+            "cd ../other\n./gradlew a",
+            'cd "../$OTHER" || exit 1\nmake\n./gradlew a',
+            "./gradlew -p ../other a",
+            "./gradlew a --project-dir=../other",
+            "./gradlew tasks --all",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.tasks({"job": script}), [])
+
+    def test_no_yaml_module(self):
+        """Nothing is printed if no `python3` has the module yaml."""
+        setup = "python_with_yaml() { return 1; }; "
+        self.assertEqual(self.tasks({"job": "./gradlew a"}, setup), [])
 
 
 class CombineGradleCommandsTest(unittest.TestCase):
@@ -8749,6 +8913,119 @@ class FailedLinesTest(unittest.TestCase):
         self.assertEqual(
             self.failed_lines(f"CI: https://x/1 (commit 123abc789)\nCI: https://x/2\n{report}"), []
         )
+
+
+class MovedFailedLinesTest(unittest.TestCase):
+    """Tests of moved_failed_lines."""
+
+    OLD: ClassVar[list[str]] = ["a", "b", "c", "d", "e", "f"]
+    """The lines of the file in the commit that the job built."""
+
+    def git(self, toplevel: Path, *args: str) -> str:
+        """Run a git command and return its output.
+
+        Args:
+            toplevel: the top-level directory of a repository
+            args: the arguments of git
+
+        Returns:
+            the standard output, without the final newline
+        """
+        return subprocess.run(
+            ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+            capture_output=True,
+            check=True,
+            cwd=toplevel,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def moved_failed_lines(self, new: list[str] | None, numbers: list[int]) -> list[str]:
+        """Return the lines that moved_failed_lines prints.
+
+        Args:
+            new: the lines of the file in the newer commit, or None if that commit lacks the file
+            numbers: the numbers of the failing lines in the commit that the job built
+
+        Returns:
+            the lines that moved_failed_lines prints
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory)
+            git = functools.partial(self.git, toplevel)
+            git("init", "-q")
+            write_files(toplevel, {"src/A.java": "\n".join(self.OLD) + "\n", "README": ""})
+            git("add", "-A")
+            git("commit", "-q", "--no-verify", "-m", "Old")
+            old_commit = git("rev-parse", "HEAD")
+            if new is None:
+                git("rm", "-q", "src/A.java")
+            else:
+                write_files(toplevel, {"src/A.java": "\n".join(new) + "\n"})
+            git("commit", "-q", "--no-verify", "--allow-empty", "-a", "-m", "New")
+            lines = "\n".join(
+                f"build\tA.java\t{number}\t{old_commit}\t{old_commit}\tsrc/A.java\terror: x"
+                for number in numbers
+            )
+            return run_bash(
+                function_definition("moved_failed_lines") + 'moved_failed_lines "$1" "$2"',
+                git("rev-parse", "HEAD"),
+                lines,
+                cwd=toplevel,
+            )
+
+    def test_moved_lines(self):
+        """A line is reported if its number changed but the line did not."""
+        for new, numbers, expected in [
+            (["x", "y", *self.OLD], [3], ["  src/A.java:3 is src/A.java:5"]),
+            (["b", "c", "d", "e", "f"], [3], ["  src/A.java:3 is src/A.java:2"]),
+            # The added lines are immediately before or after the failing line.
+            (["a", "b", "x", "c", "d", "e", "f"], [3], ["  src/A.java:3 is src/A.java:4"]),
+            (["a", "b", "c", "x", "d", "e", "f"], [3], []),
+            # Each of two hunks before the failing line moves it.
+            (["x", "a", "y", "z", "c", "d", "e", "f"], [5], ["  src/A.java:5 is src/A.java:7"]),
+            # The failing line itself changed.
+            (["x", "a", "b", "C", "d", "e", "f"], [3], []),
+            (self.OLD, [3], []),
+            (None, [3], []),
+            (["x", *self.OLD], [3, 3], ["  src/A.java:3 is src/A.java:4"]),
+            (["x", *self.OLD], [], []),
+        ]:
+            with self.subTest(new=new, numbers=numbers):
+                self.assertEqual(self.moved_failed_lines(new, numbers), expected)
+
+    def test_text_for_claude_code(self):
+        """The text for Claude Code gives the number at HEAD of a line that moved."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            toplevel.mkdir()
+            git = functools.partial(self.git, toplevel)
+            git("init", "-q")
+            write_files(toplevel, {"A.java": "a\nb\n"})
+            git("add", "-A")
+            git("commit", "-q", "--no-verify", "-m", "Old")
+            old_commit = git("rev-parse", "HEAD")
+            write_files(toplevel, {"A.java": "x\na\nb\n"})
+            git("commit", "-q", "--no-verify", "-a", "-m", "New")
+            head = git("rev-parse", "HEAD")[:12]
+            url = "https://github.com/O/R/actions/runs/1"
+            step = {
+                "job": "build",
+                "url": f"{url}/job/2",
+                "step": "Run false",
+                "shell": "bash -e {0}",
+                "script": "false",
+            }
+            report = (
+                f"GitHub Actions workflow run CI: {url} (commit {old_commit[:9]})\n"
+                "  build: not transient; error: A.java:2: error: x; commit"
+                f" {old_commit[:10]} (Old) last changed line 2\n"
+            )
+            status, output = run_rerun_failed_steps(directory, toplevel, [step], report)
+        self.assertEqual(status, 9, output)
+        self.assertIn(f"in commit {head}:\n\n  A.java:2 is A.java:3\n\nCommit {head} is", output)
 
 
 class FailingCommitContextTest(unittest.TestCase):
