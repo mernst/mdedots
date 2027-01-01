@@ -2660,9 +2660,13 @@ class JobExportsTest(unittest.TestCase):
                 """,
         }
         setup = f"""
+            # The Python that runs the tests might lack the module yaml.  This finds one that has
+            # it, before the stubs hide each `python3` on the PATH.
+            mkdir "$1/real"
+            yaml_python=$(tmp_dir=$1/real; python_with_yaml)
             printf '%s\n' '#!/bin/bash' 'echo run >> "$uv_runs"' {shlex.quote(uv)} > bin/uv
             chmod +x bin/python3 bin/uv
-            export uv_runs=$1/uv-runs yaml_python={shlex.quote(sys.executable)}
+            export uv_runs=$1/uv-runs yaml_python
             touch "$uv_runs"
             PATH=$PWD/bin:$PATH
             # step_assignments also needs a working `python3`.
