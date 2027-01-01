@@ -898,6 +898,8 @@
 # `ORG_GRADLE_PROJECT_jdkTestVersion=17 ORG_GRADLE_PROJECT_useJdk21Compiler=true ./gradlew
 # TASK`, if python_with_yaml finds a program.  This does not determine whether CI executed
 # each assignment, so it tells Claude Code to correct the command if CI sets other variables.
+# This also lists the Gradle tasks that the scripts of each such job name, so that Claude Code
+# need not guess the name of a task or the project that has it.
 # If the name of such a job contains a JDK version, as "systemTest-jdk27" does, and this
 # finds no JDK of that version in a directory such as /usr/lib/jvm/java-27-openjdk-amd64, then
 # this looks for the JDK through a variable such as JAVA27_HOME and in a directory such as
@@ -7310,6 +7312,95 @@ gradle_commands_of_jobs_not_run() {
   done
 }
 
+# The rest of a Python program that prints what gradle_tasks_of_jobs_not_run prints.  It follows
+# script_texts_py and ci_config_py.  Its arguments are the top-level directory of the working
+# copy and the names of CircleCI jobs.
+# shellcheck disable=SC2016 # The "$" characters and backticks are in a Python program.
+gradle_tasks_py='
+import tempfile
+
+toplevel, *job_names = sys.argv[1:]
+
+# Matches a command that runs Gradle, and captures its arguments.  The command is `gradlew` or a
+# shell function whose name starts with "gradle", such as `gradle_retry`.
+GRADLE_COMMAND = re.compile(
+    r"(?:^|[;&|({!]|\b(?:if|then|else|do|while|until)\s)\s*(?:\w+=\S*[ \t]+)*"
+    r"(?:[^\s;&|(){}]*/gradlew\"?|gradle\w*)[ \t]+([^;&|<>()\n]*)",
+    re.MULTILINE,
+)
+
+# Matches the name of a Gradle task, such as "javadoc" or ":checker:test".
+TASK = re.compile(r":?[A-Za-z][\w.-]*(?::[A-Za-z][\w.-]*)*")
+
+# Gradle options whose value is the next argument.
+OPTIONS_WITH_VALUE = {
+    "--exclude-task",
+    "--init-script",
+    "--max-workers",
+    "--project-dir",
+    "--tests",
+    "--warning-mode",
+    "--write-verification-metadata",
+    "-I",
+    "-M",
+    "-p",
+    "-x",
+}
+
+
+def gradle_tasks(text):
+    """Yield the name of each Gradle task that `text`, the text of a script, runs.
+
+    This omits `help` and `tasks`, which test nothing.  It also omits each task of a command that
+    follows `cd` on the same line, because the task can belong to another repository.
+    """
+    for match in GRADLE_COMMAND.finditer(text):
+        line_start = text.rfind("\n", 0, match.start(1)) + 1
+        if re.search(r"\bcd\s", text[line_start : match.start(1)]):
+            continue
+        previous = ""
+        for word in match[1].split():
+            is_value = previous in OPTIONS_WITH_VALUE
+            previous = word
+            if not is_value and TASK.fullmatch(word) and word not in ("help", "tasks"):
+                yield word
+
+
+files = [os.path.join(toplevel, ".circleci", "config.yml")]
+# The names of the jobs that run each list of tasks.
+jobs_of_tasks = {}
+for job_name in job_names:
+    # A dict rather than a set, to retain the order.
+    tasks = {}
+    for _, script, _ in script_steps(job_name, files, "environment"):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
+            f.write(script)
+            f.flush()
+            for text in script_texts(f.name, toplevel).values():
+                # A backslash at the end of a line continues a command onto the next line.
+                tasks.update(dict.fromkeys(gradle_tasks(text.replace("\\\n", " "))))
+    if tasks:
+        jobs_of_tasks.setdefault(tuple(tasks), []).append(job_name)
+for tasks, jobs in jobs_of_tasks.items():
+    print("  * " + ", ".join(jobs) + ":  " + ", ".join(f"`{task}`" for task in tasks))
+'
+
+# Prints a Markdown list of the Gradle tasks that the scripts of the CI jobs that did not run
+# name, such as "  * lint-jdk11, lint-jdk17:  `spotlessCheck`, `buildSrc:javadoc`".  Each line
+# gives the tasks of the jobs that it names, as the scripts write them.  $1 is a file that holds
+# the output of `rerun-failed-ci`.  This omits a job for which it finds no task, and a job that
+# `.circleci/config.yml` does not define under that name.  It does not determine whether CI runs
+# each task, as when a command is in an `if` statement.  Only CircleCI has jobs that
+# `rerun-failed-ci` reports as not run.  Prints nothing if python_with_yaml finds no program.
+gradle_tasks_of_jobs_not_run() {
+  local toplevel python jobs=()
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  python=$(python_with_yaml) || return 0
+  mapfile -t jobs < <(jobs_not_run "$1")
+  "$python" -I -c "$script_texts_py$ci_config_py$gradle_tasks_py" \
+    "$toplevel" "${jobs[@]}" 2> /dev/null || return 0
+}
+
 # Reads commands, one per line, as gradle_command prints them, and prints the commands to
 # run instead, one per line.  Combines the commands that have no note and that differ only in
 # their tasks and tests, as in "`A=1 ./gradlew --continue :a:test --tests ATest.x :b:test`"
@@ -11421,6 +11512,22 @@ machine does not have that directory or if the command sets \
 The list can contain a job that does not run the task that failed.
 
 $not_run_commands"
+    fi
+    # A Markdown list, or the empty string.
+    not_run_tasks=$(gradle_tasks_of_jobs_not_run "$output_file")
+    if [ -n "$not_run_tasks" ]; then
+      not_run_context+="
+
+The scripts of some of the jobs that did not run name these Gradle tasks.  When you run a quick \
+check, such as compilation, lint, or Javadoc, choose its name from this list rather than guessing \
+the name.  Given a name that contains no colon, Gradle runs the task in each project that has \
+it.  Before you restrict a task to one \
+project, as in \`:PROJECT:javadoc\`, run \`./gradlew -q help --task javadoc\`, which prints the \
+path of each task with that name:  a task can exist only in the root project, and if a command \
+names a task that does not exist, then Gradle runs none of the command's tasks.  \`fix-ci\` does \
+not determine whether CI executes each task, such as one in an \`if\` statement.
+
+$not_run_tasks"
     fi
   fi
   echo "$PROGRAM: rerun-failed-ci reran nothing (exit status $status)." >&2
