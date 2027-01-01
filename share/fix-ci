@@ -336,6 +336,13 @@
 #    exit status, the end of its output, and the file that holds its output, and tells
 #    Claude Code to determine whether another command of the script fails too.  Otherwise,
 #    this runs the script, because the script can fail for another reason.
+#  * In CI, each job starts with a fresh checkout, but here the scripts share the working
+#    copy, so a file that one script makes can make a later script fail, as when one script
+#    builds a manual and another script searches every file for forbidden text.  So before
+#    it runs each script, this moves each ignored file that an earlier script made out of
+#    the working copy, and after the last script, it moves the files back.  This does not
+#    move a file in a directory that holds no tracked file, such as `build/` or `.venv/`,
+#    because a test report there might be needed later and because rebuilding takes time.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -5672,6 +5679,49 @@ repository_state() {
     done | sha256sum
 }
 
+# The top-level directory of the working copy from which set_aside_ignored_files moved files,
+# or the empty string if it has moved none since restore_ignored_files last ran.
+set_aside_toplevel=""
+
+# Prints the path of each ignored file in the working copy whose top-level directory is $1,
+# relative to $1 and followed by a null character, such as "docs/manual.html".  Omits each
+# file in an ignored directory, such as "build/".
+ignored_files() {
+  git -C "$1" ls-files -z --others --ignored --exclude-standard --directory \
+    | LC_ALL=C sed -z '/\/$/d'
+}
+
+# Moves each file that ignored_files prints for the working copy whose top-level directory is
+# $1, and that file $2 does not list, to directory $tmp_dir/ignored-files.  File $2 holds
+# earlier output of ignored_files.  Does not move a file whose directory holds no tracked file,
+# such as ".venv/pyvenv.cfg":  a virtual environment's own `.gitignore` ignores its files
+# rather than its directory, and moving only some of them would break it.
+set_aside_ignored_files() {
+  local file
+  while IFS= read -r -d '' file; do
+    if [ -z "$(git -C "$1" --literal-pathspecs ls-files -- "$(dirname "$file")" | head -n 1)" ]; then
+      continue
+    fi
+    set_aside_toplevel=$1
+    mkdir -p "$(dirname "$tmp_dir/ignored-files/$file")" \
+      && mv -f -- "$1/$file" "$tmp_dir/ignored-files/$file"
+  done < <(LC_ALL=C comm -z -13 <(LC_ALL=C sort -z "$2") <(ignored_files "$1" | LC_ALL=C sort -z))
+}
+
+# Moves each file that set_aside_ignored_files moved back to the working copy, unless a file
+# of the same name now exists there.
+restore_ignored_files() {
+  [ -n "$set_aside_toplevel" ] || return 0
+  local file
+  while IFS= read -r -d '' file; do
+    if [ ! -e "$set_aside_toplevel/$file" ]; then
+      mkdir -p "$(dirname "$set_aside_toplevel/$file")" \
+        && mv -- "$tmp_dir/ignored-files/$file" "$set_aside_toplevel/$file"
+    fi
+  done < <(find "$tmp_dir/ignored-files" ! -type d -printf '%P\0')
+  set_aside_toplevel=""
+}
+
 # The files that restore_hook_changes restored to HEAD, one per line, each preceded by two
 # spaces, as in "  docs/README.md", or the empty string if it restored none.
 restored_files=""
@@ -8459,6 +8509,7 @@ If no failure recurs, change no code."
   local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
   remove_jtreg_work_directories
   state_before=$(repository_state)
+  ignored_files "$toplevel" > "$tmp_dir/ignored-files.txt"
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file command=() status
     local script_note="" timeout_note="" hook_note="" hook job start_seconds
@@ -8482,6 +8533,7 @@ If no failure recurs, change no code."
       continue
     fi
     n=$((n + 1))
+    set_aside_ignored_files "$toplevel" "$tmp_dir/ignored-files.txt"
     if [ "$kind" = task ]; then
       formatting_tasks_ran=true
     fi
@@ -8731,6 +8783,7 @@ $(< "$script_file")
 It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
 holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}$(load_warning_text "$failure_output_file")")
   done < "$distinct_steps_file"
+  restore_ignored_files
   local failure_count=${#failure_texts[@]}
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
     && [ -z "$pull_upstream_context" ] && ! report_is_incomplete \
@@ -11153,6 +11206,7 @@ cleanup() {
   remove_reformat_worktree
   remove_lint_worktree
   remove_test_worktree
+  restore_ignored_files
   rm -rf "$tmp_dir"
   if [ -n "$lock_dir" ]; then
     working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"

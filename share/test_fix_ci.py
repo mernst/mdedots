@@ -5740,6 +5740,96 @@ class LoadWarningTextTest(unittest.TestCase):
         self.assertIn("Of the 2 test failures that Gradle reports in that file, 1 have", output)
 
 
+class SetAsideIgnoredFilesTest(unittest.TestCase):
+    """Tests of how rerun_failed_steps hides the ignored files of a script from later scripts."""
+
+    def rerun_failed_steps(self, *scripts: str) -> tuple[str, dict[str, str]]:
+        """Run rerun_failed_steps for a job that has one failed step for each script.
+
+        The repository ignores directory "build" and every HTML file.  Before the scripts run, it
+        contains the ignored file "docs/old.html", which holds the line "old".
+
+        Args:
+            scripts: the scripts, each of which must succeed
+
+        Returns:
+            everything that the function prints, and the text of each ignored file of the
+            repository after the function exits, indexed by the file's path
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            write_files(
+                toplevel,
+                {
+                    ".gitignore": "build/\n*.html\n",
+                    "docs/manual.tex": "manual",
+                    "docs/old.html": "old\n",
+                    # JSON is a subset of YAML.
+                    GITHUB_WORKFLOW: json.dumps(
+                        {"jobs": {"build": {"steps": [{"run": script} for script in scripts]}}}
+                    ),
+                },
+            )
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            steps = [
+                {
+                    "job": "build",
+                    "url": "https://github.com/ORG/REPO/actions/runs/123/job/4",
+                    "step": f"Run {i}",
+                    "shell": "bash -e {0}",
+                    "script": script,
+                }
+                for i, script in enumerate(scripts)
+            ]
+            status, output = run_rerun_failed_steps(
+                directory, toplevel, steps, "  build: not transient", "gh() { return 1; }\n"
+            )
+            self.assertEqual(0, status, output)
+            ignored = [*toplevel.glob("docs/*.html"), *toplevel.glob("build/*")]
+            return output, {
+                str(file.relative_to(toplevel)): file.read_text(encoding="utf-8")
+                for file in ignored
+            }
+
+    def test_later_script(self) -> None:
+        """A script does not see an ignored file that an earlier script made."""
+        make = (
+            "mkdir build env && echo 1 > build/report && echo 1 > 'docs/a manual.html'\n"
+            # A virtual environment ignores its own files.
+            "echo '*' > env/.gitignore && echo 1 > env/pyvenv.cfg"
+        )
+        check = (
+            "test ! -e 'docs/a manual.html' && test -e docs/old.html && test -e build/report\n"
+            "test -e env/pyvenv.cfg"
+        )
+        # The third script checks a file that the second script made.
+        output, files = self.rerun_failed_steps(
+            make, f"{check}\necho 2 > docs/b.html", f"{check}\n! ls docs/b.html"
+        )
+        self.assertIn("and each succeeded", output)
+        self.assertEqual(
+            {
+                "build/report": "1\n",
+                "docs/a manual.html": "1\n",
+                "docs/b.html": "2\n",
+                "docs/old.html": "old\n",
+            },
+            files,
+        )
+
+    def test_file_made_twice(self) -> None:
+        """If two scripts make the same ignored file, the later script's file remains."""
+        _, files = self.rerun_failed_steps("echo 1 > docs/a.html", "echo 2 > docs/a.html")
+        self.assertEqual({"docs/a.html": "2\n", "docs/old.html": "old\n"}, files)
+
+
 class RunFailedTaskFirstTest(unittest.TestCase):
     """Tests of run_failed_task_first and of how rerun_failed_steps uses it."""
 
