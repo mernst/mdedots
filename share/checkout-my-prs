@@ -25,8 +25,15 @@
 # The script skips, with a message, a pull request whose head repository has
 # been deleted, because no working copy of its branch can be made.
 #
+# OWNER's fork can have a different name than the upstream repository, as
+# cpovirk/typetoolsjdk is a fork of typetools/jdk.  `git-checkout-branch` cannot
+# clone such a fork, because it assumes that the names are the same.  If there is
+# no clone of the fork, such as jdk-fork-cpovirk, then the script skips the pull
+# request, with a message that says which clone to make by hand.
+#
 # The script exits with status 1 if it could not list the pull requests of a
-# repository, or if any branch or the run of `pr-status` failed.
+# repository, if it skipped a pull request whose fork you must clone by hand, or
+# if any branch or the run of `pr-status` failed.
 #
 # With --dry-run, the script prints the `git-checkout-branch` commands that it
 # would run, but does not run them, and it does not regenerate the documents.
@@ -84,9 +91,12 @@ working_copies() {
 # A jq program whose input is the JSON that `gh pr list` prints for the
 # repository $gh, such as "codespecs/daikon".  For each pull request that $me
 # authored or is assigned to and that has no working copy in $copies, which is
-# the output of `working_copies`, it prints the pull request's number, the owner
-# of its head repository (or "-" if that repository has been deleted), and its
-# head branch, separated by tabs.
+# the output of `working_copies`, it prints these fields, separated by tabs:
+#  * the pull request's number
+#  * the owner of its head repository, or "-" if that repository has been deleted
+#  * the GitHub slug of its head repository, such as "cpovirk/typetoolsjdk", if
+#    that repository's name differs from the name of $gh, or "-" if not
+#  * its head branch
 #
 # As in `pr-status`, the working copy's origin can be the pull request's head
 # repository or the upstream repository.  A branch of the upstream repository
@@ -96,19 +106,23 @@ working_copies() {
 # If several pull requests have the same head branch, it prints only one.
 # shellcheck disable=SC2016 # jq, not the shell, expands the variables.
 missing_prs='
-  ($gh | ascii_downcase | split("/")) as [$upstream, $name]
+  ($gh | ascii_downcase) as $upstream
+  | ($upstream | split("/")[1]) as $name
   | ($copies | split("\n")) as $copies
   | map(select(.author.login == $me or any(.assignees[]; .login == $me))
       | {number, branch: .headRefName, base: .baseRefName,
-         owner: (.headRepositoryOwner.login // "" | ascii_downcase)}
+         owner: (.headRepositoryOwner.login // "" | ascii_downcase),
+         name: (.headRepository.name // $name | ascii_downcase)}
       | select(
-          ([.owner] + (if .branch == .base then [] else [$upstream] end)
-            | map(. + "/" + $name)) as $slugs
+          ([.owner + "/" + .name] + (if .branch == .base then [] else [$upstream] end)) as $slugs
           | .branch as $branch
           | any($slugs[]; . + "\t" + $branch | IN($copies[])) | not))
   | unique_by([.owner, .branch])
   | sort_by(.number)[]
-  | [.number, (if .owner == "" then "-" else .owner end), .branch]
+  | [.number,
+     (if .owner == "" then "-" else .owner end),
+     (if .name == $name then "-" else .owner + "/" + .name end),
+     .branch]
   | @tsv'
 
 me=$(gh api user --jq .login)
@@ -127,19 +141,26 @@ while IFS="${tab}" read -r gh clone; do
     continue
   fi
   if ! prs=$(gh pr list -R "${gh}" --state open --limit 1000 \
-    --json number,author,assignees,headRefName,baseRefName,headRepositoryOwner < /dev/null); then
+    --json number,author,assignees,headRefName,baseRefName,headRepository,headRepositoryOwner \
+    < /dev/null); then
     echo "${SCRIPT_NAME}: cannot list the pull requests of ${gh}" >&2
     status=1
     continue
   fi
   missing=$(printf '%s\n' "${prs}" \
     | jq -r --arg gh "${gh}" --arg me "${me}" --arg copies "${copies}" "${missing_prs}")
-  while IFS="${tab}" read -r number owner branch; do
+  while IFS="${tab}" read -r number owner renamed_fork branch; do
     if [ -z "${number}" ]; then
       continue
     fi
     if [ "${owner}" = "-" ]; then
       echo "${SCRIPT_NAME}: skipping ${gh}#${number}, whose head repository has been deleted" >&2
+      continue
+    fi
+    fork_clone="${gh#*/}-fork-${owner}"
+    if [ "${renamed_fork}" != "-" ] && [ ! -d "${fork_clone}" ]; then
+      echo "${SCRIPT_NAME}: skipping ${gh}#${number}; first clone its head repository, ${renamed_fork}, into $(pwd)/${fork_clone}" >&2
+      status=1
       continue
     fi
     branches="${branches}${clone}${tab}${owner}:${branch}
