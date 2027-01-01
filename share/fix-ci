@@ -1102,10 +1102,12 @@
 # an option follows an option that might take a separate value, such as "javadoc" in
 # "-x javadoc".  An option might take a separate value unless it contains "=", is a short
 # option with its value attached (as in "-PnullnessAll"), or is a well-known Gradle
-# option that takes no value, such as "--info".  The faster version is wrong when the
-# task that reports a diagnostic belongs to a project other than the one that holds the
-# file, such as a task that documents the sources of several projects, so the message to
-# Claude Code says what to do then.
+# option that takes no value, such as "--info".  This also gives no faster version if the
+# command's output shows that Gradle ran a task, but not in each of those projects, as when
+# only the root project has the task `javadocDoclintAll`, which documents the sources of
+# every project.  The output might not show which tasks Gradle ran, as when the command has
+# the option "-q", so the message to Claude Code says what to do if the faster version is
+# wrong.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
@@ -3483,10 +3485,11 @@ lint_diff_selected=""
 # status 1.  $1 is a command that writes a file of diagnostics, such as "(./gradlew
 # checkNullness -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that
 # `lint-diff.py` selected from the command's output, such as
-# "/src/checker/A.java:12: error: ..."; and $3 is the top-level directory of the working
-# copy.
+# "/src/checker/A.java:12: error: ..."; $3 is the top-level directory of the working
+# copy; and the other arguments are the files that hold the command's output.
 narrowed_gradle_command() {
   local command=$1 selected=$2 toplevel=$3
+  shift 3
   # The command's prefix through "./gradlew ", its arguments, and the rest, which starts
   # with a redirection, such as " > /tmp/out.txt 2>&1) || true".
   local command_re='^(\(?\./gradlew )([^<>|&;()]*[^<>|&;() ])( +[0-9]*>.*)$'
@@ -3539,6 +3542,14 @@ narrowed_gradle_command() {
   if [ ${#projects[@]} -eq 0 ]; then
     return 1
   fi
+  # The Gradle path of each task that the output says Gradle ran, such as
+  # ":checker:javadoc", one per line.  The `echo` ends the last line of a file that does
+  # not end with a newline.
+  local output_file tasks_run
+  tasks_run=$(for output_file in "$@"; do
+    strip_ansi "$output_file"
+    echo
+  done | sed -n -E 's/^> Task (:[^[:space:]]+).*/\1/p')
   local argument narrowed=() tasks=0 value_might_follow=false
   # Matches an option that might take a separate value:  a short option such as "-x" or a
   # long option without "=", such as "--exclude-task".
@@ -3560,6 +3571,12 @@ narrowed_gradle_command() {
     else
       tasks=$((tasks + 1))
       for project in "${projects[@]}"; do
+        # If Gradle ran the task, but not in this project, then the project probably does
+        # not have the task.
+        if [[ $'\n'$tasks_run$'\n' == *":$argument"$'\n'* ]] \
+          && [[ $'\n'$tasks_run$'\n' != *$'\n'"$project:$argument"$'\n'* ]]; then
+          return 1
+        fi
         narrowed+=("$project:$argument")
       done
     fi
@@ -3574,10 +3591,12 @@ narrowed_gradle_command() {
 # in place of $3, if there is one, as the header comment of this file describes.  $1 is
 # a command that writes the file of diagnostics $3, such as "/tmp/out.txt"; $2 is a file
 # in the temporary directory; $4 is the lines that `lint-diff.py` selected from the
-# command's output; and $5 is the top-level directory of the working copy.
+# command's output; $5 is the top-level directory of the working copy; and the other
+# arguments are the files that hold the command's output.
 append_narrowed_gradle_command() {
   local command=$1 output_file=$2 path=$3 selected=$4 toplevel=$5 narrowed
-  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel"); then
+  shift 5
+  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel" "$@"); then
     return 0
   fi
   narrowed=${narrowed//"$path"/"$(printf '%q' "$output_file")"}
@@ -3786,7 +3805,7 @@ on this machine, and \`fix-ci\` copied it to $copy.  "
     if append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file" "$command" \
       && [ -n "$lint_diff_selected" ] && [ -n "$command" ]; then
       append_narrowed_gradle_command "$command" "$tmp_dir/lint-diff-check-rerun-$n.txt" \
-        "$original_path" "$lint_diff_selected" "$toplevel"
+        "$original_path" "$lint_diff_selected" "$toplevel" "$copy"
     fi
   done <<< "$lint_diff_paths"
   if [ "$n" -eq 0 ]; then
@@ -4101,7 +4120,7 @@ to $output_file.  "
     elif [ -n "$lint_diff_selected" ]; then
       all_selected+=$lint_diff_selected$'\n'
       append_narrowed_gradle_command "$text" "$tmp_dir/lint-diff-check-$n.txt" "$path" \
-        "$lint_diff_selected" "$toplevel"
+        "$lint_diff_selected" "$toplevel" "$output_file" "$log_file"
     fi
   done <<< "$lint_diff_paths"
   # fix_simple_diagnostics edits and commits the working copy, so it needs one

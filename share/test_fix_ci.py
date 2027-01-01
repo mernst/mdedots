@@ -3238,6 +3238,83 @@ class GradleFailedBeforeTaskTest(unittest.TestCase):
         self.assertEqual(lines[-1], diagnostic)
 
 
+class NarrowedGradleCommandTest(unittest.TestCase):
+    """Tests of narrowed_gradle_command."""
+
+    COMMAND = "./gradlew lint --continue > /tmp/w.txt 2>&1"
+    """A command that runs the task "lint" of every project that has it."""
+
+    NARROWED = "./gradlew :checker:lint --continue > /tmp/w.txt 2>&1"
+    """The version of COMMAND that runs the task only for the project ":checker"."""
+
+    def narrow(
+        self, *outputs: str, command: str = COMMAND, projects: Sequence[str] = ("checker",)
+    ) -> list[str]:
+        """Return the lines that narrowed_gradle_command prints.
+
+        Args:
+            outputs: the contents of each file that holds the output of `command`
+            command: a command that runs Gradle
+            projects: the directory of each project that holds a file that a diagnostic names
+
+        Returns:
+            the faster version of `command`, or an empty list if there is none
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repo"
+            write_files(toplevel, {f"{project}/build.gradle": "" for project in projects})
+            output_files = []
+            for i, output in enumerate(outputs):
+                output_file = Path(directory) / f"output{i}.txt"
+                output_file.write_text(output, encoding="utf-8")
+                output_files.append(output_file)
+            program = f"""
+                {function_definition("strip_ansi")}
+                {function_definition("narrowed_gradle_command")}
+                narrowed_gradle_command "$@"
+            """
+            selected = "\n".join(f"{toplevel}/{p}/A.java:1: warning: no comment" for p in projects)
+            return run_bash(program, command, selected, toplevel, *output_files)
+
+    def test_project_has_task(self):
+        """The command runs the task of the project that holds the file."""
+        for outputs in (
+            ("> Task :dataflow:lint\n> Task :checker:lint FAILED\n",),
+            ("> Task :lint\n> Task :checker:lint\n",),
+            ("\x1b[1m> Task :checker:lint\x1b[m\n",),
+            # The output is in two files, the first of which does not end with a newline.
+            ("> Task :dataflow:lint", "> Task :checker:lint UP-TO-DATE"),
+        ):
+            with self.subTest(outputs=outputs):
+                self.assertEqual(self.narrow(*outputs), [self.NARROWED])
+
+    def test_project_lacks_task(self):
+        """There is no faster version if Gradle ran the task only in other projects."""
+        for output in (
+            "> Task :checker:compileJava\n> Task :lint\n",
+            "> Task :dataflow:lint FAILED\n",
+            "> Task :checker:lintAll\n> Task :lint\n",
+            "> Task :sub:checker:lint\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(self.narrow(output), [])
+
+    def test_one_of_two_projects_lacks_task(self):
+        """There is no faster version if only one of the projects has the task."""
+        projects = ("checker", "dataflow")
+        self.assertEqual(self.narrow("> Task :checker:lint\n", projects=projects), [])
+        self.assertEqual(
+            self.narrow("> Task :checker:lint\n> Task :dataflow:lint\n", projects=projects),
+            ["./gradlew :checker:lint :dataflow:lint --continue > /tmp/w.txt 2>&1"],
+        )
+
+    def test_output_does_not_show_task(self):
+        """The command is narrowed if the output does not show that Gradle ran the task."""
+        for output in ("", "> Task :compileJava\n> Task :checker:lintAll\n"):
+            with self.subTest(output=output):
+                self.assertEqual(self.narrow(output), [self.NARROWED])
+
+
 class LintDiffScriptTest(unittest.TestCase):
     """Tests of the script that rerun_failed_steps runs if only `ci-lint-diff` reported an error."""
 
