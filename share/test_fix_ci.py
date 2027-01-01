@@ -4791,6 +4791,74 @@ class UpstreamMergeTest(unittest.TestCase):
             self.assertIn(f"\n  {merge}: a.py\n", text)
         self.assertIn("git show --remerge-diff COMMIT", output)
 
+    def run_with_failed_build(self, build_output: str, rerun_output: str) -> str:
+        """Run fix-ci on a pull request for which the build of `git-pull-upstream` fails.
+
+        Args:
+            build_output: the output of `git-pull-upstream`
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            everything that fix-ci prints
+        """
+        program = self.programs / "git-pull-upstream"
+        program.write_text(
+            f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(build_output)}\nexit 1\n",
+            encoding="utf-8",
+        )
+        return self.run_fix_ci(
+            base={},
+            feature={"a.py": "pretty\n"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=rerun_output,
+        )
+
+    SAME_AS_CI = "the build that git-pull-upstream ran failed in the same way as CI:"
+    """Part of what fix-ci prints if `git-pull-upstream` failed in the same way as CI."""
+
+    def assert_shared_failure(self, output: str, failure: str) -> None:
+        """Check that fix-ci tells the user and Claude Code that a failure is the same as in CI.
+
+        Args:
+            output: everything that fix-ci prints
+            failure: the only failure that both CI and `git-pull-upstream` report
+        """
+        messages, prompt = output.split("CLAUDE RUNS")
+        self.assertIn(f"{self.SAME_AS_CI}\n{failure}\n", messages)
+        self.assertIn(f"the CI jobs report these failures:\n\n{failure}\n\n", prompt)
+
+    def test_gradle_task_fails_as_in_ci(self):
+        """Claude Code learns that a Gradle task failed in `git-pull-upstream` as in CI."""
+        detail = "Could not resolve all files for configuration ':a:compileClasspath'."
+        output = self.run_with_failed_build(
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+            "Execution failed for task ':a:compileJava' (registered by plugin 'java').\n"
+            f"> {detail}\n   > Could not resolve x:y:1.\n\n* Try:\n> Run with --scan.\n",
+            f"  build: not transient; Gradle task :a:compileJava failed: {detail}\n",
+        )
+        self.assert_shared_failure(output, f"Gradle task :a:compileJava failed: {detail}")
+
+    def test_compiler_error_as_in_ci(self):
+        """Claude Code learns of a shared compiler error even if the merge moved its line."""
+        output = self.run_with_failed_build(
+            "/work/src/A.java:34: error: cannot find symbol\n", self.BUILD_LINE
+        )
+        self.assert_shared_failure(output, "A.java: error: cannot find symbol")
+
+    def test_build_fails_differently_than_in_ci(self):
+        """The prompt does not say that the failures are the same if they differ."""
+        output = self.run_with_failed_build(
+            "/work/src/B.java:12: error: cannot find symbol\n"
+            "/work/src/A.java:12: error: ';' expected\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n* Try:\n",
+            self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn(self.SAME_AS_CI, output)
+        self.assertNotIn("the CI jobs report these failures", output)
+
     def test_automatic_merge(self):
         """The prompt mentions no such file if the merge commit is the automatic merge."""
         output = self.run_fix_ci(

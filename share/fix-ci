@@ -124,8 +124,11 @@
 # copy has uncommitted changes, or when the merge conflicts or the build fails and the AI
 # agent that `git-pull-upstream` asks does not fix the problem, this runs Claude Code and
 # gives it the end of the output of `git-pull-upstream`, so that Claude Code can finish a
-# merge that `git-pull-upstream` left unfinished.  This does not run `git-pull-upstream`
-# if any of the following holds:
+# merge that `git-pull-upstream` left unfinished.  If that output shows a failure that
+# `rerun-failed-ci` also reports, this prints the failure and tells Claude Code that the
+# merge did not fix it, so that Claude Code neither reproduces the failure nor repeats the
+# diagnosis of the AI agent that `git-pull-upstream` asked.  This does not run
+# `git-pull-upstream` if any of the following holds:
 #  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
 #    would cancel the CI run that a push starts.
 #  * `git-pull-upstream` is not on the PATH.
@@ -4542,9 +4545,54 @@ failure that is not transient, commit, and push."
 # succeeded.
 pull_upstream_context=""
 
+# Prints each failure that both file $1, the output of a build, and `rerun-failed-ci` report,
+# one per line, without duplicates.  A failure is either of these:
+#  * The failure of a Gradle task, with the first detail that Gradle gives, as in "Gradle
+#    task :compileJava failed: Could not resolve all files for configuration
+#    ':compileClasspath'.".
+#  * An error of a compiler or a type-checker, as its file, without its directory, and the
+#    start of its message, as in "A.java: error: cannot find symbol".  The line number does
+#    not matter, because a merge can change it.
+failures_shared_with_ci() {
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  local failure line file message
+  while IFS= read -r failure; do
+    # `rerun-failed-ci` truncates a long failure.
+    if grep -q -F -e "; ${failure:0:200}" <<< "$rerun_output"; then
+      printf '%s\n' "$failure"
+    fi
+  done < <(LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$1" \
+    | LC_ALL=C awk '
+      /^\* What went wrong:/ { expect_task = 1; task = ""; next }
+      /^\* / { expect_task = 0; task = ""; next }
+      expect_task && NF {
+        expect_task = 0
+        # "Execution failed for task" is followed by the task in single quotes.
+        split($0, parts, "\047")
+        if ($0 ~ /^Execution failed for task /) { task = parts[2] }
+        next
+      }
+      task != "" && /^[[:space:]]*> / {
+        sub(/^[[:space:]]*> /, "")
+        print "Gradle task " task " failed: " $0
+        task = ""
+      }' | awk '!seen[$0]++')
+  while IFS= read -r line; do
+    if [[ $line =~ $not_transient_line_re ]] && [[ $line =~ $compiler_error_re ]]; then
+      # `rerun-failed-ci` truncates a long message.
+      file=${BASH_REMATCH[2]} message=${BASH_REMATCH[4]:0:80}
+      if output_has_error "$1" "$file"$'\t'"$message"; then
+        printf '%s: %s\n' "$file" "$message"
+      fi
+    fi
+  done <<< "$rerun_output" | sort -u
+}
+
 # Sets pull_upstream_context to describe the failure of `git-pull-upstream`, which exited
-# with status $1 and printed $2.
+# with status $1, printed $2, and whose output is also in file $3.  If
+# failures_shared_with_ci prints failures for $3, also prints them to standard error.
 set_pull_upstream_context() {
+  local shared_failures
   pull_upstream_context="
 
 Before you started, \`fix-ci\` ran \`git-pull-upstream\`, which merges the upstream \
@@ -4556,6 +4604,20 @@ $(tail -n 100 <<< "$2")
 If \`git-pull-upstream\` left a merge unfinished, either in progress or committed but \
 not pushed, then finish that merge as part of your fix.  Otherwise, do not merge the \
 upstream repository's default branch."
+  shared_failures=$(failures_shared_with_ci "$3")
+  if [ -n "$shared_failures" ]; then
+    echo "$PROGRAM: the build that git-pull-upstream ran failed in the same way as CI:" >&2
+    printf '%s\n' "$shared_failures" >&2
+    pull_upstream_context+="
+
+Both the build that \`git-pull-upstream\` ran and the CI jobs report these failures:
+
+$shared_failures
+
+So merging the upstream repository's default branch did not fix them, and you need not \
+reproduce them.  If the output above contains another AI agent's diagnosis of them, then \
+verify that diagnosis and build on it, rather than diagnosing them from scratch."
+  fi
 }
 
 # Text for Claude Code that says that the current branch lacks commits of the pull
@@ -4987,7 +5049,7 @@ $merge_changes
 Such a change can be what fixes a CI failure.  \`git show --remerge-diff COMMIT\` shows it."
     fi
     if [ "$pull_status" -ne 0 ]; then
-      set_pull_upstream_context "$pull_status" "$pull_output"
+      set_pull_upstream_context "$pull_status" "$pull_output" "$pull_output_file"
     # only_runners_failed is set by the code that runs `rerun-failed-ci`.
     elif [ "$only_runners_failed" = true ]; then
       echo "$PROGRAM: each failed CI job failed only because its runner failed, as rerun-failed-ci reports, so there is nothing to fix, and this does not run Claude." >&2
@@ -5003,7 +5065,7 @@ Such a change can be what fixes a CI failure.  \`git show --remerge-diff COMMIT\
     return 0
   fi
   echo "$PROGRAM: git-pull-upstream failed (exit status $pull_status)." >&2
-  set_pull_upstream_context "$pull_status" "$pull_output"
+  set_pull_upstream_context "$pull_status" "$pull_output" "$pull_output_file"
 }
 
 # Prints the last $2 lines of file $1 that remain after this omits each line of nested
@@ -7839,6 +7901,13 @@ That command $result.${task_missing_note:-  }File $failed_task_output_file holds
 $failed_task_environment_text$failed_task_undetermined_note"
 }
 
+# Matches the part of a line of the output of `rerun-failed-ci` that gives the first error of
+# a compiler or a type-checker in a job, as in "not transient; error: src/A.java:12: error:
+# cannot find symbol".  Group 2 is the error's file, without its directory, such as
+# "A.java", and group 4 is the error's message, such as "error: cannot find symbol".  The
+# message ends before a semicolon, which can start the next part of the line.
+compiler_error_re='not transient; error: ([^:;]*/)?([^/:;]+):[0-9]+:([0-9]+:)? ([^;]+)'
+
 # Prints, for each job of $1, a failed step as for failed_task_command, the error that
 # `rerun-failed-ci` reports for the job, and returns status 0, if it reports for each of
 # those jobs an error of a compiler or a type-checker and no other kind of failure than a
@@ -7853,15 +7922,13 @@ $failed_task_environment_text$failed_task_undetermined_note"
 compiler_errors_of_step() {
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   local job line job_errors errors=""
-  # The message ends before a semicolon, which can start the next part of the line.
-  local error_re='^not transient; error: ([^:;]*/)?([^/:;]+):[0-9]+:([0-9]+:)? ([^;]+)'
   while IFS= read -r job; do
     job_errors=""
     while IFS= read -r line; do
       if [[ $line != "  $job: "* ]] || ! [[ $line =~ $not_transient_line_re ]]; then
         continue
       fi
-      if ! [[ ${line#"  $job: "} =~ $error_re ]] || [[ $line == *"; failed tests: "* ]] \
+      if ! [[ ${line#"  $job: "} =~ ^$compiler_error_re ]] || [[ $line == *"; failed tests: "* ]] \
         || [[ $line == *"; ci-lint-diff reported it"* ]]; then
         return 1
       fi
