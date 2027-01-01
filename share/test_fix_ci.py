@@ -6375,7 +6375,8 @@ class FormattingFixedTest(unittest.TestCase):
                 output = self.rerun_failed_steps(
                     "exit 1", circleci_log=circleci_log, expected_status=9
                 )
-                self.assertEqual(2, output.count("the script ran\n"), output)
+                for job in ("jdk25", "jdk27"):
+                    self.assertIn(f'rerunning failed step "Run" of {job}:', output)
                 self.assertNotIn("does not run Claude", output)
 
     def test_unformatted_prs(self) -> None:
