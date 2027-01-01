@@ -8198,7 +8198,8 @@ circleci working_directory .circleci'
   # one JSON object per line, in the order that rerun-failed-ci wrote them, except that each
   # one whose "kind" is "formatting" is after the others, and the script of step "formatting
   # check" that runs formatting_tasks is first, if formatting_tasks is set.  Such an object
-  # has the names of the jobs that ran the script; the URLs of those jobs, in which null stands for an unknown URL; the key "kind":  "task" for the
+  # has the names of the jobs that ran the script; the URLs of those jobs, in which null
+  # stands for an unknown URL; the key "kind":  "task" for the
   # script of step "formatting check", "formatting" for a script that only jobs whose
   # formatting check failed ran, or null otherwise; and the key "hook", which is true if
   # hook_steps_jq gave the step its script, as in {"jobs": ["build"], "urls":
