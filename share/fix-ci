@@ -117,13 +117,15 @@
 # shows such a change, which can be what fixes the CI failure.  It gives the list to Claude
 # Code too.  This also tells Claude Code which Azure Pipelines builds tested the same files as
 # HEAD, as when CI tested the merge that `git-pull-upstream` then made, because the results of
-# those builds apply to that commit.  If that branch cannot be read after
-# `git-pull-upstream` runs, this exits with a failure status, without running Claude
-# Code.  If `git-pull-upstream` fails, as when the working copy has uncommitted changes, or when
-# the merge conflicts or the build fails and the AI agent that `git-pull-upstream` asks
-# does not fix the problem, this runs Claude Code and gives it the end of the output of
-# `git-pull-upstream`, so that Claude Code can finish a merge that `git-pull-upstream`
-# left unfinished.  This does not run `git-pull-upstream` if any of the following holds:
+# those builds apply to that commit.  It also tells Claude Code the number at HEAD of each
+# line that failed_lines finds in the output of `rerun-failed-ci`, if the line moved.  If
+# that branch cannot be read after `git-pull-upstream` runs, this exits with a failure
+# status, without running Claude Code.  If `git-pull-upstream` fails, as when the working
+# copy has uncommitted changes, or when the merge conflicts or the build fails and the AI
+# agent that `git-pull-upstream` asks does not fix the problem, this runs Claude Code and
+# gives it the end of the output of `git-pull-upstream`, so that Claude Code can finish a
+# merge that `git-pull-upstream` left unfinished.  This does not run `git-pull-upstream`
+# if any of the following holds:
 #  * The pull request is blocked by an open prerequisite, because `cancel-blocked-ci`
 #    would cancel the CI run that a push starts.
 #  * `git-pull-upstream` is not on the PATH.
@@ -2352,6 +2354,41 @@ failed_lines_lacked_by_commit() {
     if [ -n "$text" ] \
       && ! git show "$1:$path" 2> /dev/null | grep -xF -e "$text" > /dev/null; then
       printf '%s\t%s\n' "$commit" "$path:$number"
+    fi
+  done <<< "$2" | sort -u
+}
+
+# Prints a line for each line in $2, the output of failed_lines, whose number in commit $1, a
+# full hash, differs from its number in the commit that the job built, as in
+# "  src/A.java:12 is src/A.java:15".  Prints each line only once.  Omits a line that the
+# changes between the two commits replace or delete, and a line if $2 does not give its
+# file's path relative to the top-level directory.
+moved_failed_lines() {
+  local path number tested new_number
+  while IFS=$'\t' read -r _ _ number _ tested path _; do
+    if [ -z "$tested" ] || ! git cat-file -e "$1:$path" 2> /dev/null; then
+      continue
+    fi
+    # The header of a hunk, such as "@@ -10,2 +12,3 @@", gives the first line and the number
+    # of lines, by default 1, of the hunk in each commit.  If the hunk only adds lines, its
+    # first number is instead that of the line before the added lines.
+    new_number=$(git diff --no-ext-diff --no-color -U0 "$tested" "$1" -- ":(top,literal)$path" \
+      2> /dev/null \
+      | awk -v number="$number" '
+        /^@@ / {
+          split(substr($2, 2), old, ",")
+          split(substr($3, 2), new, ",")
+          old_count = ($2 ~ /,/) ? old[2] : 1
+          new_count = ($3 ~ /,/) ? new[2] : 1
+          if (old_count > 0 && old[1] <= number && number < old[1] + old_count) {
+            changed = 1
+          } else if (old[1] < number) {
+            offset += new_count - old_count
+          }
+        }
+        END { if (!changed) print number + offset }')
+    if [ -n "$new_number" ] && [ "$new_number" -ne "$number" ]; then
+      printf '  %s is %s\n' "$path:$number" "$path:$new_number"
     fi
   done <<< "$2" | sort -u
 }
@@ -8132,6 +8169,21 @@ $changed"
     exit 0
   fi
   local pushed="$changed  Commit ${branch_commit:0:12} is HEAD."
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  local moved_lines
+  moved_lines=$(moved_failed_lines "$branch_commit" "$(failed_lines "$rerun_output")")
+  if [ -n "$moved_lines" ]; then
+    # This gives the hash of HEAD rather than calling it "HEAD", because `fix-ci` can commit,
+    # as when it reformats, before Claude Code reads the text.
+    pushed="$changed
+
+Each of these lines, which the output of \`rerun-failed-ci\` names, has a different number in \
+commit ${branch_commit:0:12}:
+
+$moved_lines
+
+Commit ${branch_commit:0:12} is HEAD."
+  fi
   # quick_jobs_note is set only by wait_for_quick_jobs, below.
   quick_jobs_note=""
   local toplevel
