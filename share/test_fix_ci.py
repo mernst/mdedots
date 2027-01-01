@@ -3239,6 +3239,184 @@ class GradleFailedBeforeTaskTest(unittest.TestCase):
         self.assertEqual(lines[-1], diagnostic)
 
 
+class NarrowedGradleCommandTest(unittest.TestCase):
+    """Tests of narrowed_gradle_command, which makes a faster version of a command."""
+
+    COMMAND = "(./gradlew checkNullness -PnullnessAll > /tmp/w.txt 2>&1) || true"
+    """A command that writes a file of diagnostics."""
+
+    FASTER = COMMAND.replace("checkNullness", "-I TOP/x.init.gradle :a:b:checkNullness")
+    """The version of COMMAND that runs the task only for the project "a/b"."""
+
+    def narrowed(
+        self, command: str, files: Sequence[str], outputs: Sequence[str] = ()
+    ) -> tuple[list[str], str | None]:
+        """Return the output of narrowed_gradle_command for a working copy.
+
+        The working copy contains the projects "a/b" and "c".
+
+        Args:
+            command: a command that writes a file of diagnostics
+            files: the path, relative to the working copy, of the file that each selected
+                diagnostic names
+            outputs: the contents of each file that holds the output of `command`
+
+        Returns:
+            the lines that narrowed_gradle_command prints, in which "TOP" replaces the working
+            copy's directory, and the initialization script, with the same replacement, or None if
+            narrowed_gradle_command writes none
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            top = Path(directory)
+            write_files(top, {"a/b/build.gradle": "", "c/build.gradle": ""})
+            output_files = []
+            for i, output in enumerate(outputs):
+                output_file = top / f"output{i}.txt"
+                output_file.write_text(output, encoding="utf-8")
+                output_files.append(output_file)
+            init_script = top / "x.init.gradle"
+            selected = "".join(f"{top}/{file}:3: error: [k] bad\n    code\n" for file in files)
+            program = shell_assignment("named_files_init_gradle")
+            program += function_definition("named_files_init_script")
+            program += function_definition("strip_ansi")
+            program += function_definition("narrowed_gradle_command")
+            program += 'narrowed_gradle_command "$@" || true'
+            lines = run_bash(program, command, selected, directory, str(init_script), *output_files)
+            script = init_script.read_text(encoding="utf-8") if init_script.exists() else None
+            return (
+                [line.replace(directory, "TOP") for line in lines],
+                script and script.replace(directory, "TOP"),
+            )
+
+    def test_named_files(self):
+        """The command runs the project's task with a script that lists the named files."""
+        lines, script = self.narrowed(self.COMMAND, ["a/b/src/A.java", "a/b/src/it's.java"])
+        self.assertEqual(
+            lines,
+            [self.FASTER],
+        )
+        assert script is not None
+        self.assertTrue(
+            script.startswith(
+                "def namedPaths = [\n  'TOP/a/b/src/A.java',\n  'TOP/a/b/src/it\\'s.java',\n]"
+            ),
+            script,
+        )
+
+    @unittest.skipUnless(shutil.which("gradle"), "requires Gradle")
+    def test_init_script_in_gradle(self):
+        """The script changes the sources and the classpath of only the tasks that it should."""
+        build_script = """
+            plugins { id "java" }
+            dependencies { implementation files("old.jar") }
+            def checkerArgs = [
+              plain: [],
+              conservative: ["-AuseConservativeDefaultsForUncheckedCode=source"],
+            ]
+            checkerArgs.each { name, args ->
+              tasks.register(name, JavaCompile) {
+                source = sourceSets.main.java
+                classpath = sourceSets.main.compileClasspath
+                destinationDirectory = file("out")
+                options.compilerArgs += ["-proc:only"] + args
+              }
+            }
+            tasks.register("show") {
+              doLast {
+                checkerArgs.keySet().each {
+                  def task = tasks.getByName(it)
+                  println "$it: ${task.source.files*.name.sort()} ${task.classpath.files*.name}"
+                }
+              }
+            }
+            """
+        with tempfile.TemporaryDirectory() as directory:
+            top = Path(directory).resolve()
+            write_files(
+                top,
+                {
+                    "settings.gradle": "",
+                    "build.gradle": build_script,
+                    "old.jar": "",
+                    "src/main/java/A.java": "class A {}",
+                    "src/main/java/B.java": "class B {}",
+                },
+            )
+            program = shell_assignment("named_files_init_gradle")
+            program += function_definition("named_files_init_script")
+            program += 'named_files_init_script "$1"'
+            script = "\n".join(run_bash(program, str(top / "src/main/java/A.java")))
+            write_files(top, {"x.init.gradle": script})
+            result = subprocess.run(
+                ["gradle", "--offline", "--no-daemon", "-q", "-I", top / "x.init.gradle", "show"],
+                capture_output=True,
+                check=False,
+                cwd=top,
+                text=True,
+                timeout=300,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The project's output is two directories, each named "main":  the class files and the
+        # resources.
+        self.assertIn("plain: [A.java] [main, main, old.jar]\n", result.stdout)
+        self.assertIn("conservative: [A.java, B.java] [old.jar]\n", result.stdout)
+
+    def test_no_faster_version(self):
+        """narrowed_gradle_command writes no script if it prints no command."""
+        for command, file in (
+            (self.COMMAND, "src/A.java"),
+            ("(./gradlew :a:b:checkNullness > /tmp/w.txt 2>&1) || true", "a/b/src/A.java"),
+            ("make check > /tmp/w.txt", "a/b/src/A.java"),
+        ):
+            with self.subTest(command=command, file=file):
+                self.assertEqual(self.narrowed(command, [file]), ([], None))
+
+    def test_project_has_task(self):
+        """The command runs the task of the project that holds the file."""
+        for outputs in (
+            ("> Task :c:checkNullness\n> Task :a:b:checkNullness FAILED\n",),
+            ("> Task :checkNullness\n> Task :a:b:checkNullness\n",),
+            ("\x1b[1m> Task :a:b:checkNullness\x1b[m\n",),
+            # The output is in two files, the first of which does not end with a newline.
+            ("> Task :c:checkNullness", "> Task :a:b:checkNullness UP-TO-DATE"),
+        ):
+            with self.subTest(outputs=outputs):
+                lines, script = self.narrowed(self.COMMAND, ["a/b/src/A.java"], outputs)
+                self.assertEqual(lines, [self.FASTER])
+                self.assertIsNotNone(script)
+
+    def test_project_lacks_task(self):
+        """There is no faster version if Gradle ran the task only in other projects."""
+        for output in (
+            "> Task :a:b:compileJava\n> Task :checkNullness\n",
+            "> Task :c:checkNullness FAILED\n",
+            "> Task :a:b:checkNullnessAll\n> Task :checkNullness\n",
+            "> Task :sub:a:b:checkNullness\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(
+                    self.narrowed(self.COMMAND, ["a/b/src/A.java"], [output]), ([], None)
+                )
+
+    def test_one_of_two_projects_lacks_task(self):
+        """There is no faster version if only one of the projects has the task."""
+        files = ["a/b/src/A.java", "c/src/C.java"]
+        output = "> Task :a:b:checkNullness\n"
+        self.assertEqual(self.narrowed(self.COMMAND, files, [output]), ([], None))
+        lines, _ = self.narrowed(self.COMMAND, files, [output + "> Task :c:checkNullness\n"])
+        self.assertEqual(
+            lines,
+            [self.FASTER.replace(":a:b:checkNullness", ":a:b:checkNullness :c:checkNullness")],
+        )
+
+    def test_output_does_not_show_task(self):
+        """There is a faster version if the output does not show that Gradle ran the task."""
+        for output in ("", "> Task :compileJava\n> Task :a:b:checkNullnessAll\n"):
+            with self.subTest(output=output):
+                lines, _ = self.narrowed(self.COMMAND, ["a/b/src/A.java"], [output])
+                self.assertEqual(lines, [self.FASTER])
+
+
 class LintDiffScriptTest(unittest.TestCase):
     """Tests of the script that rerun_failed_steps runs if only `ci-lint-diff` reported an error."""
 

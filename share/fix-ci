@@ -1127,10 +1127,23 @@
 # an option follows an option that might take a separate value, such as "javadoc" in
 # "-x javadoc".  An option might take a separate value unless it contains "=", is a short
 # option with its value attached (as in "-PnullnessAll"), or is a well-known Gradle
-# option that takes no value, such as "--info".  The faster version is wrong when the
-# task that reports a diagnostic belongs to a project other than the one that holds the
-# file, such as a task that documents the sources of several projects, so the message to
-# Claude Code says what to do then.
+# option that takes no value, such as "--info".  This also gives no faster version if the
+# command's output shows that Gradle ran a task, but not in each of those projects, as when
+# only the root project has the task `javadocDoclintAll`, which documents the sources of
+# every project.  The output might not show which tasks Gradle ran, as when the command has
+# the option "-q", so the message to Claude Code says what to do if the faster version is
+# wrong.
+#
+# The faster version also has the option "-I INIT_SCRIPT", where INIT_SCRIPT is a Gradle
+# initialization script in the temporary directory that makes each task that only runs
+# annotation processors (a JavaCompile task with the compiler argument `-proc:only`, such
+# as the Checker Framework's `checkNullness`) process only the files that the selected
+# diagnostics name, and read every other class of the project from its class file.  The
+# initialization script does not affect any other task, nor a task whose sources include
+# none of those files, nor a task with the compiler argument
+# `-AuseConservativeDefaultsForUncheckedCode=source`.  That argument makes a checker treat
+# a class that it reads from source code differently than one that it reads from a class
+# file, so the faster version could fail to report an error.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
@@ -4028,15 +4041,69 @@ lint_diff_run_context=""
 # empty string if it selected none or returned status 1.
 lint_diff_selected=""
 
+# The rest of the Gradle initialization script that named_files_init_script prints, after
+# the definition of the list `namedPaths`.
+named_files_init_gradle='
+def namedFiles = namedPaths.collect { new File(it) } as Set
+
+// The compiler arguments of each task are known only after the build scripts have run.
+gradle.projectsEvaluated { g ->
+  g.rootProject.allprojects { p ->
+    def sourceSets = p.extensions.findByType(SourceSetContainer)
+    def main = sourceSets?.findByName("main")
+    if (main == null) {
+      return
+    }
+    p.tasks.withType(JavaCompile).configureEach { task ->
+      // The task that compiles a source set cannot depend on the output of the source set.
+      if (!task.options.compilerArgs.contains("-proc:only")
+          || sourceSets.any { it.compileJavaTaskName == task.name }) {
+        return
+      }
+      // With this argument, a checker uses conservative defaults for an unannotated class only if
+      // it reads the class from source code.  If it read the class from a class file, it could
+      // fail to report an error.
+      if (task.options.compilerArgs.contains("-AuseConservativeDefaultsForUncheckedCode=source")) {
+        return
+      }
+      def selected = task.source.files.findAll { namedFiles.contains(it) }
+      if (!selected.isEmpty()) {
+        task.source = selected
+        // The class files of the other classes of the project.  They come first because the
+        // classpath might contain an older release of the project.
+        task.classpath = main.output + task.classpath
+      }
+    }
+  }
+}
+'
+
+# Prints a Gradle initialization script that makes each JavaCompile task with the compiler
+# argument `-proc:only` process only the files $@, each of which is an absolute path, as
+# the header comment of this file describes.
+named_files_init_script() {
+  local file
+  echo "def namedPaths = ["
+  for file in "$@"; do
+    file=${file//\\/\\\\}
+    file=${file//\'/\\\'}
+    echo "  '$file',"
+  done
+  echo "]"
+  printf '%s' "$named_files_init_gradle"
+}
+
 # Prints the faster version of command $1, as the header comment of this file describes,
-# and returns status 0; or, if there is no faster version, prints nothing and returns
-# status 1.  $1 is a command that writes a file of diagnostics, such as "(./gradlew
-# checkNullness -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that
-# `lint-diff.py` selected from the command's output, such as
-# "/src/checker/A.java:12: error: ..."; and $3 is the top-level directory of the working
-# copy.
+# writes the version's Gradle initialization script to file $4, and returns status 0; or,
+# if there is no faster version, prints nothing, writes no file, and returns status 1.
+# $1 is a command that writes a file of diagnostics, such as "(./gradlew checkNullness
+# -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that `lint-diff.py`
+# selected from the command's output, such as "/src/checker/A.java:12: error: ..."; $3 is
+# the top-level directory of the working copy; and the arguments after $4 are the files
+# that hold the command's output.
 narrowed_gradle_command() {
-  local command=$1 selected=$2 toplevel=$3
+  local command=$1 selected=$2 toplevel=$3 init_script=$4
+  shift 4
   # The command's prefix through "./gradlew ", its arguments, and the rest, which starts
   # with a redirection, such as " > /tmp/out.txt 2>&1) || true".
   local command_re='^(\(?\./gradlew )([^<>|&;()]*[^<>|&;() ])( +[0-9]*>.*)$'
@@ -4047,6 +4114,8 @@ narrowed_gradle_command() {
   # The Gradle path of each project that holds a file that a diagnostic names, each once,
   # such as ":checker".
   local projects=() line trimmed file dir project
+  # The absolute path of the file that each diagnostic names.
+  local named_files=()
   # Matches a diagnostic, such as "/src/checker/A.java:12: error: ...", whose first group
   # is the path of the file.  It matches only the first ":" and a line number, as
   # `lint-diff.py` does.
@@ -4072,6 +4141,7 @@ narrowed_gradle_command() {
     if [[ $file != /* ]]; then
       file=$toplevel/$file
     fi
+    named_files+=("$file")
     dir=$(dirname -- "$file")
     while [[ $dir == "$toplevel"/* ]] && ! [ -f "$dir/build.gradle" ] \
       && ! [ -f "$dir/build.gradle.kts" ]; do
@@ -4089,6 +4159,14 @@ narrowed_gradle_command() {
   if [ ${#projects[@]} -eq 0 ]; then
     return 1
   fi
+  # The Gradle path of each task that the output says Gradle ran, such as
+  # ":checker:javadoc", one per line.  The `echo` ends the last line of a file that does
+  # not end with a newline.
+  local output_file tasks_run
+  tasks_run=$(for output_file in "$@"; do
+    strip_ansi "$output_file"
+    echo
+  done | sed -n -E 's/^> Task (:[^[:space:]]+).*/\1/p')
   local argument narrowed=() tasks=0 value_might_follow=false
   # Matches an option that might take a separate value:  a short option such as "-x" or a
   # long option without "=", such as "--exclude-task".
@@ -4110,6 +4188,12 @@ narrowed_gradle_command() {
     else
       tasks=$((tasks + 1))
       for project in "${projects[@]}"; do
+        # If Gradle ran the task, but not in this project, then the project probably does
+        # not have the task.
+        if [[ $'\n'$tasks_run$'\n' == *":$argument"$'\n'* ]] \
+          && [[ $'\n'$tasks_run$'\n' != *$'\n'"$project:$argument"$'\n'* ]]; then
+          return 1
+        fi
         narrowed+=("$project:$argument")
       done
     fi
@@ -4117,17 +4201,22 @@ narrowed_gradle_command() {
   if [ "$tasks" -eq 0 ]; then
     return 1
   fi
-  printf '%s%s%s\n' "$prefix" "${narrowed[*]}" "$rest"
+  named_files_init_script "${named_files[@]}" > "$init_script" || return 1
+  printf '%s-I %q %s%s\n' "$prefix" "$init_script" "${narrowed[*]}" "$rest"
 }
 
 # Appends to lint_diff_run_context the faster version of command $1, whose output is $2
 # in place of $3, if there is one, as the header comment of this file describes.  $1 is
 # a command that writes the file of diagnostics $3, such as "/tmp/out.txt"; $2 is a file
 # in the temporary directory; $4 is the lines that `lint-diff.py` selected from the
-# command's output; and $5 is the top-level directory of the working copy.
+# command's output; $5 is the top-level directory of the working copy; and the other
+# arguments are the files that hold the command's output.
 append_narrowed_gradle_command() {
   local command=$1 output_file=$2 path=$3 selected=$4 toplevel=$5 narrowed
-  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel"); then
+  local init_script=${output_file%.txt}.init.gradle
+  shift 5
+  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel" \
+    "$init_script" "$@"); then
     return 0
   fi
   narrowed=${narrowed//"$path"/"$(printf '%q' "$output_file")"}
@@ -4138,6 +4227,13 @@ tasks only for the projects that hold the files that the diagnostics name, and r
 \`lint-diff.py\` on its output:
 
   $narrowed
+
+The option \`-I $init_script\` makes each Gradle task that only runs annotation \
+processors, such as a type-checking task of the Checker Framework, process only the \
+files that the diagnostics name, unless the task has the compiler argument \
+\`-AuseConservativeDefaultsForUncheckedCode=source\`.  So if your fix changes \
+another file, or changes a declaration that another file uses, then also run the command \
+without that option before you commit.
 
 If Gradle reports that a task or a project does not exist, or if \`lint-diff.py\` \
 selects none of these diagnostics from the output of that command before you change \
@@ -4336,7 +4432,7 @@ on this machine, and \`fix-ci\` copied it to $copy.  "
     if append_lint_diff_selection "$base" "$diff_file" "$copy" "$errors_file" "$command" \
       && [ -n "$lint_diff_selected" ] && [ -n "$command" ]; then
       append_narrowed_gradle_command "$command" "$tmp_dir/lint-diff-check-rerun-$n.txt" \
-        "$original_path" "$lint_diff_selected" "$toplevel"
+        "$original_path" "$lint_diff_selected" "$toplevel" "$copy"
     fi
   done <<< "$lint_diff_paths"
   if [ "$n" -eq 0 ]; then
@@ -4681,7 +4777,7 @@ to $output_file.  "
     elif [ -n "$lint_diff_selected" ]; then
       all_selected+=$lint_diff_selected$'\n'
       append_narrowed_gradle_command "$text" "$tmp_dir/lint-diff-check-$n.txt" "$path" \
-        "$lint_diff_selected" "$toplevel"
+        "$lint_diff_selected" "$toplevel" "$output_file" "$log_file"
     fi
   done <<< "$lint_diff_paths"
   # fix_simple_diagnostics edits and commits the working copy, so it needs one
