@@ -11490,6 +11490,14 @@ the Checker Framework updates \`../jdk\`, and its load can make a test time out 
 a warning that type-checking was slow.  Disregard the result of a run that was disturbed \
 in any of these ways, and run the task again.
 
+Also disregard the result of a run that fails with the message \"Gradle build daemon \
+disappeared unexpectedly\", and run the command again.  The message means that the Gradle daemon \
+died, usually because the operating system killed it when the machine ran out of memory, so it \
+says nothing about the code.  (A command such as \`journalctl --since '10 minutes ago' | grep -i \
+oom\` shows whether the operating system did so.)  The run might have ended before Gradle ran some \
+tasks, and test reports from an earlier run might remain, so do not use the reports of such a \
+run.  If the daemon disappears again although the machine has free memory, then investigate.
+
 To edit files or commit while a long task runs, run \
 the long task in a separate worktree:  commit your own changes first (but not any \
 uncommitted change that was there before you started), make a worktree with \
