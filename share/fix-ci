@@ -1242,6 +1242,16 @@
 # If the push fails, this asks the push remote for the pull request's branch.  Unless the
 # branch holds the commit, this runs Claude Code, which pushes the commit as described
 # above.
+# If this commits the changes of the formatter or of hooks (described above) and does not undo
+# the commit, then it names, for each file that the commit changes, each other open pull
+# request whose branch still has a passage that the commit changes, because that pull request
+# probably fails the formatting check too.  It usually lists each pull request after those
+# that it builds on, but the commit history does not always show which of two pull requests
+# builds on the other.  Of the listed pull requests and the current one, fix the one that the
+# others build on, and then merge its branch into them.  If that is the current pull request,
+# it already has the fix.  Fix each unrelated pull request separately.  If this then runs
+# Claude Code, it gives Claude Code the list.  It omits a passage that the default branch has.
+#
 # This does not reformat if any of the following holds:
 #  * `rerun-failed-ci` is not on the PATH, or it reports no failed formatting check, as
 #    a version of it that does not recognize formatting checks does.
@@ -1710,6 +1720,7 @@ formatter's changes too."
   if [ "$hold_push" = true ]; then
     echo "$PROGRAM: committed the formatter's changes as commit $reformat_commit, but did not push it, because a failure other than a formatting check would make the CI run that the push starts fail." >&2
     reformat_held_hash=$reformat_hash
+    formatting_commit=$reformat_hash
     reformat_held_remote=$push_remote
     reformat_held_branch=$pr_branch
     reformat_context="
@@ -1771,6 +1782,7 @@ $push_output"
   fi
   echo "$PROGRAM: pushed commit $reformat_commit, which reformats the project." >&2
   reformat_pushed=true
+  formatting_commit=$reformat_hash
   reformat_context="
 
 Before you started, \`fix-ci\` ran the formatter, committed the formatter's changes as \
@@ -2636,6 +2648,95 @@ newest_contained() {
   sed -n "$((lacked_count + 1))p" <<< "$1"
 }
 
+# Prints numbers of pull requests, one per line, such that each follows those that it builds
+# on.  One pull request builds on another if its branch contains some of the other's own
+# commits.
+#
+# $1: the name of an associative array that maps a pull request's number to its head commit
+# $2: the name of an associative array that maps the same numbers to the pull request's own
+#     commits, as own_commits prints them
+sort_by_dependence() {
+  local -n head_oids=$1 own_oids=$2
+  local earlier later edges=""
+  # Each line of edges is the numbers of 2 pull requests, the first of which precedes the
+  # second, or is the same number twice, which makes `tsort` print that number.
+  for earlier in "${!head_oids[@]}"; do
+    for later in "${!head_oids[@]}"; do
+      if [ "$earlier" = "$later" ] \
+        || [ -n "$(newest_contained "${own_oids[$earlier]}" "${head_oids[$earlier]}" "${head_oids[$later]}")" ]; then
+        edges+="$earlier $later"$'\n'
+      fi
+    done
+  done
+  # If the edges contain a cycle, `tsort` reports it but still prints each number.
+  tsort <<< "${edges%$'\n'}" 2> /dev/null
+}
+
+# The status that read_open_prs returned, or the empty string if it has not run.
+open_prs_status=""
+
+# The head commit of the default branch of the base repository, as a full SHA, or the empty
+# string if read_open_prs has not read it.
+default_branch_oid=""
+
+# The other open pull requests, one per line, as read_open_prs sets it.  Each line is the
+# pull request's number, its head commit, "true" if its head branch is trusted (as
+# other_open_prs defines it) and "false" if not, and the head commit of its base branch, as
+# in "2085 9f51fe10f... true 6acf662bd...".
+open_prs=""
+
+# Sets open_prs and default_branch_oid, and fetches the commits that they name and that this
+# repository lacks, without asking for a username or password.  Creates no ref.  Returns
+# nonzero, after it prints an error message that ends with $1, such as "so this does not
+# reformat.", if it cannot read the default branch or the open pull requests.  If it cannot
+# fetch some commits, prints a warning and returns 0.
+# After its first call, it returns the same status, without reading anything or printing a
+# message.  Call it only after set_pr_base sets pr_base_url.
+read_open_prs() {
+  if [ -n "$open_prs_status" ]; then
+    return "$open_prs_status"
+  fi
+  open_prs_status=1
+  local refs prs missing number oid trusted base
+  # The index is the full name of a branch of the base repository, such as "refs/heads/main".
+  local -A branch_oids
+  # In the output of `git ls-remote`, HEAD is the head commit of the default branch.
+  refs=$(GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git ls-remote "$pr_base_url" HEAD 'refs/heads/*' 2> /dev/null)
+  default_branch_oid=$(awk '$2 == "HEAD" { print $1 }' <<< "$refs")
+  if [ -z "$default_branch_oid" ] \
+    || { ! git cat-file -e "$default_branch_oid^{commit}" 2> /dev/null \
+      && ! GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git fetch -q --no-write-fetch-head "$pr_base_url" "$default_branch_oid" 2> /dev/null; }; then
+    echo "$PROGRAM: the head of the base repository's default branch could not be read, $1" >&2
+    return 1
+  fi
+  if ! prs=$(other_open_prs); then
+    echo "$PROGRAM: the open pull requests could not be read, $1" >&2
+    return 1
+  fi
+  open_prs_status=0
+  if [ -z "$prs" ]; then
+    return 0
+  fi
+  while read -r oid base; do
+    branch_oids[$base]=$oid
+  done <<< "$refs"
+  # Replace the name of each base branch by its head commit.
+  open_prs=$(while read -r number oid trusted base; do
+    echo "$number $oid $trusted ${branch_oids[refs/heads/$base]:-$default_branch_oid}"
+  done <<< "$prs")
+  missing=$(cut -d ' ' -f 2,4 <<< "$open_prs" | tr ' ' '\n' | sort -u | while read -r oid; do
+    git cat-file -e "$oid^{commit}" 2> /dev/null || echo "$oid"
+  done)
+  if [ -n "$missing" ]; then
+    local -a missing_oids
+    mapfile -t missing_oids <<< "$missing"
+    if ! GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git fetch -q --no-write-fetch-head \
+      "$pr_base_url" "${missing_oids[@]}" 2> /dev/null; then
+      echo "$PROGRAM: the head commits of some open pull requests could not be fetched, so this might not name every other pull request that contains the pull request's commits." >&2
+    fi
+  fi
+}
+
 # Text for Claude Code that names the other open pull requests whose branches contain
 # some of the pull request's own commits, and those with commits that HEAD contains, as
 # the header comment of this file describes them, or the empty string if there is no such
@@ -2720,15 +2821,13 @@ has_origin_of_error() {
 # password, and creates no ref.  Call it only after pull_upstream, for the reason that
 # set_pr_base gives.
 set_other_prs_context() {
-  local refs default_oid head_oid own prs pr_heads missing jobs lines origin_lines evidence suggestion=""
-  local number oid trusted base other other_own contained shown note line commit
-  local omit_prerequisites=false edges="" dependents="" prerequisites=""
+  local default_oid head_oid own prs pr_heads jobs lines origin_lines evidence suggestion=""
+  local number oid trusted base other_own contained shown note line commit
+  local omit_prerequisites=false dependents="" prerequisites=""
   # The commits such that this names no line that one of their ancestors last changed.
   local -a shared_oids
-  # The first is indexed by the full name of a branch of the base repository, such as
-  # "refs/heads/main".  Each of the others is indexed by the number of a pull request with
-  # commits that HEAD contains.
-  local -A branch_oids prerequisite_oids prerequisite_own prerequisite_lines
+  # Each is indexed by the number of a pull request with commits that HEAD contains.
+  local -A prerequisite_oids prerequisite_own prerequisite_lines
   # The value is true if has_origin_of_error returns 0 for the pull request.
   local -A is_origin
   # The value is the numbers, such as "#2085, #2091", of the listed pull requests whose
@@ -2739,41 +2838,13 @@ set_other_prs_context() {
   local skipped="so this does not name the other pull requests that contain the pull request's commits."
   # set_merged_context reports a failure of set_pr_base.
   set_pr_base || return 0
-  # In the output of `git ls-remote`, HEAD is the head commit of the default branch.
-  refs=$(GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git ls-remote "$pr_base_url" HEAD 'refs/heads/*' 2> /dev/null)
-  default_oid=$(awk '$2 == "HEAD" { print $1 }' <<< "$refs")
-  if [ -z "$default_oid" ] \
-    || { ! git cat-file -e "$default_oid^{commit}" 2> /dev/null \
-      && ! GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git fetch -q --no-write-fetch-head "$pr_base_url" "$default_oid" 2> /dev/null; }; then
-    echo "$PROGRAM: the head of the base repository's default branch could not be read, $skipped" >&2
-    return 0
-  fi
-  if ! prs=$(other_open_prs); then
-    echo "$PROGRAM: the open pull requests could not be read, $skipped" >&2
-    return 0
-  fi
+  read_open_prs "$skipped" || return 0
+  default_oid=$default_branch_oid
+  prs=$open_prs
   if [ -z "$prs" ]; then
     return 0
   fi
-  while read -r oid base; do
-    branch_oids[$base]=$oid
-  done <<< "$refs"
-  # Replace the name of each base branch by its head commit.
-  prs=$(while read -r number oid trusted base; do
-    echo "$number $oid $trusted ${branch_oids[refs/heads/$base]:-$default_oid}"
-  done <<< "$prs")
   pr_heads=$(cut -d ' ' -f 2 <<< "$prs")
-  missing=$(cut -d ' ' -f 2,4 <<< "$prs" | tr ' ' '\n' | sort -u | while read -r oid; do
-    git cat-file -e "$oid^{commit}" 2> /dev/null || echo "$oid"
-  done)
-  if [ -n "$missing" ]; then
-    local -a missing_oids
-    mapfile -t missing_oids <<< "$missing"
-    if ! GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git fetch -q --no-write-fetch-head \
-      "$pr_base_url" "${missing_oids[@]}" 2> /dev/null; then
-      echo "$PROGRAM: the head commits of some open pull requests could not be fetched, so this might not name every other pull request that contains the pull request's commits." >&2
-    fi
-  fi
   # rerun_output is set by the code that runs `rerun-failed-ci`.
   jobs=$(failed_job_names "$rerun_output")
   # An ordinary commit of the default branch, or of a base branch such as "release", is in
@@ -2809,6 +2880,7 @@ set_other_prs_context() {
         continue
       fi
       prerequisite_oids[$number]=$oid
+      # shellcheck disable=SC2034 # sort_by_dependence uses the array.
       prerequisite_own[$number]=$other_own
       if [ "$trusted" != true ]; then
         shown=$contained
@@ -2865,23 +2937,12 @@ that a job failed there with the same error, do not conclude that the branch lac
 problem.  If it does not say that a job failed there, do not conclude that the job \
 passed there."
   if [ "${#prerequisite_oids[@]}" -gt 0 ]; then
-    # Each line of edges is the numbers of 2 pull requests, the first of which precedes the
-    # second, or is the same number twice, which makes `tsort` print that number.
-    for number in "${!prerequisite_oids[@]}"; do
-      for other in "${!prerequisite_oids[@]}"; do
-        if [ "$number" = "$other" ] \
-          || [ -n "$(newest_contained "${prerequisite_own[$number]}" "${prerequisite_oids[$number]}" "${prerequisite_oids[$other]}")" ]; then
-          edges+="$number $other"$'\n'
-        fi
-      done
-    done
-    # If the edges contain a cycle, `tsort` reports it but still prints each number.
     while read -r number; do
       prerequisites+="${prerequisites:+$'\n'}${prerequisite_lines[$number]}"
       if [ "${is_origin[$number]}" = true ]; then
         prerequisites_to_fix+="${prerequisites_to_fix:+, }#$number"
       fi
-    done < <(tsort <<< "$edges" 2> /dev/null)
+    done < <(sort_by_dependence prerequisite_oids prerequisite_own)
     if [ -n "$prerequisites_to_fix" ]; then
       suggestion="  In each of these pull requests, one of its own commits last changed the \
 failing line, and a job failed with the same error:  $prerequisites_to_fix.  Unless you \
@@ -5380,6 +5441,169 @@ report_unformatted_prs() {
     echo "$PROGRAM: HEAD fixes the formatting of each of these files, but the branches of these other open pull requests still have the contents that failed the formatting check in CI, so they need the fix too:" >&2
     printf '%s' "$report" >&2
   fi
+}
+
+# The commit of a formatter's or a hook's changes that this made on the current branch or
+# pushed, as a full SHA, or the empty string if there is none.
+formatting_commit=""
+
+# Text for Claude Code that names the other open pull requests that need the changes of
+# $formatting_commit, or the empty string if there is none.
+unformatted_prs_context=""
+
+# Prints the pull requests whose branches have a passage that a commit changed.  The commit's
+# hash is the argument.  Each line of standard input is a pull request's number and its head
+# commit, separated by a space, except that the first is "default" and the head commit of the
+# default branch.  Each line of the output is a file and the number of a pull request,
+# separated by a tab.
+#
+# A passage is the old lines of a hunk, with one line of context on each side.  A pull request
+# has the passage if its version of the same file contains the same lines, consecutively.
+# This disregards a passage that the default branch has, because then many unrelated pull
+# requests have it, and one that is also elsewhere in the commit's version of the file,
+# because the commit then shows that the passage need not change.  It also disregards a change
+# that only adds the newline at the end of a file, and a hunk that removes no line and adds a
+# nonblank line, such as an import that the formatter moved from elsewhere in the file, because
+# the lines around the added line can be correct in a pull request that lacks the added line.
+# shellcheck disable=SC2016 # The backticks are in a Python program.
+old_passages_py='
+import subprocess
+import sys
+
+
+def git(*args):
+    """Return the standard output of a git command, as bytes."""
+    return subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE).stdout
+
+
+def passages(commit, file):
+    """Return each passage of `file` that `commit` changed, as bytes that start and end with a newline.
+
+    Omit a hunk that removes no line and adds a nonblank line.
+    """
+    diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U1",
+               commit + "~1", commit, "--", ":(top,literal)" + file)
+    # Each hunk is a list of its lines, each of which starts with " ", "-", or "+".
+    hunks = []
+    for line in diff.split(b"\n"):
+        if line.startswith(b"@@ "):
+            hunks.append([])
+        elif hunks and line[:1] in (b" ", b"-", b"+"):
+            hunks[-1].append(line)
+    return [
+        b"\n" + b"".join(line[1:] + b"\n" for line in hunk if line[:1] != b"+")
+        for hunk in hunks
+        if any(line[:1] == b"-" for line in hunk)
+        or not any(line[:1] == b"+" and line[1:].strip() for line in hunk)
+    ]
+
+
+def main():
+    commit = sys.argv[1]
+    heads = [line.split() for line in sys.stdin]
+    names = git("diff", "--name-only", "--no-renames", "--diff-filter=M", "-z",
+                commit + "~1", commit)
+    reader = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE)
+
+    def contents(revision, file):
+        """Return a newline and then the contents of `file` in `revision`, or b"" if there is no such file.
+
+        If the contents do not end with a newline, add one.
+        """
+        reader.stdin.write((revision + ":" + file + "\n").encode("utf-8", "surrogateescape"))
+        reader.stdin.flush()
+        header = reader.stdout.readline().split()
+        if len(header) != 3 or not header[2].isdigit():
+            return b""
+        # `git cat-file --batch` prints a newline after the contents.
+        text = reader.stdout.read(int(header[2]) + 1)[:-1]
+        if header[1] != b"blob":
+            return b""
+        return b"\n" + text + (b"" if text.endswith(b"\n") else b"\n")
+
+    for file in names.decode("utf-8", "surrogateescape").split("\0"):
+        # `git cat-file --batch` reads one file name per line.
+        if not file or "\n" in file:
+            continue
+        old = passages(commit, file)
+        for number, revision in [("commit", commit), *heads]:
+            text = contents(revision, file)
+            if number in ("commit", "default"):
+                old = [passage for passage in old if passage not in text]
+            elif any(passage in text for passage in old):
+                sys.stdout.buffer.write(
+                    (file + "\t" + number + "\n").encode("utf-8", "surrogateescape"))
+    reader.stdin.close()
+    reader.wait()
+
+
+main()
+'
+
+# Reports on standard error, and in unformatted_prs_context, each other open pull request
+# whose branch still has some passage that $formatting_commit reformats, for each file.  A
+# formatting check probably fails for that pull request too.  Each pull request follows those
+# that it builds on, except that the order of two pull requests is arbitrary if each one's
+# branch contains some of the other's own commits, as when one branch started at the other's
+# head and the other then gained commits.  This does not say how the current pull request is
+# related to the others.  Prints nothing if formatting_commit is empty or if there is no such
+# pull request.  old_passages_py says what a passage is.  Unlike report_unformatted_prs, this
+# finds a pull request whose version of the file differs elsewhere.
+# Call it only after pull_upstream, for the reason that set_pr_base gives.
+report_prs_with_old_passages() {
+  local skipped="so this does not say which of them need the changes of the formatter."
+  local found pr_heads number oid base file file_numbers numbers sorted report=""
+  # Each is indexed by a pull request's number.
+  local -A found_oids found_own
+  [ -n "$formatting_commit" ] || return 0
+  # set_pr_base can set pr_base_url even if it fails.
+  set_pr_base
+  if [ -z "$pr_base_url" ]; then
+    echo "$PROGRAM: the open pull requests could not be read, $skipped" >&2
+    return 0
+  fi
+  read_open_prs "$skipped" || return 0
+  [ -n "$open_prs" ] || return 0
+  if ! found=$({
+    echo "default $default_branch_oid"
+    cut -d ' ' -f 1,2 <<< "$open_prs"
+  } | python3 -I -c "$old_passages_py" "$formatting_commit"); then
+    echo "$PROGRAM: could not compare the files of the open pull requests, $skipped" >&2
+    return 0
+  fi
+  [ -n "$found" ] || return 0
+  pr_heads=$(cut -d ' ' -f 2 <<< "$open_prs")
+  while read -r number oid _ base; do
+    if cut -f 2 <<< "$found" | grep -q -x -F -e "$number"; then
+      # shellcheck disable=SC2034 # sort_by_dependence uses the array.
+      found_oids[$number]=$oid
+      # shellcheck disable=SC2034 # sort_by_dependence uses the array.
+      found_own[$number]=$(own_commits "$oid" "$base" "$default_branch_oid" "$pr_heads" 2> /dev/null)
+    fi
+  done <<< "$open_prs"
+  sorted=$(sort_by_dependence found_oids found_own)
+  while IFS= read -r file; do
+    file_numbers=$(awk -F '\t' -v file="$file" '$1 == file { print $2 }' <<< "$found")
+    numbers=$(grep -x -F -f <(printf '%s\n' "$file_numbers") <<< "$sorted" \
+      | sed 's/^/#/' | paste -s -d , - | sed 's/,/, /g')
+    report+="  $file: $numbers"$'\n'
+  done < <(cut -f 1 <<< "$found" | sort -u)
+  echo "$PROGRAM: commit ${formatting_commit:0:10} reformats passages that the branches of these other open pull requests still have, so they need the fix too.  Of these pull requests and the current one, fix the one that the others build on, then merge its branch into them.  If that is the current one, it already has the fix.  Fix each unrelated pull request separately.  Each pull request usually follows those that it builds on:" >&2
+  printf '%s' "$report" >&2
+  unformatted_prs_context="
+
+Commit ${formatting_commit:0:10} reformats passages that the branches of these other open \
+pull requests still have, so they need its changes too.  Each pull request usually follows \
+those that it builds on:
+
+${report%$'\n'}
+
+So you need not examine other pull requests for those formatting failures.  Tell me this \
+list.  Also tell me that, of these pull requests and the current one, the best place for the \
+fix is the one that the others build on, whose branch I should then merge into them; that if \
+that is the current one, it already has the fix; and that each unrelated pull request needs \
+its own fix."
 }
 
 # Deletes each jtreg work directory of the working copy, which is a directory named
@@ -11686,6 +11910,7 @@ push_held_reformat() {
     fi
   fi
   echo "$PROGRAM: pushed commit $short_commit, which reformats the project:  the hooks that failed in CI succeed on it, and it changes each file that they modified in CI.  So this does not run Claude." >&2
+  report_prs_with_old_passages
   echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that the formatting failures hid." >&2
   exit 0
 }
@@ -11884,6 +12109,7 @@ $fix_push_output"
   fi
   hook_change_pushed=true
   hook_change_fixed_jobs=$jobs
+  formatting_commit=$(git rev-parse HEAD)
   hook_change_context="
 
 Before you started, \`fix-ci\` applied the changes that $hook_word $hooks_text made to these \
@@ -12289,6 +12515,7 @@ if [ "$reformat_pushed_to_current_branch" = true ] \
   && [ -z "$rerun_steps_context" ] \
   && only_formatting_failures; then
   echo "$PROGRAM: the formatting check of each failed job failed, and the push of the formatter's changes fixes that, so this does not run Claude." >&2
+  report_prs_with_old_passages
   echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that the formatting failures hid." >&2
   exit 0
 fi
@@ -12308,11 +12535,13 @@ if [ "$hook_change_pushed" = true ] \
   && { [ -z "$rerun_steps_context" ] || [ "$rerun_failed_only_recorded_hooks" = true ]; } \
   && only_hook_change_failures "$hook_change_fixed_jobs"; then
   echo "$PROGRAM: the only failures that are not transient and that recur on HEAD are of hooks that modified files, and the push of their changes fixes them, so this does not run Claude." >&2
+  report_prs_with_old_passages
   echo "Run $PROGRAM again after the new CI run finishes, to fix any failure that those failures hid." >&2
   exit 0
 fi
 set_merged_context
 set_other_prs_context
+report_prs_with_old_passages
 if [ -n "$prerequisites_to_fix" ]; then
   echo "$PROGRAM: an error of this pull request probably comes from a pull request that it builds on:  $prerequisites_to_fix.  One of that pull request's own commits last changed the failing line, and a job failed there with the same error.  Consider fixing that pull request first, and then merging its branch into each branch that builds on it." >&2
 fi
@@ -12535,7 +12764,7 @@ test.  If the test is correct, then treat the failure as one that the descriptio
 predicts, even if the description does not mention the failure.
 If your fix makes the pull request's title or description incorrect, then propose new \
 text to me, but do not edit the pull request.\
-${other_prs_context}${default_branch_context}${readable_prs_context}
+${other_prs_context}${unformatted_prs_context}${default_branch_context}${readable_prs_context}
 
 When you have finished, optionally suggest changes to \`fix-ci\` (file $fix_ci_file), to \
 \`rerun-failed-ci\`, and to the other scripts that \`fix-ci\` runs (most of which are \

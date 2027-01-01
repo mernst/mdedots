@@ -1403,7 +1403,8 @@ class DefaultBranchFailureTest(unittest.TestCase):
     def test_context_order(self):
         """The text follows each text that it takes precedence over."""
         self.assertIn(
-            "${other_prs_context}${default_branch_context}${readable_prs_context}\n",
+            "${other_prs_context}${unformatted_prs_context}${default_branch_context}"
+            "${readable_prs_context}\n",
             FIX_CI.read_text(encoding="utf-8"),
         )
 
@@ -4061,6 +4062,52 @@ class UpstreamMergeTest(unittest.TestCase):
         build_slot = self.programs / "build-slot"
         build_slot.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
         build_slot.chmod(0o755)
+
+    def run_with_other_pull_request(self, extra_rerun_output: str = "") -> str:
+        """Run fix-ci when open pull request 7 has the passage that the formatter changes.
+
+        The file a.py of that pull request differs elsewhere from that of the current one.
+
+        Args:
+            extra_rerun_output: what `rerun-failed-ci` prints after the line about the hook
+
+        Returns:
+            everything that fix-ci prints
+        """
+        self.prepend_to_program(
+            "gh",
+            """
+            if [ "$1 $2" = "pr list" ]; then
+              echo "7 $(git ls-remote origin refs/heads/other | cut -f 1) true main"
+              exit
+            fi
+            """,
+        )
+        self.push_commit("main", {"README": ""})
+        self.git("checkout", "-q", "-b", "other")
+        self.push_commit("other", {"a.py": "ugly\n\n\n\nother"})
+        self.git("checkout", "-q", "main")
+        return self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly\n\n\n\nfeature"},
+            upstream={},
+            ci_diff_files="a.py",
+            rerun_output=self.HOOK_LINE + extra_rerun_output,
+        )
+
+    def test_other_pull_request_needs_reformatting(self):
+        """fix-ci names another pull request that needs the formatter's changes."""
+        output = self.run_with_other_pull_request()
+        self.assertIn("  a.py: #7\n", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+
+    def test_prompt_names_pull_request_that_needs_reformatting(self):
+        """The prompt names another pull request that needs the formatter's changes."""
+        messages, _, prompt = self.run_with_other_pull_request(self.BUILD_LINE).partition(
+            "CLAUDE RUNS"
+        )
+        self.assertIn("  a.py: #7\n", messages)
+        self.assertIn("  a.py: #7\n", prompt)
 
     def test_background_builds_with_build_slot(self):
         """Claude Code does not stop a background build when memory is low, given `build-slot`."""
@@ -7103,6 +7150,9 @@ class OtherPrsContextTest(unittest.TestCase):
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
             {function_definition("has_origin_of_error")}
+            {function_definition("sort_by_dependence")}
+            open_prs_status="" open_prs="" default_branch_oid=""
+            {function_definition("read_open_prs")}
             {function_definition("set_other_prs_context")}
             set_other_prs_context
             printf '%s' "${variable}"
@@ -7623,6 +7673,216 @@ class OtherPrsContextTest(unittest.TestCase):
         text = self.other_prs_context(develop, base="develop", rerun_output=output)
         head = self.git("rev-parse", "develop")[:9]
         self.assertIn(f"; commit {head} contains the failing line, src/A.java:2", text)
+
+
+class OldPassagesTest(unittest.TestCase):
+    """Tests of report_prs_with_old_passages.
+
+    The commit of the formatter's changes is the head of branch "feature".  It replaces "ugly" by
+    "pretty" in file a.txt.
+    """
+
+    OLD = "one\ntwo\nugly\nthree\nfour\n"
+    """The contents of a.txt before the formatter runs."""
+
+    def setUp(self) -> None:
+        """Create a repository whose branch "main" lacks a.txt, and a clone of it."""
+        self.environment = environment_for_other_repository() | {
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.repository = Path(temporary_directory.name) / "repository"
+        self.repository.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.commit("other.txt", "text\n")
+        self.base_repository = Path(temporary_directory.name) / "base.git"
+        self.git("clone", "-q", "--bare", ".", str(self.base_repository))
+
+    def git(self, *args: str) -> str:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "rev-parse" and "HEAD"
+
+        Returns:
+            the standard output of git, without its trailing newline
+        """
+        return subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=self.environment,
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def commit(self, file: str, contents: str) -> None:
+        """Commit a file to the current branch.
+
+        Args:
+            file: the file's name
+            contents: the file's new contents
+        """
+        (self.repository / file).write_text(contents, encoding="utf-8")
+        self.git("add", file)
+        self.git("commit", "-q", "-m", f"Change {file}")
+
+    def branch(self, name: str, start: str, contents: str) -> None:
+        """Create a branch and commit a.txt to it.
+
+        Args:
+            name: the name of the new branch
+            start: the branch at whose head the new branch starts
+            contents: the contents of a.txt
+        """
+        self.git("checkout", "-q", "-b", name, start)
+        self.commit("a.txt", contents)
+
+    def report(self, prs: dict[int, str]) -> str:
+        """Run report_prs_with_old_passages.
+
+        Args:
+            prs: the head branch of each other open pull request, indexed by its number
+
+        Returns:
+            what report_prs_with_old_passages prints, then "CONTEXT", and then the value of
+            unformatted_prs_context
+        """
+        self.git("push", "-q", str(self.base_repository), "--all")
+        lines = [f"{n} {self.git('rev-parse', branch)} true main" for n, branch in prs.items()]
+        functions = (
+            "own_commits",
+            "newest_contained",
+            "sort_by_dependence",
+            "read_open_prs",
+            "report_prs_with_old_passages",
+        )
+        script = f"""
+            exec 2>&1
+            PROGRAM=fix-ci
+            open_prs_status="" open_prs="" default_branch_oid="" unformatted_prs_context=""
+            pr_base_url=file://{self.base_repository}
+            formatting_commit={self.git("rev-parse", "feature")}
+            set_pr_base() {{ return 0; }}
+            other_open_prs() {{ printf '%s\\n' "$PRS"; }}
+            {shell_assignment("old_passages_py")}
+            {"".join(function_definition(name) for name in functions)}
+            report_prs_with_old_passages
+            printf 'CONTEXT%s' "$unformatted_prs_context"
+        """
+        return subprocess.run(
+            ["bash", "-c", script],
+            check=True,
+            cwd=self.repository,
+            env={**self.environment, "PRS": "\n".join(lines)},
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        ).stdout
+
+    def test_other_version_of_file(self) -> None:
+        """A pull request is named if it has the passage, even if its file differs elsewhere."""
+        self.branch("same", "main", self.OLD)
+        self.branch("differs", "main", "zero\n" + self.OLD)
+        self.branch("lacks", "main", "one\nthree\n")
+        self.branch("fixed", "main", self.OLD.replace("ugly", "pretty"))
+        # The line is the same, but its context is not.
+        self.branch("context", "main", "ugly\n")
+        self.git("checkout", "-q", "-b", "feature", "same")
+        self.commit("a.txt", self.OLD.replace("ugly", "pretty"))
+        output = self.report({1: "main", 2: "differs", 3: "lacks", 4: "fixed", 5: "context"})
+        messages, context = output.split("CONTEXT")
+        self.assertIn("  a.txt: #2\n", messages)
+        self.assertIn("\n\n  a.txt: #2\n\n", context)
+
+    def test_order(self) -> None:
+        """Each pull request follows those that it builds on, whatever their numbers."""
+        self.branch("first", "main", self.OLD)
+        self.git("checkout", "-q", "-b", "second", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge first", "first")
+        self.commit("a.txt", self.OLD + "five\n")
+        self.git("checkout", "-q", "-b", "third", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge second", "second")
+        self.commit("a.txt", self.OLD + "six\n")
+        # The other branches lack this commit.
+        self.git("checkout", "-q", "first")
+        self.commit("other.txt", "more\n")
+        self.git("checkout", "-q", "-b", "feature", "third")
+        self.commit("a.txt", self.OLD.replace("ugly", "pretty") + "six\n")
+        self.assertIn(
+            "  a.txt: #30, #20, #10\n", self.report({10: "third", 20: "second", 30: "first"})
+        )
+
+    def test_default_branch(self) -> None:
+        """No pull request is named if the default branch has the passage."""
+        self.commit("a.txt", self.OLD)
+        self.git("branch", "other")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", self.OLD.replace("ugly", "pretty"))
+        self.assertEqual(self.report({1: "other"}), "CONTEXT")
+
+    def test_passage_remains(self) -> None:
+        """No pull request is named for a passage that the formatted file still contains."""
+        self.branch("other", "main", "a\nb\nc\n")
+        self.branch("before", "main", "a\nb\nc\n\na\nb\nc\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\nb\nc\n\na\nx\nc\n")
+        self.assertEqual(self.report({1: "other"}), "CONTEXT")
+
+    def test_no_other_pull_request(self) -> None:
+        """Nothing is printed if no other pull request is open."""
+        self.branch("feature", "main", self.OLD)
+        self.commit("a.txt", self.OLD.replace("ugly", "pretty"))
+        self.assertEqual(self.report({}), "CONTEXT")
+
+    def test_moved_line(self) -> None:
+        """No pull request is named for the lines around the new location of a moved line."""
+        self.branch("other", "main", "a\nb\nd\ne\nf\ng\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\nb\nd\ne\nf\ng\nc\n")
+        self.commit("a.txt", "a\nb\nc\nd\ne\nf\ng\n")
+        self.assertEqual(self.report({7: "other"}), "CONTEXT")
+
+    def test_added_blank_line(self) -> None:
+        """A pull request is named if it lacks a blank line that the formatter adds."""
+        self.branch("other", "main", "a\nb\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\n\nb\n")
+        self.assertIn("  a.txt: #7\n", self.report({7: "other"}))
+
+    def test_blank_line_at_end(self) -> None:
+        """A pull request is named if its file ends with a blank line that the commit removes."""
+        self.branch("other", "main", "a\nb\n\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\nb\n")
+        self.assertIn("  a.txt: #7\n", self.report({7: "other"}))
+
+    def test_newline_at_end(self) -> None:
+        """No pull request is named for a commit that only adds the newline at the end of a file."""
+        self.branch("other", "main", "a\nb")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("a.txt", "a\nb\n")
+        self.assertEqual(self.report({7: "other"}), "CONTEXT")
+
+    def test_advice_for_dependent_pull_request(self) -> None:
+        """The advice does not say to fix a pull request that builds on the current one."""
+        self.branch("feature", "main", self.OLD)
+        self.git("checkout", "-q", "-b", "dependent")
+        self.commit("other.txt", "more\n")
+        self.git("checkout", "-q", "feature")
+        self.commit("a.txt", self.OLD.replace("ugly", "pretty"))
+        messages, context = self.report({7: "dependent"}).split("CONTEXT")
+        for text in (messages, context):
+            with self.subTest(text=text):
+                self.assertIn("  a.txt: #7\n", text)
+                self.assertIn("f these pull requests and the current one, ", text)
+                self.assertIn("the current one, it already has the fix", text)
+                self.assertNotIn("first", text)
 
 
 class MergedContextTest(unittest.TestCase):
