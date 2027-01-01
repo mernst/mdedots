@@ -689,13 +689,17 @@ class OomKill(NamedTuple):
                 message with fields such as "USER_UNIT" and "__REALTIME_TIMESTAMP"
 
         Returns:
-            a kill for each message that names a unit, in the order of the messages
+            a kill for each message that names a unit other than a slice, in the order of the
+            messages
         """
         kills = []
         for line in journal.splitlines():
             message = json.loads(line)
-            if "USER_UNIT" in message:
-                kills.append(OomKill(message["USER_UNIT"], int(message["__REALTIME_TIMESTAMP"])))
+            unit = message.get("USER_UNIT")
+            # A message about a slice, such as app.slice, repeats the message about a unit in the
+            # slice, and systemd can log it minutes after the kill.
+            if unit is not None and not unit.endswith(".slice"):
+                kills.append(OomKill(unit, int(message["__REALTIME_TIMESTAMP"])))
         return kills
 
 
@@ -772,8 +776,10 @@ def report_oom_kills(microseconds: int, scope: str) -> None:
         scope: the name of COMMAND's scope, such as "build-slot-1234-1798804410288911.scope"
     """
     deadline = time.monotonic() + OOM_REPORT_SECONDS
+    kills: list[OomKill] = []
     while True:
-        kills = oom_kills_since(microseconds)
+        # If journalctl fails, keep the kills that an earlier iteration found.
+        kills = oom_kills_since(microseconds) or kills
         if any(kill.unit == scope for kill in kills) or time.monotonic() >= deadline:
             break
         time.sleep(OOM_POLL_SECONDS)

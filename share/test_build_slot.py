@@ -18,6 +18,7 @@ import unittest
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 SCRIPT_DIRECTORY = Path(__file__).parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
@@ -808,10 +809,14 @@ class OomReportTest(unittest.TestCase):
         self.assertIn("If COMMAND used one of them", report)
 
     def test_no_report(self):
-        """There is no report if nothing was killed while the command ran, or if it succeeded."""
+        """There is no report if the command succeeded or no kill while it ran was reported.
+
+        A message about a slice does not count, because its time is not the time of a kill.
+        """
         for command, killed_unit, kill_time, status in [
             ("exit 1", "", 0, 1),
             ("exit 1", "other.scope", 1, 1),
+            ("exit 1", "app.slice", self.FUTURE, 1),
             ("exit 0", "other.scope", self.FUTURE, 0),
         ]:
             with self.subTest(command=command, killed_unit=killed_unit, kill_time=kill_time):
@@ -824,6 +829,20 @@ class OomReportTest(unittest.TestCase):
                 journalctl = self.directory / "journalctl"
                 journalctl.write_text(f"#!/bin/sh\n{text}\n", encoding="utf-8")
                 self.assertEqual(self.report("exit 1", "", 0, 1), "")
+
+    def test_kill_reported_before_journalctl_fails(self):
+        """If journalctl reports a kill and later fails, the report still names the kill."""
+        kill = build_slot.OomKill("other.scope", self.FUTURE)
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(build_slot, "OOM_REPORT_SECONDS", 0.1),
+            mock.patch.object(build_slot, "OOM_POLL_SECONDS", 0.2),
+            mock.patch.object(build_slot, "oom_kills_since", side_effect=[[kill], []]) as poll,
+            contextlib.redirect_stderr(stderr),
+        ):
+            build_slot.report_oom_kills(0, "mine.scope")
+        self.assertEqual(poll.call_count, 2)
+        self.assertIn("other.scope", stderr.getvalue())
 
     def test_own_scope_takes_precedence(self):
         """If the command's scope and another were killed, the report names only the former."""
