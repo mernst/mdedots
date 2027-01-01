@@ -854,6 +854,14 @@
 # reports, and which javac could not run.  It does not list a JDK whose javac reports only
 # other errors, as when the JDK does not support the file's syntax.
 #
+# In the Checker Framework, this also runs the checker that the failed test runs, on that
+# file alone, with each JDK that installed_javacs finds.  It tells Claude Code which of the
+# unexpected diagnostics the checker reports with each JDK, and how to run the checker again.
+# That takes seconds, whereas the test's Gradle task takes minutes, and it shows whether the
+# failure depends on the JDK.  test_checker_runs says how this finds the checker and its
+# options.  This does nothing if the working copy lacks checker/dist/checker.jar, which a
+# build creates.
+#
 # When this tells Claude Code to run a Gradle task, it also tells Claude Code not to start
 # another build in any directory while the task runs, and not to edit files or commit in
 # the directory where the task runs, because each of these can make the task's tests fail.
@@ -934,6 +942,11 @@
 # For each such error, this also names the pull requests whose branches contain neither
 # that commit nor a line with the same text, so that Claude Code does not examine each of
 # those branches.
+#
+# This also compares the errors in the log of each failed job with those in the log of the
+# same job of each of these pull requests, if GitHub Actions ran the jobs, and tells Claude
+# Code the result:  for each error, which of the other logs show it and on which line, and how
+# many other errors each of the other logs shows.  compare_errors_elsewhere gives the details.
 #
 # Conversely, this tells Claude Code which other open pull requests have commits that HEAD
 # contains, as when the pull request builds on them, and gives the same information about
@@ -1113,6 +1126,17 @@
 # run a task that depends on a failed task, so the project might have the task.  Also, the
 # output might not show which tasks Gradle ran, as when the command has the option "-q".
 # So the message to Claude Code says what to do if the faster version is wrong.
+#
+# The faster version also has the option "-I INIT_SCRIPT", where INIT_SCRIPT is a Gradle
+# initialization script in the temporary directory that makes each task that only runs
+# annotation processors (a JavaCompile task with the compiler argument `-proc:only`, such
+# as the Checker Framework's `checkNullness`) process only the files that the selected
+# diagnostics name, and read every other class of the project from its class file.  The
+# initialization script does not affect any other task, nor a task whose sources include
+# none of those files, nor a task with the compiler argument
+# `-AuseConservativeDefaultsForUncheckedCode=source`.  That argument makes a checker treat
+# a class that it reads from source code differently than one that it reads from a class
+# file, so the faster version could fail to report an error.
 #
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
@@ -2423,6 +2447,30 @@ added_files_in_commit() {
   fi
 }
 
+# Prints text, such as "; commit 9f51fe10f contains the failing test, ATest.testA", that
+# names each test that $2, the output of `rerun-failed-ci`, says that the pull request added,
+# and that is also in commit $1, a full hash:  $1 contains the commit that added the test,
+# and a file in $1 that is named for the test's class, such as ATest.java, declares the
+# test's method.  `rerun-failed-ci` names such a test in a line such as "    ATest.testA was
+# added by commit 28a43d2b9 (Test a crash), which the base branch does not hold".  Prints
+# nothing if there is no such test.
+added_tests_in_commit() {
+  local line class method commit found=""
+  while IFS= read -r line; do
+    # Unlike the path of an input file, the name of a test contains no "/".
+    [[ $line =~ ^\ {4}([A-Za-z0-9_$]+)\.([A-Za-z0-9_$]+)\ was\ added\ by\ commit\ ([0-9a-f]+)\ \( ]] || continue
+    class=${BASH_REMATCH[1]} method=${BASH_REMATCH[2]} commit=${BASH_REMATCH[3]}
+    if git merge-base --is-ancestor "$commit" "$1" 2> /dev/null \
+      && git grep -q -F -e "void $method(" "$1" -- ":(top,glob)**/$class.java" 2> /dev/null \
+      && [[ "$found and " != *" $class.$method and "* ]]; then
+      found+="${found:+ and} $class.$method"
+    fi
+  done <<< "$2"
+  if [ -n "$found" ]; then
+    echo "; commit ${1:0:9} contains the failing test,$found"
+  fi
+}
+
 # Returns 0 if `gh api` has the option --allow-escape-sequences, which `gh` 2.97.0
 # introduced.  Without that option, such a `gh api` refuses to print a log that holds
 # terminal escape sequences, such as the color codes that Gradle writes.  An earlier version
@@ -2446,14 +2494,26 @@ github_whole_job_log() {
 # https://github.com/ORG/REPO/actions/runs/47487443055/job/145572254594 , or the job's
 # whole log if `gh run view` does not print that log, as when the job's run is still in
 # progress.  Returns a nonzero status if $1 is not such a URL or if `gh` cannot read the
-# log.
+# log.  Reading a log can take several seconds, so this saves the log in directory $tmp_dir,
+# if that is set, and a later call for the same job prints the saved log.
 github_job_log() {
-  local slug job_id log
+  local slug job_id log saved=""
   [[ $1 =~ $GITHUB_JOB_URL_RE ]] || return 1
   slug=${BASH_REMATCH[1]} job_id=${BASH_REMATCH[3]}
+  if [ -n "${tmp_dir:-}" ]; then
+    saved=$tmp_dir/github-job-log-$job_id
+    if [ -f "$saved" ]; then
+      cat "$saved"
+      return 0
+    fi
+  fi
   log=$(gh run view --repo "$slug" --log-failed --job "$job_id" 2> /dev/null)
   if [ -z "$log" ]; then
     log=$(github_whole_job_log "$slug" "$job_id") || return 1
+  fi
+  if [ -n "$saved" ]; then
+    # `mv` is atomic, so a concurrent call never reads part of a log.
+    printf '%s\n' "$log" > "$saved.$BASHPID" && mv "$saved.$BASHPID" "$saved"
   fi
   printf '%s\n' "$log"
 }
@@ -2535,6 +2595,41 @@ job_has_same_error() {
       END { exit !found }'
 }
 
+# Prints a line for each check that failed at the head commit of pull request number $1 and
+# that is one of the CI jobs $2 (names, one per line):  the job's name as $2 gives it, a tab,
+# and the check's URL, which can be empty.  Prints nothing if there is no such check, or if
+# the checks cannot be read.
+# This matches a job to a check only by its name.  The name of an Azure Pipelines check is
+# "DEFINITION (JOB)", such as "randoop.randoop (systemTest_jdk25)" for job
+# systemTest_jdk25.  The name of a CircleCI job's commit status is "ci/circleci: JOB",
+# such as "ci/circleci: prek" for job prek.  In some repositories, GitHub shows only one
+# check for a whole CircleCI workflow and no status for each job.  This ignores such a
+# check, because its name is that of the workflow, such as "build", which can also be the
+# name of an unrelated job.  In such a repository, this matches a CircleCI job only if a
+# check of another CI service, such as GitHub Actions, has the same name.
+# GitHub can list several runs of a check, as when someone closes and reopens the pull
+# request.  Among the checks with the same name and the same GitHub Actions workflow, this
+# uses only the one that started last, so this can omit a failure, as when a workflow's run
+# for a "push" event failed and its later run for a "pull_request" event passed.  If
+# several of the remaining checks match a job, the job failed if any of them failed.
+failed_checks() {
+  gh pr view "$1" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
+    | jq -r --arg jobs "$2" '
+      ([.statusCheckRollup[]
+        | select((.detailsUrl // "") | startswith("https://app.circleci.com/workflow/") | not)
+        | {name: (.name // .context), workflow: (.workflowName // ""),
+          url: (.detailsUrl // .targetUrl // ""),
+          started: (.startedAt // ""), result: (.conclusion // .state),
+          is_azure: ((.detailsUrl // "") | startswith("https://dev.azure.com/"))}]
+        | group_by([.name, .workflow]) | map(max_by(.started))) as $checks
+      | $jobs | split("\n")[] as $job
+      | $checks[]
+      | select((.name == $job or .name == "ci/circleci: \($job)"
+            or (.is_azure and (.name | endswith(" (\($job))"))))
+          and (.result | IN("FAILURE", "ERROR", "TIMED_OUT")))
+      | "\($job)\t\(.url)"' 2> /dev/null
+}
+
 # The maximum number of job logs that same_jobs_elsewhere reads for each pull request.
 # Reading a log can take several seconds.
 MAX_COMPARED_JOB_LOGS=3
@@ -2550,19 +2645,7 @@ MAX_COMPARED_JOB_LOGS=3
 # read.  This does not say that a job passed, because the check that passed might not be
 # the same job, as explained below.  It also prints nothing about a cancelled job, even
 # one that a CI service cancelled because the job exceeded its time limit.
-# This matches a job to a check only by its name.  The name of an Azure Pipelines check is
-# "DEFINITION (JOB)", such as "randoop.randoop (systemTest_jdk25)" for job
-# systemTest_jdk25.  The name of a CircleCI job's commit status is "ci/circleci: JOB",
-# such as "ci/circleci: prek" for job prek.  In some repositories, GitHub shows only one
-# check for a whole CircleCI workflow and no status for each job.  This ignores such a
-# check, because its name is that of the workflow, such as "build", which can also be the
-# name of an unrelated job.  In such a repository, this matches a CircleCI job only if a
-# check of another CI service, such as GitHub Actions, has the same name.
-# GitHub can list several runs of a check, as when someone closes and reopens the pull
-# request.  Among the checks with the same name and the same GitHub Actions workflow, this
-# uses only the one that started last, so this can omit a failure, as when a workflow's run
-# for a "push" event failed and its later run for a "pull_request" event passed.  If
-# several of the remaining checks match a job, the job failed if any of them failed.
+# failed_checks says how this matches a job to a check.
 same_jobs_elsewhere() {
   local number=$1 jobs=$2 lines=$3 job url result="" status
   # The number of logs that this can still read.
@@ -2588,26 +2671,183 @@ same_jobs_elsewhere() {
         remaining=$((remaining - 1))
       fi
     fi
-  done < <(gh pr view "$number" --repo "$pr_base_url" --json statusCheckRollup 2> /dev/null \
-    | jq -r --arg jobs "$jobs" '
-      ([.statusCheckRollup[]
-        | select((.detailsUrl // "") | startswith("https://app.circleci.com/workflow/") | not)
-        | {name: (.name // .context), workflow: (.workflowName // ""),
-          url: (.detailsUrl // .targetUrl // ""),
-          started: (.startedAt // ""), result: (.conclusion // .state),
-          is_azure: ((.detailsUrl // "") | startswith("https://dev.azure.com/"))}]
-        | group_by([.name, .workflow]) | map(max_by(.started))) as $checks
-      | $jobs | split("\n")[] as $job
-      | $checks[]
-      | select((.name == $job or .name == "ci/circleci: \($job)"
-            or (.is_azure and (.name | endswith(" (\($job))"))))
-          and (.result | IN("FAILURE", "ERROR", "TIMED_OUT")))
-      | "\($job)\t\(.url)"' 2> /dev/null)
+  done < <(failed_checks "$number" "$jobs")
   for job in "${failed[@]}"; do
     result+="${result:+ and }$job failed${suffixes[$job]}"
   done
   if [ -n "$result" ]; then
     echo "; there, $result"
+  fi
+}
+
+# Prints each error in a CI job's log, which is the standard input, one per line and each
+# once, with each warning after all the others.  Each line has these fields, separated by tabs:
+#  * the base name of a file, such as "A.java"
+#  * the line number, such as "12"
+#  * the kind and the message, such as "error: [argument] incompatible argument".  If the
+#    message has several lines, this is the first one.
+# An error is text such as "src/A.java:12: error: MESSAGE" or "src/a.c:12:5: error: MESSAGE",
+# anywhere in a line.  A warning is an error only if it is a diagnostic of a checker that is
+# not about slow type-checking, such as "src/A.java:12: warning: [nullness:redundant.anno]
+# MESSAGE", because `ci-lint-diff` can fail because of such a warning.  A log can hold
+# thousands of other warnings, such as those of Javadoc, that do not make the job fail.
+#
+# A Checker Framework test reports an expected diagnostic that the checker did not issue in
+# the same form as an unexpected diagnostic, but in a list that starts with a line such as
+# "1 expected diagnostic was not found:".  For such a diagnostic, the third field starts
+# with "expected but not found: ", as in "expected but not found: error: [argument]".
+log_errors() {
+  # The first sed command removes color codes, as job_has_same_error does.
+  sed -E 's/(\x1b|\^\[)\[[0-9;]*m//g; s/[[:space:]]+$//; s/\t/ /g' \
+    | awk '
+      /expected diagnostics? (was|were) not found:$/ { in_list = 1; print; next }
+      in_list && !sub(/:[0-9]+: /, "&expected but not found: ") { in_list = 0 }
+      { print }' \
+    | grep -a -oE '[^[:space:]:/]+:[0-9]+(:[0-9]+)?: (expected but not found: )?(error: |warning: \[[[:alnum:].]+:).*' \
+    | grep -a -v -F 'slow.typechecking' \
+    | sed -E 's/^([^:]+):([0-9]+)(:[0-9]+)?: /\1\t\2\t/' \
+    | LC_ALL=C sort -t $'\t' -k 3.1,3.1 -k 1,1 -k 2,2n -k 3 -u
+}
+
+# The maximum number of errors of each job that compare_errors_elsewhere lists.
+MAX_COMPARED_ERRORS=20
+
+# Prints text for Claude Code that compares the errors in the logs of this pull request's
+# failed CI jobs $1 (names, one per line) with the errors in the logs of the same jobs of the
+# pull requests whose numbers are $2, $3, .... For each error of this pull request, as
+# log_errors defines it, the text says which of the other logs have an error with the same
+# file name and message, and on which line.  It also says how many other errors each of the
+# other logs has.
+# Prints nothing if there is no log to compare.  This reads only the logs of GitHub Actions
+# jobs, and at most MAX_COMPARED_JOB_LOGS logs of each of the other pull requests.  It reads
+# this pull request's log of a job only if the job failed in another of the pull requests, and
+# reads another pull request's log of a job only if this pull request's log has an error.
+# Claude Code is told to examine the other logs, so call this only with a pull request whose
+# head branch is trusted, as other_open_prs defines it.  Nonetheless, the only text from
+# another pull request's log that this prints is line numbers.
+compare_errors_elsewhere() {
+  local jobs=$1 number job other_job url checks count prefix log own errors comparison text=""
+  # The value is the lines that failed_checks prints for the pull request whose number is
+  # the index.  After the second loop over the pull requests, it is only the lines for the
+  # logs that this compares.
+  local -A failed_checks_of=()
+  # The value is the output of log_errors for this pull request's log of the job whose name
+  # is the index.  A job whose log has no error is not an index.
+  local -A own_errors=()
+  shift
+  [ "$#" -gt 0 ] && [ -n "$jobs" ] && [ -s "${failed_steps_file:-}" ] || return 0
+  for number in "$@"; do
+    failed_checks_of[$number]=$(failed_checks "$number" "$jobs")
+  done
+  while IFS= read -r job; do
+    own=$(jq -r --arg job "$job" '[.[] | select(.job == $job) | .url // empty] | unique | .[]' \
+      "$failed_steps_file" 2> /dev/null \
+      | while IFS= read -r url; do github_job_log "$url"; done | log_errors)
+    [ -z "$own" ] || own_errors[$job]=$own
+  done < <(printf '%s\n' "${failed_checks_of[@]}" \
+    | awk -F '\t' '$2 ~ /^https:\/\/github\.com\// && !seen[$1]++ { print $1 }')
+  for number in "$@"; do
+    checks=""
+    count=0
+    while IFS=$'\t' read -r job url; do
+      if [ "$count" -lt "$MAX_COMPARED_JOB_LOGS" ] && [ -n "$job" ] \
+        && [ -n "${own_errors[$job]:-}" ] && [[ $url =~ $GITHUB_JOB_URL_RE ]]; then
+        checks+="$job"$'\t'"$url"$'\n'
+        count=$((count + 1))
+        # Read the logs concurrently, into the files that github_job_log later reads.
+        github_job_log "$url" > /dev/null &
+      fi
+    done <<< "${failed_checks_of[$number]}"
+    wait
+    failed_checks_of[$number]=$checks
+  done
+  while IFS= read -r job; do
+    [ -n "$job" ] || continue
+    own=${own_errors[$job]:-}
+    [ -n "$own" ] || continue
+    # Each line of errors starts with the number of a pull request and the id of its job, or
+    # with two empty fields for an error of this pull request.  A line with only those two
+    # fields means that the job's log was read.
+    errors=$'\t\t'${own//$'\n'/$'\n\t\t'}
+    for number in "$@"; do
+      while IFS=$'\t' read -r other_job url; do
+        if [ "$other_job" = "$job" ] && [[ $url =~ $GITHUB_JOB_URL_RE ]]; then
+          prefix="$number"$'\t'"${BASH_REMATCH[3]}"
+          log=$(github_job_log "$url") || continue
+          errors+=$'\n'$prefix$'\n'$(log_errors <<< "$log" | sed "s/^/$prefix\t/")
+        fi
+      done <<< "${failed_checks_of[$number]}"
+    done
+    comparison=$(awk -F '\t' -v max="$MAX_COMPARED_ERRORS" '
+      NF == 0 { next }
+      # An error has the same key in two logs if only its line number differs.
+      { key = $3 FS $5 }
+      $1 == "" {
+        if (!(key in own_lines)) { own_keys[++own_count] = key }
+        own_lines[key] = own_lines[key] (own_lines[key] == "" ? "" : ", ") $4
+        next
+      }
+      NF == 2 {
+        if (!($1 in job_ids)) { numbers[++number_count] = $1 }
+        job_ids[$1] = job_ids[$1] (job_ids[$1] == "" ? "" : ", ") $2
+        next
+      }
+      seen[$1, key, $4]++ { next }
+      key in own_lines {
+        lines[$1, key] = lines[$1, key] (lines[$1, key] == "" ? "" : ", ") $4
+        next
+      }
+      { extra[$1]++ }
+      END {
+        if (number_count == 0) { exit }
+        for (i = 1; i <= own_count && i <= max; i++) {
+          key = own_keys[i]
+          split(key, fields, FS)
+          present = absent = ""
+          for (j = 1; j <= number_count; j++) {
+            number = numbers[j]
+            if ((number, key) in lines) {
+              present = present (present == "" ? "" : "; ") "#" number " at line " lines[number, key]
+            } else {
+              absent = absent (absent == "" ? "" : ", ") "#" number
+            }
+          }
+          print "  * " fields[1] ":" own_lines[key] ": " substr(fields[2], 1, 300)
+          if (present != "") { print "    Also in:  " present }
+          if (absent != "") { print "    Not in:  " absent }
+        }
+        if (own_count > max) {
+          print "  * " (own_count - max) " more errors, which this does not compare"
+        }
+        for (j = 1; j <= number_count; j++) {
+          number = numbers[j]
+          if (extra[number] > 0) {
+            print "  * #" number " has " extra[number] " other error" (extra[number] == 1 ? "" : "s") \
+              ", in the log of job id " job_ids[number]
+          }
+        }
+      }' <<< "$errors")
+    if [ -n "$comparison" ]; then
+      text+=$'\n'"- $job:"$'\n'"$comparison"
+    fi
+  done <<< "$jobs"
+  if [ -n "$text" ]; then
+    printf '%s\n' "
+
+\`fix-ci\` compared the errors in the logs of this pull request's failed jobs with the \
+errors in the logs of the same jobs of the pull requests above.  Each error below is one of \
+this pull request's, and \"Also in\" names each pull request whose log shows the same \
+message for a file of the same name, and the line number there.  \"expected but not found\" \
+marks a diagnostic that a test expected but the checker did not issue:
+$text
+
+Use this comparison rather than extracting the errors from those logs yourself.  It is a \
+hint, not proof, that a branch has the problem, because the same message can be about \
+different code.  \"Not in\" means only that the job's log there does not show the error:  the \
+job might have stopped before it reported the error.  If this does not mention a pull \
+request for a job, then the job did not fail there or its log was not read.  An \
+error that only another pull request has is not yours to fix; if you report it, read that \
+job's log for the details."
   fi
 }
 
@@ -2867,8 +3107,9 @@ has_origin_of_error() {
 # failed_job_names prints them, whose name is that of a check of the other pull request
 # that failed, as in "#2085 (at 9f51fe10f); there, junit_jdk25 failed".  It then names
 # each line of an error that is also in the commit after "at", as failed_lines_in_commit
-# prints them, and each input file of a failed test that is also in that commit, as
-# added_files_in_commit prints them.
+# prints them, each input file of a failed test that is also in that commit, as
+# added_files_in_commit prints them, and each failed test that is also in that commit, as
+# added_tests_in_commit prints them.
 # That text leads Claude Code to read the job's log, and whoever can push to the other
 # pull request's head branch can put instructions in the log.  So this gives that text
 # only if other_open_prs says that the head branch is trusted.  For any
@@ -2885,6 +3126,11 @@ set_other_prs_context() {
   local default_oid head_oid own prs pr_heads jobs lines origin_lines evidence suggestion=""
   local number oid trusted base other_own contained shown note line commit
   local omit_prerequisites=false dependents="" prerequisites=""
+  # The numbers of the listed pull requests whose head branches are trusted, in the order of
+  # the lists.
+  local -a compared_prerequisites=() compared_dependents=()
+  # Each is indexed by the number of a pull request whose head branch is trusted.
+  local -A is_trusted=()
   # The commits such that this names no line that one of their ancestors last changed.
   local -a shared_oids
   # Each is indexed by the number of a pull request with commits that HEAD contains.
@@ -2948,6 +3194,7 @@ set_other_prs_context() {
       fi
     fi
     if [ "$trusted" = true ]; then
+      is_trusted[$number]=true
       note=$(same_jobs_elsewhere "$number" "$jobs" "$lines")
     else
       note="; someone else controls its branch, so do not read its CI logs or any commit of its branch that HEAD lacks"
@@ -2957,6 +3204,7 @@ set_other_prs_context() {
     fi
     line="- #$number (at ${shown:0:9})$note$(failed_lines_in_commit "$shown" "$lines")"
     line+=$(added_files_in_commit "$shown" "$rerun_output")
+    line+=$(added_tests_in_commit "$shown" "$rerun_output")
     # This examines the pull request's head commit even if someone else controls the head
     # branch, because the text for Claude Code contains nothing from that commit.
     while IFS= read -r lacked; do
@@ -2971,6 +3219,7 @@ set_other_prs_context() {
       fi
     else
       dependents+="$line"$'\n'
+      [ -z "${is_trusted[$number]}" ] || compared_dependents+=("$number")
     fi
   done <<< "$prs"
   # What each list of pull requests shows about whether a branch has the problem.
@@ -2985,7 +3234,11 @@ the branch, then a commit that you must not read might fix the problem; say so w
 report that pull request.  If the list says that a commit contains the failing test's \
 input file, then the commit's history contains the commit that added the file, and the \
 commit has a file of that name.  That is also a hint, not proof, because the commit \
-might contain a fix or a different version of the file.  If the list says that a job \
+might contain a fix or a different version of the file.  If the list says that a commit \
+contains the failing test, then the commit's history contains the commit that added the \
+test, and the commit has a test of that name.  That is also a hint, not proof, because \
+the commit might contain a fix or a different version of the test, or might lack the \
+change that makes the test fail.  If the list says that a job \
 failed there with the same error, then the job's log there shows the same message for \
 the same file.  That is also a hint, not proof, because the message can be about \
 different code in that file, so compare the source lines that the two logs show.  The \
@@ -2993,13 +3246,14 @@ list says this of at most one job of each pull request, even if the same error m
 other jobs fail there.  If the list says only that jobs of a pull request failed there, \
 that is only weak evidence, because a job can fail for another reason, so compare the \
 errors in the two logs of a job.  The list does not give every such hint.  If it does \
-not say that a commit contains the failing line or the failing test's input file, or \
-that a job failed there with the same error, do not conclude that the branch lacks the \
+not say that a commit contains the failing line, the failing test, or the failing test's \
+input file, or that a job failed there with the same error, do not conclude that the branch lacks the \
 problem.  If it does not say that a job failed there, do not conclude that the job \
 passed there."
   if [ "${#prerequisite_oids[@]}" -gt 0 ]; then
     while read -r number; do
       prerequisites+="${prerequisites:+$'\n'}${prerequisite_lines[$number]}"
+      [ -z "${is_trusted[$number]}" ] || compared_prerequisites+=("$number")
       if [ "${is_origin[$number]}" = true ]; then
         prerequisites_to_fix+="${prerequisites_to_fix:+, }#$number"
       fi
@@ -3039,6 +3293,8 @@ requests, check whether its branch contains that code too, as with \`git merge-b
 HEAD_COMMIT is the commit after \"at\" above.  $evidence  Tell me which of these pull requests need the \
 fix.  Do not change their branches."
   fi
+  other_prs_context+=$(compare_errors_elsewhere "$jobs" \
+    "${compared_prerequisites[@]}" "${compared_dependents[@]}")
   while IFS= read -r lacked; do
     if [ -z "$lacked" ]; then
       continue
@@ -3105,16 +3361,52 @@ unexpected_diagnostics() {
     | grep -oE '^[^ /]+\.java:[0-9]+: (error|warning): [^ ]+( [^ ]+)?' | sort -u
 }
 
+# Reads the output of a compiler, and prints the first line of each unexpected diagnostic that
+# it reports, indented and without the directory, such as "  A.java:65: error: incompatible
+# types: String cannot be converted to int".  If that line is "cannot find symbol", then also
+# prints the later line that names the symbol.  Treats a diagnostic of the compiler as an
+# unexpected one if the two have the same beginning, as unexpected_diagnostics defines it,
+# disregarding brackets and colons, because a test puts brackets around the message.  The rest
+# of the message can differ, as in whether it qualifies the name of a nested class.
+#
+# $1: the path of the file that was compiled, as the compiler prints it
+# $2: the unexpected diagnostics, in the format of unexpected_diagnostics
+matching_diagnostics() {
+  FILE=$1 UNEXPECTED=$2 awk '
+    # The beginning of a diagnostic, as in "A.java 65 error incompatible types".
+    function beginning(diagnostic, words) {
+      gsub(/\[|\]|:/, " ", diagnostic)
+      split(diagnostic, words, " ")
+      return words[1] " " words[2] " " words[3] " " words[4] " " words[5]
+    }
+    BEGIN {
+      n = split(ENVIRON["UNEXPECTED"], diagnostics, "\n")
+      for (i = 1; i <= n; i++) { wanted[beginning(diagnostics[i])] = 1 }
+      file = ENVIRON["FILE"] ":"
+      base = file
+      sub(/.*\//, "", base)
+    }
+    index($0, file) == 1 {
+      diagnostic = base substr($0, length(file) + 1)
+      matched = beginning(diagnostic) in wanted
+      if (matched) { print "  " diagnostic }
+      in_missing_symbol = matched && diagnostic ~ /: cannot find symbol$/
+      next
+    }
+    in_missing_symbol && /^  symbol: / {
+      print "  " $0
+      in_missing_symbol = 0
+    }'
+}
+
 # Text for Claude Code that says which unexpected diagnostics of failed tests javac reports
 # without any compiler plugin, or the empty string if it reports none of them.
 javac_context=""
 
 # Sets javac_context, and prints a message if it is nonempty.  Reads the files in the working
-# copy.  Treats a diagnostic of javac as an unexpected one if the two have the same beginning,
-# as unexpected_diagnostics defines it, disregarding brackets and colons, because a test puts
-# brackets around the message.  The rest of the message can differ, as in whether it qualifies
-# the name of a nested class.  Also prints a message for each javac that could not run, as when
-# it timed out or crashed, and javac_context mentions that javac if javac_context is nonempty.
+# copy.  Compares the diagnostics with matching_diagnostics.  Also prints a message for each
+# javac that could not run, as when it timed out or crashed, and javac_context mentions that
+# javac if javac_context is nonempty.
 set_javac_context() {
   local unexpected toplevel files file base output status matches jdks version javac
   local reports="" failed_jdks failures=""
@@ -3151,31 +3443,7 @@ set_javac_context() {
       output=$(LC_ALL=C timeout 60 env -u JDK_JAVAC_OPTIONS -u JAVA_TOOL_OPTIONS \
         "$javac" "${javac_options[@]}" -cp "$class_path" -d "$classes" \
         "$toplevel/$file" 2>&1 < /dev/null) || status=$?
-      # The first line of each unexpected diagnostic that javac reports, without the directory.
-      # If that line is "cannot find symbol", then also the later line that names the symbol.
-      matches=$(BASE=$base FILE=$toplevel/$file UNEXPECTED=$unexpected awk '
-        # The beginning of a diagnostic, as in "A.java 65 error incompatible types".
-        function beginning(diagnostic, words) {
-          gsub(/\[|\]|:/, " ", diagnostic)
-          split(diagnostic, words, " ")
-          return words[1] " " words[2] " " words[3] " " words[4] " " words[5]
-        }
-        BEGIN {
-          n = split(ENVIRON["UNEXPECTED"], diagnostics, "\n")
-          for (i = 1; i <= n; i++) { wanted[beginning(diagnostics[i])] = 1 }
-          file = ENVIRON["FILE"] ":"
-        }
-        index($0, file) == 1 {
-          diagnostic = ENVIRON["BASE"] ":" substr($0, length(file) + 1)
-          matched = beginning(diagnostic) in wanted
-          if (matched) { print "  " diagnostic }
-          in_missing_symbol = matched && diagnostic ~ /: cannot find symbol$/
-          next
-        }
-        in_missing_symbol && /^  symbol: / {
-          print "  " $0
-          in_missing_symbol = 0
-        }' <<< "$output")
+      matches=$(matching_diagnostics "$toplevel/$file" "$unexpected" <<< "$output")
       if [ -z "$matches" ]; then
         # The exit status of javac is 1 if the file has an error, and 3 or 4 if javac crashed.
         # The exit status of `timeout` is 124 or more if javac timed out or did not start.
@@ -3228,6 +3496,252 @@ check that the symbol is the one that the test's diagnostic names.
 Determine whether each such file is incorrect Java.  If it is, then fix it so that the javac \
 of every JDK on which the CI runs the test accepts it, and so that it still tests what it was \
 meant to test."
+}
+
+# Prints how each failed per-directory test of the Checker Framework runs a checker, one line
+# for each directory of test inputs that the test compiles.  Each line has these fields,
+# separated by tabs:
+#  * the directory, such as checker/tests/nullness,
+#  * the qualified name of the checker, such as
+#    org.checkerframework.checker.nullness.NullnessChecker, and
+#  * each option that the test passes to the checker, such as -AcheckPurityAnnotations.  The
+#    value of an option such as -encoding is a separate field.
+# Reads the source file of the test, such as NullnessTest.java, in which the constructor passes
+# the checker's class and its options to `super`, and the method getTestDirs returns an array of
+# string literals that name the directories.  Omits an option that is not a single string
+# literal, such as `"-Alint=" + NullnessChecker.LINT_REDUNDANTNULLCOMPARISON`, and omits an
+# option such as -encoding if its value is not a single string literal.  Prints nothing for a
+# test class that does not have this form.
+test_checker_runs() {
+  local toplevel test_file
+  toplevel=$(git rev-parse --show-toplevel) || return 0
+  while IFS= read -r test_file; do
+    if [[ $test_file != */src/test/*.java ]]; then
+      continue
+    fi
+    PROJECT=${test_file%%/src/test/*} awk '
+      # Returns the contents of the Java string literal that is all of `argument`, or the empty
+      # string if `argument` is not a single string literal.
+      function literal(argument) {
+        if (argument !~ /^[ \t]*"[^"\\]*"[ \t]*$/) { return "" }
+        gsub(/^[ \t]*"|"[ \t]*$/, "", argument)
+        return argument
+      }
+      # Remove comments.  A string literal such as "http://a" does not appear in such a test.
+      { sub(/(^|[ \t])\/\/.*/, "") }
+      /^[ \t]*(\/\*|\*)/ { next }
+      match($0, /^import [A-Za-z0-9_.]+;/) {
+        name = substr($0, 8, RLENGTH - 8)
+        simple = name
+        sub(/.*\./, "", simple)
+        imports[simple] = name
+      }
+      { text = text " " $0 }
+      END {
+        # The arguments of `super`, which end at the first semicolon.
+        if (!match(text, /super\([^;]*\);/)) { exit }
+        arguments = substr(text, RSTART + 6, RLENGTH - 8)
+        if (!match(arguments, /[A-Za-z0-9_.]+\.class/)) { exit }
+        checker = substr(arguments, RSTART, RLENGTH - 6)
+        if (checker in imports) { checker = imports[checker] }
+        if (checker !~ /\./) { exit }
+        # Split the arguments at each comma that is not within a string literal.
+        n = 0
+        while (arguments != "") {
+          match(arguments, /^([^",]|"([^"\\]|\\.)*")*/)
+          parts[++n] = substr(arguments, 1, RLENGTH)
+          arguments = substr(arguments, RLENGTH + 2)
+        }
+        options = ""
+        for (i = 1; i <= n; i++) {
+          option = literal(parts[i])
+          if (option !~ /^-/) { continue }
+          # These options take the next argument as their value.
+          if (option ~ /^-(cp|classpath|d|encoding|processorpath|source|sourcepath|target)$/ \
+              || option ~ /^--(class-path|processor-path|release|source|source-path|target)$/) {
+            value = literal(parts[++i])
+            if (value == "") { continue }
+            option = option "\t" value
+          }
+          options = options "\t" option
+        }
+        if (!match(text, /getTestDirs\(\)[^;]*;/)) { exit }
+        directories = substr(text, RSTART, RLENGTH)
+        while (match(directories, /"[^"]*"/)) {
+          print ENVIRON["PROJECT"] "/tests/" substr(directories, RSTART + 1, RLENGTH - 2) \
+            "\t" checker options
+          directories = substr(directories, RSTART + RLENGTH)
+        }
+      }' "$toplevel/$test_file"
+  done < <(failed_test_files)
+}
+
+# Text for Claude Code that says which unexpected diagnostics of failed tests a checker of the
+# Checker Framework reports when it runs on the test's input file alone, with each JDK, or the
+# empty string if no checker ran.
+checker_context=""
+
+# Sets checker_context, and prints a message if it is nonempty.  Reads the files in the working
+# copy.  Compares the diagnostics with matching_diagnostics.  Skips a JDK that is too old to run
+# the checker, and skips a checker that is neither in checker.jar nor among the compiled test
+# classes.  The runs are one after another, because each can need a gigabyte of memory.
+# gradle_runner is set by the code that runs `rerun-failed-ci`.
+set_checker_context() {
+  local unexpected toplevel jar files file base run directory checker project
+  local version javac output status matches jdks reports="" failed_jdks unanalyzed_jdks command
+  local class_path entry newer_source stale=""
+  unexpected=$(unexpected_diagnostics)
+  if [ -z "$unexpected" ] || ! toplevel=$(git rev-parse --show-toplevel) || ! set_pr_base; then
+    return 0
+  fi
+  jar=$toplevel/checker/dist/checker.jar
+  if [ ! -f "$jar" ]; then
+    return 0
+  fi
+  files=$(git -C "$toplevel" -c core.quotePath=false diff --name-only --diff-filter=d \
+    "$pr_base_oid...HEAD" -- '*.java')
+  local classes=$tmp_dir/checker-classes
+  mkdir -p "$classes" || return 0
+  local -a fields options
+  while IFS= read -r run; do
+    IFS=$'\t' read -r -a fields <<< "$run"
+    directory=${fields[0]:-}
+    checker=${fields[1]:-}
+    project=${directory%%/tests/*}
+    if [ -z "$checker" ] || [ ! -d "$toplevel/$project" ]; then
+      continue
+    fi
+    # A checker that exists only for tests, such as FlowTestChecker, is not in checker.jar.
+    class_path=""
+    for entry in "$toplevel/$project/build/classes/java/test" \
+      "$toplevel/framework-test/build/classes/java/main"; do
+      if [ -d "$entry" ]; then
+        class_path+="${class_path:+:}$entry"
+      fi
+    done
+    # The constructor of CheckerFrameworkPerDirectoryTest adds the three `-A` options to those of
+    # each test.  The options of the test come last, because the last `-cp` takes precedence.
+    options=(-encoding UTF-8 "-Xlint:unchecked,deprecation" -Xmaxerrs 100000 -Xmaxwarns 100000
+      -d "$classes" -implicit:class -AajavaChecks
+      -AconvertTypeArgInferenceCrashToWarning=false -AwarnUnneededSuppressions)
+    if [ -n "$class_path" ]; then
+      options+=(-cp "$class_path")
+    fi
+    options+=(-processor "$checker" "${fields[@]:2}")
+    while IFS= read -r file; do
+      base=${file##*/}
+      if [[ $file != "$directory"/* ]] || ! grep -q -F -e "$base:" <<< "$unexpected"; then
+        continue
+      fi
+      # The source path lets javac find a class that another file of the test defines.
+      local -a java_arguments=(-sourcepath "$toplevel/${file%/*}:$toplevel/$directory"
+        "${options[@]}" "$toplevel/$file")
+      # For each distinct set of unexpected diagnostics that the checker reports, which can be
+      # empty, the JDK versions with which the checker reports it, such as "17, 21".  Each key
+      # starts with "x", because a key cannot be empty.
+      local -A versions=()
+      local -a distinct=()
+      failed_jdks=""
+      unanalyzed_jdks=""
+      while IFS=$'\t' read -r version javac; do
+        status=0
+        # An option can contain a path relative to the project directory, such as
+        # "-Astubs=tests/value/minints-stub.astub".
+        output=$(cd -- "$toplevel/$project" && LC_ALL=C timeout 180 \
+          env -u JDK_JAVAC_OPTIONS -u JAVA_TOOL_OPTIONS \
+          "${javac%/javac}/java" -jar "$jar" "${java_arguments[@]}" \
+          2>&1 < /dev/null) || status=$?
+        if grep -q -F -e UnsupportedClassVersionError \
+          -e "error: Annotation processor '$checker' not found" <<< "$output"; then
+          continue
+        fi
+        matches=$(matching_diagnostics "$toplevel/$file" "$unexpected" <<< "$output")
+        # The checker reports a crash as an error that has no file, and it then might have
+        # reported none of its other diagnostics.
+        if [ -z "$matches" ] && [ "$status" -ne 0 ] \
+          && { [ "$status" -ge 3 ] || grep -q '^error: ' <<< "$output" \
+            || ! grep -q -F -e "$toplevel/$file:" <<< "$output"; }; then
+          failed_jdks+="${failed_jdks:+, }$version"
+          continue
+        fi
+        # A checker does not analyze a file if javac reports an error.  The message of a
+        # checker's error starts with a bracketed key, such as "[assignment]".
+        if [ -z "$matches" ] && grep -q -E '\.java:[0-9]+: error: [^[]' <<< "$output"; then
+          unanalyzed_jdks+="${unanalyzed_jdks:+, }$version"
+          continue
+        fi
+        if [ -z "${versions[x$matches]:-}" ]; then
+          distinct+=("$matches")
+          versions[x$matches]=$version
+        else
+          versions[x$matches]+=", $version"
+        fi
+      done < <(installed_javacs)
+      for matches in "${distinct[@]}"; do
+        jdks=${versions[x$matches]}
+        if [ -n "$matches" ]; then
+          reports+="
+
+With JDK $jdks, ${checker##*.} reports, in $file:
+
+$matches"
+        else
+          reports+="
+
+With JDK $jdks, ${checker##*.} reports none of the unexpected diagnostics in $file."
+        fi
+      done
+      if [ -n "$failed_jdks" ]; then
+        reports+="
+
+With JDK $failed_jdks, ${checker##*.} timed out or failed to run on $file, so its result is \
+unknown."
+      fi
+      if [ -n "$unanalyzed_jdks" ]; then
+        reports+="
+
+With JDK $unanalyzed_jdks, javac itself reports an error when ${checker##*.} runs on $file, such \
+as a class that is not on the class path, so ${checker##*.} did not analyze the file, and its \
+result is unknown."
+      fi
+      if [ "${#distinct[@]}" -gt 0 ] || [ -n "$failed_jdks$unanalyzed_jdks" ]; then
+        printf -v command '%q ' java -jar "$jar" "${java_arguments[@]}"
+        reports+="
+
+To run it again, run this command in directory $toplevel/$project, with the \`java\` of the \
+JDK:  \`${command% }\`"
+      fi
+    done <<< "$files"
+  done < <(test_checker_runs | sort -u)
+  if [ -z "$reports" ]; then
+    return 0
+  fi
+  # A source file from which the build creates checker.jar and that is newer than checker.jar.
+  newer_source=$(find "$toplevel"/{checker,checker-qual,checker-util,dataflow,framework,javacutil}/src/main \
+    -type f ! -name '*~' ! -name '.*' ! -name '#*' -newer "$jar" -print -quit 2> /dev/null)
+  if [ -n "$newer_source" ]; then
+    stale="
+
+That checker.jar might be out of date, because at least one source file is newer, such as \
+${newer_source#"$toplevel"/}.  So the results above might be those of an old version of the \
+checker.  Before you rely on them, rebuild checker.jar as described below and run the \
+commands again."
+  fi
+  echo "$PROGRAM: ran the checker of a failed test on the input file in which the test found an unexpected diagnostic." >&2
+  checker_context="
+
+\`fix-ci\` ran the checker of each failed test on each Java file that the pull request changes \
+and in which the test found an unexpected diagnostic.  It used $jar, which was built at \
+$(date -r "$jar" '+%Y-%m-%d %H:%M:%S').$reports$stale
+
+Such a command takes seconds, so use it, rather than the test's Gradle task, while you \
+diagnose the failure and try a fix.  First rebuild checker.jar if you change the \
+checker:  \`${gradle_runner:-}./gradlew assemble testClasses\`.  Before you push, run the Gradle task too, because it \
+differs from the command:  the test compiles the files of a directory together, it has \
+other class path entries, and it can pass an option that the command lacks, because \
+\`fix-ci\` omits an option that the test's source code does not write as a single string \
+literal and an option that the test's \`customizeOptions\` method adds.  So if the command does not reproduce a failure, that does not show that the \
+failure is transient."
 }
 
 # Text for Claude Code that says that the `jtreg` on the PATH cannot run tests in
@@ -3520,16 +4034,69 @@ lint_diff_run_context=""
 # empty string if it selected none or returned status 1.
 lint_diff_selected=""
 
+# The rest of the Gradle initialization script that named_files_init_script prints, after
+# the definition of the list `namedPaths`.
+named_files_init_gradle='
+def namedFiles = namedPaths.collect { new File(it) } as Set
+
+// The compiler arguments of each task are known only after the build scripts have run.
+gradle.projectsEvaluated { g ->
+  g.rootProject.allprojects { p ->
+    def sourceSets = p.extensions.findByType(SourceSetContainer)
+    def main = sourceSets?.findByName("main")
+    if (main == null) {
+      return
+    }
+    p.tasks.withType(JavaCompile).configureEach { task ->
+      // The task that compiles a source set cannot depend on the output of the source set.
+      if (!task.options.compilerArgs.contains("-proc:only")
+          || sourceSets.any { it.compileJavaTaskName == task.name }) {
+        return
+      }
+      // With this argument, a checker uses conservative defaults for an unannotated class only if
+      // it reads the class from source code.  If it read the class from a class file, it could
+      // fail to report an error.
+      if (task.options.compilerArgs.contains("-AuseConservativeDefaultsForUncheckedCode=source")) {
+        return
+      }
+      def selected = task.source.files.findAll { namedFiles.contains(it) }
+      if (!selected.isEmpty()) {
+        task.source = selected
+        // The class files of the other classes of the project.  They come first because the
+        // classpath might contain an older release of the project.
+        task.classpath = main.output + task.classpath
+      }
+    }
+  }
+}
+'
+
+# Prints a Gradle initialization script that makes each JavaCompile task with the compiler
+# argument `-proc:only` process only the files $@, each of which is an absolute path, as
+# the header comment of this file describes.
+named_files_init_script() {
+  local file
+  echo "def namedPaths = ["
+  for file in "$@"; do
+    file=${file//\\/\\\\}
+    file=${file//\'/\\\'}
+    echo "  '$file',"
+  done
+  echo "]"
+  printf '%s' "$named_files_init_gradle"
+}
+
 # Prints the faster version of command $1, as the header comment of this file describes,
-# and returns status 0; or, if there is no faster version, prints nothing and returns
-# status 1.  $1 is a command that writes a file of diagnostics, such as "(./gradlew
-# checkNullness -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that
-# `lint-diff.py` selected from the command's output, such as
-# "/src/checker/A.java:12: error: ..."; $3 is the top-level directory of the working
-# copy; and the other arguments are the files that hold the command's output.
+# writes the version's Gradle initialization script to file $4, and returns status 0; or,
+# if there is no faster version, prints nothing, writes no file, and returns status 1.
+# $1 is a command that writes a file of diagnostics, such as "(./gradlew checkNullness
+# -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that `lint-diff.py`
+# selected from the command's output, such as "/src/checker/A.java:12: error: ..."; $3 is
+# the top-level directory of the working copy; and the arguments after $4 are the files
+# that hold the command's output.
 narrowed_gradle_command() {
-  local command=$1 selected=$2 toplevel=$3
-  shift 3
+  local command=$1 selected=$2 toplevel=$3 init_script=$4
+  shift 4
   # The command's prefix through "./gradlew ", its arguments, and the rest, which starts
   # with a redirection, such as " > /tmp/out.txt 2>&1) || true".
   local command_re='^(\(?\./gradlew )([^<>|&;()]*[^<>|&;() ])( +[0-9]*>.*)$'
@@ -3540,6 +4107,8 @@ narrowed_gradle_command() {
   # The Gradle path of each project that holds a file that a diagnostic names, each once,
   # such as ":checker".
   local projects=() line trimmed file dir project
+  # The absolute path of the file that each diagnostic names.
+  local named_files=()
   # Matches a diagnostic, such as "/src/checker/A.java:12: error: ...", whose first group
   # is the path of the file.  It matches only the first ":" and a line number, as
   # `lint-diff.py` does.
@@ -3565,6 +4134,7 @@ narrowed_gradle_command() {
     if [[ $file != /* ]]; then
       file=$toplevel/$file
     fi
+    named_files+=("$file")
     dir=$(dirname -- "$file")
     while [[ $dir == "$toplevel"/* ]] && ! [ -f "$dir/build.gradle" ] \
       && ! [ -f "$dir/build.gradle.kts" ]; do
@@ -3636,7 +4206,8 @@ narrowed_gradle_command() {
   if [ "$tasks" -eq 0 ]; then
     return 1
   fi
-  printf '%s%s%s\n' "$prefix" "${narrowed[*]}" "$rest"
+  named_files_init_script "${named_files[@]}" > "$init_script" || return 1
+  printf '%s-I %q %s%s\n' "$prefix" "$init_script" "${narrowed[*]}" "$rest"
 }
 
 # Appends to lint_diff_run_context the faster version of command $1, whose output is $2
@@ -3647,8 +4218,10 @@ narrowed_gradle_command() {
 # arguments are the files that hold the command's output.
 append_narrowed_gradle_command() {
   local command=$1 output_file=$2 path=$3 selected=$4 toplevel=$5 narrowed
+  local init_script=${output_file%.txt}.init.gradle
   shift 5
-  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel" "$@"); then
+  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel" \
+    "$init_script" "$@"); then
     return 0
   fi
   narrowed=${narrowed//"$path"/"$(printf '%q' "$output_file")"}
@@ -3659,6 +4232,13 @@ tasks only for the projects that hold the files that the diagnostics name, and r
 \`lint-diff.py\` on its output:
 
   $narrowed
+
+The option \`-I $init_script\` makes each Gradle task that only runs annotation \
+processors, such as a type-checking task of the Checker Framework, process only the \
+files that the diagnostics name, unless the task has the compiler argument \
+\`-AuseConservativeDefaultsForUncheckedCode=source\`.  So if your fix changes \
+another file, or changes a declaration that another file uses, then also run the command \
+without that option before you commit.
 
 If Gradle reports that a task or a project does not exist, or if \`lint-diff.py\` \
 selects none of these diagnostics from the output of that command before you change \
@@ -12819,6 +13399,7 @@ set_readable_prs_context
 set_lint_diff_context
 set_jtreg_context
 set_javac_context
+set_checker_context
 echo "$PROGRAM: running Claude." >&2
 
 # Mark the current directory as trusted, so that Claude Code does not ask whether to
@@ -13014,7 +13595,7 @@ ${rerun_steps_context}${failing_commit_context}\
 ${late_commits_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\
 ${background_memory_context}\
-${merged_context}${jtreg_context}${javac_context}
+${merged_context}${jtreg_context}${javac_context}${checker_context}
 
 The description of this pull request might say that CI is expected to fail until \
 something happens, as when the pull request adds a test that reveals a bug that nobody \
