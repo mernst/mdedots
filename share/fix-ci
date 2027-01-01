@@ -1107,6 +1107,14 @@
 # file, such as a task that documents the sources of several projects, so the message to
 # Claude Code says what to do then.
 #
+# The faster version also has the option "-I INIT_SCRIPT", where INIT_SCRIPT is a Gradle
+# initialization script in the temporary directory that makes each task that only runs
+# annotation processors (a JavaCompile task with the compiler argument `-proc:only`, such
+# as the Checker Framework's `checkNullness`) process only the files that the selected
+# diagnostics name, and read every other class of the project from its class file.  The
+# initialization script does not affect any other task, nor a task whose sources include
+# none of those files.
+#
 # A pull request often fails because a checker of the Checker Framework reports an
 # annotation as redundant, as in "Foo.java:12: warning: [nullness:redundant.anno]
 # Annotation @UnknownInitialization @Nullable ExpressionTree is redundant: it's the same
@@ -3478,15 +3486,60 @@ lint_diff_run_context=""
 # empty string if it selected none or returned status 1.
 lint_diff_selected=""
 
+# The rest of the Gradle initialization script that named_files_init_script prints, after
+# the definition of the list `namedPaths`.
+named_files_init_gradle='
+def namedFiles = namedPaths.collect { new File(it) } as Set
+
+// The compiler arguments of each task are known only after the build scripts have run.
+gradle.projectsEvaluated { g ->
+  g.rootProject.allprojects { p ->
+    def sourceSets = p.extensions.findByType(SourceSetContainer)
+    def main = sourceSets?.findByName("main")
+    if (main == null) {
+      return
+    }
+    p.tasks.withType(JavaCompile).configureEach { task ->
+      // The task that compiles a source set cannot depend on the output of the source set.
+      if (!task.options.compilerArgs.contains("-proc:only")
+          || sourceSets.any { it.compileJavaTaskName == task.name }) {
+        return
+      }
+      def selected = task.source.files.findAll { namedFiles.contains(it) }
+      if (!selected.isEmpty()) {
+        task.source = selected
+        // The class files of the other classes of the project.
+        task.classpath += main.output
+      }
+    }
+  }
+}
+'
+
+# Prints a Gradle initialization script that makes each JavaCompile task with the compiler
+# argument `-proc:only` process only the files $@, each of which is an absolute path, as
+# the header comment of this file describes.
+named_files_init_script() {
+  local file
+  echo "def namedPaths = ["
+  for file in "$@"; do
+    file=${file//\\/\\\\}
+    file=${file//\'/\\\'}
+    echo "  '$file',"
+  done
+  echo "]"
+  printf '%s' "$named_files_init_gradle"
+}
+
 # Prints the faster version of command $1, as the header comment of this file describes,
-# and returns status 0; or, if there is no faster version, prints nothing and returns
-# status 1.  $1 is a command that writes a file of diagnostics, such as "(./gradlew
-# checkNullness -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that
-# `lint-diff.py` selected from the command's output, such as
-# "/src/checker/A.java:12: error: ..."; and $3 is the top-level directory of the working
-# copy.
+# writes the version's Gradle initialization script to file $4, and returns status 0; or,
+# if there is no faster version, prints nothing, writes no file, and returns status 1.
+# $1 is a command that writes a file of diagnostics, such as "(./gradlew checkNullness
+# -PnullnessAll > /tmp/out.txt 2>&1) || true"; $2 is the lines that `lint-diff.py`
+# selected from the command's output, such as "/src/checker/A.java:12: error: ..."; and
+# $3 is the top-level directory of the working copy.
 narrowed_gradle_command() {
-  local command=$1 selected=$2 toplevel=$3
+  local command=$1 selected=$2 toplevel=$3 init_script=$4
   # The command's prefix through "./gradlew ", its arguments, and the rest, which starts
   # with a redirection, such as " > /tmp/out.txt 2>&1) || true".
   local command_re='^(\(?\./gradlew )([^<>|&;()]*[^<>|&;() ])( +[0-9]*>.*)$'
@@ -3497,6 +3550,8 @@ narrowed_gradle_command() {
   # The Gradle path of each project that holds a file that a diagnostic names, each once,
   # such as ":checker".
   local projects=() line trimmed file dir project
+  # The absolute path of the file that each diagnostic names.
+  local named_files=()
   # Matches a diagnostic, such as "/src/checker/A.java:12: error: ...", whose first group
   # is the path of the file.  It matches only the first ":" and a line number, as
   # `lint-diff.py` does.
@@ -3522,6 +3577,7 @@ narrowed_gradle_command() {
     if [[ $file != /* ]]; then
       file=$toplevel/$file
     fi
+    named_files+=("$file")
     dir=$(dirname -- "$file")
     while [[ $dir == "$toplevel"/* ]] && ! [ -f "$dir/build.gradle" ] \
       && ! [ -f "$dir/build.gradle.kts" ]; do
@@ -3567,7 +3623,8 @@ narrowed_gradle_command() {
   if [ "$tasks" -eq 0 ]; then
     return 1
   fi
-  printf '%s%s%s\n' "$prefix" "${narrowed[*]}" "$rest"
+  named_files_init_script "${named_files[@]}" > "$init_script" || return 1
+  printf '%s-I %q %s%s\n' "$prefix" "$init_script" "${narrowed[*]}" "$rest"
 }
 
 # Appends to lint_diff_run_context the faster version of command $1, whose output is $2
@@ -3577,7 +3634,8 @@ narrowed_gradle_command() {
 # command's output; and $5 is the top-level directory of the working copy.
 append_narrowed_gradle_command() {
   local command=$1 output_file=$2 path=$3 selected=$4 toplevel=$5 narrowed
-  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel"); then
+  local init_script=${output_file%.txt}.init.gradle
+  if ! narrowed=$(narrowed_gradle_command "$command" "$selected" "$toplevel" "$init_script"); then
     return 0
   fi
   narrowed=${narrowed//"$path"/"$(printf '%q' "$output_file")"}
@@ -3588,6 +3646,12 @@ tasks only for the projects that hold the files that the diagnostics name, and r
 \`lint-diff.py\` on its output:
 
   $narrowed
+
+The option \`-I $init_script\` makes each Gradle task that only runs annotation \
+processors, such as a type-checking task of the Checker Framework, process only the \
+files that the diagnostics name.  So if your fix changes another file, or changes a \
+declaration that another file uses, then also run the command without that option before \
+you commit.
 
 If Gradle reports that a task or a project does not exist, or if \`lint-diff.py\` \
 selects none of these diagnostics from the output of that command before you change \

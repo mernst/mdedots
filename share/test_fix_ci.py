@@ -3238,6 +3238,67 @@ class GradleFailedBeforeTaskTest(unittest.TestCase):
         self.assertEqual(lines[-1], diagnostic)
 
 
+class NarrowedGradleCommandTest(unittest.TestCase):
+    """Tests of narrowed_gradle_command, which makes a faster version of a command."""
+
+    COMMAND = "(./gradlew checkNullness -PnullnessAll > /tmp/w.txt 2>&1) || true"
+    """A command that writes a file of diagnostics."""
+
+    def narrowed(self, command: str, files: Sequence[str]) -> tuple[list[str], str | None]:
+        """Return the output of narrowed_gradle_command for a working copy with project "a/b".
+
+        Args:
+            command: a command that writes a file of diagnostics
+            files: the path, relative to the working copy, of the file that each selected
+                diagnostic names
+
+        Returns:
+            the lines that narrowed_gradle_command prints, in which "TOP" replaces the working
+            copy's directory, and the initialization script, with the same replacement, or None if
+            narrowed_gradle_command writes none
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            top = Path(directory)
+            write_files(top, {"a/b/build.gradle": ""})
+            init_script = top / "x.init.gradle"
+            selected = "".join(f"{top}/{file}:3: error: [k] bad\n    code\n" for file in files)
+            program = shell_assignment("named_files_init_gradle")
+            program += function_definition("named_files_init_script")
+            program += function_definition("narrowed_gradle_command")
+            program += 'narrowed_gradle_command "$@" || true'
+            lines = run_bash(program, command, selected, directory, str(init_script))
+            script = init_script.read_text(encoding="utf-8") if init_script.exists() else None
+            return (
+                [line.replace(directory, "TOP") for line in lines],
+                script and script.replace(directory, "TOP"),
+            )
+
+    def test_named_files(self):
+        """The command runs the project's task with a script that lists the named files."""
+        lines, script = self.narrowed(self.COMMAND, ["a/b/src/A.java", "a/b/src/it's.java"])
+        self.assertEqual(
+            lines,
+            [self.COMMAND.replace("checkNullness", "-I TOP/x.init.gradle :a:b:checkNullness")],
+        )
+        assert script is not None
+        self.assertTrue(
+            script.startswith(
+                "def namedPaths = [\n  'TOP/a/b/src/A.java',\n  'TOP/a/b/src/it\\'s.java',\n]"
+            ),
+            script,
+        )
+
+    def test_no_faster_version(self):
+        """narrowed_gradle_command writes no script if it prints no command."""
+        for command, file in (
+            (self.COMMAND, "src/A.java"),
+            ("(./gradlew :a:b:checkNullness > /tmp/w.txt 2>&1) || true", "a/b/src/A.java"),
+            ("make check > /tmp/w.txt", "a/b/src/A.java"),
+        ):
+            with self.subTest(command=command, file=file):
+                self.assertEqual(self.narrowed(command, [file]), ([], None))
+
+
 class LintDiffScriptTest(unittest.TestCase):
     """Tests of the script that rerun_failed_steps runs if only `ci-lint-diff` reported an error."""
 
