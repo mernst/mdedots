@@ -3375,6 +3375,25 @@ class LintDiffScriptTest(unittest.TestCase):
         self.assertNotIn("Gradle failed before", output)
 
 
+class AppendNarrowedGradleCommandTest(unittest.TestCase):
+    """Tests of append_narrowed_gradle_command, which describes a faster version of a command."""
+
+    def test_gradle_can_fail_after_fix(self):
+        """The text says to judge a fix by the output of `lint-diff.py`, not by Gradle's result."""
+        command = "(./gradlew :a:checkNullness > /tmp/w.txt 2>&1) || true"
+        # This stub makes the test independent of how fix-ci makes the faster version.
+        program = "narrowed_gradle_command() { printf '%s\\n' \"$1\"; }\n"
+        program += function_definition("append_narrowed_gradle_command")
+        program += 'lint_diff_run_context=""\nappend_narrowed_gradle_command "$@"\n'
+        program += "printf '%s' \"$lint_diff_run_context\""
+        selected = "/repo/a/A.java:3: error: [k] bad"
+        lines = run_bash(program, command, "/tmp/new.txt", "/tmp/w.txt", selected, "/repo")
+        self.assertIn("  (./gradlew :a:checkNullness > /tmp/new.txt 2>&1) || true", lines)
+        context = "\n".join(lines)
+        self.assertIn('After a correct fix, Gradle can still print "BUILD FAILED"', context)
+        self.assertIn("judge the fix by whether `lint-diff.py` selects any diagnostic", context)
+
+
 class GradleCommandTest(unittest.TestCase):
     """Tests of gradle_command."""
 
