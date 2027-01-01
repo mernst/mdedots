@@ -5258,22 +5258,38 @@ class UpstreamMergeTest(unittest.TestCase):
 
 
 class SiblingsWorktreeTest(unittest.TestCase):
-    """Tests of rerunning a failed step beside the working copies of the companions.
+    """Tests of rerunning a failed step beside what CI clones for each companion.
 
     The script of the failed step succeeds only if ../lib/version contains "new".  The directory
-    beside the repository contains "old", and the companion's working copy contains "new".
+    beside the repository contains "old", and the companion's pushed branch contains "new".
     """
 
     REPORT = "  build: not transient; error: src/A.java:12: error: cannot find symbol\n"
     """The output of `rerun-failed-ci`."""
 
-    def rerun(self, lib: str = "old", companion: str = "new", setup: str = "") -> tuple[int, str]:
+    STEP: ClassVar[dict[str, str]] = {
+        "job": "build",
+        "url": "https://github.com/ORG/REPO/actions/runs/1/job/2",
+        "step": "Run sh ./test.sh",
+        "shell": "bash -e {0}",
+        "script": "sh ./test.sh",
+    }
+    """The failed step."""
+
+    def rerun(
+        self,
+        lib: str = "old",
+        companion: str = "new",
+        setup: str = "",
+        scripts: Sequence[str] = ("sh ./test.sh",),
+    ) -> tuple[int, str]:
         """Run rerun_failed_steps in a repository that has a companion.
 
         Args:
             lib: the contents of ../lib/version
-            companion: the contents of the file version in the companion's working copy
-            setup: shell commands to run after those that set companion_directories
+            companion: the contents of the file version in the companion's pushed branch
+            setup: shell commands to run after those that set companions
+            scripts: the scripts of the failed steps
 
         Returns:
             the exit status, which is 0 if the function exits because the script succeeded and 9
@@ -5283,43 +5299,48 @@ class SiblingsWorktreeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory).resolve()
             toplevel = directory / "repo"
+            working_copy = directory / "lib-fork-me"
             write_files(toplevel, {"test.sh": "pwd; grep new ../lib/version"})
             write_files(directory / "lib", {"version": lib})
-            write_files(directory / "lib-fork-me", {"version": companion})
-            for repository in (toplevel, directory / "lib-fork-me"):
-                for args in (
-                    ("init", "-q"),
-                    ("add", "-A"),
-                    ("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qmA"),
-                ):
-                    subprocess.run(
-                        ["git", *args],
-                        check=True,
-                        cwd=repository,
-                        env=environment_for_other_repository(),
-                        timeout=30,
-                    )
-            step = {
-                "job": "build",
-                "url": "https://github.com/ORG/REPO/actions/runs/1/job/2",
-                "step": "Run sh ./test.sh",
-                "shell": "bash -e {0}",
-                "script": "sh ./test.sh",
-            }
+            write_files(working_copy, {"version": companion})
+            commit = ("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qmA")
+            for cwd, args in (
+                (toplevel, ("init", "-q")),
+                (toplevel, ("add", "-A")),
+                (toplevel, commit),
+                (working_copy, ("init", "-q", "-b", "feature")),
+                (working_copy, ("add", "-A")),
+                (working_copy, commit),
+                (directory, ("clone", "-q", "--bare", "lib-fork-me", "lib-remote")),
+                (working_copy, ("remote", "add", "origin", str(directory / "lib-remote"))),
+            ):
+                subprocess.run(
+                    ["git", *args],
+                    check=True,
+                    cwd=cwd,
+                    env=environment_for_other_repository(),
+                    timeout=30,
+                )
+            steps = [self.STEP | {"script": script} for script in scripts]
             setup = (
                 """
-                companion_directories=("lib"$'\\t'"$tmp_dir/lib-fork-me")
+                companions=("me/lib"$'\\t'"feature"$'\\t'"$tmp_dir/lib-fork-me"$'\\t'"origin")
                 check_removed() {
                   remove_siblings_directory
                   ls -d "$tmp_dir"/fix-ci-siblings-*
                   cat "$tmp_dir/lib-fork-me/version"
                   git worktree list | wc -l
+                  git -C "$tmp_dir/lib-fork-me" worktree list | wc -l
                 }
                 trap check_removed EXIT
+                commit_in_companion() {
+                  git -C "$tmp_dir/lib-fork-me" -c user.name=T -c user.email=t@example.com \\
+                    commit -qam B
+                }
                 """
                 + setup
             )
-            return run_rerun_failed_steps(directory, toplevel, [step], self.REPORT, setup)
+            return run_rerun_failed_steps(directory, toplevel, steps, self.REPORT, setup)
 
     def test_companion(self) -> None:
         """The script uses the companion, not the directory beside the working copy."""
@@ -5329,27 +5350,114 @@ class SiblingsWorktreeTest(unittest.TestCase):
         status, output = self.rerun(lib="new", companion="old")
         self.assertEqual(status, 9, output)
         self.assertRegex(
-            output, r"`/.*/fix-ci-siblings-\w+/lib` is a symbolic link to /.*/lib-fork-me"
+            output,
+            r"`/.*/fix-ci-siblings-\w+/lib` is a temporary worktree of /.*/lib-fork-me at commit",
         )
         self.assertNotIn("in the top-level directory of the working copy", output)
 
+    def test_pushed_commit(self) -> None:
+        """The script uses the companion's pushed commit, not the files of its working copy."""
+        change = 'echo old > "$tmp_dir/lib-fork-me/version"\n'
+        same_directory = (
+            'rm -r "$tmp_dir/lib"; ln -s "$tmp_dir/lib-fork-me" "$tmp_dir/lib"\n' + change
+        )
+        for setup in (
+            change,
+            change + "commit_in_companion",
+            same_directory,
+            same_directory + "commit_in_companion",
+        ):
+            with self.subTest(setup=setup):
+                status, output = self.rerun(setup=setup)
+                self.assertEqual(status, 0, output)
+                self.assertRegex(output, r"(?m)^/.*/fix-ci-siblings-\w+/repo$")
+
+    def test_fetched_commit(self) -> None:
+        """The companion's pushed commit is fetched if its working copy lacks it."""
+        setup = """
+            companion=$tmp_dir/lib-fork-me
+            echo newer > "$companion/version"
+            commit_in_companion
+            git -C "$companion" push -q origin feature
+            git -C "$companion" reset -q --hard HEAD~
+            git -C "$companion" update-ref -d refs/remotes/origin/feature
+            git -C "$companion" reflog expire --expire=now --all
+            git -C "$companion" gc -q --prune=now
+            """
+        status, output = self.rerun(companion="old", setup=setup)
+        self.assertEqual(status, 0, output)
+
+    def test_no_working_copy(self) -> None:
+        """A companion that has no working copy is cloned."""
+        setup = """
+            companions=("me/lib"$'\\t'"feature"$'\\t\\t')
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=https://github.com/me/lib.git
+            export GIT_CONFIG_KEY_0="url.file://$tmp_dir/lib-remote.insteadOf"
+            """
+        status, output = self.rerun(setup=setup)
+        self.assertEqual(status, 0, output)
+        self.assertRegex(output, r"(?m)^/.*/fix-ci-siblings-\w+/repo$")
+
     def test_removed(self) -> None:
-        """The temporary directory and its worktree are removed, but the companion is not."""
+        """The temporary directory and its worktrees are removed, but the companion is not."""
         _, output = self.rerun()
         self.assertIn("No such file or directory", output)
-        self.assertEqual(output.splitlines()[-2:], ["new", "1"], output)
+        self.assertEqual(output.splitlines()[-3:], ["new", "1", "1"], output)
+
+    def test_restored(self) -> None:
+        """Each script tests HEAD, even if an earlier script changed the worktree."""
+        commit = "git -c user.name=T -c user.email=t@example.com commit -qam C"
+        for change in (
+            "echo true > test.sh",
+            "echo true > test.sh; " + commit,
+            "touch extra",
+        ):
+            with self.subTest(change=change):
+                status, output = self.rerun(
+                    companion="old", scripts=(change, "test ! -e extra && sh ./test.sh")
+                )
+                self.assertEqual(status, 9, output)
+                self.assertIn("changed the temporary worktree", output)
+                self.assertIn("Of the 2 distinct scripts, 1 failed", " ".join(output.split()))
+
+    def test_diagnostics(self) -> None:
+        """Diagnostics that a script wrote in the temporary worktree are about the pull request."""
+        for path in ("$tmp_dir/warnings.txt", ".git-ignored/warnings.txt"):
+            with self.subTest(path=path):
+                setup = f"""
+                    siblings_directory=$tmp_dir/fix-ci-siblings-1
+                    siblings_worktree=$siblings_directory/repo
+                    rerun_steps_marker=$tmp_dir/marker
+                    touch -d '1 hour ago' "$rerun_steps_marker"
+                    mkdir -p "$siblings_worktree/.git-ignored"
+                    lint_diff_paths="{path}" lint_diff_run_context=""
+                    declare -A lint_diff_step_files=()
+                    file=$lint_diff_paths
+                    [[ $file == /* ]] || file=$siblings_worktree/$file
+                    echo "$siblings_worktree/src/A.java:12: warning: bad" > "$file"
+                    append_lint_diff_selection() {{ cat "$3"; return 1; }}
+                    report_rerun_lint_diff_files HEAD
+                    echo "$lint_diff_run_context"
+                    exit
+                    """
+                _, output = self.rerun(setup=setup)
+                self.assertRegex(output, r"(?m)^/.*/repo/src/A\.java:12: warning: bad$")
+                self.assertNotRegex(output, r"fix-ci-siblings-1/repo/src")
+                self.assertNotIn("Another build", output)
+                self.assertNotIn("did not write any", output)
 
     def test_working_copy(self) -> None:
         """The script runs in the working copy if it has no companion or cannot use it."""
         for setup in (
-            "companion_directories=()",
-            'companion_directories=("lib"$\'\\t\'"$tmp_dir/lib")',
-            'echo changed > "$tmp_dir/lib-fork-me/version"',
+            "companions=()",
+            'rm -r "$tmp_dir/lib"; ln -s "$tmp_dir/lib-fork-me" "$tmp_dir/lib"',
+            'rm -r "$tmp_dir/lib-remote"',
+            "make_companion_checkout() { return 1; }",
         ):
             with self.subTest(setup=setup):
-                status, output = self.rerun(setup=setup)
+                status, output = self.rerun(companion="old", setup=setup)
                 self.assertEqual(status, 9, output)
-                self.assertNotRegex(output, r"(?m)^/.*/fix-ci-siblings-")
+                self.assertNotRegex(output, r"(?m)^/.*/fix-ci-siblings-\w+/repo$")
                 self.assertIn(
                     "in the top-level directory of the working copy", " ".join(output.split())
                 )
