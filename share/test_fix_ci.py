@@ -5257,6 +5257,104 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertFalse(self.lib_has_upstream(), output)
 
 
+class SiblingsWorktreeTest(unittest.TestCase):
+    """Tests of rerunning a failed step beside the working copies of the companions.
+
+    The script of the failed step succeeds only if ../lib/version contains "new".  The directory
+    beside the repository contains "old", and the companion's working copy contains "new".
+    """
+
+    REPORT = "  build: not transient; error: src/A.java:12: error: cannot find symbol\n"
+    """The output of `rerun-failed-ci`."""
+
+    def rerun(self, lib: str = "old", companion: str = "new", setup: str = "") -> tuple[int, str]:
+        """Run rerun_failed_steps in a repository that has a companion.
+
+        Args:
+            lib: the contents of ../lib/version
+            companion: the contents of the file version in the companion's working copy
+            setup: shell commands to run after those that set companion_directories
+
+        Returns:
+            the exit status, which is 0 if the function exits because the script succeeded and 9
+            if it returns, and what the function prints, followed, if it returns, by its text for
+            Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory).resolve()
+            toplevel = directory / "repo"
+            write_files(toplevel, {"test.sh": "pwd; grep new ../lib/version"})
+            write_files(directory / "lib", {"version": lib})
+            write_files(directory / "lib-fork-me", {"version": companion})
+            for repository in (toplevel, directory / "lib-fork-me"):
+                for args in (
+                    ("init", "-q"),
+                    ("add", "-A"),
+                    ("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qmA"),
+                ):
+                    subprocess.run(
+                        ["git", *args],
+                        check=True,
+                        cwd=repository,
+                        env=environment_for_other_repository(),
+                        timeout=30,
+                    )
+            step = {
+                "job": "build",
+                "url": "https://github.com/ORG/REPO/actions/runs/1/job/2",
+                "step": "Run sh ./test.sh",
+                "shell": "bash -e {0}",
+                "script": "sh ./test.sh",
+            }
+            setup = (
+                """
+                companion_directories=("lib"$'\\t'"$tmp_dir/lib-fork-me")
+                check_removed() {
+                  remove_siblings_directory
+                  ls -d "$tmp_dir"/fix-ci-siblings-*
+                  cat "$tmp_dir/lib-fork-me/version"
+                  git worktree list | wc -l
+                }
+                trap check_removed EXIT
+                """
+                + setup
+            )
+            return run_rerun_failed_steps(directory, toplevel, [step], self.REPORT, setup)
+
+    def test_companion(self) -> None:
+        """The script uses the companion, not the directory beside the working copy."""
+        status, output = self.rerun()
+        self.assertEqual(status, 0, output)
+        self.assertRegex(output, r"(?m)^/.*/fix-ci-siblings-\w+/repo$")
+        status, output = self.rerun(lib="new", companion="old")
+        self.assertEqual(status, 9, output)
+        self.assertRegex(
+            output, r"`/.*/fix-ci-siblings-\w+/lib` is a symbolic link to /.*/lib-fork-me"
+        )
+        self.assertNotIn("in the top-level directory of the working copy", output)
+
+    def test_removed(self) -> None:
+        """The temporary directory and its worktree are removed, but the companion is not."""
+        _, output = self.rerun()
+        self.assertIn("No such file or directory", output)
+        self.assertEqual(output.splitlines()[-2:], ["new", "1"], output)
+
+    def test_working_copy(self) -> None:
+        """The script runs in the working copy if it has no companion or cannot use it."""
+        for setup in (
+            "companion_directories=()",
+            'companion_directories=("lib"$\'\\t\'"$tmp_dir/lib")',
+            'echo changed > "$tmp_dir/lib-fork-me/version"',
+        ):
+            with self.subTest(setup=setup):
+                status, output = self.rerun(setup=setup)
+                self.assertEqual(status, 9, output)
+                self.assertNotRegex(output, r"(?m)^/.*/fix-ci-siblings-")
+                self.assertIn(
+                    "in the top-level directory of the working copy", " ".join(output.split())
+                )
+
+
 class CompanionSlugsTest(unittest.TestCase):
     """Tests of companion_slugs."""
 
