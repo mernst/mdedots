@@ -8690,6 +8690,119 @@ class FailedLinesTest(unittest.TestCase):
         )
 
 
+class MovedFailedLinesTest(unittest.TestCase):
+    """Tests of moved_failed_lines."""
+
+    OLD: ClassVar[list[str]] = ["a", "b", "c", "d", "e", "f"]
+    """The lines of the file in the commit that the job built."""
+
+    def git(self, toplevel: Path, *args: str) -> str:
+        """Run a git command and return its output.
+
+        Args:
+            toplevel: the top-level directory of a repository
+            args: the arguments of git
+
+        Returns:
+            the standard output, without the final newline
+        """
+        return subprocess.run(
+            ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+            capture_output=True,
+            check=True,
+            cwd=toplevel,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        ).stdout.rstrip("\n")
+
+    def moved_failed_lines(self, new: list[str] | None, numbers: list[int]) -> list[str]:
+        """Return the lines that moved_failed_lines prints.
+
+        Args:
+            new: the lines of the file in the newer commit, or None if that commit lacks the file
+            numbers: the numbers of the failing lines in the commit that the job built
+
+        Returns:
+            the lines that moved_failed_lines prints
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory)
+            git = functools.partial(self.git, toplevel)
+            git("init", "-q")
+            write_files(toplevel, {"src/A.java": "\n".join(self.OLD) + "\n", "README": ""})
+            git("add", "-A")
+            git("commit", "-q", "--no-verify", "-m", "Old")
+            old_commit = git("rev-parse", "HEAD")
+            if new is None:
+                git("rm", "-q", "src/A.java")
+            else:
+                write_files(toplevel, {"src/A.java": "\n".join(new) + "\n"})
+            git("commit", "-q", "--no-verify", "--allow-empty", "-a", "-m", "New")
+            lines = "\n".join(
+                f"build\tA.java\t{number}\t{old_commit}\t{old_commit}\tsrc/A.java\terror: x"
+                for number in numbers
+            )
+            return run_bash(
+                function_definition("moved_failed_lines") + 'moved_failed_lines "$1" "$2"',
+                git("rev-parse", "HEAD"),
+                lines,
+                cwd=toplevel,
+            )
+
+    def test_moved_lines(self):
+        """A line is reported if its number changed but the line did not."""
+        for new, numbers, expected in [
+            (["x", "y", *self.OLD], [3], ["  src/A.java:3 is src/A.java:5"]),
+            (["b", "c", "d", "e", "f"], [3], ["  src/A.java:3 is src/A.java:2"]),
+            # The added lines are immediately before or after the failing line.
+            (["a", "b", "x", "c", "d", "e", "f"], [3], ["  src/A.java:3 is src/A.java:4"]),
+            (["a", "b", "c", "x", "d", "e", "f"], [3], []),
+            # Each of two hunks before the failing line moves it.
+            (["x", "a", "y", "z", "c", "d", "e", "f"], [5], ["  src/A.java:5 is src/A.java:7"]),
+            # The failing line itself changed.
+            (["x", "a", "b", "C", "d", "e", "f"], [3], []),
+            (self.OLD, [3], []),
+            (None, [3], []),
+            (["x", *self.OLD], [3, 3], ["  src/A.java:3 is src/A.java:4"]),
+            (["x", *self.OLD], [], []),
+        ]:
+            with self.subTest(new=new, numbers=numbers):
+                self.assertEqual(self.moved_failed_lines(new, numbers), expected)
+
+    def test_text_for_claude_code(self):
+        """The text for Claude Code gives the number at HEAD of a line that moved."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            toplevel.mkdir()
+            git = functools.partial(self.git, toplevel)
+            git("init", "-q")
+            write_files(toplevel, {"A.java": "a\nb\n"})
+            git("add", "-A")
+            git("commit", "-q", "--no-verify", "-m", "Old")
+            old_commit = git("rev-parse", "HEAD")
+            write_files(toplevel, {"A.java": "x\na\nb\n"})
+            git("commit", "-q", "--no-verify", "-a", "-m", "New")
+            head = git("rev-parse", "HEAD")[:12]
+            url = "https://github.com/O/R/actions/runs/1"
+            step = {
+                "job": "build",
+                "url": f"{url}/job/2",
+                "step": "Run false",
+                "shell": "bash -e {0}",
+                "script": "false",
+            }
+            report = (
+                f"GitHub Actions workflow run CI: {url} (commit {old_commit[:9]})\n"
+                "  build: not transient; error: A.java:2: error: x; commit"
+                f" {old_commit[:10]} (Old) last changed line 2\n"
+            )
+            status, output = run_rerun_failed_steps(directory, toplevel, [step], report)
+        self.assertEqual(status, 9, output)
+        self.assertIn(f"in commit {head}:\n\n  A.java:2 is A.java:3\n\nCommit {head} is", output)
+
+
 class FailingCommitContextTest(unittest.TestCase):
     """Tests of set_failing_commit_context and the functions that it calls."""
 
