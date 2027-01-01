@@ -3295,9 +3295,27 @@ class NarrowedGradleCommandTest(unittest.TestCase):
             "> Task :dataflow:lint FAILED\n",
             "> Task :checker:lintAll\n> Task :lint\n",
             "> Task :sub:checker:lint\n",
+            # The task that failed is not a task of the project ":checker".
+            "> Task :checker:sub:compileJava FAILED\n> Task :dataflow:lint\n",
+            "> Task :checker:compileJava\n> Task :compileJava FAILED\n> Task :lint\n",
         ):
             with self.subTest(output=output):
                 self.assertEqual(self.narrow(output), [])
+
+    def test_project_has_failed_task(self):
+        """The command is narrowed if a failed task might have prevented the project's task."""
+        for output in (
+            "> Task :checker:compileJava FAILED\n> Task :dataflow:lint\n",
+            "\x1b[1m> Task :checker:compileJava\x1b[m FAILED\n> Task :lint\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(self.narrow(output), [self.NARROWED])
+
+    def test_build_src_task(self):
+        """A task of the `buildSrc` directory is not a run of the command's task."""
+        build_src = "> Task :buildSrc:lint\n> Task :checker:compileJava\n"
+        self.assertEqual(self.narrow(build_src), [self.NARROWED])
+        self.assertEqual(self.narrow(build_src + "> Task :lint\n"), [])
 
     def test_one_of_two_projects_lacks_task(self):
         """There is no faster version if only one of the projects has the task."""
