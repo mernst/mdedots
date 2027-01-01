@@ -5764,7 +5764,7 @@ class SetAsideIgnoredFilesTest(unittest.TestCase):
                 {
                     ".gitignore": "build/\n*.html\n",
                     "docs/manual.tex": "manual",
-                    "docs/old.html": "old\n",
+                    "docs/old.html": "old",
                     # JSON is a subset of YAML.
                     GITHUB_WORKFLOW: json.dumps(
                         {"jobs": {"build": {"steps": [{"run": script} for script in scripts]}}}
