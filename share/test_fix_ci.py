@@ -3302,6 +3302,64 @@ class NarrowedGradleCommandTest(unittest.TestCase):
             script,
         )
 
+    @unittest.skipUnless(shutil.which("gradle"), "requires Gradle")
+    def test_init_script_in_gradle(self):
+        """The script changes the sources and the classpath of only the tasks that it should."""
+        build_script = """
+            plugins { id "java" }
+            dependencies { implementation files("old.jar") }
+            def checkerArgs = [
+              plain: [],
+              conservative: ["-AuseConservativeDefaultsForUncheckedCode=source"],
+            ]
+            checkerArgs.each { name, args ->
+              tasks.register(name, JavaCompile) {
+                source = sourceSets.main.java
+                classpath = sourceSets.main.compileClasspath
+                destinationDirectory = file("out")
+                options.compilerArgs += ["-proc:only"] + args
+              }
+            }
+            tasks.register("show") {
+              doLast {
+                checkerArgs.keySet().each {
+                  def task = tasks.getByName(it)
+                  println "$it: ${task.source.files*.name.sort()} ${task.classpath.files*.name}"
+                }
+              }
+            }
+            """
+        with tempfile.TemporaryDirectory() as directory:
+            top = Path(directory).resolve()
+            write_files(
+                top,
+                {
+                    "settings.gradle": "",
+                    "build.gradle": build_script,
+                    "old.jar": "",
+                    "src/main/java/A.java": "class A {}",
+                    "src/main/java/B.java": "class B {}",
+                },
+            )
+            program = shell_assignment("named_files_init_gradle")
+            program += function_definition("named_files_init_script")
+            program += 'named_files_init_script "$1"'
+            script = "\n".join(run_bash(program, str(top / "src/main/java/A.java")))
+            write_files(top, {"x.init.gradle": script})
+            result = subprocess.run(
+                ["gradle", "--offline", "--no-daemon", "-q", "-I", top / "x.init.gradle", "show"],
+                capture_output=True,
+                check=False,
+                cwd=top,
+                text=True,
+                timeout=300,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The project's output is two directories, each named "main":  the class files and the
+        # resources.
+        self.assertIn("plain: [A.java] [main, main, old.jar]\n", result.stdout)
+        self.assertIn("conservative: [A.java, B.java] [old.jar]\n", result.stdout)
+
     def test_no_faster_version(self):
         """narrowed_gradle_command writes no script if it prints no command."""
         for command, file in (
