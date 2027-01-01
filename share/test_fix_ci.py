@@ -8246,6 +8246,252 @@ class MergedContextTest(unittest.TestCase):
         self.assertIn(" Change ValueTest\n", text[text.index(heading) : text.index(self.TEXT)])
 
 
+class CheckerContextTest(unittest.TestCase):
+    """Tests of set_checker_context and test_checker_runs."""
+
+    INPUT_FILE = "checker/tests/nullness/View.java"
+    """The path of a test's input file, which the pull request adds."""
+
+    TEST_FILE = "checker/src/test/java/org/example/NullnessTest.java"
+    """The path of the source file of the test class that fails."""
+
+    TEST_CLASS = """
+        package org.example;
+
+        import org.example.nullness.NullnessChecker;
+
+        /** Runs super(x, Wrong.class, "wrong"); in a comment. */
+        public class NullnessTest extends CheckerFrameworkPerDirectoryTest {
+          public NullnessTest(List<File> testFiles) {
+            // TODO: remove an option; see https://example.com/986
+            super(
+                testFiles,
+                NullnessChecker.class,
+                "nullness",
+                "-Astubs=tests/nullness/a.astub:tests/nullness/b.astub",
+                // "-Acommented",
+                "-Alint=arrays," + NullnessChecker.LINT,
+                "-AcheckPurityAnnotations");
+          }
+
+          @Parameters
+          public static String[] getTestDirs() {
+            return new String[] {"nullness", "all-systems"};
+          }
+        }
+        """
+    """The contents of TEST_FILE."""
+
+    RERUN_OUTPUT = (
+        "  junit: not transient; Gradle task :checker:test failed; failed tests: NullnessTest\n"
+        "    first test failure: NullnessTest > run: java.lang.AssertionError: 6 out of 6 expected"
+        " diagnostics were found. 1 unexpected diagnostic was found:"
+        " View.java:3: error: [dereference.of.nullable] dereference of possibly-null h\n"
+    )
+    """Output of `rerun-failed-ci` for a test that found an unexpected diagnostic."""
+
+    UNEXPECTED = "3: error: [dereference.of.nullable] dereference of possibly-null h"
+    """The unexpected diagnostic in RERUN_OUTPUT, without the name of the file."""
+
+    EXPECTED = "9: error: [assignment] incompatible types in assignment."
+    """A diagnostic that the checker reports and that the test expects."""
+
+    def setUp(self) -> None:
+        """Create a repository whose branch "feature" adds INPUT_FILE."""
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.directory = Path(temporary_directory.name).resolve()
+        self.repository = self.directory / "repository"
+        write_files(self.repository, {self.TEST_FILE: textwrap.dedent(self.TEST_CLASS)})
+        self.git("init", "-q", "-b", "main")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "Base")
+        self.git("checkout", "-q", "-b", "feature")
+        write_files(self.repository, {self.INPUT_FILE: "class View {}"})
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "Add a test")
+        write_files(self.repository, {"checker/dist/checker.jar": ""})
+
+    def git(self, *args: str) -> None:
+        """Run git in the repository.
+
+        Args:
+            args: the arguments of git, such as "add" and "."
+        """
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run(
+            ["git", *identity, *args],
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            timeout=30,
+        )
+
+    def run_functions(self, command: str, rerun_output: str, javacs: str = "") -> tuple[str, str]:
+        """Run a shell command that can call the functions under test.
+
+        Args:
+            command: a shell command, such as "test_checker_runs"
+            rerun_output: the output of `rerun-failed-ci`
+            javacs: the output of installed_javacs, each of whose lines is a JDK version, a tab,
+                and the path of its javac
+
+        Returns:
+            the standard output and the standard error
+        """
+        program = f"""
+            PROGRAM=fix-ci
+            rerun_output=$1
+            tmp_dir=$2
+            pr_base_oid=$(git rev-parse main)
+            set_pr_base() {{ return 0; }}
+            installed_javacs() {{ printf '%s' {shlex.quote(javacs)}; }}
+            {function_definition("failed_test_files")}
+            {function_definition("unexpected_diagnostics")}
+            {function_definition("matching_diagnostics")}
+            {function_definition("test_checker_runs")}
+            {function_definition("set_checker_context")}
+            checker_context=""
+            {command}
+        """
+        result = subprocess.run(
+            ["bash", "-c", program, "bash", rerun_output, str(self.directory)],
+            capture_output=True,
+            check=True,
+            cwd=self.repository,
+            env=environment_for_other_repository(),
+            text=True,
+            timeout=30,
+        )
+        return result.stdout, result.stderr
+
+    def checker_context(
+        self, scripts: Mapping[int, str], rerun_output: str = RERUN_OUTPUT
+    ) -> tuple[str, str]:
+        """Run set_checker_context with stubs of java.
+
+        Args:
+            scripts: for each JDK version, the shell commands that its `java` runs, in which
+                "$file" is the path of the file to compile
+            rerun_output: the output of `rerun-failed-ci`
+
+        Returns:
+            the value of variable checker_context, and the standard error
+        """
+        javacs = ""
+        for version, commands in sorted(scripts.items()):
+            bin_directory = self.directory / f"jdk-{version}" / "bin"
+            bin_directory.mkdir(parents=True, exist_ok=True)
+            java = bin_directory / "java"
+            java.write_text(f"#!/bin/bash\nfile=${{*: -1}}\n{commands}", encoding="utf-8")
+            java.chmod(0o755)
+            javacs += f"{version}\t{bin_directory}/javac\n"
+        command = "set_checker_context; printf '%s' \"$checker_context\""
+        return self.run_functions(command, rerun_output, javacs)
+
+    def reports(self, *diagnostics: str) -> str:
+        """Return shell commands that act like a checker that reports errors.
+
+        Args:
+            diagnostics: what the checker prints after the name of the file and a colon
+
+        Returns:
+            shell commands that print the diagnostics and then exit with status 1
+        """
+        return (
+            "".join(f"printf '%s:%s\\n' \"$file\" {shlex.quote(d)}\n" for d in diagnostics)
+            + "exit 1\n"
+        )
+
+    def test_runs(self) -> None:
+        """The checker, its literal options, and the directories come from the test class."""
+        fields = (
+            "org.example.nullness.NullnessChecker"
+            "\t-Astubs=tests/nullness/a.astub:tests/nullness/b.astub\t-AcheckPurityAnnotations\n"
+        )
+        output, _ = self.run_functions("test_checker_runs", self.RERUN_OUTPUT)
+        self.assertEqual(
+            f"checker/tests/nullness\t{fields}checker/tests/all-systems\t{fields}", output
+        )
+
+    def test_runs_other_form(self) -> None:
+        """A test class that does not name a checker and directories gives no line."""
+        no_directories = self.TEST_CLASS.replace("getTestDirs", "getTestFiles")
+        no_checker = self.TEST_CLASS.replace("NullnessChecker.class", "checkerClass")
+        for contents in (no_directories, no_checker, "class NullnessTest {}"):
+            with self.subTest(contents):
+                write_files(self.repository, {self.TEST_FILE: contents})
+                output, _ = self.run_functions("test_checker_runs", self.RERUN_OUTPUT)
+                self.assertEqual("", output)
+
+    def test_groups_jdks(self) -> None:
+        """The text groups the JDKs with which the checker reports the same diagnostics."""
+        recurs = self.reports(self.EXPECTED, self.UNEXPECTED)
+        context, message = self.checker_context(
+            {17: recurs, 21: recurs, 25: self.reports(self.EXPECTED), 26: "exit 0"}
+        )
+        self.assertIn(
+            f"With JDK 17, 21, NullnessChecker reports, in {self.INPUT_FILE}:\n\n"
+            f"  View.java:{self.UNEXPECTED}\n\n"
+            "With JDK 25, 26, NullnessChecker reports none of the unexpected diagnostics in"
+            f" {self.INPUT_FILE}.\n\n",
+            context,
+        )
+        self.assertNotIn("[assignment]", context)
+        self.assertIn("ran the checker of a failed test", message)
+
+    def test_command(self) -> None:
+        """The checker runs in the project directory, with the options that the text shows."""
+        log = self.directory / "log"
+        context, _ = self.checker_context({21: f'echo "$PWD $*" > {log}\nexit 0'})
+        directory, arguments = log.read_text(encoding="utf-8").rstrip("\n").split(" ", 1)
+        self.assertEqual(str(self.repository / "checker"), directory)
+        self.assertIn(
+            "-processor org.example.nullness.NullnessChecker"
+            " -Astubs=tests/nullness/a.astub:tests/nullness/b.astub -AcheckPurityAnnotations ",
+            arguments,
+        )
+        self.assertIn(f"in directory {directory}, ", context)
+        command = re.search(r"`(java -jar [^`]*)`", context)
+        assert command is not None
+        self.assertEqual(["java", *arguments.split(" ")], shlex.split(command.group(1)))
+
+    def test_jdk_too_old(self) -> None:
+        """The text omits a JDK that is too old to run the checker."""
+        too_old = "echo 'java.lang.UnsupportedClassVersionError: CheckerMain' >&2\nexit 1"
+        context, _ = self.checker_context({11: too_old, 21: self.reports(self.UNEXPECTED)})
+        self.assertIn("With JDK 21, ", context)
+        self.assertNotIn("11", context.partition("To run it again")[0].partition(")")[2])
+        self.assertEqual(("", ""), self.checker_context({11: too_old}))
+
+    def test_checker_cannot_run(self) -> None:
+        """The text names each JDK with which the checker crashed or timed out."""
+        crash = "echo 'error: SourceChecker.typeProcess: unexpected Throwable'\nexit 1"
+        context, _ = self.checker_context(
+            {17: crash, 21: "exit 124", 25: self.reports(self.UNEXPECTED)}
+        )
+        self.assertIn("With JDK 17, 21, NullnessChecker timed out or failed to run", context)
+        self.assertIn("With JDK 25, NullnessChecker reports, in ", context)
+
+    def test_no_text(self) -> None:
+        """No text appears if there is no file on which to run a checker."""
+        recurs = {21: self.reports(self.UNEXPECTED)}
+        for description, rerun_output in (
+            ("no test failed", ""),
+            ("the pull request does not change the file", "Other.java"),
+        ):
+            with self.subTest(description):
+                output = (
+                    self.RERUN_OUTPUT.replace("View.java", rerun_output) if rerun_output else ""
+                )
+                self.assertEqual(("", ""), self.checker_context(recurs, output))
+        with self.subTest("no JDK is installed"):
+            self.assertEqual(("", ""), self.checker_context({}))
+        with self.subTest("the checker is not built"):
+            (self.repository / "checker/dist/checker.jar").unlink()
+            self.assertEqual(("", ""), self.checker_context(recurs))
+
+
 class JavacContextTest(unittest.TestCase):
     """Tests of set_javac_context, installed_javacs, and unexpected_diagnostics."""
 
@@ -8348,6 +8594,7 @@ class JavacContextTest(unittest.TestCase):
             set_pr_base() {{ return 0; }}
             installed_javacs() {{ printf '%s' {shlex.quote(javacs)}; }}
             {function_definition("unexpected_diagnostics")}
+            {function_definition("matching_diagnostics")}
             {function_definition("set_javac_context")}
             javac_context=""
             set_javac_context
