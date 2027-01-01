@@ -3392,6 +3392,7 @@ class AppendNarrowedGradleCommandTest(unittest.TestCase):
         context = "\n".join(lines)
         self.assertIn('After a correct fix, Gradle can still print "BUILD FAILED"', context)
         self.assertIn("judge the fix by whether `lint-diff.py` selects any diagnostic", context)
+        self.assertIn("if Gradle did not run every task in the command, or if the code", context)
 
 
 class GradleCommandTest(unittest.TestCase):

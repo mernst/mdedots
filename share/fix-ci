@@ -3639,8 +3639,8 @@ a fix with the original command instead.
 After a correct fix, Gradle can still print \"BUILD FAILED\", because Gradle also fails \
 on a diagnostic on a line that the pull request does not change.  So judge the fix by \
 whether \`lint-diff.py\` selects any diagnostic, not by whether Gradle succeeds.  But if \
-Gradle failed before it ran the task that reports the diagnostics, such as because the \
-code does not compile, then the output of \`lint-diff.py\` says nothing about the fix."
+Gradle did not run every task in the command, or if the code does not compile, then the \
+output of \`lint-diff.py\` says nothing about the fix."
 }
 
 # Returns status 0 if command $1 runs Gradle, and its output reports that Gradle failed but
