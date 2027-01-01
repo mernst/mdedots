@@ -415,6 +415,21 @@ class ForwarderTest(unittest.TestCase):
         self.assertIn("build-slot: cannot send SIGCONT to COMMAND", stderr.getvalue())
 
 
+class RunCommandTest(unittest.TestCase):
+    """Tests of run_command."""
+
+    def test_process_id_cannot_be_written(self):
+        """build-slot waits for the command even if the command's process id cannot be written."""
+        admit_fd = os.open(os.devnull, os.O_WRONLY)
+        # Each write to /dev/full fails with ENOSPC, like a write to a full file system.
+        slot_fd = os.open("/dev/full", os.O_WRONLY)
+        self.addCleanup(os.close, slot_fd)
+        admission = build_slot.Admission(1, admit_fd, slot_fd, 1)
+        with self.assertRaises(SystemExit) as raised:
+            build_slot.run_command(["sh", "-c", "exit 3"], admission, [], False)
+        self.assertEqual(raised.exception.code, 3)
+
+
 class CommandTest(unittest.TestCase):
     """Tests that run build-slot."""
 

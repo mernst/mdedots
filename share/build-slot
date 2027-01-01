@@ -519,7 +519,8 @@ def slot_reservation_mb(settings: Settings, path: Path) -> int:
         settings: a Settings, which gives the initial reservation and how long it lasts
         path: the lock file of a slot that is in use.  Its modification time is when the command
             was admitted, and it contains the command's process id, such as "12345" followed by a
-            newline, or nothing if the command has not started.
+            newline, or nothing if the command has not started or build-slot could not write the
+            process id.
 
     Returns:
         the reservation, or 0 if the lock file no longer exists
@@ -851,7 +852,10 @@ def run_command(
         signal.signal(signum, forwarder.handle)
     signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
 
-    os.write(admission.slot_fd, f"{pid}\n".encode())
+    # The write fails if, for example, the file system is full.  An exception here would make
+    # build-slot exit and release the slot while the command still runs.
+    with contextlib.suppress(OSError):
+        os.write(admission.slot_fd, f"{pid}\n".encode())
     os.close(admission.admit_fd)
     # WNOWAIT leaves the command unreaped, so its process id stays reserved.
     os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
