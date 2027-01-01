@@ -76,7 +76,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.min_free_mb, 10000)
         self.assertEqual(settings.pressure_limit_percent, 5)
         self.assertEqual(settings.reserve_mb, 15000)
-        self.assertEqual(settings.growth_seconds, 600)
+        self.assertEqual(settings.growth_seconds, 300)
         self.assertEqual(settings.worker_mb, 1500)
         self.assertEqual(settings.lock_dir, Path(f"/tmp/build-slots-{os.geteuid()}"))
 
@@ -129,12 +129,12 @@ class ReservationTest(unittest.TestCase):
             (0, 0, 15000),
             (0, -5, 15000),
             (4000, 0, 11000),
-            (0, 300, 7500),
+            (0, 150, 7500),
             # The smaller of 11000 and 7500, not their combination.
-            (4000, 300, 7500),
-            (12000, 300, 3000),
+            (4000, 150, 7500),
+            (12000, 150, 3000),
             (20000, 0, 0),
-            (0, 600, 0),
+            (0, 300, 0),
         ]:
             with self.subTest(used_mb=used_mb, age_seconds=age_seconds):
                 self.assertEqual(
