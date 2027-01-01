@@ -8414,6 +8414,25 @@ class CheckerContextTest(unittest.TestCase):
             f"checker/tests/nullness\t{fields}checker/tests/all-systems\t{fields}", output
         )
 
+    def test_runs_option_forms(self) -> None:
+        """An option can contain a comma, and the value of an option can be a separate argument."""
+        for arguments, expected in (
+            ('"-Aquals=a.B,a.C", "-Ab"', ["-Aquals=a.B,a.C", "-Ab"]),
+            ('"-Aa=b, =c", "-Ab"', ["-Aa=b, =c", "-Ab"]),
+            ('"-encoding", "UTF-8", "-Ab"', ["-encoding", "UTF-8", "-Ab"]),
+            ('"-Ab", "-cp", "dist/checker.jar:tests"', ["-Ab", "-cp", "dist/checker.jar:tests"]),
+            ('"-cp", LIBRARY + ":a,b", "-Ab"', ["-Ab"]),
+            ('"-Alint=a,b," + LINT, "-Ab"', ["-Ab"]),
+            ('"-Aa=\\",", "-Ab"', ["-Ab"]),
+        ):
+            with self.subTest(arguments):
+                before = self.TEST_CLASS.partition('"-Astubs')[0]
+                after = self.TEST_CLASS.partition('"-AcheckPurityAnnotations"')[2]
+                contents = before + arguments + after
+                write_files(self.repository, {self.TEST_FILE: contents})
+                output, _ = self.run_functions("test_checker_runs", self.RERUN_OUTPUT)
+                self.assertEqual(expected, output.splitlines()[0].split("\t")[2:])
+
     def test_runs_other_form(self) -> None:
         """A test class that does not name a checker and directories gives no line."""
         no_directories = self.TEST_CLASS.replace("getTestDirs", "getTestFiles")
@@ -8451,6 +8470,15 @@ class CheckerContextTest(unittest.TestCase):
             " -Astubs=tests/nullness/a.astub:tests/nullness/b.astub -AcheckPurityAnnotations ",
             arguments,
         )
+        for option in (
+            "-AajavaChecks",
+            "-AconvertTypeArgInferenceCrashToWarning=false",
+            "-AwarnUnneededSuppressions",
+        ):
+            self.assertIn(f" {option} ", arguments)
+        source_path = self.repository / "checker/tests/nullness"
+        self.assertIn(f"-sourcepath {source_path}:{source_path} ", arguments)
+        self.assertNotIn("-cp", arguments)
         self.assertIn(f"in directory {directory}, ", context)
         command = re.search(r"`(java -jar [^`]*)`", context)
         assert command is not None
@@ -8472,6 +8500,47 @@ class CheckerContextTest(unittest.TestCase):
         )
         self.assertIn("With JDK 17, 21, NullnessChecker timed out or failed to run", context)
         self.assertIn("With JDK 25, NullnessChecker reports, in ", context)
+
+    def test_javac_error(self) -> None:
+        """The result is unknown if javac reports an error, which keeps the checker from running."""
+        javac_error = self.reports("1: error: cannot find symbol")
+        context, _ = self.checker_context(
+            {
+                17: javac_error,
+                21: "echo \"${file%/*}/Other.java:1: error: ';' expected\"\n" + javac_error,
+                25: self.reports(self.EXPECTED),
+            }
+        )
+        self.assertIn("With JDK 17, 21, javac itself reports an error", context)
+        self.assertIn("With JDK 25, NullnessChecker reports none of the unexpected", context)
+        self.assertIn("To run it again", self.checker_context({17: javac_error})[0])
+
+    def test_test_checker(self) -> None:
+        """The class path has the compiled test classes.  No text describes a missing checker."""
+        missing = (
+            "echo \"error: Annotation processor 'org.example.nullness.NullnessChecker'"
+            ' not found"\n'
+            "exit 1"
+        )
+        self.assertEqual(("", ""), self.checker_context({21: missing}))
+        test_classes = self.repository / "checker/build/classes/java/test"
+        harness_classes = self.repository / "framework-test/build/classes/java/main"
+        test_classes.mkdir(parents=True)
+        harness_classes.mkdir(parents=True)
+        context, _ = self.checker_context({21: self.reports(self.UNEXPECTED)})
+        # The test's own options come later, so that its own `-cp` would take precedence.
+        self.assertIn(f" -cp {test_classes}:{harness_classes} -processor ", context)
+
+    def test_stale_jar(self) -> None:
+        """The text warns that checker.jar is older than a source file of the checker."""
+        source = "framework/src/main/java/org/example/Visitor.java"
+        write_files(self.repository, {source: "class Visitor {}"})
+        jar_time = (self.repository / "checker/dist/checker.jar").stat().st_mtime
+        for offset, stale in ((-10, False), (10, True)):
+            with self.subTest(offset=offset):
+                os.utime(self.repository / source, (jar_time + offset, jar_time + offset))
+                context, _ = self.checker_context({21: self.reports(self.EXPECTED)})
+                self.assertEqual(stale, f"is newer, such as {source}." in context)
 
     def test_no_text(self) -> None:
         """No text appears if there is no file on which to run a checker."""

@@ -3214,12 +3214,14 @@ meant to test."
 #  * the directory, such as checker/tests/nullness,
 #  * the qualified name of the checker, such as
 #    org.checkerframework.checker.nullness.NullnessChecker, and
-#  * each option that the test passes to the checker, such as -AcheckPurityAnnotations.
+#  * each option that the test passes to the checker, such as -AcheckPurityAnnotations.  The
+#    value of an option such as -encoding is a separate field.
 # Reads the source file of the test, such as NullnessTest.java, in which the constructor passes
 # the checker's class and its options to `super`, and the method getTestDirs returns an array of
 # string literals that name the directories.  Omits an option that is not a single string
-# literal, such as `"-Alint=" + NullnessChecker.LINT_REDUNDANTNULLCOMPARISON`.  Prints nothing
-# for a test class that does not have this form.
+# literal, such as `"-Alint=" + NullnessChecker.LINT_REDUNDANTNULLCOMPARISON`, and omits an
+# option such as -encoding if its value is not a single string literal.  Prints nothing for a
+# test class that does not have this form.
 test_checker_runs() {
   local toplevel test_file
   toplevel=$(git rev-parse --show-toplevel) || return 0
@@ -3228,6 +3230,13 @@ test_checker_runs() {
       continue
     fi
     PROJECT=${test_file%%/src/test/*} awk '
+      # Returns the contents of the Java string literal that is all of `argument`, or the empty
+      # string if `argument` is not a single string literal.
+      function literal(argument) {
+        if (argument !~ /^[ \t]*"[^"\\]*"[ \t]*$/) { return "" }
+        gsub(/^[ \t]*"|"[ \t]*$/, "", argument)
+        return argument
+      }
       # Remove comments.  A string literal such as "http://a" does not appear in such a test.
       { sub(/(^|[ \t])\/\/.*/, "") }
       /^[ \t]*(\/\*|\*)/ { next }
@@ -3246,15 +3255,25 @@ test_checker_runs() {
         checker = substr(arguments, RSTART, RLENGTH - 6)
         if (checker in imports) { checker = imports[checker] }
         if (checker !~ /\./) { exit }
-        n = split(arguments, parts, ",")
+        # Split the arguments at each comma that is not within a string literal.
+        n = 0
+        while (arguments != "") {
+          match(arguments, /^([^",]|"([^"\\]|\\.)*")*/)
+          parts[++n] = substr(arguments, 1, RLENGTH)
+          arguments = substr(arguments, RLENGTH + 2)
+        }
         options = ""
         for (i = 1; i <= n; i++) {
-          # A comma within a string literal splits the literal, and neither part matches.
-          if (match(parts[i], /^[ \t]*"-[^"]*"[ \t]*$/)) {
-            option = parts[i]
-            gsub(/^[ \t]*"|"[ \t]*$/, "", option)
-            options = options "\t" option
+          option = literal(parts[i])
+          if (option !~ /^-/) { continue }
+          # These options take the next argument as their value.
+          if (option ~ /^-(cp|classpath|d|encoding|processorpath|source|sourcepath|target)$/ \
+              || option ~ /^--(class-path|processor-path|release|source|source-path|target)$/) {
+            value = literal(parts[++i])
+            if (value == "") { continue }
+            option = option "\t" value
           }
+          options = options "\t" option
         }
         if (!match(text, /getTestDirs\(\)[^;]*;/)) { exit }
         directories = substr(text, RSTART, RLENGTH)
@@ -3274,11 +3293,13 @@ checker_context=""
 
 # Sets checker_context, and prints a message if it is nonempty.  Reads the files in the working
 # copy.  Compares the diagnostics with matching_diagnostics.  Skips a JDK that is too old to run
-# the checker.  The runs are one after another, because each can need a gigabyte of memory.
+# the checker, and skips a checker that is neither in checker.jar nor among the compiled test
+# classes.  The runs are one after another, because each can need a gigabyte of memory.
 # gradle_runner is set by the code that runs `rerun-failed-ci`.
 set_checker_context() {
   local unexpected toplevel jar files file base run directory checker project
-  local version javac output status matches jdks reports="" failed_jdks command
+  local version javac output status matches jdks reports="" failed_jdks unanalyzed_jdks command
+  local class_path entry newer_source stale=""
   unexpected=$(unexpected_diagnostics)
   if [ -z "$unexpected" ] || ! toplevel=$(git rev-parse --show-toplevel) || ! set_pr_base; then
     return 0
@@ -3300,28 +3321,48 @@ set_checker_context() {
     if [ -z "$checker" ] || [ ! -d "$toplevel/$project" ]; then
       continue
     fi
-    options=(-processor "$checker" "${fields[@]:2}" -encoding UTF-8
-      "-Xlint:unchecked,deprecation" -Xmaxerrs 100000 -Xmaxwarns 100000 -d "$classes")
+    # A checker that exists only for tests, such as FlowTestChecker, is not in checker.jar.
+    class_path=""
+    for entry in "$toplevel/$project/build/classes/java/test" \
+      "$toplevel/framework-test/build/classes/java/main"; do
+      if [ -d "$entry" ]; then
+        class_path+="${class_path:+:}$entry"
+      fi
+    done
+    # The constructor of CheckerFrameworkPerDirectoryTest adds the three `-A` options to those of
+    # each test.  The options of the test come last, because the last `-cp` takes precedence.
+    options=(-encoding UTF-8 "-Xlint:unchecked,deprecation" -Xmaxerrs 100000 -Xmaxwarns 100000
+      -d "$classes" -implicit:class -AajavaChecks
+      -AconvertTypeArgInferenceCrashToWarning=false -AwarnUnneededSuppressions)
+    if [ -n "$class_path" ]; then
+      options+=(-cp "$class_path")
+    fi
+    options+=(-processor "$checker" "${fields[@]:2}")
     while IFS= read -r file; do
       base=${file##*/}
       if [[ $file != "$directory"/* ]] || ! grep -q -F -e "$base:" <<< "$unexpected"; then
         continue
       fi
+      # The source path lets javac find a class that another file of the test defines.
+      local -a java_arguments=(-sourcepath "$toplevel/${file%/*}:$toplevel/$directory"
+        "${options[@]}" "$toplevel/$file")
       # For each distinct set of unexpected diagnostics that the checker reports, which can be
       # empty, the JDK versions with which the checker reports it, such as "17, 21".  Each key
       # starts with "x", because a key cannot be empty.
       local -A versions=()
       local -a distinct=()
       failed_jdks=""
+      unanalyzed_jdks=""
       while IFS=$'\t' read -r version javac; do
         status=0
         # An option can contain a path relative to the project directory, such as
         # "-Astubs=tests/value/minints-stub.astub".
         output=$(cd -- "$toplevel/$project" && LC_ALL=C timeout 180 \
           env -u JDK_JAVAC_OPTIONS -u JAVA_TOOL_OPTIONS \
-          "${javac%/javac}/java" -jar "$jar" "${options[@]}" "$toplevel/$file" \
+          "${javac%/javac}/java" -jar "$jar" "${java_arguments[@]}" \
           2>&1 < /dev/null) || status=$?
-        if grep -q -F UnsupportedClassVersionError <<< "$output"; then
+        if grep -q -F -e UnsupportedClassVersionError \
+          -e "error: Annotation processor '$checker' not found" <<< "$output"; then
           continue
         fi
         matches=$(matching_diagnostics "$toplevel/$file" "$unexpected" <<< "$output")
@@ -3331,6 +3372,12 @@ set_checker_context() {
           && { [ "$status" -ge 3 ] || grep -q '^error: ' <<< "$output" \
             || ! grep -q -F -e "$toplevel/$file:" <<< "$output"; }; then
           failed_jdks+="${failed_jdks:+, }$version"
+          continue
+        fi
+        # A checker does not analyze a file if javac reports an error.  The message of a
+        # checker's error starts with a bracketed key, such as "[assignment]".
+        if [ -z "$matches" ] && grep -q -E '\.java:[0-9]+: error: [^[]' <<< "$output"; then
+          unanalyzed_jdks+="${unanalyzed_jdks:+, }$version"
           continue
         fi
         if [ -z "${versions[x$matches]:-}" ]; then
@@ -3360,8 +3407,15 @@ With JDK $jdks, ${checker##*.} reports none of the unexpected diagnostics in $fi
 With JDK $failed_jdks, ${checker##*.} timed out or failed to run on $file, so its result is \
 unknown."
       fi
-      if [ "${#distinct[@]}" -gt 0 ] || [ -n "$failed_jdks" ]; then
-        printf -v command '%q ' java -jar "$jar" "${options[@]}" "$toplevel/$file"
+      if [ -n "$unanalyzed_jdks" ]; then
+        reports+="
+
+With JDK $unanalyzed_jdks, javac itself reports an error when ${checker##*.} runs on $file, such \
+as a class that is not on the class path, so ${checker##*.} did not analyze the file, and its \
+result is unknown."
+      fi
+      if [ "${#distinct[@]}" -gt 0 ] || [ -n "$failed_jdks$unanalyzed_jdks" ]; then
+        printf -v command '%q ' java -jar "$jar" "${java_arguments[@]}"
         reports+="
 
 To run it again, run this command in directory $toplevel/$project, with the \`java\` of the \
@@ -3372,20 +3426,31 @@ JDK:  \`${command% }\`"
   if [ -z "$reports" ]; then
     return 0
   fi
+  # A source file from which the build creates checker.jar and that is newer than checker.jar.
+  newer_source=$(find "$toplevel"/{checker,checker-qual,checker-util,dataflow,framework,javacutil}/src/main \
+    -type f ! -name '*~' ! -name '.*' ! -name '#*' -newer "$jar" -print -quit 2> /dev/null)
+  if [ -n "$newer_source" ]; then
+    stale="
+
+That checker.jar might be out of date, because at least one source file is newer, such as \
+${newer_source#"$toplevel"/}.  So the results above might be those of an old version of the \
+checker.  Before you rely on them, rebuild checker.jar as described below and run the \
+commands again."
+  fi
   echo "$PROGRAM: ran the checker of a failed test on the input file in which the test found an unexpected diagnostic." >&2
   checker_context="
 
 \`fix-ci\` ran the checker of each failed test on each Java file that the pull request changes \
 and in which the test found an unexpected diagnostic.  It used $jar, which was built at \
-$(date -r "$jar" '+%Y-%m-%d %H:%M:%S').$reports
+$(date -r "$jar" '+%Y-%m-%d %H:%M:%S').$reports$stale
 
 Such a command takes seconds, so use it, rather than the test's Gradle task, while you \
 diagnose the failure and try a fix.  First rebuild checker.jar if you change the \
-checker:  \`${gradle_runner:-}./gradlew assemble\`.  Before you push, run the Gradle task too, because it \
+checker:  \`${gradle_runner:-}./gradlew assemble testClasses\`.  Before you push, run the Gradle task too, because it \
 differs from the command:  the test compiles the files of a directory together, it has \
 other class path entries, and it can pass an option that the command lacks, because \
 \`fix-ci\` omits an option that the test's source code does not write as a single string \
-literal.  So if the command does not reproduce a failure, that does not show that the \
+literal and an option that the test's \`customizeOptions\` method adds.  So if the command does not reproduce a failure, that does not show that the \
 failure is transient."
 }
 
