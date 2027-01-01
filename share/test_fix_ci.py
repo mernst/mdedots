@@ -7437,6 +7437,7 @@ class OtherPrsContextTest(unittest.TestCase):
             {function_definition("failed_lines_in_commit")}
             {function_definition("failed_lines_lacked_by_commit")}
             {function_definition("added_files_in_commit")}
+            {function_definition("added_tests_in_commit")}
             {function_definition("only_own_commits_since_success")}
             {function_definition("own_commits")}
             {function_definition("newest_contained")}
@@ -7603,18 +7604,19 @@ class OtherPrsContextTest(unittest.TestCase):
                 text = self.other_prs_context(*prs, rerun_output=rerun_output)
                 self.assertEqual(self.listed(text), numbers)
 
-    def commit_file(self, contents: str, message: str) -> str:
-        """Commit new contents of the file "src/A.java" on the current branch.
+    def commit_file(self, contents: str, message: str, path: str = "src/A.java") -> str:
+        """Commit new contents of a file on the current branch.
 
         Args:
             contents: the new contents of the file
             message: the commit message
+            path: the path of the file, relative to the top-level directory
 
         Returns:
             the full hash of the commit
         """
-        write_files(self.repository, {"src/A.java": contents})
-        self.git("add", "src/A.java")
+        write_files(self.repository, {path: contents})
+        self.git("add", path)
         self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
@@ -7898,6 +7900,34 @@ class OtherPrsContextTest(unittest.TestCase):
         self.assertIn(
             f"- #3 (at {head}); there, lint failed; commit {head} contains the failing test's"
             f" input file, {path}\n",
+            text,
+        )
+        self.assertEqual(self.listed(text), [5, 7])
+
+    def test_added_test(self):
+        """The text says which branches contain the failing test that the pull request added."""
+        path = "src/test/ATest.java"
+        test = "  @Test\n  public void testA() throws Exception {}\n"
+        self.create_branch("feature")
+        commit = self.commit_file(test, "Add (a) test", path)
+        self.create_branch("last", start="feature")
+        self.create_branch("renamed", start="feature")
+        self.commit_file(test.replace("testA", "testAB"), "Rename the test", path)
+        # This branch has a test of the same name, but not the commit that added it.
+        self.create_branch("other", start="feature~1")
+        self.commit_file(test, "Add another test of that name", path)
+        added = f"    ATest.testA was added by commit {commit[:9]} (Add (a) test), which the base"
+        text = self.other_prs_context(
+            PullRequest(3, "last"),
+            PullRequest(5, "renamed"),
+            PullRequest(7, "other"),
+            # The same test can fail in two jobs.
+            rerun_output=f"{added}\n{added}",
+        )
+        head = self.git("rev-parse", "last")[:9]
+        self.assertIn(
+            f"- #3 (at {head}); there, lint failed; commit {head} contains the failing test,"
+            " ATest.testA\n",
             text,
         )
         self.assertEqual(self.listed(text), [5, 7])
