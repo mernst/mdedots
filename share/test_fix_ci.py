@@ -3576,6 +3576,111 @@ class GradleCommandsOfJobsNotRunTest(unittest.TestCase):
         self.assertRegex(line, "^fix-ci: cannot give .* no `python3` .* has the module `yaml`")
 
 
+class GradleTasksOfJobsNotRunTest(unittest.TestCase):
+    """Tests of gradle_tasks_of_jobs_not_run."""
+
+    def tasks(self, scripts: dict[str, str], setup: str = "") -> list[str]:
+        """Return the lines that gradle_tasks_of_jobs_not_run prints.
+
+        Args:
+            scripts: the script of the only step of each CircleCI job, indexed by the job's name;
+                the output of `rerun-failed-ci` names each of these jobs as one that did not run
+            setup: shell commands to run before gradle_tasks_of_jobs_not_run
+
+        Returns:
+            the lines, such as ["  * lint:  `javadoc`, `spotlessCheck`"]
+        """
+        variables = ("script_texts_py", "ci_config_py", "gradle_tasks_py")
+        functions = ("python_with_yaml", "jobs_not_run", "gradle_tasks_of_jobs_not_run")
+        program = "".join(shell_assignment(name) for name in variables)
+        program += "".join(function_definition(name) for name in functions)
+        # JSON is a subset of YAML.
+        config = {"jobs": {job: {"steps": [{"run": run}]} for job, run in scripts.items()}}
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory) / "repository"
+            files = {
+                CIRCLECI_CONFIG: json.dumps(config),
+                "ci/setup.sh": 'gradle_retry() { ./gradlew "$@"; }',
+                "ci/misc.sh": """\
+                    source "$SCRIPT_DIR"/setup.sh
+                    # ./gradlew commentedOut
+                    gradle_retry buildSrc:javadoc --warning-mode=all || failures+=("gradlew other")
+                    (./gradlew requireJavadoc --continue > /tmp/warnings.txt 2>&1) || true
+                    """,
+            }
+            write_files(toplevel, files)
+            subprocess.run(
+                ["git", "init", "--quiet", toplevel],
+                check=True,
+                env=environment_for_other_repository(),
+            )
+            output_file = Path(directory) / "output"
+            output_file.write_text(
+                f"  Not run, because build did not succeed: {', '.join(scripts)}\n",
+                encoding="utf-8",
+            )
+            return run_bash(
+                program + setup + 'tmp_dir=$1; gradle_tasks_of_jobs_not_run "$2"',
+                directory,
+                output_file,
+                cwd=toplevel,
+            )
+
+    def test_tasks_of_scripts(self):
+        """Tasks come from each script that a step mentions; jobs can share a line."""
+        self.assertEqual(
+            self.tasks(
+                {
+                    "misc_jdk17": "./ci/misc.sh",
+                    "test": "./gradlew :a:test",
+                    "misc_jdk21": "./ci/misc.sh",
+                }
+            ),
+            [
+                "  * misc_jdk17, misc_jdk21:  `buildSrc:javadoc`, `requireJavadoc`",
+                "  * test:  `:a:test`",
+            ],
+        )
+
+    def test_forms_of_command(self):
+        """A task is found in each form of command, once, and an option's value is not a task."""
+        for script in (
+            "./gradlew a b",
+            "./gradlew a && ./gradlew a b",
+            "A=1 ./gradlew a -x c --tests CTest -Pd=e b",
+            "if ./gradlew a; then ./gradlew b; fi",
+            "./gradlew a \\\n  --continue \\\n  b",
+            '"$TOP/gradlew" a b > log 2>&1',
+            "./gradlew --console plain -g home a --include-build other b",
+            'cd "$SCRIPT_DIR"/..\n./gradlew a b',
+            'cd ../other\nmake\ncd "$TOP"\n./gradlew a b',
+            "./gradlew a b\ncd ../other\n./gradlew c",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.tasks({"job": script}), ["  * job:  `a`, `b`"])
+
+    def test_no_task(self):
+        """Nothing is printed for a script that runs no task of this repository."""
+        for script in (
+            "make",
+            'echo "About to run ./gradlew a"',
+            "cat gradle/wrapper/gradle-wrapper.properties",
+            "(cd ../other && ./gradlew a)",
+            "cd ../other\n./gradlew a",
+            'cd "../$OTHER" || exit 1\nmake\n./gradlew a',
+            "./gradlew -p ../other a",
+            "./gradlew a --project-dir=../other",
+            "./gradlew tasks --all",
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.tasks({"job": script}), [])
+
+    def test_no_yaml_module(self):
+        """Nothing is printed if no `python3` has the module yaml."""
+        setup = "python_with_yaml() { return 1; }; "
+        self.assertEqual(self.tasks({"job": "./gradlew a"}, setup), [])
+
+
 class CombineGradleCommandsTest(unittest.TestCase):
     """Tests of combine_gradle_commands."""
 
