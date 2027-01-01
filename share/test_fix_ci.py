@@ -5960,6 +5960,7 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertIn("gradlew :test --tests ATest.testFoo 25\n", output)
                 self.assertNotIn("the script ran\n", output)
                 self.assertIn(f"contains the path of, {self.LACKED_PROGRAM}, so", output)
+                self.assertIn("failed here only for lack of that program", output)
                 self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
 
     def test_named_program_missing_but_other_result(self) -> None:
@@ -5994,6 +5995,45 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertNotIn("gradlew :test", output.partition("the script ran\n")[0])
                 self.assertIn("the script ran\n", output)
 
+    def test_named_program_missing_and_other_failure(self) -> None:
+        """Only the script runs if CI reports another kind of failure than a failed test."""
+        compiler_error = "error: src/B.java:3: error: cannot find symbol"
+        other_reports = (
+            f"not transient; {compiler_error}",
+            f"timed out, {self.TEST_REPORT}",
+            *(
+                self.TEST_REPORT.replace("; ", f"; {failure}; ", 1)
+                for failure in (
+                    compiler_error,
+                    "failed hooks: shellcheck",
+                    "Checker Framework crashed: Compilation unit: /src/A.java",
+                )
+            ),
+        )
+        for other_report in other_reports:
+            # In the second case, two CI services each have a failed job of the same name.
+            for reports in ([other_report], [self.TEST_REPORT, other_report]):
+                with self.subTest(reports=reports):
+                    output = self.rerun_failed_steps(
+                        "echo 'ATest > testFoo FAILED'; exit 1",
+                        *reports,
+                        names=("build", "build"),
+                        test_sh=f"{self.LACKED_PROGRAM} || exit 1",
+                    )
+                    self.assertNotIn("gradlew :test", output.partition("the script ran\n")[0])
+                    self.assertIn("the script ran\n", output)
+
+    def test_named_program_missing_and_jobs_with_same_name(self) -> None:
+        """The task replaces the script if a test failed in each of two jobs of the same name."""
+        output = self.rerun_failed_steps(
+            "echo 'ATest > testFoo FAILED'; exit 1",
+            self.TEST_REPORT,
+            self.TEST_REPORT,
+            names=("build", "build"),
+            test_sh=f"{self.LACKED_PROGRAM} || exit 1",
+        )
+        self.assertNotIn("the script ran\n", output)
+
     def test_missing_named_program(self) -> None:
         """missing_named_program finds only the absolute path of a program."""
         program = function_definition("missing_named_program") + 'missing_named_program "$1"\n'
@@ -6005,6 +6045,7 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             f"/bin/sh {lacked}; echo",
             f"echo needs {lacked}.",
             f"$({lacked})",
+            f"#!{lacked}",
         ):
             with self.subTest(text=text):
                 self.assertEqual([lacked], run_bash(program, text))
@@ -6019,6 +6060,12 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             f"{lacked}*",
             f"{lacked}-$VERSION",
             f"{lacked}/file",
+            f"${{program%{lacked}}}",
+            f"${{program#{lacked}}}",
+            f"sed 's:{lacked}::'",
+            f"sed 's|{lacked}||'",
+            f"sed 's#{lacked}##'",
+            f"sed 's,{lacked},,'",
         ):
             with self.subTest(text=text):
                 self.assertEqual([], run_bash(f"{program}true\n", text))
