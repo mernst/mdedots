@@ -9,18 +9,32 @@ the signal that killed COMMAND.  The slots are shared by every build-slot proces
 user on this machine.  Its purpose is to keep concurrent builds, each of which starts its own
 JVMs, from exhausting memory.
 
-While another slot is in use, a command is admitted only if MemAvailable is at least
-$BUILD_MIN_FREE_MB (default 10000) and the 10-second memory pressure ("some avg10" in
-/proc/pressure/memory, a percentage) is below $BUILD_PRESSURE_LIMIT (default 5).  A limit of 101
-admits a command regardless of the memory pressure.  While no slot is in use, a command is
-admitted regardless of memory, so that build-slot never waits forever on a machine that has less
-memory than that.
-Admissions are serialized, and after admitting a command, the next admission waits until
-$BUILD_RAMP_SECONDS (default 60) have passed or the command has exited, so that the memory that
-the admitted command uses is visible to the next check.  If build-slot receives SIGTSTP (as on
-Ctrl-Z), SIGTTIN, or SIGTTOU, it ends that wait before it stops, so that a stopped build-slot does
-not keep other commands from being admitted.  SIGSTOP cannot be caught, so a build-slot that
-SIGSTOP stops delays other admissions until it continues.
+While no slot is in use, a command is admitted regardless of memory, so that build-slot never
+waits forever on a machine that has little memory.  While another slot is in use, a command is
+admitted only if both of these are true:
+ * The unreserved memory is at least $BUILD_MIN_FREE_MB (default 10000) plus enough for 4 Gradle
+   workers, at $BUILD_WORKER_MB (default 1500) each.
+ * The 10-second memory pressure ("some avg10" in /proc/pressure/memory, a percentage) is below
+   $BUILD_PRESSURE_LIMIT (default 5).  A limit of 101 admits a command regardless of the memory
+   pressure.
+
+The unreserved memory is MemAvailable minus a reservation for each command that holds a slot.  A
+build uses little memory at first, so MemAvailable alone does not show how much the builds that
+started recently will use.  A reservation starts at $BUILD_RESERVE_MB (default 15000).  The
+reservation is at most $BUILD_RESERVE_MB minus the memory that the command's processes already
+use, and it also shrinks steadily to 0 during the $BUILD_GROWTH_SECONDS (default 600) after the
+command starts.  The latter matters for a build that reuses a Gradle daemon, whose memory
+build-slot cannot attribute to the build.  If $BUILD_GROWTH_SECONDS is 0, nothing is reserved.
+
+Thus, an idle machine starts several builds at once, and a busy machine delays them.
+
+build-slot also limits how many workers, such as test JVMs, a Gradle build runs at once.  The
+limit is the number of workers for which there is unreserved memory beyond $BUILD_MIN_FREE_MB, but
+at least 4.  If the limit is less than the number of CPUs, which is Gradle's default, then
+build-slot adds -Dorg.gradle.workers.max=LIMIT to $GRADLE_OPTS, which overrides gradle.properties
+files.  The limit does not change after the build starts.  It does not affect a build that is
+given --max-workers, a build whose $GRADLE_OPTS already sets org.gradle.workers.max, or a build
+that COMMAND runs with a different $GRADLE_OPTS, as `env -i` does.
 
 If build-slot receives SIGHUP, SIGINT, SIGQUIT, or SIGTERM, it sends that signal to COMMAND and
 keeps the slot until COMMAND exits.  If COMMAND then dies from one of the signals that build-slot
@@ -102,17 +116,14 @@ from typing import NamedTuple, NoReturn
 FORWARDED_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
 """The signals that build-slot sends to COMMAND."""
 
-STOP_SIGNALS = (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
-"""The signals that stop build-slot, and that make it release the admission lock first."""
-
 PYTHON_IGNORED_SIGNALS = (signal.SIGPIPE, signal.SIGXFSZ)
 """The signals that Python ignores at startup, which COMMAND gets with their default actions."""
 
 ADMIT_TIMEOUT_SECONDS = 15
 """How long to wait for the admission lock.
 
-A process that is checking for a slot holds the admission lock for well under a second, so
-waiting this long for it means that another build started recently or its build-slot is stopped.
+A process that is admitting a command holds the admission lock for well under a second, so waiting
+this long for it probably means that the process is stopped.
 """
 
 SCOPE_COMMAND = (
@@ -137,8 +148,11 @@ SCOPE_CHECK_TIMEOUT_SECONDS = 10
 RETRY_SECONDS = 15
 """How long to wait, after finding no free slot or too little memory, before checking again."""
 
-RAMP_POLL_SECONDS = 0.2
-"""How often to check, while the ramp lasts, whether the command has exited."""
+MIN_WORKERS = 4
+"""The smallest limit that build-slot puts on the number of a Gradle build's workers."""
+
+WORKERS_PROPERTY = "org.gradle.workers.max"
+"""The Gradle property that limits the number of a build's workers."""
 
 
 class SettingsError(Exception):
@@ -155,11 +169,15 @@ class Settings(NamedTuple):
     slots: int
     """The number of build slots, such as 6."""
     min_free_mb: int
-    """The memory, in MB, that must be available to admit a command while another slot is busy."""
+    """The memory, in MB, to leave unused by the builds' reservations and by Gradle workers."""
     pressure_limit_percent: int
     """The memory pressure, in percent, at or above which a busy slot prevents admission."""
-    ramp_seconds: int
-    """How long, in seconds, an admitted command blocks the next admission."""
+    reserve_mb: int
+    """The memory, in MB, that a command is expected to use eventually."""
+    growth_seconds: int
+    """How long, in seconds, after a command starts, some memory is reserved for it."""
+    worker_mb: int
+    """The memory, in MB, that a Gradle worker is expected to use."""
     lock_dir: Path
     """The directory that holds the lock files."""
 
@@ -185,7 +203,9 @@ class Settings(NamedTuple):
             slots=integer_setting(environ, "BUILD_SLOTS", 6, 1),
             min_free_mb=integer_setting(environ, "BUILD_MIN_FREE_MB", 10000, 0),
             pressure_limit_percent=integer_setting(environ, "BUILD_PRESSURE_LIMIT", 5, 0),
-            ramp_seconds=integer_setting(environ, "BUILD_RAMP_SECONDS", 60, 0),
+            reserve_mb=integer_setting(environ, "BUILD_RESERVE_MB", 15000, 0),
+            growth_seconds=integer_setting(environ, "BUILD_GROWTH_SECONDS", 600, 0),
+            worker_mb=integer_setting(environ, "BUILD_WORKER_MB", 1500, 1),
             lock_dir=lock_dir,
         )
 
@@ -390,35 +410,31 @@ class Admission(NamedTuple):
     """A file descriptor that holds the admission lock."""
     slot_fd: int
     """A file descriptor that holds the slot's lock."""
+    workers: int
+    """The number of workers, such as 6, that a Gradle build is permitted to run at once."""
 
 
-def memory_shortage(min_free_mb: int, pressure_limit_percent: int) -> Reason | None:
-    """Return why memory does not permit starting another command.
+def pressure_reason(pressure_limit_percent: int) -> Reason | None:
+    """Return the reason that memory pressure prevents starting another command.
 
     Args:
-        min_free_mb: an amount of memory, in MB, such as 10000, that must be available
         pressure_limit_percent: a percentage, such as 5, that the memory pressure must be below
 
     Returns:
-        the reason, or None if memory permits starting another command
+        the reason, or None if the memory pressure permits starting another command
     """
-    available = mem_available_mb(Path("/proc/meminfo").read_text(encoding="utf-8"))
     try:
         pressure = memory_pressure_percent(
             Path("/proc/pressure/memory").read_text(encoding="utf-8")
         )
     except OSError:
         pressure = 0
-    if available is not None and available < min_free_mb:
-        return Reason(
-            "memory", f"{available} MB of memory is available, and {min_free_mb} MB is needed"
-        )
-    if pressure >= pressure_limit_percent:
-        return Reason(
-            "pressure",
-            f"memory pressure is {pressure}%, and it must be below {pressure_limit_percent}%",
-        )
-    return None
+    if pressure < pressure_limit_percent:
+        return None
+    return Reason(
+        "pressure",
+        f"memory pressure is {pressure}%, and it must be below {pressure_limit_percent}%",
+    )
 
 
 def process_stat_fields(pid: int | str) -> list[str]:
@@ -432,6 +448,106 @@ def process_stat_fields(pid: int | str) -> list[str]:
     """
     process_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     return process_stat.rpartition(")")[2].split()
+
+
+def cgroup(pid: int | str) -> str:
+    """Return the cgroup of the given process.
+
+    Args:
+        pid: a process id, such as 12345
+
+    Returns:
+        the cgroup, such as "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p1.scope",
+        or "" if the system does not use version 2 of cgroups
+    """
+    for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").splitlines():
+        if line.startswith("0::"):
+            return line.removeprefix("0::")
+    return ""
+
+
+def scope_memory_mb(pid: int) -> int:
+    """Return the memory that the processes in the given command's own scope use, in MB.
+
+    Args:
+        pid: a process id, such as 12345, of a command that build-slot started
+
+    Returns:
+        the anonymous memory of the scope's processes, or 0 if the command has exited or does not
+        have its own scope
+    """
+    try:
+        command_cgroup = cgroup(pid)
+        # Without a scope of its own, the command shares a cgroup with its parent, build-slot, and
+        # perhaps with unrelated processes, such as those of a terminal tab.
+        if command_cgroup == cgroup(process_stat_fields(pid)[1]):
+            return 0
+        # Unlike memory.current, "anon" excludes the page cache, most of which is available.
+        memory_stat = Path(f"/sys/fs/cgroup{command_cgroup}/memory.stat")
+        for line in memory_stat.read_text(encoding="utf-8").splitlines():
+            name, _, value = line.partition(" ")
+            if name == "anon":
+                return int(value) // (1024 * 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def reservation_mb(settings: Settings, used_mb: int, age_seconds: float) -> int:
+    """Return how much more memory to expect a command to use than it uses now, in MB.
+
+    Args:
+        settings: a Settings, which gives the initial reservation and how long it lasts
+        used_mb: the memory, in MB, that the command is known to use
+        age_seconds: how long ago, in seconds, the command was admitted
+
+    Returns:
+        the reservation, which is 0 if the command has run for settings.growth_seconds
+    """
+    if age_seconds >= settings.growth_seconds:
+        return 0
+    # The age is negative if the system clock was set back.
+    remaining_fraction = 1 - max(age_seconds, 0) / settings.growth_seconds
+    unused_mb = settings.reserve_mb - used_mb
+    return max(0, min(unused_mb, int(settings.reserve_mb * remaining_fraction)))
+
+
+def slot_reservation_mb(settings: Settings, path: Path) -> int:
+    """Return the memory to reserve for the command that holds the given slot, in MB.
+
+    Args:
+        settings: a Settings, which gives the initial reservation and how long it lasts
+        path: the lock file of a slot that is in use.  Its modification time is when the command
+            was admitted, and it contains the command's process id, such as "12345" followed by a
+            newline, or nothing if the command has not started.
+
+    Returns:
+        the reservation, or 0 if the lock file no longer exists
+    """
+    try:
+        age_seconds = time.time() - path.stat().st_mtime
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    used_mb = scope_memory_mb(int(content)) if content.strip().isdecimal() else 0
+    return reservation_mb(settings, used_mb, age_seconds)
+
+
+def unreserved_memory_mb(settings: Settings, busy_slots: Sequence[Path]) -> int | None:
+    """Return the available memory that is not reserved for running commands, in MB.
+
+    Args:
+        settings: a Settings, which determines the reservations
+        busy_slots: the lock files of the slots that are in use
+
+    Returns:
+        the unreserved memory, which is negative if the reservations exceed the available memory,
+        or None if the amount of available memory is unknown
+    """
+    available = mem_available_mb(Path("/proc/meminfo").read_text(encoding="utf-8"))
+    if available is None:
+        return None
+    return available - sum(slot_reservation_mb(settings, path) for path in busy_slots)
 
 
 def admission_reason(path: Path) -> Reason:
@@ -448,11 +564,11 @@ def admission_reason(path: Path) -> Reason:
         pid = int(path.read_text(encoding="utf-8"))
         state = process_stat_fields(pid)[0]
     except (OSError, ValueError, IndexError):
-        return Reason("admission", "another build-slot process started a build recently")
+        return Reason("admission", "another build-slot process holds the admission lock")
     if state in {"T", "t"}:
         message = f"build-slot process {pid}, which holds the admission lock, is stopped"
         return Reason("admission", message)
-    return Reason("admission", f"build-slot process {pid} started a build recently")
+    return Reason("admission", f"build-slot process {pid} holds the admission lock")
 
 
 def try_admit(
@@ -460,13 +576,12 @@ def try_admit(
 ) -> Admission | Reason:
     """Return the locks of a free slot, or the reason that no command can be admitted now.
 
-    A command is admitted if memory permits and no other command was admitted recently.  A
-    process takes a slot only while it holds the admission lock, so while this process holds the
+    A process takes a slot only while it holds the admission lock, so while this process holds the
     admission lock, no other process takes a slot.
 
     Args:
         settings: a Settings, which gives the lock directory, the number of slots, and the memory
-            that must be available
+            requirements
         admit_timeout: a time, in seconds, such as 15, to wait for the admission lock
 
     Returns:
@@ -478,22 +593,33 @@ def try_admit(
         return admission_reason(admit_lock)
     free_slot = 0
     free_slot_fd = -1
-    busy_slots = 0
+    busy_slots = []
     for slot in range(1, settings.slots + 1):
-        fd = open_lock(settings.lock_dir / f"slot{slot}.lock")
+        path = settings.lock_dir / f"slot{slot}.lock"
+        fd = open_lock(path)
         if not try_lock(fd):
-            busy_slots += 1
+            busy_slots.append(path)
             os.close(fd)
         elif free_slot == 0:
             free_slot = slot
             free_slot_fd = fd
         else:
             os.close(fd)
+    cpus = len(os.sched_getaffinity(0))
+    min_workers = min(MIN_WORKERS, cpus)
+    unreserved = unreserved_memory_mb(settings, busy_slots)
+    needed = settings.min_free_mb + min_workers * settings.worker_mb
     reason = None
     if free_slot == 0:
         reason = Reason("slots", f"all {settings.slots} slots are in use")
-    elif busy_slots > 0:
-        reason = memory_shortage(settings.min_free_mb, settings.pressure_limit_percent)
+    elif busy_slots and unreserved is not None and unreserved < needed:
+        reason = Reason(
+            "memory",
+            f"{max(unreserved, 0)} MB of memory is available and not reserved for running"
+            f" commands, and {needed} MB is needed",
+        )
+    elif busy_slots:
+        reason = pressure_reason(settings.pressure_limit_percent)
     if reason is not None:
         if free_slot != 0:
             os.close(free_slot_fd)
@@ -504,8 +630,30 @@ def try_admit(
     # even while the file is locked.
     os.ftruncate(admit_fd, 0)
     os.write(admit_fd, f"{os.getpid()}\n".encode())
+    # The slot's file contains the process id of the slot's previous command.
+    os.ftruncate(free_slot_fd, 0)
     os.utime(free_slot_fd)
-    return Admission(free_slot, admit_fd, free_slot_fd)
+    workers = cpus
+    if unreserved is not None:
+        affordable = (unreserved - settings.min_free_mb) // settings.worker_mb
+        workers = max(min_workers, min(cpus, affordable))
+    return Admission(free_slot, admit_fd, free_slot_fd, workers)
+
+
+def limited_gradle_opts(gradle_opts: str, workers: int) -> str | None:
+    """Return a value of $GRADLE_OPTS that limits the number of a Gradle build's workers.
+
+    Args:
+        gradle_opts: the current value of $GRADLE_OPTS, such as "-Xmx64m" or ""
+        workers: the limit, such as 6
+
+    Returns:
+        the new value, or None if no change is needed because gradle_opts already sets a limit or
+        because the limit is at least the number of CPUs, which is Gradle's default
+    """
+    if WORKERS_PROPERTY in gradle_opts or workers >= len(os.sched_getaffinity(0)):
+        return None
+    return f"{gradle_opts} -D{WORKERS_PROPERTY}={workers}".lstrip()
 
 
 def in_foreground(pid: int) -> bool:
@@ -560,53 +708,6 @@ class Forwarder:
             # make build-slot exit and release the slot while COMMAND still runs.
             name = signal.Signals(signum).name
             print(f"build-slot: cannot send {name} to COMMAND: {e.strerror}", file=sys.stderr)
-
-
-class AdmissionLock:
-    """The admission lock, which build-slot holds after admitting COMMAND, while the ramp lasts."""
-
-    def __init__(self, fd: int) -> None:
-        """Create an AdmissionLock for the given file descriptor.
-
-        Args:
-            fd: a file descriptor that holds the admission lock
-        """
-        self.fd = fd
-        """The file descriptor of the admission lock file."""
-        self.held = True
-        """True if this process still holds the admission lock."""
-
-    def release(self) -> None:
-        """Release the admission lock, if this process holds it."""
-        self.held = False
-        # Unlike closing the file descriptor, unlocking it a second time is harmless, so a signal
-        # handler that interrupts this method can call it too.
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
-
-    def handle_stop(self, signum: int, _frame: types.FrameType | None) -> None:
-        """Release the admission lock, and then stop as the given signal does by default.
-
-        Args:
-            signum: a signal that stops a process by default, such as signal.SIGTSTP
-            _frame: the stack frame that the signal interrupted
-        """
-        self.release()
-        signal.signal(signum, signal.SIG_DFL)
-        signal.raise_signal(signum)
-        # This process has continued.
-        signal.signal(signum, self.handle_stop)
-
-
-def exited(pid: int) -> bool:
-    """Return True if the given child process has exited, without reaping it.
-
-    Args:
-        pid: a child process's id
-
-    Returns:
-        True if the child process has exited
-    """
-    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
 def is_user_scope_available(environ: Mapping[str, str]) -> bool:
@@ -708,27 +809,21 @@ def spawn(argv: Sequence[str], sigmask: set[signal.Signals]) -> int:
 def run_command(
     command: Sequence[str],
     admission: Admission,
-    settings: Settings,
     handled: Sequence[signal.Signals],
     user_scope_available: bool,
 ) -> NoReturn:
     """Run the given command, and exit as it did.
 
-    Hold the admission lock until settings.ramp_seconds have passed, the command exits, or
-    build-slot is stopped.
+    Release the admission lock after writing the command's process id into the slot's lock file, so
+    that the process that admits the next command can find how much memory this one uses.
 
     Args:
         command: a command and its arguments, such as ["./gradlew", "build"]
         admission: the locks that admit the command
-        settings: the settings
         handled: the signals to forward to the command
         user_scope_available: True if the command runs in a new transient scope of the user's
             systemd instance
     """
-    admit_lock = AdmissionLock(admission.admit_fd)
-    stoppers = [s for s in STOP_SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
-    for signum in stoppers:
-        signal.signal(signum, admit_lock.handle_stop)
     exit_unless_executable(command[0])
     # systemd-run, with --scope, moves itself into the new scope and then executes the command,
     # so the process id is the command's.
@@ -756,14 +851,9 @@ def run_command(
         signal.signal(signum, forwarder.handle)
     signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
 
-    # WNOWAIT leaves the command unreaped, so its process id stays reserved.
-    ramp_end = time.monotonic() + settings.ramp_seconds
-    while admit_lock.held and time.monotonic() < ramp_end and not exited(pid):
-        time.sleep(RAMP_POLL_SECONDS)
-    # Setting a signal's action first runs the handler of a signal that has already arrived.
-    for signum in stoppers:
-        signal.signal(signum, signal.SIG_DFL)
+    os.write(admission.slot_fd, f"{pid}\n".encode())
     os.close(admission.admit_fd)
+    # WNOWAIT leaves the command unreaped, so its process id stays reserved.
     os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
     forwarder.pid = None
     _, wait_status = os.waitpid(pid, 0)
@@ -810,12 +900,13 @@ def main(argv: Sequence[str]) -> NoReturn:
         result = try_admit(settings)
         if isinstance(result, Admission):
             now = time.strftime("%H:%M:%S")
-            print(
-                f"build-slot: got slot {result.slot} of {settings.slots} at {now}",
-                file=sys.stderr,
-                flush=True,
-            )
-            run_command(command, result, settings, handled, user_scope_available)
+            message = f"build-slot: got slot {result.slot} of {settings.slots} at {now}"
+            gradle_opts = limited_gradle_opts(os.environ.get("GRADLE_OPTS", ""), result.workers)
+            if gradle_opts is not None:
+                os.environ["GRADLE_OPTS"] = gradle_opts
+                message += f"; a Gradle build is limited to {result.workers} workers"
+            print(message, file=sys.stderr, flush=True)
+            run_command(command, result, handled, user_scope_available)
         # Report the reason when its kind changes, not when only its numbers change.
         if reported is None or result.kind != reported.kind:
             now = time.strftime("%H:%M:%S")
@@ -825,7 +916,7 @@ def main(argv: Sequence[str]) -> NoReturn:
                 flush=True,
             )
             reported = result
-        # Waiting for the admission lock has already waited for the ramp.
+        # Waiting for the admission lock took ADMIT_TIMEOUT_SECONDS.
         if result.kind != "admission":
             time.sleep(RETRY_SECONDS)
 
