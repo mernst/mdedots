@@ -67,14 +67,20 @@ the slot.  It still holds memory, though; if build-slot waits a long time, run `
 stop idle Gradle daemons.
 
 When the user's systemd instance is available, build-slot runs COMMAND in a new transient scope
-(a cgroup such as app.slice/run-p1234-i5678.scope), via `systemd-run --user --scope`.  COMMAND
-and every process that it starts, including a Gradle daemon that outlives it, stay in that scope,
-not in the scope of the terminal tab that ran build-slot.  Under memory pressure, systemd-oomd
-kills the cgroup with the most memory reclaim activity, which then is most likely the build's
-scope rather than the terminal tab's.  The scope has no memory limits, because later builds,
-including other sessions' builds, reuse a Gradle daemon that stays in the scope of the build that
-started it.  COMMAND keeps build-slot's environment, standard streams, working directory, and
-arguments (systemd-run does not expand "$" in them).
+(a cgroup such as app.slice/build-slot-1234-1798804410288911.scope), via
+`systemd-run --user --scope`.  COMMAND and every process that it starts, including a Gradle daemon
+that outlives it, stay in that scope, not in the scope of the terminal tab that ran build-slot.
+Under memory pressure, systemd-oomd kills the cgroup with the most memory reclaim activity, which
+then is most likely the build's scope rather than the terminal tab's.  The scope has no memory
+limits, because later builds, including other sessions' builds, reuse a Gradle daemon that stays
+in the scope of the build that started it.  COMMAND keeps build-slot's environment, standard
+streams, working directory, and arguments (systemd-run does not expand "$" in them).
+If COMMAND runs in a scope and fails, and the user's journal says that systemd-oomd or the kernel
+killed processes of some scope or service for lack of memory while COMMAND ran, build-slot says so
+on standard error.  Otherwise, such a failure is easy to mistake for a failure of the build:
+COMMAND's exit status is 137, or Gradle reports that its "build daemon disappeared unexpectedly",
+when the daemon was in the scope of an earlier build.  The report does not change build-slot's
+exit status.
 When systemd-run is not installed, there is no user D-Bus session (no $XDG_RUNTIME_DIR/bus), as
 under cron, or systemd-run cannot create a scope, as under `su`, build-slot runs COMMAND directly.
 
@@ -101,6 +107,7 @@ if __name__ == "__main__":
 import contextlib
 import errno
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -144,6 +151,28 @@ and later replace "$NAME" and "${NAME}" in the arguments by the variables' value
 
 SCOPE_CHECK_TIMEOUT_SECONDS = 10
 """How long to wait for systemd-run to run a trivial command in a new transient scope."""
+
+OOM_MESSAGE_IDS = (
+    "d989611b15e44c9dbf31e3c81256e4ed",
+    "fe6faa94e7774663a0da52717891d8ef",
+)
+"""The ids of the journal messages that report that a unit's processes were killed to free memory.
+
+systemd logs the first when systemd-oomd killed the processes, and the second when the kernel did.
+"""
+
+OOM_REPORT_SECONDS = 2
+"""How long to wait, after COMMAND fails, for the journal to report a kill.
+
+systemd writes the message after it notices that the processes died, which can be after COMMAND
+exits.
+"""
+
+OOM_POLL_SECONDS = 0.5
+"""How often to read the journal while waiting for it to report a kill."""
+
+JOURNAL_TIMEOUT_SECONDS = 10
+"""How long to wait for journalctl to print the messages about kills."""
 
 RETRY_SECONDS = 15
 """How long to wait, after finding no free slot or too little memory, before checking again."""
@@ -745,6 +774,122 @@ def is_user_scope_available(environ: Mapping[str, str]) -> bool:
     return check.returncode == 0
 
 
+class OomKill(NamedTuple):
+    """A kill of processes of a systemd unit, by systemd-oomd or the kernel, to free memory."""
+
+    unit: str
+    """The unit's name, such as "build-slot-1234-1798804410288911.scope"."""
+    microseconds: int
+    """The time when systemd logged the kill, in microseconds since the epoch."""
+
+    @staticmethod
+    def from_journal(journal: str) -> "list[OomKill]":
+        """Return the kills that the given messages report.
+
+        Args:
+            journal: the output of `journalctl --user --output=json`, each line of which is a
+                message with fields such as "USER_UNIT" and "__REALTIME_TIMESTAMP"
+
+        Returns:
+            a kill for each message that names a unit other than a slice, in the order of the
+            messages
+        """
+        kills = []
+        for line in journal.splitlines():
+            message = json.loads(line)
+            unit = message.get("USER_UNIT")
+            # A message about a slice, such as app.slice, repeats the message about a unit in the
+            # slice, and systemd can log it minutes after the kill.
+            if unit is not None and not unit.endswith(".slice"):
+                kills.append(OomKill(unit, int(message["__REALTIME_TIMESTAMP"])))
+        return kills
+
+
+def oom_kills_since(microseconds: int) -> list[OomKill]:
+    """Return the kills that the user's journal reports since the given time.
+
+    Args:
+        microseconds: a time, in microseconds since the epoch
+
+    Returns:
+        the kills, oldest first, or an empty list if journalctl cannot read the journal
+    """
+    try:
+        journal = subprocess.run(
+            [
+                "journalctl",
+                "--user",
+                "--quiet",
+                "--output=json",
+                f"--since=@{microseconds // 1_000_000}",
+                # journalctl prints the messages that match either id.
+                *(f"MESSAGE_ID={message_id}" for message_id in OOM_MESSAGE_IDS),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=JOURNAL_TIMEOUT_SECONDS,
+            check=False,
+        ).stdout
+        kills = OomKill.from_journal(journal)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return []
+    return [kill for kill in kills if kill.microseconds >= microseconds]
+
+
+def oom_report(kills: Sequence[OomKill], scope: str) -> str | None:
+    """Return a message that says which kills might have made COMMAND fail.
+
+    Args:
+        kills: the kills that occurred while COMMAND ran
+        scope: the name of COMMAND's scope, such as "build-slot-1234-1798804410288911.scope"
+
+    Returns:
+        the message, or None if there are no kills
+    """
+    if not kills:
+        return None
+    # A kill of COMMAND's own scope explains the failure, whatever else was killed.
+    own = [kill for kill in kills if kill.unit == scope]
+    killed = ", ".join(
+        f"{kill.unit} at {time.strftime('%H:%M:%S', time.localtime(kill.microseconds / 1e6))}"
+        for kill in own or kills
+    )
+    if own:
+        return (
+            "the machine ran out of memory, and the operating system killed processes of COMMAND"
+            f" ({killed}).  That is probably why COMMAND failed, so run it again."
+        )
+    return (
+        "while COMMAND ran, the machine ran out of memory, and the operating system killed"
+        f" processes that COMMAND did not start ({killed}).  If COMMAND used one of them, such as"
+        " a Gradle daemon that an earlier build started, that is why COMMAND failed, so run it"
+        " again."
+    )
+
+
+def report_oom_kills(microseconds: int, scope: str) -> None:
+    """Print a message if processes were killed for lack of memory since the given time.
+
+    Waits up to OOM_REPORT_SECONDS for the journal to report a kill.
+
+    Args:
+        microseconds: the time when COMMAND started, in microseconds since the epoch
+        scope: the name of COMMAND's scope, such as "build-slot-1234-1798804410288911.scope"
+    """
+    deadline = time.monotonic() + OOM_REPORT_SECONDS
+    kills: list[OomKill] = []
+    while True:
+        # If journalctl fails, keep the kills that an earlier iteration found.
+        kills = oom_kills_since(microseconds) or kills
+        if any(kill.unit == scope for kill in kills) or time.monotonic() >= deadline:
+            break
+        time.sleep(OOM_POLL_SECONDS)
+    report = oom_report(kills, scope)
+    if report is not None:
+        print(f"build-slot: {report}", file=sys.stderr, flush=True)
+
+
 def exit_unless_executable(program: str) -> None:
     """Exit with status 127 or 126, as a shell does, if the given program cannot be run.
 
@@ -828,7 +973,13 @@ def run_command(
     exit_unless_executable(command[0])
     # systemd-run, with --scope, moves itself into the new scope and then executes the command,
     # so the process id is the command's.
-    argv = [*SCOPE_COMMAND, *command] if user_scope_available else list(command)
+    start_microseconds = time.time_ns() // 1000
+    scope = f"build-slot-{os.getpid()}-{start_microseconds}.scope"
+    argv = (
+        [SCOPE_COMMAND[0], f"--unit={scope}", *SCOPE_COMMAND[1:], *command]
+        if user_scope_available
+        else list(command)
+    )
     # The signals are blocked from before the command starts until the handlers can forward them
     # to the command, so that none is lost.  The command starts with them unblocked.
     original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, handled)
@@ -866,6 +1017,12 @@ def run_command(
         status = 128 - status
     if status - 128 in forwarder.received:
         die_from(status - 128)
+    if status != 0 and user_scope_available:
+        # Other builds need not wait for the report, and a signal stops it.
+        os.close(admission.slot_fd)
+        for signum in handled:
+            signal.signal(signum, signal.SIG_DFL)
+        report_oom_kills(start_microseconds, scope)
     sys.exit(status)
 
 

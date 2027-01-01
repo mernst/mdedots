@@ -3,6 +3,7 @@
 import contextlib
 import fcntl
 import io
+import json
 import os
 import pty
 import select
@@ -844,7 +845,7 @@ class ScopeTest(unittest.TestCase):
         if not build_slot.is_user_scope_available(os.environ):
             self.skipTest("no user systemd scope is available")
         command_cgroup, daemon_cgroup = self.show_cgroups()
-        self.assertRegex(command_cgroup, r"/run-[^/]+\.scope$")
+        self.assertRegex(command_cgroup, r"/build-slot-[0-9]+-[0-9]+\.scope$")
         self.assertNotEqual(command_cgroup, cgroup("self"))
         self.assertEqual(daemon_cgroup, command_cgroup)
 
@@ -887,6 +888,146 @@ class ScopeTest(unittest.TestCase):
         command_cgroup, daemon_cgroup = self.show_cgroups()
         self.assertEqual(command_cgroup, cgroup("self"))
         self.assertEqual(daemon_cgroup, command_cgroup)
+
+
+FAKE_SYSTEMD_RUN = textwrap.dedent("""\
+    #!/bin/sh
+    while [ "$1" != -- ]; do
+      case $1 in --unit=*) echo "${1#--unit=}" > "$FAKE_DIRECTORY/scope" ;; esac
+      shift
+    done
+    shift
+    exec "$@"
+""")
+"""A replacement for systemd-run that records the scope's name and runs the command directly."""
+
+FAKE_JOURNALCTL = textwrap.dedent("""\
+    #!/bin/sh
+    echo "$*" >> "$FAKE_DIRECTORY/journalctl-arguments"
+    if [ -n "$KILLED_UNIT" ]; then
+      unit=$KILLED_UNIT
+      [ "$unit" != own ] || unit=$(cat "$FAKE_DIRECTORY/scope")
+      echo "{\\"USER_UNIT\\": \\"$unit\\", \\"__REALTIME_TIMESTAMP\\": \\"$KILL_TIME\\"}"
+    fi
+""")
+"""A replacement for journalctl that reports a kill of $KILLED_UNIT, or of the command's scope."""
+
+
+class OomReportTest(unittest.TestCase):
+    """Tests of the report that the machine ran out of memory.
+
+    They replace systemd-run and journalctl, so they do not need a user systemd instance.
+    """
+
+    FUTURE = 10**16
+    """A time, in microseconds since the epoch, that is after COMMAND starts."""
+
+    def setUp(self):
+        """Create the replacement programs, and set build-slot's environment."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        (self.directory / "bus").touch()
+        for name, text in [("systemd-run", FAKE_SYSTEMD_RUN), ("journalctl", FAKE_JOURNALCTL)]:
+            program = self.directory / name
+            program.write_text(text, encoding="utf-8")
+            program.chmod(0o755)
+        self.env = os.environ | {
+            "BUILD_SLOT_LOCK_DIR": str(self.directory / "locks"),
+            "BUILD_MIN_FREE_MB": "0",
+            "BUILD_PRESSURE_LIMIT": "101",
+            "BUILD_RAMP_SECONDS": "0",
+            "FAKE_DIRECTORY": str(self.directory),
+            "PATH": f"{self.directory}:{os.environ['PATH']}",
+            "XDG_RUNTIME_DIR": str(self.directory),
+        }
+
+    def report(self, command: str, killed_unit: str, kill_time: int, status: int) -> str:
+        """Run build-slot, and return what it prints on standard error after it gets a slot.
+
+        Args:
+            command: a shell command
+            killed_unit: the unit whose kill the journal reports, such as "other.scope"; or "own",
+                which means the command's scope; or "", which means that nothing was killed
+            kill_time: the time of the kill, in microseconds since the epoch
+            status: the expected exit status of build-slot
+
+        Returns:
+            the report, or "" if there is none
+        """
+        result = subprocess.run(
+            [str(SCRIPT), "sh", "-c", command],
+            env=self.env | {"KILLED_UNIT": killed_unit, "KILL_TIME": str(kill_time)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, status)
+        return result.stderr.partition("\n")[2]
+
+    def test_own_scope_killed(self):
+        """If the command's scope was killed, the report says that this is why it failed."""
+        report = self.report("kill -KILL $$", "own", self.FUTURE, 137)
+        self.assertRegex(
+            report,
+            r"^build-slot: the machine ran out of memory, and .* killed processes of COMMAND"
+            r" \(build-slot-[0-9]+-[0-9]+\.scope at [0-9:]{8}\)",
+        )
+
+    def test_other_scope_killed(self):
+        """If another scope was killed, the report says that this is only a possible cause."""
+        report = self.report("exit 1", "other.scope", self.FUTURE, 1)
+        self.assertIn("processes that COMMAND did not start (other.scope at ", report)
+        self.assertIn("If COMMAND used one of them", report)
+
+    def test_no_report(self):
+        """There is no report if the command succeeded or no kill while it ran was reported.
+
+        A message about a slice does not count, because its time is not the time of a kill.
+        """
+        for command, killed_unit, kill_time, status in [
+            ("exit 1", "", 0, 1),
+            ("exit 1", "other.scope", 1, 1),
+            ("exit 1", "app.slice", self.FUTURE, 1),
+            ("exit 0", "other.scope", self.FUTURE, 0),
+        ]:
+            with self.subTest(command=command, killed_unit=killed_unit, kill_time=kill_time):
+                self.assertEqual(self.report(command, killed_unit, kill_time, status), "")
+
+    def test_unreadable_journal(self):
+        """If journalctl fails or prints something else, there is no report."""
+        for text in ["exit 1", "echo not JSON", 'echo \'{"USER_UNIT": "a.scope"}\'']:
+            with self.subTest(text=text):
+                journalctl = self.directory / "journalctl"
+                journalctl.write_text(f"#!/bin/sh\n{text}\n", encoding="utf-8")
+                self.assertEqual(self.report("exit 1", "", 0, 1), "")
+
+    def test_kill_reported_before_journalctl_fails(self):
+        """If journalctl reports a kill and later fails, the report still names the kill."""
+        kill = build_slot.OomKill("other.scope", self.FUTURE)
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(build_slot, "OOM_REPORT_SECONDS", 0.1),
+            mock.patch.object(build_slot, "OOM_POLL_SECONDS", 0.2),
+            mock.patch.object(build_slot, "oom_kills_since", side_effect=[[kill], []]) as poll,
+            contextlib.redirect_stderr(stderr),
+        ):
+            build_slot.report_oom_kills(0, "mine.scope")
+        self.assertEqual(poll.call_count, 2)
+        self.assertIn("other.scope", stderr.getvalue())
+
+    def test_own_scope_takes_precedence(self):
+        """If the command's scope and another were killed, the report names only the former."""
+        kills = build_slot.OomKill.from_journal(
+            "\n".join(
+                json.dumps({"USER_UNIT": unit, "__REALTIME_TIMESTAMP": "1798804410314420"})
+                for unit in ["other.scope", "mine.scope"]
+            )
+        )
+        report = build_slot.oom_report(kills, "mine.scope")
+        self.assertIn("mine.scope", report)
+        self.assertNotIn("other.scope", report)
 
 
 if __name__ == "__main__":
