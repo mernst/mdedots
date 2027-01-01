@@ -7332,34 +7332,65 @@ GRADLE_COMMAND = re.compile(
 # Matches the name of a Gradle task, such as "javadoc" or ":checker:test".
 TASK = re.compile(r":?[A-Za-z][\w.-]*(?::[A-Za-z][\w.-]*)*")
 
-# Gradle options whose value is the next argument.
+# Gradle options whose value is the next argument, other than `-p` and `--project-dir`.
 OPTIONS_WITH_VALUE = {
+    "--build-file",
+    "--configuration-cache-problems",
+    "--console",
+    "--console-unicode",
+    "--dependency-verification",
     "--exclude-task",
+    "--gradle-user-home",
+    "--include-build",
     "--init-script",
     "--max-workers",
-    "--project-dir",
+    "--priority",
+    "--project-cache-dir",
+    "--project-prop",
+    "--settings-file",
+    "--system-prop",
     "--tests",
+    "--update-locks",
     "--warning-mode",
     "--write-verification-metadata",
+    "-D",
+    "-F",
     "-I",
     "-M",
-    "-p",
+    "-P",
+    "-b",
+    "-c",
+    "-g",
     "-x",
 }
+
+# Matches a line that starts with a `cd` command, and captures the rest of the line.
+CD_LINE = re.compile(r"^[ \t]*cd[ \t]+(.*)", re.MULTILINE)
+
+# Matches the start of the name of a sibling directory, such as "../daikon" or "../$NAME".
+SIBLING_DIRECTORY = re.compile(r"\"?\.\./[\w$]")
 
 
 def gradle_tasks(text):
     """Yield the name of each Gradle task that `text`, the text of a script, runs.
 
-    This omits `help` and `tasks`, which test nothing.  It also omits each task of a command that
-    follows `cd` on the same line, because the task can belong to another repository.
+    This omits `help` and `tasks`, which test nothing.  It also omits each task that can belong to
+    another repository:  a task of a command that follows `cd` on the same line, that has the
+    option `-p` or `--project-dir`, or for which the most recent earlier line that starts with
+    `cd` changes to a sibling directory, such as `cd ../daikon`.
     """
     for match in GRADLE_COMMAND.finditer(text):
         line_start = text.rfind("\n", 0, match.start(1)) + 1
         if re.search(r"\bcd\s", text[line_start : match.start(1)]):
             continue
+        cd_arguments = CD_LINE.findall(text[:line_start])
+        if cd_arguments and SIBLING_DIRECTORY.match(cd_arguments[-1]):
+            continue
+        words = match[1].split()
+        if any(word.startswith(("-p", "--project-dir")) for word in words):
+            continue
         previous = ""
-        for word in match[1].split():
+        for word in words:
             is_value = previous in OPTIONS_WITH_VALUE
             previous = word
             if not is_value and TASK.fullmatch(word) and word not in ("help", "tasks"):

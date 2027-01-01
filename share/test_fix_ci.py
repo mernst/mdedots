@@ -3651,6 +3651,10 @@ class GradleTasksOfJobsNotRunTest(unittest.TestCase):
             "if ./gradlew a; then ./gradlew b; fi",
             "./gradlew a \\\n  --continue \\\n  b",
             '"$TOP/gradlew" a b > log 2>&1',
+            "./gradlew --console plain -g home a --include-build other b",
+            'cd "$SCRIPT_DIR"/..\n./gradlew a b',
+            'cd ../other\nmake\ncd "$TOP"\n./gradlew a b',
+            "./gradlew a b\ncd ../other\n./gradlew c",
         ):
             with self.subTest(script=script):
                 self.assertEqual(self.tasks({"job": script}), ["  * job:  `a`, `b`"])
@@ -3662,6 +3666,10 @@ class GradleTasksOfJobsNotRunTest(unittest.TestCase):
             'echo "About to run ./gradlew a"',
             "cat gradle/wrapper/gradle-wrapper.properties",
             "(cd ../other && ./gradlew a)",
+            "cd ../other\n./gradlew a",
+            'cd "../$OTHER" || exit 1\nmake\n./gradlew a',
+            "./gradlew -p ../other a",
+            "./gradlew a --project-dir=../other",
             "./gradlew tasks --all",
         ):
             with self.subTest(script=script):
