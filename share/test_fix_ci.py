@@ -1409,6 +1409,70 @@ class DefaultBranchFailureTest(unittest.TestCase):
         )
 
 
+class GithubWholeJobLogTest(unittest.TestCase):
+    """Tests of the functions that read the whole log of a GitHub Actions job."""
+
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+    """The commit that the job checked out."""
+
+    LOG = f"[command]/usr/bin/git log -1 --format=%H\n{COMMIT}\n\x1b[31mFAILED\x1b[0m"
+    """The job's whole log, which holds terminal escape sequences."""
+
+    def run_function(self, call: str, *, has_option: bool) -> str:
+        """Return what a call of a function prints when `gh run view` prints no log.
+
+        Args:
+            call: a shell command that calls a function on "$url", the URL of a job
+            has_option: True if `gh api` has the option --allow-escape-sequences, as in `gh` 2.97.0
+                and later, which refuse to print LOG without the option; an earlier version prints
+                LOG, and rejects the option
+
+        Returns:
+            the lines that the command prints
+        """
+        gh = """
+            gh() {
+              [ "$1" = api ] || return 1
+              case " $* " in
+                *" --help "*) [ -z "$has_option" ] || echo "  --allow-escape-sequences" ;;
+                *" --allow-escape-sequences "*)
+                  [ -n "$has_option" ] && printf '%s\\n' "$whole_log" ;;
+                *) [ -z "$has_option" ] && printf '%s\\n' "$whole_log" ;;
+              esac
+            }
+        """
+        names = (
+            "gh_api_has_escape_option",
+            "github_whole_job_log",
+            "github_job_log",
+            "github_job_commit",
+            "save_failed_job_logs",
+        )
+        program = gh + "".join(function_definition(name) for name in names)
+        program += variable_assignment("GITHUB_JOB_URL_RE")
+        program += variable_assignment("MAX_SAVED_JOB_LOGS")
+        program += f"has_option=$1 whole_log=$2 url=$3\n{call}"
+        url = FAILED_STEP["url"]
+        assert url is not None
+        return "\n".join(run_bash(program, "true" if has_option else "", self.LOG, url))
+
+    def test_whole_log(self):
+        """Each function reads the whole log, whether or not `gh api` has the option."""
+        with tempfile.TemporaryDirectory() as directory:
+            steps_file = Path(directory) / "failed-steps.json"
+            steps_file.write_text(json.dumps([FAILED_STEP]), encoding="utf-8")
+            save = f'save_failed_job_logs "{steps_file}" "{directory}" > /dev/null; '
+            save += f'cat "{directory}/job-456.log"'
+            for has_option in (True, False):
+                for call, expected in (
+                    ('github_job_log "$url"', self.LOG),
+                    ('github_job_commit "$url"', self.COMMIT),
+                    (save, self.LOG),
+                ):
+                    with self.subTest(has_option=has_option, call=call):
+                        self.assertEqual(self.run_function(call, has_option=has_option), expected)
+
+
 class SameJobsElsewhereTest(unittest.TestCase):
     """Tests of same_jobs_elsewhere."""
 
