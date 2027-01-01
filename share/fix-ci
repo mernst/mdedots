@@ -681,7 +681,7 @@
 # Gradle property that `.circleci/config.yml` (with the key `environment`) or a GitHub
 # Actions workflow (with the key `env`) sets for the step, such as
 # `ORG_GRADLE_PROJECT_jdkTestVersion: 25`, if some `python3` on the PATH has the module
-# `yaml` (see python_with_yaml).  The command sets a variable only if the CI configuration
+# `yaml` or `uv` can install that module (see python_with_yaml).  The command sets a variable only if the CI configuration
 # and every assignment to the variable in those scripts give it the same value, each
 # assignment is in a command `export NAME=VALUE`, and that value contains no character
 # that is special to the shell, such as "$".  For any other variable, this gives Claude
@@ -7065,17 +7065,28 @@ for line in property_lines(envs):
 # Prints the path of the first program `python3` on the PATH that has the module `yaml`, such
 # as "/usr/bin/python3".  The first `python3` on the PATH can lack the module although another
 # one has it, as when `uv` installed the first one and the operating system's package manager
-# installed the other one and the module.  Prints nothing and returns status 1 if no `python3`
-# on the PATH has the module.
+# installed the other one and the module.  If no `python3` on the PATH has the module, this
+# uses `uv` to install the module in a virtual environment, $tmp_dir/yaml-venv, and prints the
+# path of the `python3` there.  Prints nothing and returns status 1 if `uv` cannot do so, as
+# when `uv` is not on the PATH; then a later call does not try `uv` again.
 python_with_yaml() {
-  local python
+  local python venv=$tmp_dir/yaml-venv
   while IFS= read -r python; do
     if "$python" -I -c 'import yaml' 2> /dev/null; then
       printf '%s\n' "$python"
       return 0
     fi
   done < <(type -a -P python3)
-  return 1
+  if ! [ -d "$venv" ]; then
+    mkdir "$venv" 2> /dev/null || return 1
+    # With --directory, `uv` ignores the configuration files of the working copy, such as a
+    # `uv.toml` that names another package index.
+    uv --directory "$tmp_dir" venv --quiet "$venv" > /dev/null 2>&1 \
+      && uv --directory "$tmp_dir" pip install --quiet --python "$venv/bin/python3" pyyaml \
+        > /dev/null 2>&1
+  fi
+  "$venv/bin/python3" -I -c 'import yaml' 2> /dev/null || return 1
+  printf '%s\n' "$venv/bin/python3"
 }
 
 # Prints, one per line and each once, each assignment of a Gradle property, such as
@@ -7255,7 +7266,7 @@ gradle_commands_of_jobs_not_run() {
   toplevel=$(git rev-parse --show-toplevel) || return 0
   if ! python=$(python_with_yaml); then
     if [ -e "$toplevel/gradlew" ]; then
-      echo "$PROGRAM: cannot give Claude Code a Gradle command for each CI job that did not run, because no \`python3\` on the PATH has the module \`yaml\`." >&2
+      echo "$PROGRAM: cannot give Claude Code a Gradle command for each CI job that did not run, because no \`python3\` on the PATH has the module \`yaml\` and \`uv\` could not install it." >&2
     fi
     return 0
   fi
@@ -7399,7 +7410,7 @@ add_step_properties() {
   local failed_steps_file=$tmp_dir/step-properties-step.json
   count=$(jq 'length' "$file") || return 1
   if ! python_with_yaml > /dev/null; then
-    echo "$PROGRAM: cannot determine which Gradle properties the CI configuration sets, because no \`python3\` on the PATH has the module \`yaml\`." >&2
+    echo "$PROGRAM: cannot determine which Gradle properties the CI configuration sets, because no \`python3\` on the PATH has the module \`yaml\` and \`uv\` could not install it." >&2
   fi
   for ((i = 0; i < count; i++)); do
     jq --argjson i "$i" '[.[$i]]' "$file" > "$failed_steps_file" || return 1

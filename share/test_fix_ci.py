@@ -2572,6 +2572,63 @@ class JobExportsTest(unittest.TestCase):
         setup = "chmod +x bin/python3; PATH=$PWD/bin:$PATH; "
         self.assertEqual(self.job_exports(files, [FAILED_STEP], setup), ["ORG_GRADLE_PROJECT_v=25"])
 
+    def job_exports_without_yaml_module(self, uv: str) -> list[str]:
+        """Return the lines that job_exports prints if no `python3` on the PATH has the module yaml.
+
+        Args:
+            uv: the body of a shell script that replaces the program `uv`; its variable $yaml_python
+                is a Python program that has the module yaml
+
+        Returns:
+            the lines that job_exports prints, as the method `job_exports` returns them, and then
+            the number of times that `uv` ran
+        """
+        files = {
+            GITHUB_WORKFLOW: """\
+                jobs:
+                  test:
+                    env: {ORG_GRADLE_PROJECT_v: 25}
+                    steps: [{run: ./gradlew test}]
+                """,
+            "bin/python3": """\
+                #!/bin/sh
+                exit 1
+                """,
+        }
+        setup = f"""
+            printf '%s\n' '#!/bin/bash' 'echo run >> "$uv_runs"' {shlex.quote(uv)} > bin/uv
+            chmod +x bin/python3 bin/uv
+            export uv_runs=$1/uv-runs yaml_python={shlex.quote(sys.executable)}
+            touch "$uv_runs"
+            PATH=$PWD/bin:$PATH
+            # step_assignments also needs a working `python3`.
+            python3() {{ "$yaml_python" "$@"; }}
+            type() {{ echo "$PWD/bin/python3"; }}
+            trap 'grep -c run "$uv_runs"' EXIT
+        """
+        return self.job_exports(files, [FAILED_STEP], setup)
+
+    def test_no_python_has_yaml_module(self):
+        """job_exports uses `uv` to install the module yaml if no `python3` has it."""
+        uv = """
+            for venv; do :; done
+            case "$*" in
+              *" venv "*) mkdir -p "$venv/bin" ;;
+              *" pip install "*)
+                venv=$2/yaml-venv
+                printf '#!/bin/sh\nexec "%s" "$@"\n' "$yaml_python" > "$venv/bin/python3"
+                chmod +x "$venv/bin/python3" ;;
+            esac
+        """
+        self.assertEqual(self.job_exports_without_yaml_module(uv), ["ORG_GRADLE_PROJECT_v=25", "2"])
+
+    def test_uv_cannot_install_yaml_module(self):
+        """job_exports fails, without an error message, if `uv` cannot install the module yaml."""
+        self.assertEqual(
+            self.job_exports_without_yaml_module("echo 'network error' >&2; exit 2"),
+            ["failed", "1"],
+        )
+
     def test_no_failed_steps_file(self):
         """job_exports fails if `rerun-failed-ci` did not write the failed steps."""
         self.assertEqual(self.job_exports({}, []), ["failed"])
