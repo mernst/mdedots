@@ -119,6 +119,11 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(build_slot.memory_pressure_percent(pressure), 7)
         self.assertEqual(build_slot.memory_pressure_percent(""), 0)
 
+    def test_no_pressure_file(self):
+        """The memory pressure is treated as 0 if the kernel does not report it."""
+        with mock.patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertIsNone(build_slot.pressure_reason(1))
+
 
 class ReservationTest(unittest.TestCase):
     """Tests of computing how much memory to reserve, and of limiting Gradle's workers."""

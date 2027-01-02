@@ -16,7 +16,9 @@ admitted only if both of these are true:
    workers, at $BUILD_WORKER_MB (default 1500) each.
  * The 10-second memory pressure ("some avg10" in /proc/pressure/memory, a percentage) is below
    $BUILD_PRESSURE_LIMIT (default 5).  A limit of 101 admits a command regardless of the memory
-   pressure.
+   pressure.  If build-slot cannot read that file, it treats the memory pressure as 0.  The file
+   does not exist if the kernel does not track pressure, as on a Red Hat Enterprise Linux machine
+   that was not booted with the kernel parameter "psi=1".
 
 The unreserved memory is MemAvailable minus a reservation for each command that holds a slot.  A
 build uses little memory at first, so MemAvailable alone does not show how much the builds that
@@ -450,7 +452,8 @@ def pressure_reason(pressure_limit_percent: int) -> Reason | None:
         pressure_limit_percent: a percentage, such as 5, that the memory pressure must be below
 
     Returns:
-        the reason, or None if the memory pressure permits starting another command
+        the reason, or None if the memory pressure permits starting another command.  The memory
+        pressure is treated as 0 if /proc/pressure/memory cannot be read.
     """
     try:
         pressure = memory_pressure_percent(
