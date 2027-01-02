@@ -188,24 +188,24 @@ alias claude-uncommitted-changes='claude-unless-agent-working "Assess the uncomm
 # With an argument, which must be an AGENTS-TODO.md or AGENT-TODO.md file, run
 # in that file's directory.  A subshell does the `cd`, so the interactive
 # shell's current directory does not change.
-function claude-agent-todo {
+function claude-agents-todo {
   if [ $# -gt 1 ]; then
-    echo "Usage: claude-agent-todo [AGENTS-TODO.md]" >&2
+    echo "Usage: claude-agents-todo [AGENTS-TODO.md]" >&2
     return 2
   fi
   if [ $# -eq 1 ]; then
     case "$(basename -- "$1")" in
       AGENTS-TODO.md | AGENT-TODO.md) ;;
       *)
-        echo "claude-agent-todo: not an AGENTS-TODO.md or AGENT-TODO.md file: $1" >&2
+        echo "claude-agents-todo: not an AGENTS-TODO.md or AGENT-TODO.md file: $1" >&2
         return 2
         ;;
     esac
     if [ ! -f "$1" ]; then
-      echo "claude-agent-todo: no such file: $1" >&2
+      echo "claude-agents-todo: no such file: $1" >&2
       return 1
     fi
-    (cd -- "$(dirname -- "$1")" && claude-agent-todo)
+    (cd -- "$(dirname -- "$1")" && claude-agents-todo)
     return
   fi
   local todo_file

@@ -142,6 +142,13 @@ export PS1="\h \#% "
 # Supersedes the above.
 export HISTIGNORE="[   ]*:&:bg:fg"
 
+# When I press Enter, undo each edit that I made to a history line but did not run.
+# Without this, `history` shows the edited line, marked with "*".
+# The test avoids a warning in a shell without line editing, such as Emacs's `M-x shell`.
+if [[ -o emacs || -o vi ]]; then
+  bind 'set revert-all-at-newline on'
+fi
+
 if [ -d /homes/gws/mernst ]; then
   export PRINTER=pg270
   # export PRINTER=pg224
