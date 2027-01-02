@@ -5569,6 +5569,100 @@ class UpstreamMergeTest(unittest.TestCase):
                 message = "formatting checks, which succeed on HEAD"
                 self.assertEqual(is_fixed, message in output, output)
 
+    def run_with_untracked_file(
+        self, upstream: dict[str, str], rerun_output: str, *, uncommitted: bool = False
+    ) -> str:
+        """Run fix-ci in a working copy that has an untracked file, after a formatting check failed.
+
+        In CI, file a.py was ugly.
+
+        Args:
+            upstream: the files that the default branch changes after the pull request's CI run
+            rerun_output: the output of `rerun-failed-ci`
+            uncommitted: True if file b.py also has an uncommitted change that makes it ugly
+
+        Returns:
+            everything that fix-ci prints
+        """
+        gradlew = self.toplevel / "gradlew"
+        gradlew.write_text("#!/bin/sh\npwd\n! grep -q ugly a.py b.py\n", encoding="utf-8")
+        gradlew.chmod(0o755)
+        self.prepend_to_program(
+            "git-pull-upstream",
+            "touch java_pid1.hprof" + ("; echo ugly > b.py" if uncommitted else ""),
+        )
+        return self.run_fix_ci(
+            base={"a.py": "ugly"},
+            feature={"d.py": "pretty"},
+            upstream=upstream,
+            ci_diff_files="a.py",
+            rerun_output=rerun_output,
+            failed_steps=[
+                {
+                    **FAILED_STEP,
+                    "job": "misc",
+                    "step": "Misc",
+                    "shell": "sh -e {0}",
+                    "script": "./gradlew spotlessCheck",
+                }
+            ],
+        )
+
+    GRADLE_FORMATTING_LINE = (
+        "  misc: not transient; formatting check failed: > The following files had"
+        " format violations; Gradle task :spotlessJavaCheck failed\n"
+    )
+    """The line of `rerun-failed-ci` that reports that Spotless failed in job "misc"."""
+
+    def assert_no_temporary_worktree(self, output: str) -> None:
+        """Assert that fix-ci removed each worktree that it made.
+
+        Args:
+            output: everything that fix-ci printed
+        """
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1, output)
+        self.assertEqual(list(self.directory.glob("fix-ci-*")), [], output)
+
+    def test_formatting_fixed_with_untracked_file(self):
+        """Claude Code does not run if HEAD fixes the formatting, despite an untracked file."""
+        output = self.run_with_untracked_file(
+            {"a.py": "pretty"}, self.HOOK_LINE + self.GRADLE_FORMATTING_LINE
+        )
+        self.assertIn("succeed on HEAD", output)
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertTrue((self.toplevel / "java_pid1.hprof").exists())
+        self.assert_no_temporary_worktree(output)
+
+    def test_formatting_fixed_with_uncommitted_change(self):
+        """The formatting check tests HEAD, not an uncommitted change."""
+        output = self.run_with_untracked_file(
+            {"a.py": "pretty"}, self.HOOK_LINE + self.GRADLE_FORMATTING_LINE, uncommitted=True
+        )
+        self.assertNotIn("CLAUDE RUNS", output)
+        self.assertEqual((self.toplevel / "b.py").read_text(encoding="utf-8"), "ugly\n")
+        self.assert_no_temporary_worktree(output)
+
+    def test_formatting_not_fixed_with_untracked_file(self):
+        """Claude Code runs if a formatting check still fails on HEAD, whichever tool runs it."""
+        for line in (self.HOOK_LINE, self.GRADLE_FORMATTING_LINE):
+            with self.subTest(line=line):
+                self.setUp()
+                output = self.run_with_untracked_file({"c.py": "pretty"}, line)
+                self.assertIn("CLAUDE RUNS", output)
+                prompt = output[output.index("CLAUDE RUNS") :]
+                self.assertIn("failed there too", prompt)
+                self.assert_no_temporary_worktree(output)
+
+    def test_other_failure_with_untracked_file(self):
+        """Claude Code runs if some failure is not of a formatting check."""
+        output = self.run_with_untracked_file(
+            {"a.py": "pretty", "config.txt": "good"},
+            self.GRADLE_FORMATTING_LINE + self.BUILD_LINE,
+        )
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertIn("did not rerun the failed steps on HEAD", output)
+        self.assert_no_temporary_worktree(output)
+
     def run_with_job_not_run(self, build_script: str) -> str:
         """Run fix-ci on a pull request for which CI job "test_jdk17" did not run.
 
