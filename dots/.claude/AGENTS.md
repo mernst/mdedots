@@ -25,6 +25,7 @@ When such a file has no entries left (only its header), delete the file.
   * Instead of `cd dir && cmd`, use absolute paths or the tool's own directory option (`make -C`, `git -C`).
 * Run each Gradle or Maven build, such as `./gradlew build`, `mvn verify`, or a `make` target that runs Gradle, as `build-slot COMMAND [ARGUMENT ...]`.  `build-slot` waits until this machine has memory for another build, which can take minutes, so run the command in the background.  Do not write your own wrapper or lock to limit concurrent builds.
   As an exception, run `./gradlew spotlessApply` directly.
+* Never run `find` or any other recursive search (such as `bfs`, `fd`, `grep -r`, `rg`, or `du`) from `/`, not even with `-maxdepth`, `-not -path`, or `| head`.  Such a search enters the automounted NFS directories, such as `/cse/web/homes`.  Each directory that it enters triggers an NFS mount, and the thousands of mounts make every user's `systemd` process consume a full CPU core for hours.  Instead, search the specific directories that could contain the file, such as `~/.gradle`, `~/.m2`, or `/scratch/mernst`.
 
 ## Secrets
 
