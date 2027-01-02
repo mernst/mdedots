@@ -225,9 +225,9 @@
 # an earlier build.)  This runs those Gradle
 # tasks on HEAD before any step, as in `./gradlew :framework:spotlessJavaCheck`, in the
 # same way that it runs a script, as the script of a step named "formatting check".  If
-# they succeed, this then reruns the failed steps of those jobs too, because a
-# formatting failure can hide another failure, as when Gradle stops at its first failed
-# task.  If they fail, this does not rerun those steps.  A job whose line instead
+# they fail, this does not rerun the failed steps of those jobs.  If they succeed, this
+# reruns those steps, after the other scripts, unless HEAD fixes every failure that is not
+# transient (described below).  A job whose line instead
 # reports that a hook of prek or pre-commit modified files, as in "; formatting check
 # failed: hook gradle-spotless modified files", needs no Gradle task if this can rerun
 # the step of the job that ran the hooks (described below):  this reruns that step,
@@ -270,22 +270,19 @@
 #  * If some script fails, or some job's formatting check failed and this did not run
 #    the Gradle tasks of the formatting checks, this runs Claude Code, unless it pushes
 #    the changes of hooks and they fix every failure (see "Committing the changes of
-#    hooks" below), unless the merge corrected Randoop's coverage goals (see "Coverage
-#    goals" below), or unless HEAD fixes every failure that is not transient.  The last is
-#    the case if all of these hold:
+#    hooks" below), or unless the merge corrected Randoop's coverage goals (see "Coverage
+#    goals" below).
+#  * HEAD fixes every failure that is not transient if all of these hold:
+#     * `git-pull-upstream` succeeded.
 #     * `rerun-failed-ci` reports only formatting failures as not transient, and it examined
 #       every failed job.
 #     * Those formatting checks succeed on HEAD.
-#     * Each script that fails does so because this machine lacks a program or a JDK, as
-#       described below.  That is, the script's output ends with such a failure.  Or, the
-#       script went on after such a failure, as a script does that runs several Gradle
-#       builds and lists the failed ones at its end, but its output shows no failure other
-#       than those of Gradle builds that lacked a JDK, and the same script succeeds on
-#       HEAD with the Gradle properties of another job, such as one that tests on a JDK
-#       that this machine has.
-#     * Each job that ran such a script is a GitHub Actions or CircleCI job that has no
-#       other failed step and whose log shows no other failure.
-#    Then this exits, and you can run this command again after the new CI run finishes.
+#     * Each job whose Gradle formatting check failed is a GitHub Actions or CircleCI job
+#       that has no other failed step and whose log shows no other failure.
+#    Then this exits without rerunning the failed steps of those jobs, which can take an
+#    hour, and you can run this command again after the new CI run finishes.  A formatting
+#    failure can hide another failure, as when Gradle stops at its first failed task; the
+#    new CI run, which has already started, shows such a failure.
 #    Whenever this exits because the failures do not recur on HEAD, it first names each
 #    other open pull request whose branch still has a file with the contents that failed a
 #    formatting check in CI, because that pull request needs the same fix.
@@ -491,6 +488,14 @@
 #    shell scripts redirects output to FILE, and that line is a simple command in a
 #    shell script.
 # When the shorter script fails, this tells Claude Code what the script does.
+# The shorter script does not run the other commands of the shell script that holds the
+# command that writes FILE, such as `./gradlew assemble`.  One of them can fail on HEAD
+# although it succeeded in CI, as when a merge makes the tests not compile, and CI did not
+# run the ones that follow a failure.  So after the shorter script, this also runs those of
+# them that are quick, as another script, even if the shorter script fails.  A quick command
+# is a line that runs only `./gradlew` with literal arguments, whose tasks are all among
+# `assemble`, `classes`, `testClasses`, `compileJava`, `compileTestJava`, `javadoc`, and
+# `spotlessCheck`; quick_gradle_commands says which lines qualify.
 # CI ignores the exit status of a command that "|| true" follows, and so does the shorter
 # script:  Gradle can fail because of diagnostics on lines that the pull request does not
 # change.  But if Gradle fails before it runs any task of the command, as when a build
@@ -962,9 +967,10 @@
 # finds no JDK of that version in a directory such as /usr/lib/jvm/java-27-openjdk-amd64, then
 # this looks for the JDK through a variable such as JAVA27_HOME and in a directory such as
 # ~/java/jdk27.  If this finds the JDK, this tells Claude Code how to make Gradle use the JDK,
-# because Gradle does not look there by default.  Otherwise, this tells Claude Code not to check
-# the fix in that job's configuration unless Claude Code finds such a JDK elsewhere, and to
-# report which jobs it did not check.
+# because Gradle does not look there by default; the option that this gives to Claude Code
+# includes the JDKs that a `gradle.properties` file names, if any.  Otherwise, this tells
+# Claude Code not to check the fix in that job's configuration unless Claude Code finds such a
+# JDK elsewhere, and to report which jobs it did not check.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -4660,6 +4666,36 @@ as \`fix-ci\` defines one:  $writer_text"
   return 0
 }
 
+# Prints each command in shell script $1 that runs only quick Gradle tasks, such as
+# "./gradlew assemble", once, in the order of the script.  Such a command is a whole line
+# that consists of "./gradlew" and its arguments, each of which contains only characters
+# that are not special to the shell.  Each argument is an option, which starts with "-", or
+# is one of the tasks `assemble`, `classes`, `testClasses`, `compileJava`,
+# `compileTestJava`, `javadoc`, and `spotlessCheck`, possibly of one project, as in
+# ":framework:javadoc".  A clause that assigns to a shell variable can follow the command,
+# as in "|| failures+=("javadoc")"; this omits the clause from what it prints, so that the
+# command's failure is not hidden.  This does not print a command that "|| true" follows,
+# whose failure CI ignores, or that redirects its output.  It does not determine whether the
+# script executes the command, such as one in an `if` statement.
+quick_gradle_commands() {
+  awk '
+    { continued = continues; continues = /\\$/ }
+    continued || continues { next }
+    {
+      sub(/^[ \t]+/, "")
+      sub(/[ \t]*\|\|[ \t]*[A-Za-z_][A-Za-z0-9_]*\+?=.*$/, "")
+      sub(/[ \t]+$/, "")
+      if ($0 !~ "^\\./gradlew([ \t]+[A-Za-z0-9_./:=,+@%-]+)+$") { next }
+      tasks = 0
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^-/) { continue }
+        if ($i !~ /^:?([A-Za-z0-9_.-]+:)*(assemble|classes|testClasses|compileJava|compileTestJava|javadoc|spotlessCheck)$/) { next }
+        tasks++
+      }
+      if (tasks > 0 && !seen[$0]++) { print }
+    }' "$1"
+}
+
 # Runs on HEAD the command that writes each file of lint_diff_paths, uses `lint-diff.py`
 # to select the diagnostics that the command printed on lines that the pull request
 # changes, and sets lint_diff_run_context to report them, as the header comment of this
@@ -6259,23 +6295,23 @@ save_step_log() {
   [ "$?" -ne 3 ]
 }
 
-# Returns 0 if ci_log_shows_only_task_failures returns 0, for the Gradle tasks
-# $formatting_tasks, for each CI job that ran a script that failed on HEAD.  Returns 1
-# otherwise, or if the URL of no such job is known for some script.
-# `rerun-failed-ci` reports only one failed Gradle task of a job, so its report does not show
-# this.
+# Returns 0 if, for each step in $1 whose "kind" is "formatting",
+# each_job_has_one_failed_step returns 0, and ci_log_shows_only_task_failures returns 0 for the
+# Gradle tasks $formatting_tasks and each CI job that ran the step.  $1 is the output of
+# distinct_jq, one JSON object per line.  Returns 1 otherwise, or if the URL of some such
+# job is unknown.  `rerun-failed-ci` reports only one failed Gradle task of a job, and it reports
+# about a job rather than about a step, so its report does not show this.
 ci_logs_show_only_formatting_failures() {
-  # rerun_failed_steps, which calls this, sets failure_steps, failure_job_urls, and
-  # formatting_tasks.
-  local i url urls
-  for i in "${!failure_steps[@]}"; do
-    read -r -a urls <<< "${failure_job_urls[i]}"
-    [ "${#urls[@]}" -gt 0 ] || return 1
-    for url in "${urls[@]}"; do
-      ci_log_shows_only_task_failures "$url" "${failure_steps[i]}" "$formatting_tasks" \
+  # rerun_failed_steps, which calls this, sets formatting_tasks.
+  local step_json step url
+  while IFS= read -r step_json; do
+    each_job_has_one_failed_step "$step_json" || return 1
+    step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
+    while IFS= read -r url; do
+      ci_log_shows_only_task_failures "$url" "$step" "$formatting_tasks" \
         "$tmp_dir/ci-log-of-formatting-failure.txt" || return 1
-    done
-  done
+    done < <(jq -r '.urls[] | . // ""' <<< "$step_json")
+  done < <(jq -c 'select(.kind == "formatting")' <<< "$1")
 }
 
 # Returns 0 if the log of step $2 of the CI job whose URL is $1 shows that some Gradle task
@@ -7531,51 +7567,6 @@ missing_jdk_line() {
   ' "$1")
   [ -n "$line" ] || return 1
   printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
-}
-
-# Matches a line that can follow the report of a failure in a command's output and that
-# reports no other failure:  a blank line; a line in which `make` reports that a command
-# failed or that it leaves a directory, as in "make: *** [Makefile:2: a] Error 127"; or a
-# line that Gradle prints after "BUILD FAILED", as in "31 actionable tasks: 5 executed, 26
-# up-to-date" or "Configuration cache entry stored."
-after_failure_re='^[[:space:]]*$|^g?make(\[[0-9]+\])?: (\*\*\* |Leaving directory )|^[0-9]+ actionable tasks?: |^Configuration cache entry '
-
-# Returns 0 if file $1, the output of a command that failed, ends with a failure that
-# occurred because this machine lacks a program or a JDK.  That is, the last line of file $1
-# that after_failure_re does not match is one that missing_program_re matches, or it is the
-# line "BUILD FAILED" of a Gradle build, and gradle_missing_program_line or missing_jdk_line
-# recognizes the cause.  Then no later command reported another failure.  Returns 1
-# otherwise, as when a command tolerated a missing program and then failed for another
-# reason.
-ends_with_missing_software() {
-  local line
-  line=$(grep -v -E -e "$after_failure_re" -- "$1" | tail -n 1)
-  if [[ $line == "BUILD FAILED"* ]]; then
-    [ -n "$(gradle_missing_program_line "$1")" ] || missing_jdk_line "$1" > /dev/null
-  else
-    [ -n "$line" ] && grep -q -E -e "$missing_program_re" <<< "$line"
-  fi
-}
-
-# Returns 0 if file $1, the output of a command that failed, shows no failure other than those
-# of Gradle builds that failed because this machine lacks a JDK.  That is, missing_jdk_line
-# returns 0 for file $1, and failure_lines_before_end prints no line of it outside Gradle's
-# reports of those failures.  Unlike ends_with_missing_software, this permits the command to
-# go on after such a failure.  This does not show that the command had no other failure,
-# because the command can write the output of a build to a file.  Returns 1 otherwise, as when
-# one of those reports lacks its last line, "BUILD FAILED in ...", so that this cannot
-# distinguish the report from the output that follows it.
-shows_only_missing_jdk() {
-  missing_jdk_line "$1" > /dev/null || return 1
-  local other_lines_file=$1.other
-  LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$1" | LC_ALL=C awk '
-    /^FAILURE: Build / { if (in_report) { unterminated = 1 }; in_report = 1 }
-    !in_report && !/^> Task [^ ]+ FAILED$/ { print }
-    /^BUILD FAILED in / { in_report = 0 }
-    END { exit (in_report || unterminated) ? 1 : 0 }
-  ' > "$other_lines_file" || return 1
-  [ -z "$(failure_lines_before_end "$other_lines_file" \
-    "$(($(wc -l < "$other_lines_file") + 1))" 1 300)" ]
 }
 
 # The start of a Python program that reads a CI step's script and the scripts of the
@@ -9217,9 +9208,12 @@ lint_diff_only_re="^not transient; error: .*${lint_diff_reported_ere}([^ ;]+)(; 
 # writes the diagnostics to a file in the temporary directory instead, and this records
 # that file in lint_diff_step_files.  Such a script gets the shell "bash -e {0}"; the key
 # "lint_diff_note", whose value tells Claude Code what the script does; and the key
-# "lint_diff_output", whose value is that file.  $2 is the top-level directory of the
-# working copy.  Returns status 1 if `jq` cannot read or change the failed steps, and
-# status 0 otherwise.
+# "lint_diff_output", whose value is that file.  If quick_gradle_commands prints commands
+# for the shell script that holds the command, this adds, after each such step, a step that
+# differs from it only in that its script runs those commands, each even if another one
+# fails, its "lint_diff_note" says so, and it has no "lint_diff_output".  $2 is the
+# top-level directory of the working copy.  Returns status 1 if `jq` cannot read or change
+# the failed steps, and status 0 otherwise.
 substitute_lint_diff_scripts() {
   local steps_file=$1 toplevel=$2
   if [ -z "$lint_diff_jobs" ]; then
@@ -9236,8 +9230,11 @@ substitute_lint_diff_scripts() {
   fi
   local job line result path job_count report_count lint_only diff_file output_file
   local command script note status_text n=0
+  # The commands that quick_gradle_commands prints, and the script that runs them and its
+  # note, which are empty strings if there are no such commands.
+  local quick_commands quick_script quick_note
   # A JSON object that maps the name of each job whose failed steps get a new script to
-  # an object with the keys "script", "note", and "output".
+  # an object with the keys "script", "note", "output", "quick_script", and "quick_note".
   local substitutions='{}'
   while IFS= read -r job; do
     if [ -z "$job" ]; then
@@ -9302,9 +9299,29 @@ ${writer_dropped_clause:+ (without its clause \`$writer_dropped_clause\`)}, whic
 of the pull request's base branch) and on $output_file.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
 changes, as \`ci-lint-diff\` does, and fails if it prints any.  $status_text"
     echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, with its output in $output_file, and lint-diff.py." >&2
+    quick_script=""
+    quick_note=""
+    quick_commands=$(quick_gradle_commands "$toplevel/$writer_file")
+    if [ -n "$quick_commands" ]; then
+      quick_script="quick_status=0
+${quick_commands//$'\n'/$' || quick_status=$?\n'} || quick_status=\$?
+exit \"\$quick_status\"
+"
+      quick_note="The script that \`fix-ci\` ran in place of the step's own script, to get the \
+diagnostics in \`$path\`, omits the other commands of $writer_file.  So \`fix-ci\` also ran a \
+script that runs the quick Gradle commands of $writer_file, each even if another one fails.  A \
+failure of this script is not the CI failure:  it is a failure that CI did not reach, that a \
+commit since then caused, or that occurs only on this machine.  Fix a failure of this script, \
+even though it is not a recurrence of the CI failure, unless it occurs only on this machine.  \
+\`fix-ci\` did not determine whether CI executes each command, such as one in an \`if\` \
+statement."
+      echo "$PROGRAM: this also runs the quick Gradle commands of $writer_file, which that script omits." >&2
+    fi
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
-      --arg output "$output_file" \
-      '. + {($job): {script: $script, note: $note, output: $output}}' <<< "$substitutions") || return 1
+      --arg output "$output_file" --arg quick_script "$quick_script" \
+      --arg quick_note "$quick_note" \
+      '. + {($job): {script: $script, note: $note, output: $output,
+                     quick_script: $quick_script, quick_note: $quick_note}}' <<< "$substitutions") || return 1
   done <<< "$lint_diff_jobs"
   if [ "$substitutions" = '{}' ]; then
     return 0
@@ -9313,7 +9330,11 @@ changes, as \`ci-lint-diff\` does, and fails if it prints any.  $status_text"
     'map($substitutions[.job] as $s
       | if $s == null then .
         else . + {script: $s.script, shell: "bash -e {0}", hook: null, lint_diff_note: $s.note,
-                   lint_diff_output: $s.output}
+                   lint_diff_output: $s.output},
+             (if $s.quick_script == "" then empty
+              else . + {script: $s.quick_script, shell: "bash -e {0}", hook: null,
+                         lint_diff_note: $s.quick_note}
+              end)
         end)' \
     "$steps_file" > "$steps_file.lint" && mv "$steps_file.lint" "$steps_file"
 }
@@ -9345,11 +9366,9 @@ declare -A rerun_failure_properties=()
 # runs.  It likewise exits with status 0 if report_is_incomplete returns 1,
 # coverage_goals_corrected returns 0, and each script that fails does so because this
 # machine lacks a program and the Gradle task that run_failed_task_instead runs succeeds.
-# It likewise exits with status 0 if `rerun-failed-ci` reports only failures of formatting
-# checks as not transient, report_is_incomplete returns 1, those checks succeed on HEAD, and
-# for each script that fails, each_job_has_one_failed_step returns 0, the logs of its CI jobs
-# show no other failure, and either ends_with_missing_software returns 0 or
-# shows_only_missing_jdk returns 0 and the same script succeeds with other Gradle properties.
+# It likewise exits with status 0, without rerunning the failed steps of the jobs whose
+# formatting check failed, if head_fixes_formatting_failures returns 0, no script that it ran
+# before them failed, and `git-pull-upstream` succeeded.
 # Before it exits because the failures do not recur on HEAD, it calls report_unformatted_prs.
 # Otherwise, if some script fails, if some
 # job's formatting check failed and this did not run those Gradle tasks, or if this does
@@ -9510,10 +9529,11 @@ circleci working_directory .circleci'
   # failed steps that this can rerun, which are the same but, unless formatting_tasks is
   # set, without the steps whose "formatting" is "failed"; and each distinct pair of a
   # shell and a script among them,
-  # one JSON object per line, in the order that rerun-failed-ci wrote them, after the
-  # script of step "formatting check" that runs formatting_tasks, if formatting_tasks is
-  # set.  Such an object has the names of the jobs that ran the script; the URLs of
-  # those jobs, in which null stands for an unknown URL; the key "kind":  "task" for the
+  # one JSON object per line, in the order that rerun-failed-ci wrote them, except that each
+  # one whose "kind" is "formatting" is after the others, and the script of step "formatting
+  # check" that runs formatting_tasks is first, if formatting_tasks is set.  Such an object
+  # has the names of the jobs that ran the script; the URLs of those jobs, in which null
+  # stands for an unknown URL; the key "kind":  "task" for the
   # script of step "formatting check", "formatting" for a script that only jobs whose
   # formatting check failed ran, or null otherwise; and the key "hook", which is true if
   # hook_steps_jq gave the step its script, as in {"jobs": ["build"], "urls":
@@ -9589,6 +9609,8 @@ circleci working_directory .circleci'
             | if any(.[$i].jobs[]; . == $s.job) then . else .[$i].jobs += [$s.job] end
             | if any(.[$i].urls[]; . == $s.url) then . else .[$i].urls += [$s.url] end
           end)
+      # The sort is stable.
+      | sort_by(.kind == "formatting")
       | .[]'
   # Why this cannot rerun the failed steps, or the empty string if it can.
   local unrunnable=""
@@ -9693,18 +9715,6 @@ If no failure recurs, change no code."
   # The number of scripts that failed because this machine lacks a program, and in place of
   # which a Gradle task succeeded.
   local task_succeeded_count=0
-  # The number of scripts for which missing_software is true, each_job_has_one_failed_step
-  # returns 0, and the missing software is the only failure:  either
-  # ends_with_missing_software returns 0, or the script is in missing_jdk_scripts and in
-  # succeeded_scripts.
-  local missing_software_count=0
-  # The text of each script for which missing_software is true, each_job_has_one_failed_step
-  # and shows_only_missing_jdk return 0, and ends_with_missing_software returns 1.
-  local missing_jdk_scripts=()
-  # The index is the text of each script that succeeded.  A script can both succeed and fail,
-  # because this runs it once for each distinct set of Gradle properties, such as the version
-  # of the JDK that runs the tests.
-  local -A succeeded_scripts=()
   # True if missing_software is true for some script.
   local some_missing_software=false
   # The number of scripts that this did not run, because the Gradle task that failed in CI
@@ -9715,11 +9725,14 @@ If no failure recurs, change no code."
   local recurred_steps=""
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
+  # True if this tested whether HEAD fixes every failure that is not transient.
+  local tested_formatting_failures=false
   # True if this ran the script of step "formatting check", which runs formatting_tasks.
   local formatting_tasks_ran=false
   # True if a script failed that only jobs whose formatting check failed ran, for a reason
-  # other than that this machine lacks a program or a JDK, or if a script failed that ran prek
-  # or pre-commit hooks, which can include a formatting check.
+  # other than that this machine lacks a program or a JDK, if a script failed that ran prek
+  # or pre-commit hooks, which can include a formatting check, or if a script failed that
+  # substitute_lint_diff_scripts made and that runs `spotlessCheck`.
   local other_formatting_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
   # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
@@ -9748,6 +9761,18 @@ If no failure recurs, change no code."
     if [ "$kind" = formatting ] && [ "$formatting_tasks_failed" = true ]; then
       skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
       continue
+    fi
+    # The scripts that remain are those of jobs whose formatting check failed.
+    if [ "$kind" = formatting ] && [ "$tested_formatting_failures" = false ]; then
+      tested_formatting_failures=true
+      if [ "${#failure_texts[@]}" -eq 0 ] && [ -z "$pull_upstream_context" ] \
+        && head_fixes_formatting_failures "$(< "$distinct_steps_file")"; then
+        echo "$PROGRAM: the only failures that are not transient are of formatting checks, which succeed on HEAD, so this does not rerun these steps and does not run Claude:" >&2
+        printf '%s\n' "$formatting_steps" >&2
+        report_unformatted_prs "$classified_steps_file"
+        echo "Run $PROGRAM again after the CI finishes, to fix any failure that the formatting failures hid." >&2
+        exit 0
+      fi
     fi
     jobs=$(jq -r '.jobs | join(", ")' <<< "$step_json")
     hook=$(jq -r '.hook // false' <<< "$step_json")
@@ -9947,7 +9972,6 @@ failed although its exit status is 0."
       fi
     fi
     if [ "$status" -eq 0 ] && [ -z "$hook_note" ] && [ "$gradle_failure_hidden" = false ]; then
-      succeeded_scripts[$(< "$script_file")]=true
       continue
     fi
     if step_timed_out "$status" "$start_seconds"; then
@@ -9958,20 +9982,12 @@ failed although its exit status is 0."
         || [ "$missing_program_task_succeeded" = true ]; }; then
       missing_software=true
       some_missing_software=true
-      # `rerun-failed-ci` reports about a job, not about a step.  So if the job has another
-      # failed step, the report might not show why this step failed in CI.
-      if each_job_has_one_failed_step "$step_json"; then
-        if ends_with_missing_software "$step_output_file"; then
-          missing_software_count=$((missing_software_count + 1))
-        elif shows_only_missing_jdk "$step_output_file"; then
-          missing_jdk_scripts+=("$(< "$script_file")")
-        fi
-      fi
     fi
     if [ "$kind" = task ]; then
       formatting_tasks_failed=true
     elif [ "$hook" = true ] \
-      || { [ "$kind" = formatting ] && [ "$missing_software" = false ]; }; then
+      || { [ "$kind" = formatting ] && [ "$missing_software" = false ]; } \
+      || { [ -n "$lint_diff_note" ] && grep -q spotlessCheck "$script_file"; }; then
       other_formatting_failed=true
     fi
     if [ -n "$hook_note" ] && [ -z "$timeout_note" ] \
@@ -10027,31 +10043,6 @@ holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}$(loa
     && coverage_goals_corrected "$toplevel"; then
     echo "$PROGRAM: the only failures that are not transient are mismatches of coverage goals, HEAD's goals agree with the coverage that CI reports for those methods, and the failed tests succeed on HEAD, so this does not run Claude." >&2
     echo "Run $PROGRAM again after the CI finishes, to learn whether the failures recur there." >&2
-    exit 0
-  fi
-  # The success of the same script with other Gradle properties is evidence that the commands
-  # after the missing JDK's failure have no other failure on HEAD, even a command whose output
-  # the script writes to a file.  It is not proof, because a command can fail on only one JDK,
-  # but the new CI run shows such a failure.
-  local missing_jdk_script
-  for missing_jdk_script in "${missing_jdk_scripts[@]}"; do
-    if [ "${succeeded_scripts[$missing_jdk_script]:-}" = true ]; then
-      missing_software_count=$((missing_software_count + 1))
-    fi
-  done
-  # If formatting_steps is nonempty but this did not run the Gradle formatting tasks, then
-  # some formatting failure might recur on HEAD.  If one of those tasks or a hook failed, then
-  # missing_software_count is less than failure_count.  The test of the CI logs is last
-  # because it reads them from GitHub.
-  if [ "$failure_count" -gt 0 ] && [ "$missing_software_count" -eq "$failure_count" ] \
-    && { [ -z "$formatting_steps" ] || [ "$formatting_tasks_ran" = true ]; } \
-    && [ -z "$pull_upstream_context" ] \
-    && each_failure_satisfies reports_only_fixed_formatting_failure \
-    && ! report_is_incomplete \
-    && ci_logs_show_only_formatting_failures; then
-    echo "$PROGRAM: the only failures that are not transient are of formatting checks, which succeed on HEAD, and the output of each script that failed on HEAD shows that this machine lacks a program or a JDK, so this does not run Claude." >&2
-    report_unformatted_prs "$classified_steps_file"
-    echo "Run $PROGRAM again after the CI finishes, to fix any failure that the formatting failures hid." >&2
     exit 0
   fi
   # The scripts that this reran, for Claude Code.  If quick_jobs_note is set, this
@@ -12428,6 +12419,79 @@ jdk_outside_usr_lib_jvm() {
   return 1
 }
 
+# Prints the value of the Gradle property org.gradle.java.installations.paths that one of the
+# files whose names are the arguments sets; the files have the format of `gradle.properties`.
+# If several of the files set the property, an earlier argument takes precedence.  Disregards a
+# file that does not exist and a value that names no directory.  Removes the whitespace around
+# each directory in the value.  Exits with status 3 if no file sets the property, and with
+# another nonzero status if this cannot read a file.
+# shellcheck disable=SC2016 # The backticks are in a Python program.
+installations_paths_py='
+import re
+import sys
+
+ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+
+
+def logical_lines(text):
+    """Yield each line of `text` that is not blank or a comment, joined to its continuation lines."""
+    logical = None
+    for line in re.split(r"\r\n|\r|\n", text):
+        line = line.lstrip(" \t\f")
+        if logical is None:
+            if not line or line[0] in "#!":
+                continue
+            logical = ""
+        # A line continues on the next line if it ends with an odd number of backslashes.
+        if (len(line) - len(line.rstrip("\\"))) % 2 == 1:
+            logical += line[:-1]
+        else:
+            yield logical + line
+            logical = None
+    if logical is not None:
+        yield logical
+
+
+def unescape(text):
+    """Return `text` with each escape sequence, such as "\\:", replaced by what it represents."""
+    return re.sub(
+        r"\\(?:u([0-9a-fA-F]{4})|(.))",
+        lambda m: chr(int(m[1], 16)) if m[1] else ESCAPES.get(m[2], m[2]),
+        text,
+    )
+
+
+for file in sys.argv[1:]:
+    try:
+        # Java reads a properties file as ISO 8859-1.
+        with open(file, encoding="iso-8859-1", newline="") as f:
+            text = f.read()
+    except FileNotFoundError:
+        continue
+    value = ""
+    for line in logical_lines(text):
+        # The separator of a key and its value is "=", ":", or whitespace.
+        m = re.fullmatch(r"((?:\\.|[^\\=: \t\f])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line, re.DOTALL)
+        if m and unescape(m[1]) == "org.gradle.java.installations.paths":
+            # If a file sets a property more than once, the last setting is in effect.
+            value = unescape(m[2])
+    directories = [d.strip() for d in value.split(",") if d.strip()]
+    if directories:
+        print(",".join(directories))
+        sys.exit(0)
+sys.exit(3)
+'
+
+# Prints the value of the Gradle property org.gradle.java.installations.paths, such as
+# "/opt/jdk28,/opt/jdk29", that one of the `gradle.properties` files $1, $2, ... sets.  An
+# earlier file takes precedence over a later one.  Prints nothing and returns status 3 if no
+# file sets the property.  Prints nothing and returns another nonzero status if this cannot
+# determine the value, as when a file is not readable or `python3` cannot run.
+# This prints no other line of the files, because they can contain credentials.
+gradle_installations_paths() {
+  python3 -I -c "$installations_paths_py" "$@" 2> /dev/null
+}
+
 # Prints the version of each JDK that jdk_in_usr_lib_jvm does not find on this machine and
 # that the name of a CI job that did not run contains, one per line and each once, such as
 # "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
@@ -12669,13 +12733,42 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
       fi
     done < <(other_jdks_of_jobs_not_run "$output_file")
     if [ -n "$other_jdks" ]; then
+      # As in Gradle, the file in the Gradle user home directory takes precedence over the one in
+      # the root directory of the project.
+      user_properties="${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      project_properties="$(git rev-parse --show-toplevel)/gradle.properties"
+      # The option replaces the value that a `gradle.properties` file sets, so include that value.
+      configured_jdks=$(gradle_installations_paths "$user_properties" "$project_properties")
+      case $? in
+        0)
+          configured_jdks_note="The option includes $configured_jdks, which a \
+\`gradle.properties\` file sets, because the option replaces that value."
+          ;;
+        3)
+          configured_jdks_note="\`fix-ci\` found no setting of that property in \
+$user_properties or $project_properties, so you do not need to read those files.  If the root \
+directory of the Gradle project is not the top-level directory of this repository, and the \
+\`gradle.properties\` file in that root directory sets the property, then include its value in \
+the option too, because the option replaces the value."
+          ;;
+        *)
+          configured_jdks_note="\`fix-ci\` could not determine whether $user_properties or \
+$project_properties sets that property.  If one of them does, then include its value in the \
+option too, because the option replaces the value."
+          ;;
+      esac
+      installations_option="-Porg.gradle.java.installations.paths=$other_jdks${configured_jdks:+,$configured_jdks}"
+      # Quote the option for the shell if it contains a special character, such as a space in the
+      # name of a directory.
+      if ! [[ $installations_option =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]]; then
+        installations_option=$(printf '%q' "$installations_option")
+      fi
       not_run_context+="  The names of some of those jobs contain the version of a JDK that is on \
 this machine, but in a directory where Gradle does not look for JDKs by default:  \
 ${other_jdks//,/, }.  When you check the fix on such a JDK, add the option \
-\`-Porg.gradle.java.installations.paths=$other_jdks\` to the \`./gradlew\` command.  Without it, \
-Gradle fails with a message such as \"Cannot find a Java installation on your machine\".  If a \
-\`gradle.properties\` file, in this repository or in the Gradle user home directory, already sets \
-that property, then include its value in the option too, because the option replaces the value."
+\`$installations_option\` to the \`./gradlew\` command.  Without it, \
+Gradle fails with a message such as \"Cannot find a Java installation on your machine\".  \
+$configured_jdks_note"
     fi
     if [ -n "$missing_jdks" ]; then
       echo "$PROGRAM: did not find these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2
@@ -12805,6 +12898,15 @@ another build can change a sibling directory that both builds use, as when each 
 the Checker Framework updates \`../jdk\`, and its load can make a test time out or report \
 a warning that type-checking was slow.  Disregard the result of a run that was disturbed \
 in any of these ways, and run the task again.
+
+Also disregard the result of a run that fails with the message \"Gradle build daemon \
+disappeared unexpectedly\" if the operating system killed the daemon because the machine ran \
+out of memory, as a command such as \`journalctl --since '10 minutes ago' | grep -i oom\` shows.  \
+Such a failure says nothing about the code.  The run might have ended before Gradle ran some \
+tasks, and test reports from an earlier run might remain, so do not use the reports of such a \
+run.  Run the command again, but only once.  If the operating system kills the daemon again, \
+reduce the memory that the command needs, as with \`--max-workers\`, before you run the command \
+another time.  If the operating system did not kill the daemon, investigate why the daemon died.
 
 To edit files or commit while a long task runs, run \
 the long task in a separate worktree:  commit your own changes first (but not any \
@@ -13043,6 +13145,19 @@ reports_only_fixed_formatting_failure() {
     job=${job%%: timed out, not transient*}
     rerun_fixed_job "$job"
   fi
+}
+
+# Returns 0 if HEAD fixes every failure that is not transient, given that the Gradle tasks
+# $formatting_tasks succeed on HEAD.  That is, `rerun-failed-ci` reports at least one job that a
+# rerun does not fix, and for each such job only a failed formatting check that succeeds on HEAD;
+# report_is_incomplete returns 1; and the CI logs of the jobs whose Gradle formatting check
+# failed, whose steps are in $1, the output of distinct_jq, show no other failure.  Returns 1
+# otherwise.
+head_fixes_formatting_failures() {
+  # The test of the CI logs is last because it reads them from the CI service.
+  each_failure_satisfies reports_only_fixed_formatting_failure \
+    && ! report_is_incomplete \
+    && ci_logs_show_only_formatting_failures "$1"
 }
 
 # Matches a line of the output of `rerun-failed-ci` that shows that some job might need a fix
