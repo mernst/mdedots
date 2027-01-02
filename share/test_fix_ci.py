@@ -5023,6 +5023,225 @@ class UpstreamMergeTest(unittest.TestCase):
             self.assertIn(f"\n  {merge}: a.py\n", text)
         self.assertIn("git show --remerge-diff COMMIT", output)
 
+    def run_with_failed_build(
+        self,
+        build_output: str,
+        rerun_output: str,
+        *,
+        last_build_output: str | None = None,
+        reason: str | None = "",
+    ) -> str:
+        """Run fix-ci on a pull request for which `git-pull-upstream` fails.
+
+        Args:
+            build_output: what `git-pull-upstream` prints before its diagnostic that says that
+                the build failed
+            rerun_output: the output of `rerun-failed-ci`
+            last_build_output: the contents of the file that the diagnostic names, which holds
+                the output of the last build that failed, or None if it is `build_output`
+            reason: the part of the diagnostic that says more about the failure, such as
+                "; claude did not fix it", or None if `git-pull-upstream` does not print the
+                diagnostic, as when it fails after the build succeeds
+
+        Returns:
+            everything that fix-ci prints
+        """
+        log = self.directory / "manage-git-branches-build-failed-1a2b3c4.log"
+        log.write_text(
+            build_output if last_build_output is None else last_build_output, encoding="utf-8"
+        )
+        if reason is not None:
+            build_output += (
+                f"git-pull-upstream: in {self.directory}: the build of commit 1a2b3c4 failed"
+                f"{reason}; its output is in {log}\n"
+            )
+        program = self.programs / "git-pull-upstream"
+        program.write_text(
+            f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(build_output)}\nexit 1\n",
+            encoding="utf-8",
+        )
+        return self.run_fix_ci(
+            base={},
+            feature={"a.py": "pretty\n"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=rerun_output,
+        )
+
+    SAME_AS_CI = "the build that git-pull-upstream ran failed in the same way as CI:"
+    """Part of what fix-ci prints if `git-pull-upstream` failed in the same way as CI."""
+
+    def assert_shared_failure(self, output: str, failure: str) -> None:
+        """Check that fix-ci tells the user and Claude Code that a failure is the same as in CI.
+
+        Args:
+            output: everything that fix-ci prints
+            failure: the only failure that both CI and `git-pull-upstream` report
+        """
+        messages, prompt = output.split("CLAUDE RUNS")
+        self.assertIn(f"{self.SAME_AS_CI}\n{failure}\n", messages)
+        self.assertIn(f"the CI jobs report these failures:\n\n{failure}\n\n", prompt)
+
+    def test_gradle_task_fails_as_in_ci(self):
+        """Claude Code learns that a Gradle task failed in `git-pull-upstream` as in CI."""
+        detail = "Could not resolve all files for configuration ':a:compileClasspath'."
+        output = self.run_with_failed_build(
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+            "Execution failed for task ':a:compileJava' (registered by plugin 'java').\n"
+            f"> {detail}\n   > Could not resolve x:y:1.\n\n* Try:\n> Run with --scan.\n",
+            f"  build: not transient; Gradle task :a:compileJava failed: {detail}\n",
+        )
+        self.assert_shared_failure(output, f"Gradle task :a:compileJava failed: {detail}")
+
+    def test_compiler_error_as_in_ci(self):
+        """Claude Code learns of a shared compiler error even if the merge moved its line."""
+        output = self.run_with_failed_build(self.BUILD_ERROR, self.BUILD_LINE)
+        self.assert_shared_failure(output, "A.java: error: cannot find symbol")
+
+    def test_build_fails_differently_than_in_ci(self):
+        """The prompt does not say that the failures are the same if they differ."""
+        output = self.run_with_failed_build(
+            "/work/src/B.java:12: error: cannot find symbol\n"
+            "/work/src/A.java:12: error: ';' expected\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n* Try:\n",
+            self.BUILD_LINE,
+        )
+        self.assert_no_shared_failure(output)
+
+    def assert_no_shared_failure(self, output: str) -> None:
+        """Check that fix-ci runs Claude Code and does not say that a failure is the same as in CI.
+
+        Args:
+            output: everything that fix-ci prints
+        """
+        self.assertIn("CLAUDE RUNS", output)
+        self.assertNotIn(self.SAME_AS_CI, output)
+        self.assertNotIn("the CI jobs report these failures", output)
+
+    @staticmethod
+    def gradle_report(detail: str) -> str:
+        """Return Gradle's report that task ":t" failed.
+
+        Args:
+            detail: the first detail of the report, such as "Could not resolve x:y:1."
+
+        Returns:
+            the lines of the report
+        """
+        return f"* What went wrong:\nExecution failed for task ':t'.\n> {detail}\n\n* Try:\n"
+
+    def check_gradle_detail_without_cause(self, detail: str) -> None:
+        """Check that a Gradle detail does not show that the failures are the same.
+
+        Args:
+            detail: the first detail of Gradle's report, both in CI and in the build of
+                `git-pull-upstream`
+        """
+        output = self.run_with_failed_build(
+            f"/work/src/B.java:3: error: incompatible types\n{self.gradle_report(detail)}",
+            f"  build: not transient; Gradle task :t failed: {detail}\n",
+        )
+        self.assert_no_shared_failure(output)
+
+    def test_gradle_compilation_failed(self):
+        """That a compilation failed does not show that the failures are the same."""
+        self.check_gradle_detail_without_cause(
+            "Compilation failed; see the compiler error output for details."
+        )
+
+    def test_gradle_process_failed(self):
+        """That a process failed does not show that the failures are the same."""
+        self.check_gradle_detail_without_cause(
+            "Process 'command 'make'' finished with non-zero exit value 2"
+        )
+
+    def test_gradle_detail_beside_compiler_error(self):
+        """If CI reports a compiler error, then only that error shows that the failures match."""
+        detail = "Some tool failed."
+        output = self.run_with_failed_build(
+            f"/work/src/B.java:3: error: incompatible types\n{self.gradle_report(detail)}",
+            f"{self.BUILD_LINE.rstrip()}; Gradle task :t failed: {detail}\n",
+        )
+        self.assert_no_shared_failure(output)
+
+    def test_gradle_failure_of_old_run(self):
+        """The failure of an old run of a CI job is not a failure that CI reports."""
+        detail = "Could not resolve x:y:1."
+        output = self.run_with_failed_build(
+            self.gradle_report(detail),
+            "  build: not transient\n  Runs of build:\n"
+            f"    run 1: not transient; Gradle task :t failed: {detail}\n"
+            "    run 2: not transient\n",
+        )
+        self.assert_no_shared_failure(output)
+
+    BUILD_ERROR = "/work/src/A.java:34: error: cannot find symbol\n"
+    """The output of a build that fails with the error that BUILD_LINE reports."""
+
+    def test_last_build_fails_differently(self):
+        """An error that an AI agent fixed is not shared, even if another error remains."""
+        output = self.run_with_failed_build(
+            self.BUILD_ERROR,
+            self.BUILD_LINE,
+            last_build_output="/work/src/B.java:3: error: incompatible types\n",
+        )
+        self.assert_no_shared_failure(output)
+
+    def test_push_fails_after_build_is_fixed(self):
+        """An error that an AI agent fixed is not shared if `git push` then fails."""
+        output = self.run_with_failed_build(self.BUILD_ERROR, self.BUILD_LINE, reason=None)
+        self.assert_no_shared_failure(output)
+
+    def test_commit_fails_after_build_is_fixed(self):
+        """An error that an AI agent fixed is not shared if the fix cannot be committed."""
+        output = self.run_with_failed_build(
+            self.BUILD_ERROR,
+            self.BUILD_LINE,
+            reason="; the changes that claude staged fix the build, but they cannot be committed",
+        )
+        self.assert_no_shared_failure(output)
+
+    def test_agent_did_not_fix_build(self):
+        """Claude Code learns of a shared failure that an AI agent diagnosed but did not fix."""
+        output = self.run_with_failed_build(
+            f"{self.BUILD_ERROR}The method was renamed.\n",
+            self.BUILD_LINE,
+            last_build_output=self.BUILD_ERROR,
+            reason="; claude did not fix it",
+        )
+        self.assert_shared_failure(output, "A.java: error: cannot find symbol")
+
+    SEMICOLON_LINE = (
+        "  build: not transient; error: src/A.java:1: error: ';' expected;"
+        " Gradle task :t failed: Compilation failed\n"
+    )
+    """A line of `rerun-failed-ci` that reports a compiler's message that contains a semicolon."""
+
+    def test_compiler_error_with_semicolon(self):
+        """A semicolon within a compiler's message does not end the message."""
+        output = self.run_with_failed_build(
+            "/work/src/A.java:3: error: ';' expected\n", self.SEMICOLON_LINE
+        )
+        self.assert_shared_failure(output, "A.java: error: ';' expected")
+
+    def test_different_syntax_error(self):
+        """Two syntax errors in a file differ if the compiler expected different tokens."""
+        output = self.run_with_failed_build(
+            "/work/src/A.java:3: error: ')' expected\n", self.SEMICOLON_LINE
+        )
+        self.assert_no_shared_failure(output)
+
+    def test_warning_that_lint_diff_reported(self):
+        """A warning that failed CI only because of `ci-lint-diff` does not fail the build."""
+        output = self.run_with_failed_build(
+            "/work/src/A.java:12: warning: [x] no comment\n"
+            "/work/src/B.java:3: error: incompatible types\n",
+            "  build: not transient; error: src/A.java:12: warning: [x] no comment;"
+            " ci-lint-diff reported it, from the diagnostics in /tmp/warnings.txt\n",
+        )
+        self.assert_no_shared_failure(output)
+
     def test_automatic_merge(self):
         """The prompt mentions no such file if the merge commit is the automatic merge."""
         output = self.run_fix_ci(
