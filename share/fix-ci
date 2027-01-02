@@ -346,6 +346,10 @@
 #    other way whether the CI failure recurs.  This
 #    runs the script even if the JDK is missing, because the script can run commands that do
 #    not need that JDK, such as a formatting check.
+#    If the script is one that runs only the command that writes the diagnostics that
+#    `ci-lint-diff` reads, and CI reported the same diagnostics for a job that uses another
+#    JDK, whose script reproduced a failure on HEAD, then this omits the script whose JDK is
+#    missing from what it gives Claude Code, other than to name its jobs.
 #  * A script such as `./checker/bin-devel/test-typecheck-part1.sh` can run many Gradle
 #    tasks and take much longer than the one task that failed in CI.  So if
 #    `rerun-failed-ci` names, for the jobs that ran the script, a failed Gradle task that
@@ -7556,6 +7560,53 @@ missing_jdk_line() {
   printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
 }
 
+# Sets missing_jdk_note, which is text for Claude Code, and prints a message, if
+# missing_jdk_line returns status 0 for file $1, the output of a script that failed.
+# Returns the status of missing_jdk_line.
+set_missing_jdk_note() {
+  local missing_line
+  missing_line=$(missing_jdk_line "$1") || return 1
+  echo "$PROGRAM: each Gradle build of the script that failed did so because this machine lacks a JDK that the build needs:" >&2
+  echo "  $missing_line" >&2
+  missing_jdk_note="  Each Gradle build that its output reports as failed did so \
+because this machine lacks a JDK that the build needs:
+
+  $missing_line
+
+Unless the CI job's log reports the same error, such a failure tells nothing about the CI \
+failure, so do not try to fix it, and determine whether the CI failure recurs on HEAD some \
+other way, such as by running the command that failed in CI with a JDK that this machine has.  \
+If the script ran a command that does not need the missing JDK, then the script's output \
+still tells whether that command succeeds on HEAD."
+}
+
+# Prints the reports, in the output of `rerun-failed-ci`, $rerun_output, of the failed CI
+# jobs that standard input names, one per line, such as "misc_jdk25".  Each report is the
+# text after the job's name, such as "not transient; error: src/A.java:12: warning: no
+# comment; ci-lint-diff reported it ...", without a note such as "; same failure as JOB in
+# BUILD", or a line "    other diagnostic that ci-lint-diff reported: ...".  The output is
+# sorted and has no duplicates, so it is the same for two lists of jobs for which CI
+# reported the same diagnostics.
+lint_diff_reports() {
+  JOBS=$(cat) awk '
+    BEGIN { n = split(ENVIRON["JOBS"], jobs, "\n") }
+    /^    other diagnostic that ci-lint-diff reported: / { if (in_job) { print }; next }
+    /^    / { next }
+    {
+      in_job = 0
+      for (i = 1; i <= n; i++) {
+        prefix = "  " jobs[i] ": "
+        if (jobs[i] != "" && index($0, prefix) == 1) {
+          in_job = 1
+          report = substr($0, length(prefix) + 1)
+          sub(/; same failure as .*/, "", report)
+          print report
+          break
+        }
+      }
+    }' <<< "$rerun_output" | LC_ALL=C sort -u
+}
+
 # The start of a Python program that reads a CI step's script and the scripts of the
 # repository that the step's script mentions.  It defines the function script_texts.  It
 # contains no single quote, because this shell string cannot.
@@ -9678,6 +9729,13 @@ If no failure recurs, change no code."
   # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
   # status 1)', and the known URLs of the CI jobs that ran it, separated by spaces.
   local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
+  # For each script that writes diagnostics and that failed after Gradle ran a task:  the file
+  # that holds the diagnostics, indexed by the output of lint_diff_reports for its jobs.
+  local -A reproduced_lint_diff_outputs=()
+  # For each script that writes diagnostics and that failed only because this machine lacks a
+  # JDK:  the output of lint_diff_reports for its jobs, the file that it wrote, and its jobs,
+  # such as "misc_jdk27".  The index is that of the script in failure_texts.
+  local missing_jdk_reports=() missing_jdk_outputs=() missing_jdk_jobs=()
   remove_jtreg_work_directories
   state_before=$(repository_state)
   while IFS= read -r step_json; do
@@ -9689,6 +9747,9 @@ If no failure recurs, change no code."
     # string if substitute_lint_diff_scripts did not substitute the script; and true if
     # the script succeeded although Gradle failed before it ran any task of that command.
     local lint_diff_output gradle_failure_hidden=false
+    # True if Gradle failed before it ran any task of the command that writes diagnostics; and
+    # the reports that lint_diff_reports prints for the jobs that ran the script.
+    local gradle_ran_no_task=false lint_diff_report
     # What this ran, for messages, and the text for Claude Code if this ran only a task.
     local ran task_first_text="" task_first_reason
     # True if this script failed, its output shows that this machine lacks a program or a JDK,
@@ -9831,19 +9892,8 @@ which it sets"
         if missing_line=$(missing_program_line "$step_output_file"); then
           run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
             "$tmp_dir/step-$n-task.out"
-        elif missing_line=$(missing_jdk_line "$step_output_file"); then
-          echo "$PROGRAM: each Gradle build of the script that failed did so because this machine lacks a JDK that the build needs:" >&2
-          echo "  $missing_line" >&2
-          missing_jdk_note="  Each Gradle build that its output reports as failed did so \
-because this machine lacks a JDK that the build needs:
-
-  $missing_line
-
-Unless the CI job's log reports the same error, such a failure tells nothing about the CI \
-failure, so do not try to fix it, and determine whether the CI failure recurs on HEAD some \
-other way, such as by running the command that failed in CI with a JDK that this machine has.  \
-If the script ran a command that does not need the missing JDK, then the script's output \
-still tells whether that command succeeds on HEAD."
+        else
+          set_missing_jdk_note "$step_output_file"
         fi
       fi
     fi
@@ -9889,6 +9939,10 @@ $restored_files
         echo
         cat "$lint_diff_output"
       } >> "$step_output_file"
+      gradle_ran_no_task=true
+      if [ -z "$missing_program_note$missing_jdk_note" ]; then
+        set_missing_jdk_note "$step_output_file"
+      fi
       lint_diff_note+="  Gradle failed before it ran any task of the command, so \`fix-ci\` \
 appended $lint_diff_output to the script's output."
       echo "$PROGRAM: Gradle failed before it ran any task of the command.  The end of the output is:" >&2
@@ -9929,6 +9983,17 @@ failed although its exit status is 0."
     fi
     echo "$PROGRAM: $ran failed on HEAD (exit status $status$timeout_note)." >&2
     failure_summaries+=("\"$step\" of $jobs (exit status $status$timeout_note)")
+    if [ -n "$lint_diff_output" ] && [ -z "$timeout_note" ] \
+      && lint_diff_report=$(jq -r '.jobs[]' <<< "$step_json" | lint_diff_reports) \
+      && [ -n "$lint_diff_report" ]; then
+      if [ "$gradle_ran_no_task" = false ]; then
+        reproduced_lint_diff_outputs[$lint_diff_report]=$lint_diff_output
+      elif [ -n "$missing_jdk_note" ]; then
+        missing_jdk_reports[${#failure_texts[@]}]=$lint_diff_report
+        missing_jdk_outputs[${#failure_texts[@]}]=$lint_diff_output
+        missing_jdk_jobs[${#failure_texts[@]}]=$jobs
+      fi
+    fi
     failure_output_file=${missing_program_task_output:-$step_output_file}
     failure_output_files+=("$failure_output_file")
     rerun_failure_files+=("$failure_output_file")
@@ -9967,6 +10032,29 @@ It failed with exit status $status$timeout_note.${hook_note:-  }File $step_outpu
 holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}$(load_warning_text "$failure_output_file")")
   done < "$distinct_steps_file"
   local failure_count=${#failure_texts[@]}
+  # Omit each script that this machine lacks the JDK for, if a script that uses another JDK
+  # reproduced a failure for which CI reported the same diagnostics.  The other script's
+  # output tells Claude Code all that the omitted one could.
+  local omitted_jobs="" omitted_note="" index path reproduced_output
+  for index in "${!missing_jdk_reports[@]}"; do
+    reproduced_output=${reproduced_lint_diff_outputs[${missing_jdk_reports[index]}]:-}
+    if [ -z "$reproduced_output" ]; then
+      continue
+    fi
+    unset "failure_texts[index]"
+    omitted_jobs+="${omitted_jobs:+, }${missing_jdk_jobs[index]}"
+    for path in "${!lint_diff_step_files[@]}"; do
+      if [ "${lint_diff_step_files[$path]}" = "${missing_jdk_outputs[index]}" ]; then
+        lint_diff_step_files[$path]=$reproduced_output
+      fi
+    done
+  done
+  if [ -n "$omitted_jobs" ]; then
+    echo "$PROGRAM: this omits the failure of the script of these jobs from the text for Claude Code, because this machine lacks the JDK, and CI reported the same diagnostics for a job whose script failed on HEAD with another JDK:  $omitted_jobs." >&2
+    omitted_note="  This text omits the failure of the script of these jobs:  $omitted_jobs.  \
+This machine lacks the JDK that the script needs, and CI reported the same diagnostics for \
+another job, which is described below and which uses another JDK."
+  fi
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
     && [ -z "$pull_upstream_context" ] && ! report_is_incomplete \
     && coverage_goals_corrected "$toplevel"; then
@@ -10007,7 +10095,7 @@ formatting check did not fail"
     # report_bytes too, and the end of the output takes the rest.  If line_bytes is too
     # small for a useful line, as when 14 or more scripts failed, the prompt omits such
     # lines.
-    local output_bytes=$((65536 / failure_count)) failures="" i failure_lines
+    local output_bytes=$((65536 / ${#failure_texts[@]})) failures="" i failure_lines
     local report_bytes=$((output_bytes / 4))
     local line_bytes=$(((report_bytes - 400) / 20 - 1))
     if [ "$line_bytes" -gt 300 ]; then
@@ -10116,7 +10204,7 @@ because the Gradle task that failed in CI fails on HEAD with the same error or i
     fi
     failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
-failed.${task_first_note}${failures}${others}
+failed.${task_first_note}${omitted_note}${failures}${others}
 
 A script can depend on the CI service's environment, such as an environment variable or \
 a file that an earlier step of the CI job made, so it can fail on this machine even if \
