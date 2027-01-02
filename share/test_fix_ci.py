@@ -3710,6 +3710,137 @@ class LintDiffScriptTest(unittest.TestCase):
         self.assertNotIn("Gradle failed before", output)
 
 
+class LintDiffMissingJdkTest(unittest.TestCase):
+    """Tests of lint-diff scripts that differ only in the JDK, one of which this machine lacks."""
+
+    DIAGNOSTICS = "/tmp/fix-ci-test-warnings.txt"
+    """The file of diagnostics in CI, which fix-ci does not write."""
+
+    def rerun_failed_steps(
+        self,
+        messages: dict[str, str],
+        gradle_output: str = "> Task :javadoc\nA.java:1: error: x\n",
+    ) -> tuple[int, str]:
+        """Run rerun_failed_steps for jobs that failed only because of `ci-lint-diff`.
+
+        Args:
+            messages: the message of the diagnostic that `ci-lint-diff` reported in CI, indexed by
+                the JDK version of the job, such as "25"; this machine lacks only JDK 27
+            gradle_output: the output of `gradlew` on each JDK that this machine has
+
+        Returns:
+            the exit status, which is 0 if the function exits because every script succeeded and 9
+            if it returns, and everything that the function prints, followed, if it returns, by
+            its text for Claude Code and by the file of diagnostics that it says to read
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            write_files(
+                directory, {"27.txt": JDK_CONFIGURATION_FAILURE, "other.txt": gradle_output}
+            )
+            write_files(
+                toplevel,
+                {
+                    "test.sh": f"(./gradlew javadoc > {self.DIAGNOSTICS} 2>&1) || true",
+                    "gradlew": (
+                        "#!/bin/sh\n"
+                        f'if [ "${PROPERTY}" = 27 ]; then cat {directory}/27.txt; exit 1; fi\n'
+                        f"cat {directory}/other.txt"
+                    ),
+                },
+            )
+            (toplevel / "gradlew").chmod(0o755)
+            # This selects each line that contains "A.java", and fails if it selects any.
+            write_files(directory / "bin", {"lint-diff.py": '#!/bin/sh\n! grep -F A.java "$3"'})
+            (directory / "bin" / "lint-diff.py").chmod(0o755)
+            for args in (
+                ("init", "-q"),
+                ("add", "-A"),
+                ("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "A"),
+            ):
+                subprocess.run(
+                    ["git", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                    timeout=30,
+                )
+            steps = [
+                {
+                    "job": f"jdk{version}",
+                    "url": f"https://github.com/ORG/REPO/actions/runs/1/job/{version}",
+                    "step": "Run ./test.sh",
+                    "shell": "bash -e {0}",
+                    "script": "./test.sh",
+                }
+                for version in messages
+            ]
+            report = "".join(
+                f"  jdk{version}: not transient; error: A.java:1: error: {message};"
+                f" ci-lint-diff reported it, from the diagnostics in {self.DIAGNOSTICS}\n"
+                for version, message in messages.items()
+            )
+            jobs = "\\n".join(f"jdk{version}" for version in messages)
+            setup = f"""
+                {variable_assignment("lint_diff_reported_ere")}
+                {variable_assignment("lint_diff_only_re")}
+                declare -A lint_diff_step_files=()
+                lint_diff_jobs=$'{jobs}'
+                PATH=$tmp_dir/bin:$PATH
+                step_env=(env -i "PATH=$PATH")
+                set_pr_base() {{ pr_base_oid=$(git rev-parse HEAD); }}
+                add_step_properties() {{
+                  jq 'map(. + {{undetermined: [],
+                               properties: ["{PROPERTY}=" + (.job | ltrimstr("jdk"))]}})' \
+                    "$1" > "$1.new" && mv "$1.new" "$1"
+                }}
+                print_diagnostics() {{
+                  echo "diagnostics: $(cat "${{lint_diff_step_files[{self.DIAGNOSTICS}]}}")"
+                }}
+                trap print_diagnostics EXIT
+                """
+            return run_rerun_failed_steps(directory, toplevel, steps, report, setup)
+
+    def test_same_diagnostics(self) -> None:
+        """A script that lacks its JDK is omitted if another one reproduced the same diagnostics."""
+        for versions in (("27", "25"), ("25", "27")):
+            with self.subTest(versions=versions):
+                status, output = self.rerun_failed_steps(dict.fromkeys(versions, "x"))
+                self.assertEqual(9, status, output)
+                self.assertIn("2 distinct scripts, 2 failed", output)
+                self.assertIn("omits the failure of the script of these jobs:  jdk27.", output)
+                prompt = output.partition("Before you started")[2]
+                self.assertNotIn("Cannot find a Java installation", prompt)
+                self.assertIn("these CI jobs failed:  jdk25.", prompt)
+                self.assertIn("A.java:1: error: x", prompt.partition("diagnostics: ")[2])
+
+    def test_different_diagnostics(self) -> None:
+        """A script that lacks its JDK is described if CI reported other diagnostics for it."""
+        status, output = self.rerun_failed_steps({"27": "y", "25": "x"})
+        self.assertEqual(9, status, output)
+        self.assertNotIn("omits the failure", output)
+        self.assertIn("because this machine lacks a JDK that the build needs", output)
+        self.assertIn("these CI jobs failed:  jdk27.", output)
+
+    def test_other_jdk_succeeded(self) -> None:
+        """A script that lacks its JDK is described if the diagnostics do not recur."""
+        status, output = self.rerun_failed_steps(
+            {"27": "x", "25": "x"}, "> Task :javadoc\nB.java:1: error: x\n"
+        )
+        self.assertEqual(9, status, output)
+        self.assertNotIn("omits the failure", output)
+        self.assertIn("2 distinct scripts, 1 failed", output)
+        self.assertIn("these CI jobs failed:  jdk27.", output)
+
+    def test_no_other_jdk(self) -> None:
+        """Claude Code learns that this machine lacks the JDK if no other script ran."""
+        status, output = self.rerun_failed_steps({"27": "x"})
+        self.assertEqual(9, status, output)
+        self.assertNotIn("omits the failure", output)
+        self.assertIn("do not try to fix it", output.partition("Before you started")[2])
+
+
 class AppendNarrowedGradleCommandTest(unittest.TestCase):
     """Tests of append_narrowed_gradle_command, which describes a faster version of a command."""
 
@@ -6365,6 +6496,21 @@ MISSING_JDK_CAUSE = (
     " configured."
 )
 """The line with which Gradle reports that this machine lacks a JDK."""
+
+
+JDK_CONFIGURATION_FAILURE = f"""\
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+A problem occurred configuring project ':a'.
+{MISSING_JDK_CAUSE}
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+
+BUILD FAILED in 1s
+"""
+"""Gradle's output if it finds no JDK for a project, so it runs no task."""
 
 
 def gradle_failure(cause: str, task_output: str = "") -> str:
