@@ -25,6 +25,7 @@ JOB_EXPORTS_FUNCTIONS = (
     "step_assignments",
     "python_with_yaml",
     "config_exports",
+    "job_scripts",
     "job_exports",
 )
 """The names of job_exports and of each function of fix-ci that it calls."""
@@ -2607,9 +2608,27 @@ class JobExportsTest(unittest.TestCase):
         )
 
     def test_unknown_configuration(self):
-        """job_exports prints the exports of scripts, and fails, if config_exports fails."""
+        """job_exports prints the exports of scripts, and fails, if a property is unknown."""
         failed_step = {**FAILED_STEP, "script": "export A=1"}
-        self.assertEqual(self.job_exports({}, [failed_step]), ["A=1", "failed"])
+        workflow = """\
+            jobs:
+              test:
+                env: "${{ fromJSON(needs.setup.outputs.env) }}"
+                steps: [{run: export A=1}]
+            """
+        self.assertEqual(
+            self.job_exports({GITHUB_WORKFLOW: workflow}, [failed_step]), ["A=1", "failed"]
+        )
+
+    def test_configuration_sets_no_property(self):
+        """job_exports succeeds for an unrecognized step if the configuration sets no property."""
+        workflow = """\
+            jobs:
+              test:
+                steps: [{run: "export A=1 && ./gradlew test -Pv=${{ matrix.jdk }}"}]
+            """
+        failed_step = {**FAILED_STEP, "script": "export A=1 && ./gradlew test -Pv=25"}
+        self.assertEqual(self.job_exports({GITHUB_WORKFLOW: workflow}, [failed_step]), ["A=1"])
 
     def test_no_yaml_module(self):
         """job_exports fails if no `python3` on the PATH has the module yaml."""
@@ -2779,8 +2798,14 @@ class RunFailedTaskInsteadTest(unittest.TestCase):
         program += shell_assignment("risky_jq")
         program += shell_assignment("script_texts_py")
         program += shell_assignment("step_assignments_py")
+        program += shell_assignment("project_options_py")
         program += "".join(function_definition(name) for name in names)
-        for name in ("failed_task_command", "run_failed_task", "run_failed_task_instead"):
+        for name in (
+            "project_options",
+            "failed_task_command",
+            "run_failed_task",
+            "run_failed_task_instead",
+        ):
             program += function_definition(name)
         # This run_step prints the command, without the output file and the directory.
         program += """
@@ -3733,12 +3758,13 @@ class AppendNarrowedGradleCommandTest(unittest.TestCase):
 class GradleCommandTest(unittest.TestCase):
     """Tests of gradle_command."""
 
-    def gradle_command(self, line: str, job_exports: str) -> list[str]:
+    def gradle_command(self, line: str, job_exports: str, options: str = "") -> list[str]:
         """Return the lines that gradle_command prints.
 
         Args:
             line: a line of the output of `rerun-failed-ci`
             job_exports: the body of a shell function to use as job_exports
+            options: the lines that project_options prints, such as "-Pv=25" and then "-Pw"
 
         Returns:
             the lines that gradle_command prints, such as ["`A=1 ./gradlew :test`"]
@@ -3746,6 +3772,8 @@ class GradleCommandTest(unittest.TestCase):
         program = function_definition("gradle_task_arguments")
         program += function_definition("gradle_command")
         program += function_definition("gradle_command_with_exports")
+        program += "job_scripts() { :; }; git() { echo /repository; }; "
+        program += f"project_options() {{ echo {shlex.quote(options)}; }}; "
         return run_bash(program + f'job_exports() {{ {job_exports}; }}; gradle_command "$1"', line)
 
     def test_gradle_command(self):
@@ -3757,6 +3785,26 @@ class GradleCommandTest(unittest.TestCase):
         ):
             with self.subTest(job_exports=job_exports):
                 self.assertEqual(self.gradle_command(line, job_exports), [expected])
+
+    def test_project_options(self):
+        """gradle_command puts the `-P` options of the job's script before the task."""
+        line = "  build: not transient; Gradle task :test failed; failed tests: ATest.x"
+        self.assertEqual(
+            self.gradle_command(line, "echo A=1", "-Pv=25 -Pw"),
+            ["`A=1 ./gradlew -Pv=25 -Pw :test --tests ATest.x`"],
+        )
+
+    def test_undetermined_options(self):
+        """gradle_command names each `-P` option whose value is not known."""
+        line = "  build: not transient; Gradle task :test failed"
+        for job_exports, options, expected in (
+            ("true", "-Pv=25\n-Pw -Px", r"`\./gradlew -Pv=25 :test` \(but first add "),
+            ("true", "\n-Pw -Px", r"`\./gradlew :test` \(but first add "),
+            ("return 1", "\n-Pw -Px", r"`\./gradlew :test` \(but first add .*, and add "),
+        ):
+            with self.subTest(job_exports=job_exports, options=options):
+                (result,) = self.gradle_command(line, job_exports, options)
+                self.assertRegex(result, f"^{expected}each option in `-Pw -Px` .* `build`")
 
     def test_undetermined_variables(self):
         """gradle_command gives every assignment to a variable whose value is not known."""
@@ -3775,6 +3823,113 @@ class GradleCommandTest(unittest.TestCase):
     def test_no_gradle_task(self):
         """gradle_command prints nothing for a line that names no failed Gradle task."""
         self.assertEqual(self.gradle_command("  build: not transient; tests failed", "true"), [])
+
+
+class ProjectOptionsTest(unittest.TestCase):
+    """Tests of project_options."""
+
+    def project_options(self, script: str, files: dict[str, str] | None = None) -> str:
+        """Return the options whose values project_options determines, separated by spaces.
+
+        Args:
+            script: the script of a CI step
+            files: the text of each file of the repository, indexed by its path
+
+        Returns:
+            the options, such as "-Pv=25 -Pw", or "" if there are none
+        """
+        return next(iter(self.project_options_lines(script, files)), "")
+
+    def project_options_lines(self, script: str, files: dict[str, str] | None = None) -> list[str]:
+        """Return the lines that project_options prints.
+
+        Args:
+            script: the script of a CI step
+            files: the text of each file of the repository, indexed by its path
+
+        Returns:
+            the lines, such as ["-Pv=25 -Pw", "-Px"], or [] if there are none
+        """
+        program = shell_assignment("script_texts_py") + shell_assignment("project_options_py")
+        program += function_definition("project_options")
+        with tempfile.TemporaryDirectory() as directory:
+            toplevel = Path(directory)
+            write_files(toplevel, files or {})
+            return run_bash(program + 'project_options <(printf "%s" "$1") "$2"', script, toplevel)
+
+    def test_one_command(self):
+        """project_options prints the `-P` options of the only Gradle command."""
+        for command in (
+            "./gradlew",
+            "gradle",
+            '"$DIR/gradlew"',
+            "/home/runner/work/_temp/plume-scripts/gradlew-retry",
+            "cd sub && A=1 ./gradlew --stacktrace",
+            "# ./gradlew assemble\n./gradlew \\\n ",
+        ):
+            with self.subTest(command=command):
+                script = f"{command} build -x spotlessCheck -Pv=25 -Dw=JAVA_HOME_25_X64 -Px"
+                self.assertEqual(self.project_options(script), "-Pv=25 -Px")
+
+    def test_several_commands(self):
+        """project_options omits an option that some Gradle command does not pass."""
+        for other, expected in (
+            ("./gradlew -Pw=2 -Pv=25 javadoc", "-Pv=25"),
+            ("./gradlew -Pv=21 javadoc", ""),
+            ("./gradlew javadoc", ""),
+            ("make -Pv=21", "-Pv=25 -Pw=1"),
+        ):
+            with self.subTest(other=other):
+                script = f"./gradlew -Pv=25 test -Pw=1 && {other}"
+                self.assertEqual(self.project_options(script), expected)
+
+    def test_repository_script(self):
+        """project_options reads the scripts that the step runs, and ignores a wrapper's command."""
+        files = {
+            "ci/test.sh": """\
+                gradle_retry() {
+                  ./gradlew "$@" || ./gradlew "$@"
+                }
+                gradle_retry test -Pv=25
+                """
+        }
+        self.assertEqual(self.project_options("./ci/test.sh", files), "-Pv=25")
+
+    def test_special_character(self):
+        """project_options names an option that contains a character special to the shell."""
+        for option in (
+            '-Pv="$VERSION"',
+            '"-Pv=$VERSION"',
+            "-Pv=$VERSION",
+            "-P v=$VERSION",
+            "-Pv='a b'",
+            '-Pv="a \\" -Px=1"',
+            "-Pv=*",
+        ):
+            with self.subTest(option=option):
+                lines = self.project_options_lines(f"./gradlew test -Pw=1 {option}")
+                self.assertEqual(lines, ["-Pw=1", "-Pv"])
+                # Only one of these commands passes the option.
+                lines = self.project_options_lines(f"./gradlew a {option}; ./gradlew b")
+                self.assertEqual(lines, ["", ""])
+        for option in ('-Pv="$(date +%s)"', "-Pv=$(date)", '-Pv="a (b)"'):
+            with self.subTest(option=option):
+                lines = self.project_options_lines(f"./gradlew test -Pw=1 {option}")
+                self.assertEqual(lines, ["-Pw=1", "-Pv"])
+
+    def test_quoted_option(self):
+        """project_options prints a quoted option, without its quotes, if its value is plain."""
+        for option in ('-Pv="25"', "-Pv='25'", '"-Pv=25"', "'-Pv=25'", "-P v=25", '-P "v=25"'):
+            with self.subTest(option=option):
+                lines = self.project_options_lines(f"./gradlew test {option} -Pw=1")
+                self.assertEqual(lines, ["-Pv=25 -Pw=1", ""])
+                # A command that does not quote the option passes the same option.
+                script = f"./gradlew a {option}; ./gradlew b -Pv=25"
+                self.assertEqual(self.project_options(script), "-Pv=25")
+
+    def test_no_gradle_command(self):
+        """project_options prints nothing for a script that runs no Gradle command."""
+        self.assertEqual(self.project_options("make -Pv=25; ls gradle/wrapper -Pv=25"), "")
 
 
 class GradleCommandsOfJobsNotRunTest(unittest.TestCase):
@@ -4088,6 +4243,20 @@ class CombineGradleCommandsTest(unittest.TestCase):
                 "`A=2 ./gradlew :a`",
             ),
             ["`./gradlew :c`", "`A=1 ./gradlew --continue :a :b`", "`A=2 ./gradlew :a`"],
+        )
+
+    def test_project_options(self):
+        """Commands are combined only if they have the same `-P` options."""
+        self.assertEqual(
+            self.combine(
+                "`./gradlew -Pv=25 -Pw :a --tests ATest.x`",
+                "`./gradlew -Pv=25 -Pw :b`",
+                "`./gradlew -Pv=21 -Pw :a`",
+            ),
+            [
+                "`./gradlew -Pv=25 -Pw --continue :a --tests ATest.x :b`",
+                "`./gradlew -Pv=21 -Pw :a`",
+            ],
         )
 
     def test_note(self):
@@ -6783,6 +6952,26 @@ class RunFailedTaskFirstTest(unittest.TestCase):
             status, output = run_rerun_failed_steps(directory, toplevel, steps, report, setup)
             self.assertEqual(expected_status, status, output)
             return output
+
+    def test_project_options(self) -> None:
+        """The task gets the `-P` options that the script passes to Gradle."""
+        output = self.rerun_failed_steps(
+            f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1",
+            self.REPORT,
+            test_sh="./gradlew build -x javadoc -PtestJavaVersion=25",
+        )
+        self.assertIn("gradlew -PtestJavaVersion=25 :checkInterning 25\n", output)
+        self.assertIn("./gradlew -PtestJavaVersion=25 :checkInterning\n", output)
+        self.assertNotIn("the script ran\n", output)
+
+    def test_undetermined_project_option(self) -> None:
+        """The task does not run if the value of a `-P` option is not known."""
+        output = self.rerun_failed_steps(
+            f"echo '/other/src/A.java:146: {self.ERROR}'; exit 1",
+            self.REPORT,
+            test_sh='./gradlew build -PtestJavaVersion="$JDK"',
+        )
+        self.assertNotIn(":checkInterning 25\n", output)
 
     def test_error_recurs(self) -> None:
         """If the task fails with the same error, on any line, the script does not run."""

@@ -328,8 +328,10 @@
 #    reruns a script, plus each variable that the script exports with a command `export
 #    NAME=VALUE`, such as `export ORG_GRADLE_PROJECT_jdkTestVersion=25`, and each Gradle
 #    property that a repository script that it names sets, or that the CI configuration
-#    sets for the step.  (If this finds such a Gradle property but does not determine its
-#    value, as when the value comes from the job's matrix, or when two scripts, or a script and the CI configuration, give different
+#    sets for the step, and plus each option such as `-PtestJavaVersion=25` that every
+#    Gradle command of the script passes.  (If this finds such a Gradle property or option
+#    but does not determine its value, as when the value comes from the job's matrix, when an
+#    option contains a shell variable, or when two scripts, or a script and the CI configuration, give different
 #    values, then this does not run the task.  Nor does it run the task if it does not
 #    know which properties the CI configuration sets for the step (see
 #    add_step_properties), as when an earlier step writes a property to the file that
@@ -7766,6 +7768,80 @@ print_script_texts() {
   python3 -I -c "$script_texts_py$print_script_texts_py" "$1" "$2"
 }
 
+# The rest of a Python program that prints what project_options prints.  It follows
+# script_texts_py.  Its arguments are those of project_options.
+# shellcheck disable=SC2016 # The "$" character is in a Python program.
+project_options_py='
+# Matches a command that runs Gradle, and captures its arguments.  The program is `gradle`,
+# `gradlew`, or a wrapper such as `gradlew-retry` or `gradle_retry`.
+GRADLE_COMMAND = re.compile(
+    r"(?:^|[\s;&|({!\"\x27/])gradlew?(?:[-_]\w+)*[\"\x27]?[ \t]+([^;&|<>()\n]+)", re.MULTILINE
+)
+
+# Matches a word of a shell command, including its quotes.  An unmatched quote extends to the
+# end of the text.
+WORD = re.compile(
+    r"(?:\"(?:[^\"\\]|\\.?)*(?:\"|$)|\x27[^\x27]*(?:\x27|$)|\\.?|[^\s\"\x27\\])+"
+)
+
+# Matches a quoted string that contains no character that is special to the shell, and
+# captures the quote and the text within the quotes.
+PLAIN_QUOTED = re.compile(r"([\"\x27])([\w./:=,+@%-]*)\1", re.ASCII)
+
+# Matches a `-P` option that contains no character that is special to the shell.
+PROJECT_OPTION = re.compile(r"-P[\w.-]+(?:=[\w./:=,+@%-]*)?", re.ASCII)
+
+
+def project_options(arguments):
+    """Return the `-P` options in the arguments of a Gradle command.
+
+    Each option is one word, such as "-Pv=25" for any of `-Pv=25`, `-P v=25`, `-Pv="25"`, and
+    `"-Pv=25"`.  An option that contains a character that is special to the shell retains its
+    quotes.
+    """
+    words = WORD.findall(re.sub(r"(?<!\S)-P[ \t]+", "-P", arguments))
+    words = [PLAIN_QUOTED.sub(r"\2", word) for word in words]
+    return [word for word in words if re.match(r"[\"\x27]?-P", word)]
+
+
+# The `-P` options of each Gradle command.
+options_of_commands = []
+for text in script_texts(*sys.argv[1:]).values():
+    # A backslash at the end of a line continues a command onto the next line.
+    for arguments in GRADLE_COMMAND.findall(text.replace("\\\n", " ")):
+        # A command whose arguments include "$@" is in a wrapper, whose callers are other commands.
+        if "$@" not in arguments:
+            options_of_commands.append(project_options(arguments))
+if options_of_commands:
+    first, *others = options_of_commands
+    options = [option for option in first if all(option in other for other in others)]
+    determined = [option for option in options if PROJECT_OPTION.fullmatch(option)]
+    # The name of each other option, as in "-Pv" for `-Pv="$VERSION"`.
+    undetermined = [
+        re.match(r"-P[\w.-]*", option.lstrip("\"\x27"))[0]
+        for option in options
+        if option not in determined
+    ]
+    print(" ".join(dict.fromkeys(determined)))
+    print(" ".join(dict.fromkeys(undetermined)))
+'
+
+# Prints the `-P` options that every Gradle command of a CI step passes.  Such an option can
+# select how a Gradle task runs, such as the JDK on which it runs the tests.  The first line
+# holds each option whose value this determines, such as "-PtestJavaVersion=25".  The second
+# line holds the name of each other option, such as "-Pv" for `-Pv="$VERSION"`:  an option
+# that contains a character that is special to the shell.  Spaces separate the options on a
+# line, and a line is blank if there is no such option.  An option that only some of the
+# commands pass might not suit the task that failed, so this omits it.  $1 is the file that
+# holds the step's script, and $2 is the top-level directory of the working copy.  The
+# commands are those in the step's script and in each script of the repository that the step's script mentions, as
+# step_assignments finds them.  This treats text that looks like a Gradle command, as in
+# `echo "./gradlew failed"`, as a command.  Prints nothing if there is no Gradle command.
+# Prints nothing and returns a nonzero status if `python3` cannot run.
+project_options() {
+  python3 -I -c "$script_texts_py$project_options_py" "$1" "$2"
+}
+
 # The start of a Python program that reads the CI configuration.  It defines the functions
 # script_steps and property_lines.  It contains no single quote, because this shell string
 # cannot.
@@ -8101,6 +8177,14 @@ config_exports() {
   "$python" -I -c "$ci_config_py$config_exports_py" "$1" "$failed_steps_file" "$2" 2> /dev/null
 }
 
+# Prints the scripts of the failed steps of CI job $1, such as "systemTest_jdk25".  Prints
+# nothing if `rerun-failed-ci` did not write the failed steps.
+job_scripts() {
+  # failed_steps_file is set by the code that runs `rerun-failed-ci`.
+  jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
+    "$failed_steps_file" 2> /dev/null
+}
+
 # Prints, one per line, the variables that can be set when the failed steps of CI job $1,
 # such as "systemTest_jdk25", run a Gradle command, as step_assignments prints them for the
 # steps' scripts and for the assignments that config_exports prints:  a line such as
@@ -8109,9 +8193,9 @@ config_exports() {
 # variable.  Such a variable can select how a Gradle task runs, such as the JDK on which it
 # runs the tests.
 # Returns a nonzero status if it does not know which Gradle properties CI sets:
-#  * the status of config_exports if that fails, which is 3 if the configuration can set
-#    properties for the job that config_exports cannot read.  This still prints the
-#    variables that the scripts set.
+#  * the status of config_exports if that is neither 0 nor 4.  It is 3 if the configuration
+#    can set properties for the job that config_exports cannot read, and 4 if the
+#    configuration sets no property.  This still prints the variables that the scripts set.
 #  * 3 if step_assignments fails.
 #  * 1 if `rerun-failed-ci` did not write the failed steps.
 job_exports() {
@@ -8122,9 +8206,12 @@ job_exports() {
   fi
   toplevel=$(git rev-parse --show-toplevel) || return 1
   step_script=$tmp_dir/job-exports-script
-  jq -r --arg job "$1" '.[]? | select(.job == $job) | .script // empty' \
-    "$failed_steps_file" > "$step_script" 2> /dev/null
+  job_scripts "$1" > "$step_script"
   configuration=$(config_exports "$1" "$toplevel") || status=$?
+  if [ "$status" -eq 4 ]; then
+    # No configuration file of the CI service sets a property other than in a script.
+    status=0
+  fi
   step_assignments "$step_script" "$toplevel" "$configuration" || status=3
   return "$status"
 }
@@ -8154,19 +8241,26 @@ semicolons if they are to different variables, was in effect in CI job \`$job\`:
 # the arguments of the command.  The command starts with each assignment whose value
 # job_exports determines, as in "`ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew
 # :systemTest`", because without it the task can run differently than in CI, as on another
-# JDK.  If `build-slot` is on the PATH, the command runs `./gradlew` under it, as in
-# "`build-slot ./gradlew :test`".  If job_exports does not determine the value of some
-# variable, or does not know which properties the CI configuration sets, a note in
-# parentheses follows the command.  Prints nothing and returns status 1 if line $1 names no
+# JDK.  For the same reason, the options that project_options determines for the job's failed
+# steps precede the task, as in "`./gradlew -PtestJavaVersion=25 :test`".  If `build-slot`
+# is on the PATH, the command runs `./gradlew` under it, as in "`build-slot ./gradlew :test`".  If
+# job_exports does not determine the value of some variable, project_options does not
+# determine the value of some option, or job_exports does not know which properties the CI
+# configuration sets, a note in parentheses follows the command.  Prints nothing and returns status 1 if line $1 names no
 # such task.
 gradle_command() {
-  local arguments job exports note=""
+  local arguments job exports options undetermined_options note=""
   arguments=$(gradle_task_arguments "$1") || return 1
   [[ $1 =~ ^\ \ ([^ ].*):\ (timed\ out,\ )?not\ transient ]] || return 1
   job=${BASH_REMATCH[1]}
   exports=$(job_exports "$job") \
     || note="add each Gradle property that the CI configuration sets for CI job \`$job\`, which \`fix-ci\` could not determine"
-  gradle_command_with_exports "$arguments" "$exports" "$job" "$note"
+  { read -r options; read -r undetermined_options; } \
+    < <(project_options <(job_scripts "$job") "$(git rev-parse --show-toplevel)")
+  if [ -n "$undetermined_options" ]; then
+    note+="${note:+, and }add each option in \`$undetermined_options\` with the value that it has in CI job \`$job\`, which \`fix-ci\` could not determine"
+  fi
+  gradle_command_with_exports "${options:+$options }$arguments" "$exports" "$job" "$note"
 }
 
 # The rest of a Python program that prints a JSON list of the CircleCI jobs that run
@@ -8382,7 +8476,8 @@ gradle_tasks_of_jobs_not_run() {
 
 # Reads commands, one per line, as gradle_command prints them, and prints the commands to
 # run instead, one per line.  Combines the commands that have no note and that differ only in
-# their tasks and tests, as in "`A=1 ./gradlew --continue :a:test --tests ATest.x :b:test`"
+# their tasks and tests (not in their assignments or their `-P` options), as in
+# "`A=1 ./gradlew --continue :a:test --tests ATest.x :b:test`"
 # for "`A=1 ./gradlew :a:test --tests ATest.x`" and "`A=1 ./gradlew :b:test`".  One command
 # waits for `build-slot` and configures the build only once.  Because of `--continue`, the
 # failure of one task does not prevent Gradle from running an independent task.  However,
@@ -8392,15 +8487,15 @@ gradle_tasks_of_jobs_not_run() {
 # single CI job.
 combine_gradle_commands() {
   local line key option keys=() tasks=()
-  # For each command without its tasks, such as "`A=1 ./gradlew", its lists of tasks and
+  # For each command without its tasks, such as "`A=1 ./gradlew -Pv=2", its lists of tasks and
   # tests, one per line.  For a line that remains unchanged, the empty string.
   local -A task_lines=()
   # shellcheck disable=SC2016 # The backticks are in a regular expression.
-  local command_re='^(`[^`]*\./gradlew) ([^`]+)`$'
+  local command_re='^(`[^`]*\./gradlew( -P[^ `]+)*) ([^`]+)`$'
   while IFS= read -r line; do
     if [[ $line =~ $command_re ]]; then
       key=${BASH_REMATCH[1]}
-      line=${BASH_REMATCH[2]}$'\n'
+      line=${BASH_REMATCH[3]}$'\n'
     else
       key=$line
       line=""
@@ -8546,16 +8641,18 @@ missing_program_task_output=""
 missing_program_task_succeeded=false
 
 # The Gradle task that failed_task_command found:  the arguments of `./gradlew`, such as
-# (":systemTest" "--tests" "RandoopSystemTest.runJDKTest"), the assignments to environment
-# variables that precede the command, such as ("ORG_GRADLE_PROJECT_jdkTestVersion=25"), and
-# the text of the whole command, such as "ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew
-# :systemTest --tests RandoopSystemTest.runJDKTest".
+# ("-Pv=1" ":systemTest" "--tests" "RandoopSystemTest.runJDKTest"), the assignments to
+# environment variables that precede the command, such as
+# ("ORG_GRADLE_PROJECT_jdkTestVersion=25"), and the text of the whole command, such as
+# "ORG_GRADLE_PROJECT_jdkTestVersion=25 ./gradlew -Pv=1 :systemTest --tests
+# RandoopSystemTest.runJDKTest".
 failed_task_arguments=()
 failed_task_exports=()
 failed_task_text=""
 
-# Text for Claude Code that failed_task_command set, or the empty string:  a sentence and
-# a list that give the assignments whose values step_assignments does not determine.
+# Text for Claude Code that failed_task_command set, or the empty string:  it names the
+# options whose values project_options does not determine, and it lists the assignments whose
+# values step_assignments does not determine.
 failed_task_undetermined_note=""
 
 # Returns 0 if each CI job that ran the script of a failed step has no other failed step.
@@ -8578,7 +8675,8 @@ each_job_has_one_failed_step() {
 # object with the key "jobs", whose value lists the names of the CI jobs that ran the
 # script, such as ["systemTest_jdk25"]; the key "script"; and the keys "properties" and
 # "undetermined", which add_step_properties describes.  $2 is the top-level directory of
-# the working copy.  Sets failed_task_arguments, failed_task_exports, failed_task_text, and
+# the working copy.  Sets failed_task_arguments (in which the options that project_options
+# determines for the script precede the task), failed_task_exports, failed_task_text, and
 # failed_task_undetermined_note.
 # Returns 0 if `fix-ci` can run the task in place of the step's script.  That is,
 # for the jobs of step $1, `rerun-failed-ci` names exactly one distinct failed Gradle
@@ -8589,12 +8687,13 @@ each_job_has_one_failed_step() {
 # publishes), the "properties" of step
 # $1 are known, step_assignments determines the value of each Gradle property that it prints
 # (because without a property that CI set, the task can run differently than in CI, as on
-# another JDK), and directory $2 holds an executable `gradlew`.
+# another JDK), project_options determines the value of each option that it prints (for the
+# same reason), and directory $2 holds an executable `gradlew`.
 # Returns 2 if the command matches `risky`, and 1 if another condition does not hold.
 failed_task_command() {
   local step_json=$1 toplevel=$2
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line arguments all_arguments=""
+  local job line arguments all_arguments="" options undetermined_options
   local configuration assignments assignments_known=true undetermined
   failed_task_undetermined_note=""
   while IFS= read -r job; do
@@ -8611,23 +8710,31 @@ failed_task_command() {
   all_arguments=$(sed '/^$/d' <<< "$all_arguments" | sort -u | merge_task_arguments)
   mapfile -t failed_task_exports < <(grep '=' <<< "$assignments" | grep -v '^`')
   undetermined=$(grep '^`' <<< "$assignments" | sed -e 's/^/  /')
+  { read -r options; read -r undetermined_options; } \
+    < <(project_options <(jq -r '.script' <<< "$step_json") "$toplevel")
+  if [ -n "$undetermined_options" ]; then
+    failed_task_undetermined_note="  Every Gradle command of the script passes each option in \
+\`$undetermined_options\`, whose value in CI \`fix-ci\` did not determine, so determine it \
+from the scripts, the CI configuration, and the CI job's log, and pass the option."
+  fi
   if [ -n "$undetermined" ]; then
-    failed_task_undetermined_note="  \`fix-ci\` did not determine the value in CI of each variable \
+    failed_task_undetermined_note+="  \`fix-ci\` did not determine the value in CI of each variable \
 that the script, a repository script that it names, or the CI configuration sets as \
 follows, one variable per line, so determine it from the scripts, the CI configuration, \
 and the CI job's log:
 
 $undetermined"
   fi
-  read -r -a failed_task_arguments <<< "$all_arguments"
-  failed_task_text="${failed_task_exports[*]}${failed_task_exports[*]:+ }./gradlew $all_arguments"
+  read -r -a failed_task_arguments <<< "$options $all_arguments"
+  failed_task_text="${failed_task_exports[*]}${failed_task_exports[*]:+ }./gradlew ${options:+$options }$all_arguments"
   if [ -n "$all_arguments" ] \
     && [ "$(jq -n --arg script "$failed_task_text" "$risky_jq"' $script | test(risky)' 2> /dev/null)" != false ]; then
     return 2
   fi
   if [ -z "$all_arguments" ] || [[ $all_arguments == *$'\n'* ]] \
     || ! each_job_has_one_failed_step "$step_json" || [ "$assignments_known" = false ] \
-    || [[ $undetermined == *'`ORG_GRADLE_PROJECT_'* ]] || ! [ -x "$toplevel/gradlew" ]; then
+    || [[ $undetermined == *'`ORG_GRADLE_PROJECT_'* ]] || [ -n "$undetermined_options" ] \
+    || ! [ -x "$toplevel/gradlew" ]; then
     return 1
   fi
 }
@@ -8662,8 +8769,9 @@ run_failed_task() {
 # Text for Claude Code that follows the command of a Gradle task that run_failed_task ran.
 failed_task_environment_text="A variable that the command sets might not have been set in CI, \
 because \`fix-ci\` does not determine whether CI executed each assignment, such as one in an \
-\`if\` statement.  The command might also lack a Gradle property that CI set, because \
-\`fix-ci\` does not find every setting."
+\`if\` statement.  A \`-P\` option in the command is one that every Gradle command of the script \
+passes.  The command might also lack a Gradle property that CI set, because \`fix-ci\` does not \
+find every setting."
 
 # Handles a failed step whose script failed on this machine, probably because this machine
 # lacks a program that the CI machine has, as missing_program_line printed it in $2, such as
@@ -12762,16 +12870,16 @@ $not_run_tasks"
   gradle_context=""
   if [ -n "$gradle_commands" ]; then
     continue_context=""
-    if [[ $gradle_commands == *"./gradlew --continue "* ]]; then
+    if [[ $gradle_commands == *" --continue "* ]]; then
       continue_context="A command with \`--continue\` runs several tasks that failed in \
 CI.  It runs each task even if another one fails, except a task that depends on one that \
 failed.  However, Gradle runs none of the tasks if it rejects the command line, as when it \
 reports \"Cannot locate tasks\" or \"Unknown command-line option '--tests'\" for one of the \
 tasks.  If that happens, run each task by its own command, with the same variable \
-assignments and with the \`--tests\` options that follow the task, but omit those options if \
-Gradle rejects them for that task.  To investigate the failure of one task, run only \
-that task, with the same variable assignments and with the \`--tests\` options that \
-follow the task.  "
+assignments and \`-P\` options and with the \`--tests\` options that follow the task, but omit \
+the \`--tests\` options if Gradle rejects them for that task.  To investigate the failure of one task, run only \
+that task, with the same variable assignments and \`-P\` options and with the \`--tests\` \
+options that follow the task.  "
     fi
     gradle_context="
 
@@ -12782,7 +12890,9 @@ did not set:  a \
 variable assignment at its start sets a variable that the job's failed step, or a \
 repository script that the step names, sets, or a Gradle property that the CI \
 configuration sets for the step, which can select how the task runs, such \
-as the JDK on which it runs the tests.  \`fix-ci\` does not determine whether CI executed \
+as the JDK on which it runs the tests.  A \`-P\` option in a command is one that every Gradle \
+command of the job's failed step passes.  If \`fix-ci\` could not determine the value of such an \
+option, a note in parentheses after the command names the option.  \`fix-ci\` does not determine whether CI executed \
 each assignment, such as one in an \`if\` statement, so if the failure does not \
 recur, check in the scripts and the CI job's log whether CI set each variable, and omit \
 each one that it did not set.  A command omits each variable whose value in CI \
