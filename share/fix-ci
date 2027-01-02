@@ -1069,7 +1069,8 @@
 # that fetches BASE from the pull request's base repository.  If this cannot read BASE,
 # it tells Claude Code to fetch the pull request's base branch from that repository with
 # `git fetch URL BRANCH` and to diff with `git diff --merge-base FETCH_HEAD`.  It tells
-# Claude Code not to run the command while another build runs in any directory.  In the
+# Claude Code to add Gradle's option `--rerun` after each task, because a task prints
+# diagnostics only for the files that it processes.  It tells Claude Code not to run the command while another build runs in any directory.  In the
 # same directory, the two builds can write the same outputs, as `./gradlew compileJava
 # -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.  In another
 # directory, the load of one build can make a test of the other build time out.
@@ -1105,6 +1106,10 @@
 #    is that of the program, as the CI script records it.
 #  * The command contains none of the commands that make this refuse to rerun a failed
 #    step (as described above), such as `./gradlew publish`.
+# If the command runs `./gradlew`, and the Gradle wrapper runs Gradle 7.6 or later, this adds
+# the option `--rerun` after each task, wherever this runs the command.  Without the option, a
+# task that is up to date prints no diagnostics, and a task that compiles incrementally omits
+# those of each file that it does not recompile, so a failure could seem not to recur.
 # It runs the command on HEAD, with FILE replaced by a file in a temporary directory,
 # under `build-slot` and `timeout` as it reruns a failed step.  It runs the command in the
 # top-level directory of the working copy, or, if the working copy differs from HEAD, in
@@ -4055,7 +4060,12 @@ https://github.com/plume-lib/plume-scripts , which prints only the diagnostics o
 changed lines.  If the command runs a Gradle task for every subproject, as \
 \`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
 file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
-less time.  Do not run the command while another build runs in any directory, such as a \
+less time.  If the command runs Gradle, add the option \`--rerun\` after each task, as in \
+\`./gradlew compileJava --rerun -PcfNullness\` (Gradle 7.6 and later have the option).  \
+Otherwise, a task prints no diagnostics if it is up to date, and after you edit a file, a \
+task that compiles incrementally omits the diagnostics of each file that it does not \
+recompile, so \`lint-diff.py\` can select nothing although the failure recurs.  \
+Do not run the command while another build runs in any directory, such as a \
 Gradle task that reproduces another failure.  In the same directory, the command can \
 write the same build outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the \
 compiled classes that \`./gradlew test\` uses, and then either build can fail.  In \
@@ -4133,6 +4143,65 @@ named_files_init_script() {
   done
   echo "]"
   printf '%s' "$named_files_init_gradle"
+}
+
+# Returns status 0 if Gradle option $1, such as "-x" or "--info", might take its value from
+# the next argument.  That is so if $1 is a short option with no value attached or a long
+# option without "=", unless it is a well-known option that takes no value.
+gradle_option_might_take_value() {
+  local separate_value_re='^(-[^-]|--[^=]*)$'
+  # Matches a well-known Gradle option that takes no value.
+  local no_value_re='^(-[qiwdsS]|--(quiet|info|warn|debug|stacktrace|full-stacktrace|scan|no-scan|offline|continue|parallel|no-parallel|daemon|no-daemon|build-cache|no-build-cache|configuration-cache|no-configuration-cache|rerun-tasks|rerun|refresh-dependencies|watch-fs|no-watch-fs|profile))$'
+  [[ $1 =~ $separate_value_re ]] && ! [[ $1 =~ $no_value_re ]]
+}
+
+# Returns status 0 if the Gradle wrapper of the repository whose top-level directory is $1
+# runs Gradle 7.6 or later, which is the first version that has the option `--rerun`.
+gradle_supports_rerun() {
+  local url version_re='/gradle-([0-9]+)\.([0-9]+)[^/]*\.zip'
+  url=$(grep '^distributionUrl' "$1/gradle/wrapper/gradle-wrapper.properties" 2> /dev/null)
+  [[ $url =~ $version_re ]] \
+    && ((BASH_REMATCH[1] > 7 || (BASH_REMATCH[1] == 7 && BASH_REMATCH[2] >= 6)))
+}
+
+# Prints command $1, such as "(./gradlew javadoc > /tmp/out.txt 2>&1) || true", with
+# Gradle's option `--rerun` after each task, as in "(./gradlew javadoc --rerun >
+# /tmp/out.txt 2>&1) || true".  A Gradle task prints diagnostics only for the files that it
+# processes.  Without the option, a task that is up to date prints none, and a task that
+# compiles incrementally omits those of each file that it does not recompile.  Prints $1
+# unchanged if it does not run `./gradlew` and redirect its output, if it already contains
+# `--rerun` or `--rerun-tasks`, if a word that is not an option follows an option that might
+# take a separate value, or if the Gradle wrapper in $2, the top-level directory of the
+# working copy or worktree, does not support the option.
+rerun_gradle_tasks() {
+  local command=$1 toplevel=$2
+  local command_re='^(\(?\./gradlew )([^<>|&;()]*[^<>|&;() ])( +[0-9]*>.*)$'
+  # gradle_supports_rerun changes BASH_REMATCH, so the match of the command must be last.
+  if ! gradle_supports_rerun "$toplevel" || ! [[ $command =~ $command_re ]]; then
+    printf '%s\n' "$command"
+    return 0
+  fi
+  local prefix=${BASH_REMATCH[1]} arguments=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+  local argument words=() value_might_follow=false
+  # The arguments contain no character that is special to the shell, as the header
+  # comment of this file requires of the command.
+  for argument in $arguments; do
+    words+=("$argument")
+    if [[ $argument == -* ]]; then
+      value_might_follow=false
+      if gradle_option_might_take_value "$argument"; then
+        value_might_follow=true
+      fi
+    elif [ "$value_might_follow" = false ]; then
+      words+=(--rerun)
+    fi
+    if [ "$argument" = --rerun ] || [ "$argument" = --rerun-tasks ] \
+      || { [[ $argument != -* ]] && [ "$value_might_follow" = true ]; }; then
+      printf '%s\n' "$command"
+      return 0
+    fi
+  done
+  printf '%s%s%s\n' "$prefix" "${words[*]}" "$rest"
 }
 
 # Prints the faster version of command $1, as the header comment of this file describes,
@@ -4220,17 +4289,20 @@ narrowed_gradle_command() {
   failed_projects=$(sed -n -E 's/^> Task (:[^[:space:]]+):[^:[:space:]]+ FAILED$/\1/p' \
     <<< "$task_lines")
   local argument narrowed=() tasks=0 value_might_follow=false
-  # Matches an option that might take a separate value:  a short option such as "-x" or a
-  # long option without "=", such as "--exclude-task".
-  local separate_value_re='^(-[^-]|--[^=]*)$'
-  # Matches a well-known Gradle option that takes no value.
-  local no_value_re='^(-[qiwdsS]|--(quiet|info|warn|debug|stacktrace|full-stacktrace|scan|no-scan|offline|continue|parallel|no-parallel|daemon|no-daemon|build-cache|no-build-cache|configuration-cache|no-configuration-cache|rerun-tasks|rerun|refresh-dependencies|watch-fs|no-watch-fs|profile))$'
+  # If the command has Gradle's option `--rerun`, which applies only to the task that it
+  # follows, then the faster version has it after each task.
+  local rerun=""
+  if [[ " $arguments " == *" --rerun "* ]]; then
+    rerun=" --rerun"
+  fi
   # The arguments contain no character that is special to the shell, as the header
   # comment of this file requires of the command.
   for argument in $arguments; do
-    if [[ $argument == -* ]]; then
+    if [ "$argument" = --rerun ]; then
+      continue
+    elif [[ $argument == -* ]]; then
       narrowed+=("$argument")
-      if [[ $argument =~ $separate_value_re ]] && ! [[ $argument =~ $no_value_re ]]; then
+      if gradle_option_might_take_value "$argument"; then
         value_might_follow=true
       else
         value_might_follow=false
@@ -4248,7 +4320,7 @@ narrowed_gradle_command() {
           && [[ $'\n'$failed_projects$'\n' != *$'\n'"$project"$'\n'* ]]; then
           return 1
         fi
-        narrowed+=("$project:$argument")
+        narrowed+=("$project:$argument$rerun")
       done
     fi
   done
@@ -4570,7 +4642,12 @@ writer_text=""
 # "./gradlew javadoc > /tmp/warnings.txt 2>&1 || failures+=("gradlew javadoc")".  Such a
 # clause makes the command succeed when the program fails, and the CI script reports the
 # failure later; without the clause, the command's exit status is the program's.
+# rerun_gradle_tasks adds Gradle's option `--rerun` to the command, if it can.
 writer_run_text=""
+
+# Text for Claude Code that says that writer_run_text has Gradle's option `--rerun` although
+# writer_text does not, or the empty string if rerun_gradle_tasks did not add the option.
+writer_rerun_note=""
 
 # The clause that writer_run_text omits from writer_text, such as
 # "|| failures+=("gradlew javadoc")", or the empty string if writer_text has none.
@@ -4581,9 +4658,9 @@ writer_dropped_clause=""
 # exactly one".
 writer_reason=""
 
-# Sets writer_file, writer_line, writer_text, writer_run_text, and writer_dropped_clause
-# to the command, in the working copy or worktree whose top-level directory is $1, that
-# writes the file of diagnostics $2, such as "/tmp/warnings.txt", and returns status 0,
+# Sets writer_file, writer_line, writer_text, writer_run_text, writer_rerun_note, and
+# writer_dropped_clause to describe the command, in the working copy or worktree whose
+# top-level directory is $1, that writes the file of diagnostics $2, such as "/tmp/warnings.txt", and returns status 0,
 # if `fix-ci` can run that command:  exactly one line of the repository's CI
 # configuration and shell scripts redirects output to $2, and that line is a simple
 # command in a shell script, as the header comment of this file defines one.  Otherwise, sets writer_reason to why not, and
@@ -4649,6 +4726,13 @@ as \`fix-ci\` defines one:  $writer_text"
     writer_run_text=${writer_run_text%"${writer_run_text##*[![:space:]]}"}
     writer_dropped_clause=${writer_text:${#writer_run_text}}
     writer_dropped_clause=${writer_dropped_clause#"${writer_dropped_clause%%[![:space:]]*}"}
+  fi
+  local without_rerun=$writer_run_text
+  writer_run_text=$(rerun_gradle_tasks "$without_rerun" "$dir")
+  writer_rerun_note=""
+  if [ "$writer_run_text" != "$without_rerun" ]; then
+    writer_rerun_note="\`fix-ci\` added Gradle's option \`--rerun\` to the command, \
+because otherwise Gradle omits the diagnostics of each file that it does not process again."
   fi
   return 0
 }
@@ -4760,7 +4844,7 @@ worktree, in the command's output, to the same path in the working copy"
     lint_diff_writer_not_run "each of these files" "\`git diff --merge-base ${base:0:12}\` failed"
     return 0
   fi
-  local path file line text dropped command
+  local path file line text dropped rerun_note command
   local output_file log_file errors_file status start_seconds n=0 state_before
   # The number of files of diagnostics whose command this did not run.
   local skipped=0
@@ -4785,6 +4869,7 @@ worktree, in the command's output, to the same path in the working copy"
     line=$writer_line
     text=$writer_run_text
     dropped=$writer_dropped_clause
+    rerun_note=$writer_rerun_note
     n=$((n + 1))
     ran_texts+=("$text")
     ran_paths+=("$path")
@@ -4819,7 +4904,7 @@ $status:
 
   $command
 
-File $log_file holds the rest of the command's output, which the command did not write \
+${rerun_note:+$rerun_note  }File $log_file holds the rest of the command's output, which the command did not write \
 to $output_file.  "
     if step_timed_out "$status" "$start_seconds"; then
       all_selected_ok=false
@@ -9240,7 +9325,8 @@ error from the diagnostics in \`$path\`.  So in place of the step's own script, 
 ${writer_dropped_clause:+ (without its clause \`$writer_dropped_clause\`)}, which writes \`$path\`, with its output in $output_file instead, and then \`lint-diff.py \
 --guess-strip\` on the output of \`git diff --merge-base ${pr_base_oid:0:12}\` (the head \
 of the pull request's base branch) and on $output_file.  \`lint-diff.py\` prints the diagnostics on lines that the pull request \
-changes, as \`ci-lint-diff\` does, and fails if it prints any.  $status_text"
+changes, as \`ci-lint-diff\` does, and fails if it prints any.  $status_text\
+${writer_rerun_note:+  $writer_rerun_note}"
     echo "$PROGRAM: job $job failed only because ci-lint-diff reported an error from the diagnostics in $path, so in place of the script of each of its failed steps, this runs the command of $writer_file:$writer_line, which writes them, with its output in $output_file, and lint-diff.py." >&2
     quick_script=""
     quick_note=""
