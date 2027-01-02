@@ -446,9 +446,13 @@
 #    change those files.  But in the last case, if `rerun-failed-ci` reports only formatting
 #    failures as not transient, this runs the formatting checks (the Gradle formatting tasks
 #    and the hooks of prek or pre-commit that are described above) in a temporary linked
-#    worktree at HEAD, beside the working copy.  If they succeed, then this exits without
-#    rerunning the other steps of those jobs, unless `git-pull-upstream` failed or the output
-#    of `rerun-failed-ci` shows that some other job might need a fix.  You can run this
+#    worktree at HEAD, beside the working copy.  It does not do so if it could not rerun some
+#    failed step even in a working copy without changes, for a reason given above.  If the
+#    checks succeed, then this exits without rerunning the other steps of those jobs, unless
+#    `git-pull-upstream` failed, the output of `rerun-failed-ci` shows that some other job
+#    might need a fix, or the CI log of a job whose Gradle formatting task failed shows
+#    another failure or cannot be read.  If a check changes HEAD, the branch that HEAD names,
+#    or the repository's configuration file, this exits with status 1.  You can run this
 #    command again after the new CI run finishes, to fix any failure that the formatting
 #    failures hid.
 #  * If `rerun-failed-ci` is not on the PATH or does not support `--failed-steps-file`,
@@ -9104,7 +9108,8 @@ reran_steps_commit=""
 
 # The names of the CI jobs whose failed steps rerun_failed_steps reran on
 # reran_steps_commit, one per line, such as "build", or the empty string if it reran
-# none.
+# none.  If reran_steps_commit is the empty string, these are the jobs whose hooks
+# check_formatting_in_worktree ran on HEAD and that succeeded.
 reran_steps_jobs=""
 
 # The names of the CI jobs that have a failed step that rerun_failed_steps did not rerun,
@@ -9304,43 +9309,30 @@ formatting_check_note=""
 # Runs the formatting checks that failed in CI, in a temporary linked worktree at HEAD, which
 # this then removes, so that an uncommitted change or an untracked file in the working copy
 # neither affects the checks nor is changed by them.  $1 is the top-level directory of the
-# working copy.  File $2 holds the failed steps with the key "hook", as rerun_failed_steps
-# computes it.  $3 is the Gradle formatting tasks that failed, separated by spaces, such as
-# ":framework:spotlessJavaCheck :checker:spotlessJavaCheck", or the empty string.  The checks
-# are those tasks and each script that runs the hooks of prek or pre-commit.  This stops at the
-# first check that fails.  Sets formatting_check_note.
-# Returns 0 if every check succeeds and changes no tracked file.  Returns 1 otherwise, or if
-# this runs no check:  `rerun-failed-ci` reports a failure other than of a formatting check, this
-# does not know how to run some check, or this cannot make the worktree.
+# working copy.  File $2 holds the output of distinct_jq in rerun_failed_steps, one JSON object
+# per line, for failed steps each of which unrunnable_steps_jq permits.  The checks are the
+# script of step "formatting check", which runs the Gradle tasks $formatting_tasks, and each
+# script that runs the hooks of prek or pre-commit.  This stops at the first check that fails.
+# Sets formatting_check_note, and appends to reran_steps_jobs the jobs whose hooks succeed.
+# Returns 0 if every check succeeds and changes no tracked file.  That does not show that HEAD
+# fixes every failure, which head_fixes_formatting_failures then determines.  Returns 1 if a check
+# fails, or if this runs no check:  `rerun-failed-ci` reports a failure other than of a formatting
+# check, some failed step is of a job whose formatting check did not fail, this does not know how
+# to run some check, or this cannot make the worktree.  Exits with status 1 if a check changes
+# HEAD, the branch that HEAD names, or the repository's configuration file, which the worktree
+# shares.
 check_formatting_in_worktree() {
-  local toplevel=$1 steps_file=$2 gradle_tasks=$3
-  local line job hook_steps script shell script_file output_file n=0 status
-  # The shell that runs each script, such as "bash -e {0}", indexed by the script.
-  local -A script_shells=()
+  local toplevel=$1 steps_file=$2
+  # rerun_failed_steps, which calls this, sets formatting_tasks.
+  local step_json script script_file output_file n=0 status state_before
   formatting_check_note=""
   each_failure_satisfies reports_only_formatting_failure || return 1
-  if [ -n "$gradle_tasks" ]; then
-    script_shells["./gradlew $gradle_tasks"]="bash -e {0}"
+  # If formatting_tasks is empty, this can check only the jobs whose hooks failed.
+  if [ -z "$formatting_tasks" ] \
+    && grep -E -e "$not_transient_line_re" <<< "$rerun_output" | grep -q -v "; failed hooks: "; then
+    return 1
   fi
-  while IFS= read -r line; do
-    if ! [[ $line =~ $hook_formatting_re ]] && [[ $line != *"; failed hooks: "* ]]; then
-      # rerun_failed_steps sets $3 only if `rerun-failed-ci` names a task for each such line.
-      [ -n "$gradle_tasks" ] || return 1
-      continue
-    fi
-    # The job's name, such as "prek" in "  prek: not transient; ...".
-    job=${line#"  "}
-    job=${job%%: not transient*}
-    job=${job%%: timed out, not transient*}
-    # Each line is a shell, a tab, and a script.
-    hook_steps=$(jq -r --arg job "$job" \
-      '.[] | select(.job == $job and .hook == true and (.script | contains("\n") | not))
-        | "\(.shell)\t\(.script)"' "$steps_file")
-    [ -n "$hook_steps" ] || return 1
-    while IFS=$'\t' read -r shell script; do
-      script_shells[$script]=$shell
-    done <<< "$hook_steps"
-  done < <(grep -E -e "$not_transient_line_re" <<< "$rerun_output")
+  jq -s -e 'all(.[]; .kind != null or .hook == true)' "$steps_file" > /dev/null || return 1
   # The directory is beside the working copy, and its name does not start with ".", for the
   # reasons that run_lint_diff_writers gives.
   if ! reformat_worktree=$(mktemp -d "${toplevel%/*}/fix-ci-format-XXXXXX"); then
@@ -9352,16 +9344,23 @@ check_formatting_in_worktree() {
     return 1
   fi
   echo "$PROGRAM: the working copy has uncommitted changes or untracked files, so this runs the formatting checks that failed in CI in a temporary worktree at HEAD, $reformat_worktree." >&2
-  for script in "${!script_shells[@]}"; do
+  state_before=$(repository_state)
+  while IFS= read -r step_json; do
     n=$((n + 1))
+    script=$(jq -r '.script' <<< "$step_json")
     script_file=$tmp_dir/formatting-$n.sh
     output_file=$tmp_dir/formatting-$n.out
     printf '%s\n' "$script" > "$script_file"
-    set_shell_command "${script_shells[$script]}" "$script_file"
+    set_shell_command "$(jq -r '.shell' <<< "$step_json")" "$script_file"
     echo "$PROGRAM: running \`$script\`:" >&2
     status=0
     run_step "$output_file" "$reformat_worktree" "${step_runner[@]}" "${step_env[@]}" \
       "${shell_command[@]}" || status=$?
+    if [ "$(repository_state)" != "$state_before" ]; then
+      echo "$PROGRAM: \`$script\`, which ran in $reformat_worktree, changed HEAD, the branch that HEAD names, or the repository's configuration file." >&2
+      echo "Inspect the change, undo it, and run $PROGRAM again." >&2
+      exit 1
+    fi
     if [ "$status" -ne 0 ] || ! git -C "$reformat_worktree" diff --quiet HEAD; then
       echo "$PROGRAM: \`$script\` failed on HEAD (exit status $status)." >&2
       formatting_check_note="  But \`fix-ci\` ran \`$script\`, a formatting check that \
@@ -9372,7 +9371,8 @@ might have failed for lack of one."
       remove_reformat_worktree
       return 1
     fi
-  done
+    reran_steps_jobs+="$(jq -r 'select(.hook == true) | .jobs[]' <<< "$step_json")"$'\n'
+  done < <(jq -c 'select(.kind != "formatting")' "$steps_file")
   remove_reformat_worktree
   formatting_check_note="  But \`fix-ci\` ran the formatting checks that failed in CI in a \
 temporary worktree at HEAD, and they succeeded, so do not investigate those failures, and do \
@@ -9656,21 +9656,6 @@ so \`fix-ci\` could not rerun any failed step on HEAD."
   elif ! jq -e 'length > 0' "$failed_steps_file" > /dev/null; then
     unrunnable="\`rerun-failed-ci\` reported no failed step, so \`fix-ci\` could not \
 rerun any failed step on HEAD."
-  elif [ -n "$(git status --porcelain)" ]; then
-    unrunnable="The working copy has uncommitted changes, or untracked files that \
-\`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
-because a script could change those files."
-    if jq --rawfile rerun_output "$output_file" --argjson hook_runners "$runners" \
-      "($formatting_jq) | ($hook_steps_jq) | ($hook_formatting_jq)" "$failed_steps_file" \
-      > "$classified_steps_file" \
-      && check_formatting_in_worktree "$toplevel" "$classified_steps_file" "$formatting_tasks" \
-      && [ -z "$pull_upstream_context" ] && ! report_is_incomplete; then
-      echo "$PROGRAM: the only failures that are not transient are of formatting checks, which succeed on HEAD, so this does not run Claude." >&2
-      report_unformatted_prs "$classified_steps_file"
-      echo "Run $PROGRAM again after the CI finishes, to fix any failure that the formatting failures hid." >&2
-      exit 0
-    fi
-    unrunnable+=$formatting_check_note
   # output_file, which holds the output of `rerun-failed-ci`, is set by the code that runs
   # `rerun-failed-ci`.  jq reads that file, because the output can exceed the length
   # limit of a command-line argument.
@@ -9696,6 +9681,20 @@ because a script could change those files."
       > "$distinct_steps_file"; then
     unrunnable="\`jq\` could not read the failed steps that \`rerun-failed-ci\` wrote, \
 so \`fix-ci\` could not rerun any failed step on HEAD."
+  elif [ -n "$(git status --porcelain)" ]; then
+    unrunnable="The working copy has uncommitted changes, or untracked files that \
+\`.gitignore\` does not ignore, so \`fix-ci\` did not rerun the failed steps on HEAD, \
+because a script could change those files."
+    if [ -z "$unknown_steps" ] \
+      && check_formatting_in_worktree "$toplevel" "$distinct_steps_file" \
+      && [ -z "$pull_upstream_context" ] \
+      && head_fixes_formatting_failures "$(< "$distinct_steps_file")"; then
+      echo "$PROGRAM: the only failures that are not transient are of formatting checks, which succeed on HEAD, so this does not run Claude." >&2
+      report_unformatted_prs "$classified_steps_file"
+      echo "Run $PROGRAM again after the CI finishes, to fix any failure that the formatting failures hid." >&2
+      exit 0
+    fi
+    unrunnable+=$formatting_check_note
   elif [ -n "$unknown_steps" ]; then
     # If each job of the steps that this cannot rerun is quick and passes in the new CI
     # run, this reruns the other jobs' steps and disregards those jobs.
