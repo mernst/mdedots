@@ -1114,10 +1114,11 @@
 # configuration, and no initialized submodules, so a command can take longer there, or
 # fail there although it succeeds in the working copy.  Then this runs `lint-diff.py
 # --guess-strip` on the output of `git diff --merge-base BASE` and on the command's
-# output, and it gives Claude Code the command, its exit status, the file that holds its
-# output, the file that holds the rest of what it printed, and the first 50 lines that
-# `lint-diff.py` selected, such as a diagnostic and the source line that it quotes.  If `lint-diff.py` fails, this tells Claude Code
-# so, and gives it the end of the error output of `lint-diff.py`.  If `lint-diff.py`
+# output, and it gives Claude Code the command (starting with `build-slot`, if this ran the
+# command under it), its exit status, the file that holds its output, the file that holds
+# the rest of what it printed, and the first 50 lines that `lint-diff.py` selected, such as
+# a diagnostic and the source line that it quotes.  If `lint-diff.py` fails, this tells
+# Claude Code so, and gives it the end of the error output of `lint-diff.py`.  If `lint-diff.py`
 # selected nothing, or only the stack trace of a crash of `gradlew`, and Gradle seems to
 # have failed before it ran any task of the command, as when JAVA_HOME is not a JDK, this
 # tells Claude Code so, rather than that the failure might not recur or that the stack
@@ -1145,8 +1146,9 @@
 # FILE, whether this ran the command or the rerun of the failed steps wrote FILE, this
 # also gives Claude Code a faster version of the command, to check a fix with, if the
 # command runs `./gradlew` with tasks that name no project, as in "./gradlew
-# checkNullness -PnullnessAll > /tmp/warnings-checkNullness.txt 2>&1".  Such a command
-# runs each task for every project.  The faster version runs each task only for each
+# checkNullness -PnullnessAll > /tmp/warnings-checkNullness.txt 2>&1".  The faster version
+# runs `./gradlew` under `build-slot` if this runs builds under `build-slot`.  Such a
+# command runs each task for every project.  The faster version runs each task only for each
 # project that holds a file that a selected diagnostic names, as in "./gradlew
 # :checker:checkNullness -PnullnessAll > OUTPUT 2>&1", where OUTPUT is a file in the
 # temporary directory.  The message to Claude Code says to judge a fix by the output of
@@ -4259,6 +4261,24 @@ narrowed_gradle_command() {
   printf '%s-I %q %s%s\n' "$prefix" "$init_script" "${narrowed[*]}" "$rest"
 }
 
+# Prints command $1, for Claude Code to run, with "build-slot " before the command's
+# program if step_runner starts with `build-slot`.  For example, prints "(build-slot
+# ./gradlew javadoc > /tmp/out.txt 2>&1) || true" for "(./gradlew javadoc > /tmp/out.txt
+# 2>&1) || true".  $1 is a command that lint_diff_writer_command accepts:  a program and
+# its arguments, possibly after "(".  Prints $1 unchanged if step_runner does not start
+# with `build-slot`, or if $1 already runs `build-slot` or starts with an assignment, such
+# as "A=1 ./gradlew javadoc".
+with_build_slot() {
+  # The command's first group is "(" and blanks, and the second is the first word.
+  local command_re='^(\(?[[:space:]]*)([^=[:space:]]+)([[:space:]].*)?$'
+  if [ "${step_runner[0]:-}" = build-slot ] && [[ $1 =~ $command_re ]] \
+    && [ "${BASH_REMATCH[2]}" != build-slot ]; then
+    printf '%s\n' "${BASH_REMATCH[1]}build-slot ${1:${#BASH_REMATCH[1]}}"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 # Appends to lint_diff_run_context the faster version of command $1, whose output is $2
 # in place of $3, if there is one, as the header comment of this file describes.  $1 is
 # a command that writes the file of diagnostics $3, such as "/tmp/out.txt"; $2 is a file
@@ -4274,6 +4294,7 @@ append_narrowed_gradle_command() {
     return 0
   fi
   narrowed=${narrowed//"$path"/"$(printf '%q' "$output_file")"}
+  narrowed=$(with_build_slot "$narrowed")
   lint_diff_run_context+="
 
 To check a fix of these diagnostics faster, run this command, which runs its Gradle \
@@ -4817,7 +4838,7 @@ worktree, in the command's output, to the same path in the working copy"
 $where, with its output in $output_file instead of \`$path\`; its exit status was \
 $status:
 
-  $command
+  $(with_build_slot "$command")
 
 File $log_file holds the rest of the command's output, which the command did not write \
 to $output_file.  "
