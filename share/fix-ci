@@ -4064,7 +4064,11 @@ less time.  If the command runs Gradle, add the option \`--rerun\` after each ta
 \`./gradlew compileJava --rerun -PcfNullness\` (Gradle 7.6 and later have the option).  \
 Otherwise, a task prints no diagnostics if it is up to date, and after you edit a file, a \
 task that compiles incrementally omits the diagnostics of each file that it does not \
-recompile, so \`lint-diff.py\` can select nothing although the failure recurs.  \
+recompile, so \`lint-diff.py\` can select nothing although the failure recurs.  The option \
+reruns only the task that it follows, not the tasks that the task depends on.  If a \
+dependency printed the diagnostic in CI, as when \`compileJava\` printed it during \
+\`./gradlew javadoc\`, then run the dependency itself with the option, as in \
+\`./gradlew compileJava --rerun\`.  \
 Do not run the command while another build runs in any directory, such as a \
 Gradle task that reproduces another failure.  In the same directory, the command can \
 write the same build outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the \
@@ -4732,7 +4736,9 @@ as \`fix-ci\` defines one:  $writer_text"
   writer_rerun_note=""
   if [ "$writer_run_text" != "$without_rerun" ]; then
     writer_rerun_note="\`fix-ci\` added Gradle's option \`--rerun\` to the command, \
-because otherwise Gradle omits the diagnostics of each file that it does not process again."
+because otherwise Gradle omits the diagnostics of each file that it does not process again.  \
+The option does not rerun the tasks that the command's tasks depend on, so Gradle can still \
+omit the diagnostics of those tasks."
   fi
   return 0
 }
