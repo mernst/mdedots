@@ -1072,9 +1072,11 @@
 # Claude Code not to run the command while another build runs in the same directory,
 # because the two builds can write the same outputs, as `./gradlew compileJava
 # -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.  It permits
-# Claude Code to run the command, under `build-slot`, while a build runs in another
-# directory, except while Claude Code itself runs tests there, because the load of the
-# command can make a test time out.
+# Claude Code to run the command while a build runs in another directory, if `build-slot`
+# is on the PATH and Claude Code runs the command under it.  But it tells Claude Code not
+# to run the command while Claude Code itself runs another build or a test in any
+# directory, because the load of the command can make a test time out or make
+# type-checking slow enough to cause a warning.
 #
 # So that Claude Code learns the diagnostics on changed lines without running the
 # command that writes FILE, this runs that command on HEAD before it runs Claude Code.
@@ -4061,9 +4063,10 @@ less time.  Do not run the command while another build runs in the same director
 as a Gradle task that reproduces another failure.  The command can write the same build \
 outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the compiled classes that \
 \`./gradlew test\` uses, and then either build can fail.  You can run the command while a \
-build runs in another directory, if you run the command as \`build-slot COMMAND\`.  But \
-do not run the command while you are running tests in another directory, because its load \
-can make a test time out."
+build runs in another directory, if \`build-slot\` is on the PATH and you run the command \
+as \`build-slot COMMAND\`.  But do not run the command while you are running another \
+build or a test in any directory, because the load of the command can make a test time \
+out or make type-checking slow enough to cause a warning."
   if [ "$base_status" -eq 0 ]; then
     run_lint_diff_writers "$pr_base_oid"
   else
