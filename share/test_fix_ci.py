@@ -3710,6 +3710,49 @@ class LintDiffScriptTest(unittest.TestCase):
         self.assertNotIn("Gradle failed before", output)
 
 
+class WithBuildSlotTest(unittest.TestCase):
+    """Tests of with_build_slot, which adds `build-slot` to a command."""
+
+    def with_build_slot(self, step_runner: str, command: str) -> list[str]:
+        """Return the lines that with_build_slot prints.
+
+        Args:
+            step_runner: the words of the shell array step_runner, such as "build-slot timeout 9s"
+            command: a shell command, such as "./gradlew javadoc > /tmp/w.txt"
+
+        Returns:
+            the lines that with_build_slot prints
+        """
+        program = f"step_runner=({step_runner})\n" + function_definition("with_build_slot")
+        return run_bash(program + 'with_build_slot "$1"', command)
+
+    def test_adds_build_slot(self):
+        """with_build_slot puts `build-slot` before the command's program."""
+        for command, expected in (
+            ("./gradlew a > /tmp/w.txt 2>&1", "build-slot ./gradlew a > /tmp/w.txt 2>&1"),
+            ("(./gradlew a > /tmp/w) || true", "(build-slot ./gradlew a > /tmp/w) || true"),
+            ("( make a > /tmp/w )", "( build-slot make a > /tmp/w )"),
+            ("./gradlew -Pa=b c > /tmp/w", "build-slot ./gradlew -Pa=b c > /tmp/w"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.with_build_slot("build-slot timeout 9s", command), [expected]
+                )
+
+    def test_command_that_needs_no_build_slot(self):
+        """with_build_slot does not change a command to which it cannot add `build-slot`."""
+        for command in ("(build-slot ./gradlew a > /tmp/w) || true", "A=1 ./gradlew a > /tmp/w"):
+            with self.subTest(command=command):
+                self.assertEqual(self.with_build_slot("build-slot", command), [command])
+
+    def test_without_build_slot(self):
+        """with_build_slot does not change a command if fix-ci does not use `build-slot`."""
+        command = "(./gradlew a > /tmp/w) || true"
+        for step_runner in ("", "timeout 9s"):
+            with self.subTest(step_runner=step_runner):
+                self.assertEqual(self.with_build_slot(step_runner, command), [command])
+
+
 class AppendNarrowedGradleCommandTest(unittest.TestCase):
     """Tests of append_narrowed_gradle_command, which describes a faster version of a command."""
 
@@ -3718,12 +3761,16 @@ class AppendNarrowedGradleCommandTest(unittest.TestCase):
         command = "(./gradlew :a:checkNullness > /tmp/w.txt 2>&1) || true"
         # This stub makes the test independent of how fix-ci makes the faster version.
         program = "narrowed_gradle_command() { printf '%s\\n' \"$1\"; }\n"
+        program += "step_runner=(build-slot)\n"
+        program += function_definition("with_build_slot")
         program += function_definition("append_narrowed_gradle_command")
         program += 'lint_diff_run_context=""\nappend_narrowed_gradle_command "$@"\n'
         program += "printf '%s' \"$lint_diff_run_context\""
         selected = "/repo/a/A.java:3: error: [k] bad"
         lines = run_bash(program, command, "/tmp/new.txt", "/tmp/w.txt", selected, "/repo")
-        self.assertIn("  (./gradlew :a:checkNullness > /tmp/new.txt 2>&1) || true", lines)
+        self.assertIn(
+            "  (build-slot ./gradlew :a:checkNullness > /tmp/new.txt 2>&1) || true", lines
+        )
         context = "\n".join(lines)
         self.assertIn('After a correct fix, Gradle can still print "BUILD FAILED"', context)
         self.assertIn("judge the fix by whether `lint-diff.py` selects any diagnostic", context)
