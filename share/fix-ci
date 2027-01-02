@@ -8866,8 +8866,10 @@ exit \"\$quick_status\"
 diagnostics in \`$path\`, omits the other commands of $writer_file.  So \`fix-ci\` also ran a \
 script that runs the quick Gradle commands of $writer_file, each even if another one fails.  A \
 failure of this script is not the CI failure:  it is a failure that CI did not reach, that a \
-commit since then caused, or that occurs only on this machine.  \`fix-ci\` did not determine \
-whether CI executes each command, such as one in an \`if\` statement."
+commit since then caused, or that occurs only on this machine.  Fix a failure of this script, \
+even though it is not a recurrence of the CI failure, unless it occurs only on this machine.  \
+\`fix-ci\` did not determine whether CI executes each command, such as one in an \`if\` \
+statement."
       echo "$PROGRAM: this also runs the quick Gradle commands of $writer_file, which that script omits." >&2
     fi
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
@@ -9289,8 +9291,9 @@ If no failure recurs, change no code."
   # True if this ran the script of step "formatting check", which runs formatting_tasks.
   local formatting_tasks_ran=false
   # True if a script failed that only jobs whose formatting check failed ran, for a reason
-  # other than that this machine lacks a program or a JDK, or if a script failed that ran prek
-  # or pre-commit hooks, which can include a formatting check.
+  # other than that this machine lacks a program or a JDK, if a script failed that ran prek
+  # or pre-commit hooks, which can include a formatting check, or if a script failed that
+  # substitute_lint_diff_scripts made and that runs `spotlessCheck`.
   local other_formatting_failed=false
   # For each script that failed:  text for Claude Code that describes it, the file that
   # holds its output, a one-line summary such as '"Run ./gradlew build" of build (exit
@@ -9520,7 +9523,8 @@ failed although its exit status is 0."
     if [ "$kind" = task ]; then
       formatting_tasks_failed=true
     elif [ "$hook" = true ] \
-      || { [ "$kind" = formatting ] && [ "$missing_software" = false ]; }; then
+      || { [ "$kind" = formatting ] && [ "$missing_software" = false ]; } \
+      || { [ -n "$lint_diff_note" ] && grep -q spotlessCheck "$script_file"; }; then
       other_formatting_failed=true
     fi
     if [ -n "$hook_note" ] && [ -z "$timeout_note" ] \

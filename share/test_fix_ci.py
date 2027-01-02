@@ -3450,6 +3450,7 @@ class LintDiffScriptTest(unittest.TestCase):
         clause: str = "|| true",
         redirection: str = "2>&1",
         other_commands: str = "",
+        formatting_job: bool = False,
     ) -> tuple[int, str]:
         """Run rerun_failed_steps for a job that failed only because of `ci-lint-diff`.
 
@@ -3460,7 +3461,10 @@ class LintDiffScriptTest(unittest.TestCase):
             redirection: the redirection of the standard error of `gradlew`, or the empty string,
                 in which case `gradlew` prints `gradle_output` to its standard error
             other_commands: the lines of the CI script after the command that runs `gradlew
-                javadoc`; `gradlew assemble` fails, and `gradlew spotlessCheck` succeeds
+                javadoc`; `gradlew assemble` and `gradlew :b:spotlessCheck` fail, and `gradlew
+                spotlessCheck` succeeds
+            formatting_job: true if another job failed because of its formatting check, whose Gradle
+                task succeeds on HEAD
 
         Returns:
             the exit status, which is 0 if the function exits because every script succeeded and 9
@@ -3484,6 +3488,8 @@ class LintDiffScriptTest(unittest.TestCase):
                         'case "$1" in\n'
                         "  assemble) echo 'T.java:1: error: duplicate'; exit 1 ;;\n"
                         "  spotlessCheck) echo 'checked the format'; exit 0 ;;\n"
+                        "  :b:spotlessCheck) echo 'format violations'; exit 1 ;;\n"
+                        "  :a:spotlessJavaCheck) exit 0 ;;\n"
                         "esac\n"
                         f"cat {stream} <<'EOF'\n{gradle_output}EOF\nexit 1"
                     ),
@@ -3513,6 +3519,22 @@ class LintDiffScriptTest(unittest.TestCase):
                 "shell": "bash -e {0}",
                 "script": "./test.sh",
             }
+            steps = [step]
+            report = self.REPORT
+            if formatting_job:
+                steps.append(
+                    {
+                        "job": "format",
+                        "url": "https://github.com/ORG/REPO/actions/runs/1/job/3",
+                        "step": "Run ./gradlew :a:spotlessJavaCheck",
+                        "shell": "bash -e {0}",
+                        "script": "./gradlew :a:spotlessJavaCheck",
+                    }
+                )
+                report += (
+                    "  format: not transient; formatting check failed: > The following files had"
+                    " format violations; Gradle task :a:spotlessJavaCheck failed\n"
+                )
             setup = f"""
                 {variable_assignment("lint_diff_reported_ere")}
                 {variable_assignment("lint_diff_only_re")}
@@ -3522,7 +3544,7 @@ class LintDiffScriptTest(unittest.TestCase):
                 step_env=(env -i "PATH=$PATH")
                 set_pr_base() {{ pr_base_oid=$(git rev-parse HEAD); }}
                 """
-            return run_rerun_failed_steps(directory, toplevel, [step], self.REPORT, setup)
+            return run_rerun_failed_steps(directory, toplevel, steps, report, setup)
 
     def test_gradle_failed_before_task(self) -> None:
         """Claude Code runs if Gradle failed before any task, even if the command hides that."""
@@ -3573,6 +3595,7 @@ class LintDiffScriptTest(unittest.TestCase):
         self.assertIn("T.java:1: error: duplicate", output.partition("The end of its output")[2])
         self.assertIn("checked the format", output)
         self.assertIn("A failure of this script is not the CI failure", output)
+        self.assertIn("Fix a failure of this script, even though", output)
         self.assertNotIn("Gradle failed before", output)
 
         status, output = self.rerun_failed_steps(
@@ -3581,6 +3604,18 @@ class LintDiffScriptTest(unittest.TestCase):
         self.assertEqual(0, status, output)
         self.assertIn("checked the format", output)
         self.assertIn("each succeeded", output)
+
+    def test_quick_formatting_check(self) -> None:
+        """Claude Code is told not to reformat only if no quick formatting check failed."""
+        gradle_output = "> Task :javadoc\nB.java:1: warning: x\n"
+        for command, told in (("assemble", True), (":b:spotlessCheck", False)):
+            with self.subTest(command=command):
+                status, output = self.rerun_failed_steps(
+                    gradle_output, other_commands=f"./gradlew {command}\n", formatting_job=True
+                )
+                self.assertEqual(9, status, output)
+                self.assertIn("3 distinct scripts, 1 failed", output)
+                self.assertEqual(told, "do not reformat any file to fix them" in output, output)
 
     def test_quick_commands_when_diagnostic_selected(self) -> None:
         """Claude Code learns of both failures if the shorter script and a quick command fail."""
