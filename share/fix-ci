@@ -9264,7 +9264,10 @@ failure of this script is not the CI failure:  it is a failure that CI did not r
 commit since then caused, or that occurs only on this machine.  Fix a failure of this script, \
 even though it is not a recurrence of the CI failure, unless it occurs only on this machine.  \
 \`fix-ci\` did not determine whether CI executes each command, such as one in an \`if\` \
-statement."
+statement.  The script does not set the variables that $writer_file, or a script that it \
+sources, exports, such as \`JAVA_HOME\` or \`ORG_GRADLE_PROJECT_useJdk21Compiler\`, so a \
+command can run on a different JDK than in CI.  Before you fix a failure, rerun the failing \
+command with the values that those variables have in CI."
       echo "$PROGRAM: this also runs the quick Gradle commands of $writer_file, which that script omits." >&2
     fi
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \
