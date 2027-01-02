@@ -1129,9 +1129,10 @@
 # option that takes no value, such as "--info".  This also gives no faster version if the
 # command's output shows that Gradle ran a task, but not in each of those projects, as when
 # only the root project has the task `javadocDoclintAll`, which documents the sources of
-# every project.  The output might not show which tasks Gradle ran, as when the command has
-# the option "-q", so the message to Claude Code says what to do if the faster version is
-# wrong.
+# every project.  A project in which a task failed is an exception, because Gradle does not
+# run a task that depends on a failed task, so the project might have the task.  Also, the
+# output might not show which tasks Gradle ran, as when the command has the option "-q".
+# So the message to Claude Code says what to do if the faster version is wrong.
 #
 # The faster version also has the option "-I INIT_SCRIPT", where INIT_SCRIPT is a Gradle
 # initialization script in the temporary directory that makes each task that only runs
@@ -4158,14 +4159,24 @@ narrowed_gradle_command() {
   if [ ${#projects[@]} -eq 0 ]; then
     return 1
   fi
-  # The Gradle path of each task that the output says Gradle ran, such as
-  # ":checker:javadoc", one per line.  The `echo` ends the last line of a file that does
-  # not end with a newline.
-  local output_file tasks_run
-  tasks_run=$(for output_file in "$@"; do
+  # Each line in which the output says that Gradle ran a task, such as
+  # "> Task :checker:javadoc FAILED".  This omits each task of the `buildSrc` directory,
+  # which Gradle runs before it evaluates the build scripts, so such a task is not a task
+  # of the command.  The `echo` ends the last line of a file that does not end with a
+  # newline.
+  local output_file task_lines
+  task_lines=$(for output_file in "$@"; do
     strip_ansi "$output_file"
     echo
-  done | sed -n -E 's/^> Task (:[^[:space:]]+).*/\1/p')
+  done | sed -n -E '/^> Task :buildSrc:/d; /^> Task :/p')
+  # The Gradle path of each of those tasks, such as ":checker:javadoc", one per line.
+  local tasks_run
+  tasks_run=$(sed -E 's/^> Task ([^[:space:]]+).*/\1/' <<< "$task_lines")
+  # The Gradle path of each project, other than the root project, in which one of those
+  # tasks failed, such as ":checker", one per line.
+  local failed_projects
+  failed_projects=$(sed -n -E 's/^> Task (:[^[:space:]]+):[^:[:space:]]+ FAILED$/\1/p' \
+    <<< "$task_lines")
   local argument narrowed=() tasks=0 value_might_follow=false
   # Matches an option that might take a separate value:  a short option such as "-x" or a
   # long option without "=", such as "--exclude-task".
@@ -4188,9 +4199,11 @@ narrowed_gradle_command() {
       tasks=$((tasks + 1))
       for project in "${projects[@]}"; do
         # If Gradle ran the task, but not in this project, then the project probably does
-        # not have the task.
+        # not have the task.  But if a task of this project failed, then the project might
+        # have the task, because Gradle does not run a task that depends on a failed task.
         if [[ $'\n'$tasks_run$'\n' == *":$argument"$'\n'* ]] \
-          && [[ $'\n'$tasks_run$'\n' != *$'\n'"$project:$argument"$'\n'* ]]; then
+          && [[ $'\n'$tasks_run$'\n' != *$'\n'"$project:$argument"$'\n'* ]] \
+          && [[ $'\n'$failed_projects$'\n' != *$'\n'"$project"$'\n'* ]]; then
           return 1
         fi
         narrowed+=("$project:$argument")

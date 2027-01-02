@@ -3392,11 +3392,36 @@ class NarrowedGradleCommandTest(unittest.TestCase):
             "> Task :c:checkNullness FAILED\n",
             "> Task :a:b:checkNullnessAll\n> Task :checkNullness\n",
             "> Task :sub:a:b:checkNullness\n",
+            # The task that failed is not a task of the project ":a:b".
+            "> Task :a:b:sub:compileJava FAILED\n> Task :c:checkNullness\n",
+            "> Task :a:b:compileJava\n> Task :compileJava FAILED\n> Task :checkNullness\n",
         ):
             with self.subTest(output=output):
                 self.assertEqual(
                     self.narrowed(self.COMMAND, ["a/b/src/A.java"], [output]), ([], None)
                 )
+
+    def test_project_has_failed_task(self):
+        """There is a faster version if a failed task might have prevented the project's task."""
+        for output in (
+            "> Task :a:b:compileJava FAILED\n> Task :c:checkNullness\n",
+            "\x1b[1m> Task :a:b:compileJava\x1b[m FAILED\n> Task :checkNullness\n",
+        ):
+            with self.subTest(output=output):
+                lines, script = self.narrowed(self.COMMAND, ["a/b/src/A.java"], [output])
+                self.assertEqual(lines, [self.FASTER])
+                self.assertIsNotNone(script)
+
+    def test_build_src_task(self):
+        """A task of the `buildSrc` directory is not a run of the command's task."""
+        files = ["a/b/src/A.java"]
+        build_src = "> Task :buildSrc:checkNullness\n> Task :a:b:compileJava\n"
+        lines, _ = self.narrowed(self.COMMAND, files, [build_src])
+        self.assertEqual(lines, [self.FASTER])
+        self.assertEqual(
+            self.narrowed(self.COMMAND, files, [build_src + "> Task :checkNullness\n"]),
+            ([], None),
+        )
 
     def test_one_of_two_projects_lacks_task(self):
         """There is no faster version if only one of the projects has the task."""
