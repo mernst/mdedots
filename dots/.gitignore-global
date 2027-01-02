@@ -26,6 +26,9 @@ gradle/verification-metadata.dryrun.xml
 
 # Java files
 *.class
+# The JVM writes these when it runs out of memory or crashes.
+hs_err_pid*.log
+java_pid*.hprof
 
 # LaTeX files
 *.aux
