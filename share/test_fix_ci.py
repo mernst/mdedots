@@ -7311,6 +7311,158 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         self.assertNotIn("Gradle searched for that artifact", output)
 
 
+class SameErrorTest(unittest.TestCase):
+    """Tests of step_errors_recurred and of how rerun_failed_steps uses it."""
+
+    MESSAGE = "error: [value:assignment] incompatible types in assignment."
+    """The message of a type-checker's error."""
+
+    JAVAC = f"src/A.java:12: {MESSAGE}"
+    """An error, as javac prints it."""
+
+    MAVEN = f"[ERROR] /root/guava/src/A.java:[12,5] {MESSAGE}"
+    """An error, as Maven prints it."""
+
+    def rerun_failed_steps(
+        self,
+        *jobs: tuple[str, str, str],
+        extra_steps: tuple[tuple[str, str], ...] = (),
+    ) -> str:
+        """Run rerun_failed_steps for jobs, each of which has one failed step.
+
+        Args:
+            jobs: for each job, its name, its script, and the report of `rerun-failed-ci`
+                about it, without the job's name
+            extra_steps: for each additional failed step, the name of its job, which is one of
+                `jobs`, and its script
+
+        Returns:
+            everything that the function prints, followed by its text for Claude Code
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            workflow = {"jobs": {name: {"steps": [{"run": script}]} for name, script, _ in jobs}}
+            # JSON is a subset of YAML.
+            write_files(toplevel, {GITHUB_WORKFLOW: json.dumps(workflow)})
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            names = [name for name, _, _ in jobs]
+            steps = [
+                {
+                    "job": name,
+                    "url": f"https://github.com/ORG/REPO/actions/runs/123/job/{names.index(name)}",
+                    "step": "Run",
+                    "shell": "bash {0}",
+                    "script": script,
+                }
+                for name, script in [*((name, script) for name, script, _ in jobs), *extra_steps]
+            ]
+            report = "\n".join(f"  {name}: {report}" for name, _, report in jobs)
+            status, output = run_rerun_failed_steps(
+                directory, toplevel, steps, report, "gh() { return 1; }\n"
+            )
+            self.assertEqual(9, status, output)
+            return output
+
+    def script(self, name: str, *lines: str, status: int = 1) -> str:
+        """Return a script that prints which script it is, then lines, and then exits.
+
+        Args:
+            name: a name of the script
+            lines: the lines that the script prints
+            status: the exit status of the script
+
+        Returns:
+            the script
+        """
+        commands = [f"echo ran-$((0))-{name}", *(f"echo '{line}'" for line in lines)]
+        return "\n".join([*commands, f"exit {status}"])
+
+    def test_same_error(self) -> None:
+        """A script does not run if an earlier script failed with the error of its job."""
+        for error, output_line in (
+            (self.JAVAC, f"/home/me/src/A.java:15: {self.MESSAGE}"),
+            (self.MAVEN, f"[ERROR] /home/me/src/A.java:[15,7] {self.MESSAGE}"),
+            (f"[ERROR] {self.JAVAC}", f"[ERROR] src/A.java:15: {self.MESSAGE}"),
+        ):
+            with self.subTest(error=error):
+                report = f"not transient; error: {error}"
+                output = self.rerun_failed_steps(
+                    ("part1", self.script("one", output_line), report),
+                    ("part2", self.script("two", output_line), report),
+                )
+                self.assertIn("ran-0-one\n", output)
+                self.assertNotIn("ran-0-two\n", output)
+                self.assertIn('not rerunning failed step "Run" of part2, because', output)
+                self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+                self.assertIn("compared only that first error", output)
+                # Claude Code receives the script that did not run.
+                self.assertIn('Step "Run" of part2:\n\necho ran-$((0))-two\n', output)
+
+    def test_script_runs(self) -> None:
+        """A script runs if no failed script reported the error of its job."""
+        report = f"not transient; error: {self.JAVAC}"
+        one = ("part1", self.script("one", self.JAVAC), report)
+        two = self.script("two", self.JAVAC)
+        for description, first, second_report in (
+            ("other file", one, report.replace("A.java", "B.java")),
+            ("other directory", one, report.replace("src/A.java", "checker/src/A.java")),
+            ("other message", one, report.replace("value:", "index:")),
+            ("failed test", one, f"{report}; failed tests: ATest.x"),
+            (
+                "crash",
+                one,
+                f"{report}; Checker Framework crashed: Compilation unit: /src/D.java",
+            ),
+            ("missing artifact", one, f"{report}; Gradle did not find org.example:lib:1.0"),
+            ("no error", one, "not transient"),
+            (
+                "the first script reports another error",
+                ("part1", self.script("one", "No space left on device"), report),
+                report,
+            ),
+            (
+                "the first script succeeds",
+                ("part1", self.script("one", self.JAVAC, status=0), report),
+                report,
+            ),
+        ):
+            with self.subTest(description):
+                output = self.rerun_failed_steps(first, ("part2", two, second_report))
+                self.assertIn("ran-0-one\n", output)
+                self.assertIn("ran-0-two\n", output)
+                self.assertNotIn("not rerunning", output)
+                self.assertNotIn("listed below as not rerun", output)
+
+    def test_jobs_with_different_errors(self) -> None:
+        """A script runs if only one of the errors of its jobs recurred."""
+        report = f"not transient; error: {self.JAVAC}"
+        two = self.script("two")
+        output = self.rerun_failed_steps(
+            ("part1", self.script("one", self.JAVAC), report),
+            ("part2", two, report),
+            ("part3", two, report.replace("A.java", "B.java")),
+        )
+        self.assertIn("ran-0-two\n", output)
+
+    def test_job_with_two_failed_steps(self) -> None:
+        """Each script of a job with two failed steps runs, because one error is not both's."""
+        report = f"not transient; error: {self.JAVAC}"
+        output = self.rerun_failed_steps(
+            ("part1", self.script("one", self.JAVAC), report),
+            ("part2", self.script("two"), report),
+            extra_steps=(("part2", self.script("three")),),
+        )
+        self.assertIn("ran-0-two\n", output)
+        self.assertIn("ran-0-three\n", output)
+
+
 class FormattingFixedTest(unittest.TestCase):
     """Tests of how rerun_failed_steps treats jobs whose formatting failures HEAD fixes.
 

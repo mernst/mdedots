@@ -197,7 +197,8 @@
 # add_step_properties); otherwise, this tells Claude Code that the property is not set.
 # If the shell's program, such as /usr/bin/bash, does not exist on this machine, this runs the program of the
 # same name on the PATH, such as bash.  It reruns every script, even after one fails, so
-# that Claude Code learns of each failure that recurs.  Therefore, the reruns can take
+# that Claude Code learns of each failure that recurs, except a script whose CI failure a
+# script that it already ran reproduced (see "the same error" below).  Therefore, the reruns can take
 # as long as 2 hours for each script.  If this receives SIGINT (as on Ctrl-C), SIGTERM,
 # or SIGHUP while a script runs, it stops the script, waits until the script exits, and
 # exits.  Before it reruns the first script, it deletes each jtreg work directory of the
@@ -370,6 +371,18 @@
 #    not run the script if the task fails and its output reports that one of those tests
 #    failed.  The test might fail only because this machine lacks the program, so this tells
 #    Claude Code to compare the test's error with the error in the CI job's log.
+#  * One mistake can make several jobs fail with the same error, as when two jobs each
+#    type-check part of a project and report the same error in the same file.  So this does
+#    not run a script if all of these hold:
+#     * For each job that ran the script, `rerun-failed-ci` reports a compiler's or
+#       type-checker's error, under the conditions of the previous item (no failed test, and
+#       so on).
+#     * The script was the only failed step of each of those jobs.
+#     * For each of those errors, the output of a script, or a Gradle task, that this already
+#       ran and that failed on HEAD reports the same error in a file of the same name, on any
+#       line.
+#    It gives Claude Code each script that it did not run for this reason, and tells Claude
+#    Code to determine from the CI jobs' logs whether another command of the script failed.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -5289,7 +5302,7 @@ failures_shared_with_ci() {
   while IFS= read -r line; do
     if ! [[ $line =~ $lint_diff_reported_ere ]] && [[ $line =~ $compiler_error_re ]]; then
       # `rerun-failed-ci` truncates a long message.
-      file=${BASH_REMATCH[2]} message=${BASH_REMATCH[4]:0:80}
+      file=${BASH_REMATCH[2]} message=${BASH_REMATCH[5]:0:80}
       if output_has_error "$1" "$file"$'\t'"$message"; then
         printf '%s: %s\n' "$file" "$message"
       fi
@@ -8753,25 +8766,30 @@ $failed_task_environment_text$failed_task_undetermined_note"
 # Matches the part of a line of the output of `rerun-failed-ci` that gives the first error of
 # a compiler or a type-checker in a job, as in "not transient; error: src/A.java:12: error:
 # cannot find symbol".  Group 2 is the error's file, without its directory, such as
-# "A.java", and group 4 is the error's message, such as "error: cannot find symbol".  The
+# "A.java", and group 5 is the error's message, such as "error: cannot find symbol".  The
 # message ends before a semicolon that a space follows, which can start the next part of the
 # line.  The message can contain another semicolon, as in "error: ';' expected".
-compiler_error_re='not transient; error: ([^:;]*/)?([^/:;]+):[0-9]+:([0-9]+:)? ([^;]+(;[^ ][^;]*)*)'
+# The position of an error is a line, or a line and a column, as javac prints it in
+# "A.java:12: error: ..." and as Maven prints it in "[ERROR] /src/A.java:[12,5] error: ...".
+compiler_error_re='not transient; error: ([^:;]*/)?([^/:;]+):([0-9]+:([0-9]+:)?|\[[0-9]+,[0-9]+\]) ([^;]+(;[^ ][^;]*)*)'
 
 # Prints, for each job of $1, a failed step as for failed_task_command, the error that
 # `rerun-failed-ci` reports for the job, and returns status 0, if it reports for each of
 # those jobs an error of a compiler or a type-checker and no other kind of failure than a
-# failed Gradle task.  The output for a job is a line that holds the error's file, without its
-# directory, a tab, and the start of the error's message, as in "A.java<TAB>error:
-# [interning:not.interned] attempting to use a non-@Interned comparison operand" for the
-# line "  build: not transient; error: src/A.java:12: error: [interning:not.interned]
-# attempting to use a non-@Interned comparison operand; Gradle task :checkInterning failed:
-# ...".  Each distinct line appears once.  Returns 1 if, for some job, `rerun-failed-ci`
-# reports no such error, or reports a failed test, a failed formatting check or hook, or an
-# error that `ci-lint-diff` reported, or says that the job ran longer than its time limit.
+# failed Gradle task, a crash of the Checker Framework, or an artifact that Gradle did not
+# find.  The output for a job is a line that holds the error's file, a tab, and the start of
+# the error's message, as in "src/A.java<TAB>error: [interning:not.interned] attempting to use
+# a non-@Interned comparison operand" for the line "  build: not transient; error:
+# src/A.java:12: error: [interning:not.interned] attempting to use a non-@Interned comparison
+# operand; Gradle task :checkInterning failed: ...".  If the file's path is absolute, as in
+# "/root/guava/src/A.java", then the output omits the file's directory, as in "A.java",
+# because the working copy is in another directory on this machine.  Each distinct line
+# appears once.  Returns 1 if, for some job, `rerun-failed-ci` reports no such error, or
+# reports a failed test, a failed formatting check or hook, or an error that `ci-lint-diff`
+# reported, or says that the job ran longer than its time limit.
 compiler_errors_of_step() {
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line job_errors errors=""
+  local job line job_errors directory errors=""
   while IFS= read -r job; do
     job_errors=""
     while IFS= read -r line; do
@@ -8782,8 +8800,13 @@ compiler_errors_of_step() {
         || [[ $line == *"; ci-lint-diff reported it"* ]]; then
         return 1
       fi
+      # Omit text that precedes the path, such as "[ERROR] ".
+      directory=${BASH_REMATCH[1]##*[[:space:]]}
+      if [[ $directory == /* ]]; then
+        directory=""
+      fi
       # `rerun-failed-ci` truncates a long message.
-      job_errors+="${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[4]:0:80}"$'\n'
+      job_errors+="$directory${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[5]:0:80}"$'\n'
     done <<< "$rerun_output"
     if [ -z "$job_errors" ]; then
       return 1
@@ -8795,15 +8818,49 @@ compiler_errors_of_step() {
 
 # Returns 0 if some line of file $1, the output of a compiler or a type-checker, reports one
 # of the errors $2, which are in the format that compiler_errors_of_step prints.  The line
-# number does not matter, because a merge can change it.
+# number does not matter, because a merge can change it.  The path in the file's line can have
+# more leading directories than the path in $2.
 output_has_error() {
   local file message
   while IFS=$'\t' read -r file message; do
-    if grep -F -e "$message" -- "$1" | grep -q -E -e "(^|/)$(ere_escape "$file"):[0-9]"; then
+    if grep -F -e "$message" -- "$1" | grep -q -E -e "(^|[/[:space:]])$(ere_escape "$file"):\[?[0-9]"; then
       return 0
     fi
   done <<< "$2"
   return 1
+}
+
+# Returns 0 if each CI failure of a failed step recurs in the output of a command that
+# already failed on HEAD, so that running the step's script would only reproduce a known
+# failure.  $1 is the step, as for failed_task_command; each other argument is a file that
+# holds the output of a command that failed on HEAD.  That is, this returns 0 if
+# compiler_errors_of_step and each_job_has_one_failed_step return 0 for the step (because
+# `rerun-failed-ci` reports the error of a job, not of a step), `rerun-failed-ci` reports for
+# those jobs neither a crash of the Checker Framework nor an artifact that Gradle did not find,
+# and some of the files reports each error that compiler_errors_of_step prints.  Returns 1
+# otherwise.  `rerun-failed-ci` reports only the first error of each job, so a job can have
+# other errors, which this does not compare.
+step_errors_recurred() {
+  local step_json=$1 errors error output_file job line
+  shift
+  errors=$(compiler_errors_of_step "$step_json") || return 1
+  each_job_has_one_failed_step "$step_json" || return 1
+  while IFS= read -r job; do
+    while IFS= read -r line; do
+      if [[ $line == "  $job: "* ]] \
+        && [[ $line == *"; Checker Framework crashed: "* || $line == *"; Gradle did not find "* ]]; then
+        return 1
+      fi
+    done <<< "$rerun_output"
+  done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
+  while IFS= read -r error; do
+    for output_file in "$@"; do
+      if output_has_error "$output_file" "$error"; then
+        continue 2
+      fi
+    done
+    return 1
+  done <<< "$errors"
 }
 
 # Matches a line of a script that reads the output of Gradle:  one that runs `ci-lint-diff` or
@@ -9663,6 +9720,9 @@ If no failure recurs, change no code."
   # The number of scripts that this did not run, because the Gradle task that failed in CI
   # failed on HEAD with the same error.
   local task_first_count=0
+  # Text for Claude Code that gives the step, the jobs, and the script of each failed step
+  # that this did not run because step_errors_recurred returned 0, or the empty string.
+  local recurred_steps=""
   # True if the script of step "formatting check", which runs formatting_tasks, failed.
   local formatting_tasks_failed=false
   # True if this tested whether HEAD fixes every failure that is not transient.
@@ -9714,15 +9774,26 @@ If no failure recurs, change no code."
         exit 0
       fi
     fi
+    jobs=$(jq -r '.jobs | join(", ")' <<< "$step_json")
+    hook=$(jq -r '.hook // false' <<< "$step_json")
+    step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
+    lint_diff_note=$(jq -r '.lint_diff_note // ""' <<< "$step_json")
+    if [ -z "$kind" ] && [ "$hook" != true ] && [ -z "$lint_diff_note" ] \
+      && step_errors_recurred "$step_json" "${failure_output_files[@]}"; then
+      echo "$PROGRAM: not rerunning failed step \"$step\" of $jobs, because a command that failed above reported the same error that CI reported." >&2
+      skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
+      recurred_steps+="
+
+Step \"$step\" of $jobs:
+
+$(jq -r '.script' <<< "$step_json")"
+      continue
+    fi
     n=$((n + 1))
     if [ "$kind" = task ]; then
       formatting_tasks_ran=true
     fi
-    jobs=$(jq -r '.jobs | join(", ")' <<< "$step_json")
-    hook=$(jq -r '.hook // false' <<< "$step_json")
-    step=$(jq -r '.step // "unnamed step"' <<< "$step_json")
     shell=$(jq -r '.shell' <<< "$step_json")
-    lint_diff_note=$(jq -r '.lint_diff_note // ""' <<< "$step_json")
     lint_diff_output=$(jq -r '.lint_diff_output // ""' <<< "$step_json")
     script_file=$tmp_dir/step-$n.sh
     step_output_file=$tmp_dir/step-$n.out
@@ -10114,6 +10185,16 @@ lack of software might not have run that task on HEAD."
       task_first_note="  That includes $task_first_count of them that \`fix-ci\` did not run, \
 because the Gradle task that failed in CI fails on HEAD with the same error or in the same test."
     fi
+    if [ -n "$recurred_steps" ]; then
+      rerun_steps_text+=" (except the steps that are listed below as not rerun)"
+      others+="
+
+\`fix-ci\` did not rerun the scripts of these failed steps, because the first error that CI \
+reported for each of their jobs recurs on HEAD in the output above of another script.  \
+\`fix-ci\` compared only that first error.  The same command can report other errors, and \
+another command of such a script can fail too.  Determine from the CI log of each of these \
+jobs whether CI reported any other error.$recurred_steps"
+    fi
     failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
 failed.${task_first_note}${failures}${others}
@@ -10148,7 +10229,7 @@ $formatting_steps"
 $pushed${quick_jobs_note}${failure}${formatting_note}
 
 Fix each failure that recurs, commit, and push.  If no failure recurs, change no code."
-    if [ "$recorded_count" -eq "$failure_count" ] && [ -z "$formatting_note" ]; then
+    if [ "$recorded_count" -eq "$failure_count" ] && [ -z "$formatting_note$recurred_steps" ]; then
       rerun_failed_only_recorded_hooks=true
     fi
     return 0
