@@ -6222,6 +6222,138 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 self.assertNotIn("run 2\n", output)
                 self.assertIn(f"That command {result}.", output)
 
+    TEST_REPORT = "not transient; Gradle task :test failed: X; failed tests: ATest.testFoo"
+    """The report of `rerun-failed-ci` about a job in which a test failed."""
+
+    LACKED_PROGRAM = "/usr/bin/no-such-program"
+    """The path of a program that this machine lacks."""
+
+    def test_named_program_missing(self) -> None:
+        """The task replaces a script that names a missing program if the same test fails."""
+        for failure in (
+            "ATest > testFoo FAILED",
+            "org.example.ATest > testFoo FAILED",
+            "ATest > testFoo(int)[1] FAILED",
+        ):
+            with self.subTest(failure=failure):
+                output = self.rerun_failed_steps(
+                    f"echo '{failure}'; exit 1",
+                    self.TEST_REPORT,
+                    test_sh=f"PROGRAM='{self.LACKED_PROGRAM}'\n\"$PROGRAM\"",
+                )
+                self.assertIn("gradlew :test --tests ATest.testFoo 25\n", output)
+                self.assertNotIn("the script ran\n", output)
+                self.assertIn(f"contains the path of, {self.LACKED_PROGRAM}, so", output)
+                self.assertIn("failed here only for lack of that program", output)
+                self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+
+    def test_named_program_missing_but_other_result(self) -> None:
+        """The script runs if the task succeeds or fails for another reason."""
+        for gradlew in (
+            "exit 0",
+            "echo 'No space left on device'; exit 1",
+            "echo 'ATest > testFooBar FAILED'; exit 1",
+            "echo 'BATest > testFoo FAILED'; exit 1",
+        ):
+            with self.subTest(gradlew=gradlew):
+                output = self.rerun_failed_steps(
+                    gradlew, self.TEST_REPORT, test_sh=f"{self.LACKED_PROGRAM} || exit 1"
+                )
+                before, script_ran, _ = output.partition("the script ran\n")
+                self.assertIn("gradlew :test --tests ATest.testFoo 25\n", before)
+                self.assertNotEqual("", script_ran)
+                self.assertNotIn("did not run the step's script", output)
+
+    def test_named_program_not_examined(self) -> None:
+        """Only the script runs if it names no missing program or CI names no failed test."""
+        no_test = "not transient; Gradle task :test failed: X"
+        for test_sh, reports in (
+            ("/bin/sh -c 'exit 1'", [self.TEST_REPORT]),
+            (f"# {self.LACKED_PROGRAM}\nexit 1", [self.TEST_REPORT]),
+            (self.LACKED_PROGRAM, [no_test]),
+            (self.LACKED_PROGRAM, [self.TEST_REPORT, no_test]),
+            (self.LACKED_PROGRAM, [f"{self.TEST_REPORT}, ATest.testBar, and 3 more"]),
+        ):
+            with self.subTest(test_sh=test_sh, reports=reports):
+                output = self.rerun_failed_steps("exit 1", *reports, test_sh=test_sh)
+                self.assertNotIn("gradlew :test", output.partition("the script ran\n")[0])
+                self.assertIn("the script ran\n", output)
+
+    def test_named_program_missing_and_other_failure(self) -> None:
+        """Only the script runs if CI reports another kind of failure than a failed test."""
+        compiler_error = "error: src/B.java:3: error: cannot find symbol"
+        other_reports = (
+            f"not transient; {compiler_error}",
+            f"timed out, {self.TEST_REPORT}",
+            *(
+                self.TEST_REPORT.replace("; ", f"; {failure}; ", 1)
+                for failure in (
+                    compiler_error,
+                    "failed hooks: shellcheck",
+                    "Checker Framework crashed: Compilation unit: /src/A.java",
+                )
+            ),
+        )
+        for other_report in other_reports:
+            # In the second case, two CI services each have a failed job of the same name.
+            for reports in ([other_report], [self.TEST_REPORT, other_report]):
+                with self.subTest(reports=reports):
+                    output = self.rerun_failed_steps(
+                        "echo 'ATest > testFoo FAILED'; exit 1",
+                        *reports,
+                        names=("build", "build"),
+                        test_sh=f"{self.LACKED_PROGRAM} || exit 1",
+                    )
+                    self.assertNotIn("gradlew :test", output.partition("the script ran\n")[0])
+                    self.assertIn("the script ran\n", output)
+
+    def test_named_program_missing_and_jobs_with_same_name(self) -> None:
+        """The task replaces the script if a test failed in each of two jobs of the same name."""
+        output = self.rerun_failed_steps(
+            "echo 'ATest > testFoo FAILED'; exit 1",
+            self.TEST_REPORT,
+            self.TEST_REPORT,
+            names=("build", "build"),
+            test_sh=f"{self.LACKED_PROGRAM} || exit 1",
+        )
+        self.assertNotIn("the script ran\n", output)
+
+    def test_missing_named_program(self) -> None:
+        """missing_named_program finds only the absolute path of a program."""
+        program = function_definition("missing_named_program") + 'missing_named_program "$1"\n'
+        lacked = self.LACKED_PROGRAM
+        for text in (
+            lacked,
+            f"X={lacked}",
+            f'X="{lacked}"',
+            f"/bin/sh {lacked}; echo",
+            f"echo needs {lacked}.",
+            f"$({lacked})",
+            f"#!{lacked}",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([lacked], run_bash(program, text))
+        for text in (
+            "",
+            "/bin/sh",
+            f"$DIR{lacked}",
+            f'"$DIR"{lacked}',
+            f"${{DIR}}{lacked}",
+            f"$(pwd){lacked}",
+            f"/opt{lacked}",
+            f"{lacked}*",
+            f"{lacked}-$VERSION",
+            f"{lacked}/file",
+            f"${{program%{lacked}}}",
+            f"${{program#{lacked}}}",
+            f"sed 's:{lacked}::'",
+            f"sed 's|{lacked}||'",
+            f"sed 's#{lacked}##'",
+            f"sed 's,{lacked},,'",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([], run_bash(f"{program}true\n", text))
+
     FORMATTING_REPORT = (
         "not transient; formatting check failed: > The following files had format violations;"
         " Gradle task :a:spotlessJavaCheck failed"

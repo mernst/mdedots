@@ -338,6 +338,13 @@
 #    exit status, the end of its output, and the file that holds its output, and tells
 #    Claude Code to determine whether another command of the script fails too.  Otherwise,
 #    this runs the script, because the script can fail for another reason.
+#    This does the same if `rerun-failed-ci` names failed tests, and reports no other kind of
+#    failure, for each of those jobs, and the script, or a repository script that it names,
+#    contains the path of a program that this machine lacks, such as "/usr/bin/Xvfb".  Such a
+#    script can run for a long time before it fails for lack of the program.  Then this does
+#    not run the script if the task fails and its output reports that one of those tests
+#    failed.  The test might fail only because this machine lacks the program, so this tells
+#    Claude Code to compare the test's error with the error in the CI job's log.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -8494,18 +8501,113 @@ output_has_error() {
 # output, as in "./gradlew "$@" 2>&1 | tee "$log"".
 reads_gradle_output_re='lint-diff|gradlew([^;|&]|[<>]&)*&?>>?[[:space:]]*[^&>[:space:]]'
 
+# Prints the path of the first program that the text of a script, $1, names and that this
+# machine lacks, such as "/usr/bin/Xvfb" for the text "XVFB=/usr/bin/Xvfb", and returns status
+# 0.  This examines only an absolute path in a directory such as /bin, /usr/sbin, or
+# /usr/local/bin.  It ignores a path that continues with a wildcard, a variable, or "/"; one
+# that follows a variable or a command substitution, as in "$JAVA_HOME"/bin/java ; and one
+# that follows "%", "#", ":", "|", or ",", because such a path is probably a suffix to remove,
+# as in "${javac%/bin/javac}" or "sed s:/bin/javac::".
+# Prints nothing and returns status 1 if there is no such program.
+# This does not show that the script fails on this machine, because the script might not run
+# the program, as in `if [ -x /usr/bin/foo ]; then /usr/bin/foo; fi`.
+missing_named_program() {
+  local program
+  while IFS= read -r program; do
+    if [ -n "$program" ] && ! [ -e "$program" ]; then
+      printf '%s\n' "$program"
+      return 0
+    fi
+  done < <(tr -d "\"'" <<< "$1" | LC_ALL=C awk '
+    {
+      line = $0
+      previous = ""
+      while (match(line, /\/(usr\/(local\/)?)?s?bin\/[A-Za-z0-9_.+-]*[A-Za-z0-9_+-]/)) {
+        if (RSTART > 1) { previous = substr(line, RSTART - 1, 1) }
+        program = substr(line, RSTART, RLENGTH)
+        line = substr(line, RSTART + RLENGTH)
+        if (previous !~ /[A-Za-z0-9_.})`\/*?~%#:|,-]/ && line !~ /^[*?[{$`\/]/) { print program }
+        previous = substr(program, length(program))
+      }
+    }')
+  return 1
+}
+
+# Returns 0 if some line of file $1, the output of Gradle, reports that a test failed that a
+# `--tests` option in failed_task_arguments names, as in "ATest > testFoo FAILED" or
+# "org.example.ATest > testFoo(int)[1] FAILED" for the option "--tests ATest.testFoo", or as
+# in "ATest > testFoo FAILED" for the option "--tests ATest", which names a class alone.
+# Returns 1 otherwise.
+output_has_failed_test() {
+  local i filter name class method
+  for ((i = 1; i + 1 < ${#failed_task_arguments[@]}; i++)); do
+    if [ "${failed_task_arguments[i]}" != --tests ]; then
+      continue
+    fi
+    filter=${failed_task_arguments[i + 1]}
+    name=${filter##*.}
+    # A method's name starts with a lower-case letter, and a class's name does not.
+    if [[ $filter == *.* && $name =~ ^[[:lower:]] ]]; then
+      class=${filter%.*}
+      class=${class##*.}
+      method="$(ere_escape "$name")([^[:alnum:]_$].*)?"
+    else
+      class=$name
+      method=".*"
+    fi
+    if grep -q -E -e "(^|[^[:alnum:]_$])$(ere_escape "$class") > $method FAILED[[:space:]]*$" -- "$1"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Returns 0 if, for each CI job of $1, a failed step as for failed_task_command,
+# `rerun-failed-ci` names a failed test and reports no other kind of failure than a failed
+# Gradle task, as in "  build: not transient; Gradle task :test failed: ...; failed tests:
+# ATest.testFoo".  Returns 1 otherwise, as when it also reports a compiler error or says that
+# the job ran longer than its time limit.  If two jobs have the same name, as when two CI
+# services run the same jobs, then this requires the same of each of the two.
+each_job_has_only_failed_tests() {
+  # rerun_output is set by the code that runs `rerun-failed-ci`.
+  local job line names_test
+  # `rerun-failed-ci` reports each other kind of failure before the failed Gradle task.
+  local tests_re='^not transient; Gradle task [^ ]+ failed.*; failed tests: '
+  while IFS= read -r job; do
+    names_test=false
+    while IFS= read -r line; do
+      if [[ $line != "  $job: "* ]] || ! [[ $line =~ $not_transient_line_re ]]; then
+        continue
+      fi
+      [[ ${line#"  $job: "} =~ $tests_re ]] || return 1
+      names_test=true
+    done <<< "$rerun_output"
+    [ "$names_test" = true ] || return 1
+  done < <(jq -r '.jobs // [] | .[]' <<< "$1")
+}
+
+# The path of a program that the script of the current failed step names and that this machine
+# lacks, such as "/usr/bin/Xvfb", if that is why run_failed_task_first ran a task; otherwise,
+# the empty string.
+named_program_lacked=""
+
 # Runs only the Gradle task that failed in CI in a failed step, whose script can take much
 # longer, to learn whether the CI failure recurs.  $1 is the step, as for
 # failed_task_command; $2 is the top-level directory of the working copy; and $3 is a file to
-# which this writes the output of the task.  If compiler_errors_of_step and
-# failed_task_command return 0 for the step, and reads_gradle_output_re matches no line of the
-# step's script or of a repository script that the step's script mentions, then this runs the
-# task, by calling run_failed_task.  Returns 0 if the task fails and its output reports an
-# error that `rerun-failed-ci` reports for the step.
+# which this writes the output of the task.  This runs the task, by calling run_failed_task,
+# if all of these are true:
+#  * compiler_errors_of_step returns 0 for the step; or each_job_has_only_failed_tests returns
+#    0 for the step, missing_named_program returns 0 for the step's script and the repository
+#    scripts that the step's script mentions, and the arguments that failed_task_command
+#    finds have a `--tests` option.  In the latter case, this sets named_program_lacked.
+#  * failed_task_command returns 0 for the step.
+#  * reads_gradle_output_re matches no line of those scripts.
+# Returns 0 if the task fails and its output reports an error, or the failure of a test, that
+# `rerun-failed-ci` reports for the step.
 # Returns 1 otherwise, and then only the script can show whether the step fails on HEAD.
 run_failed_task_first() {
   local errors script_texts
-  errors=$(compiler_errors_of_step "$1") || return 1
+  named_program_lacked=""
   # If the task succeeded here, then Gradle would consider the task up to date and would not
   # print the task's warnings again when the script runs the task.  A script that reads the
   # warnings would find none, so it could succeed even though it fails in CI.
@@ -8513,16 +8615,29 @@ run_failed_task_first() {
   if grep -q -E -e "$reads_gradle_output_re" <<< "$script_texts"; then
     return 1
   fi
+  if ! errors=$(compiler_errors_of_step "$1"); then
+    each_job_has_only_failed_tests "$1" || return 1
+    named_program_lacked=$(missing_named_program "$script_texts") || return 1
+  fi
   failed_task_command "$1" "$2" || return 1
+  if [ -n "$named_program_lacked" ]; then
+    # gradle_task_arguments omits the failed tests if, for example, `rerun-failed-ci` does not
+    # name them all.  Then output_has_failed_test could not tell whether the failure recurs.
+    [[ " ${failed_task_arguments[*]} " == *" --tests "* ]] || return 1
+    echo "$PROGRAM: this machine lacks a program that the script names, $named_program_lacked." >&2
+  fi
   echo "$PROGRAM: running first only the Gradle task that rerun-failed-ci reports as failed in CI:  $failed_task_text" >&2
   if run_failed_task "$2" "$3"; then
     echo "$PROGRAM: \`$failed_task_text\` succeeded on HEAD, so this runs the whole script." >&2
     return 1
   fi
-  if ! output_has_error "$3" "$errors"; then
-    echo "$PROGRAM: \`$failed_task_text\` failed on HEAD (exit status $failed_task_status), but not with the error that CI reported, so this runs the whole script." >&2
-    return 1
+  if [ -n "$named_program_lacked" ]; then
+    output_has_failed_test "$3" && return 0
+  else
+    output_has_error "$3" "$errors" && return 0
   fi
+  echo "$PROGRAM: \`$failed_task_text\` failed on HEAD (exit status $failed_task_status), but not with the error that CI reported, so this runs the whole script." >&2
+  return 1
 }
 
 # Matches the last component of the name of a Gradle formatting task, as in
@@ -9242,7 +9357,7 @@ If no failure recurs, change no code."
     # the script succeeded although Gradle failed before it ran any task of that command.
     local lint_diff_output gradle_failure_hidden=false
     # What this ran, for messages, and the text for Claude Code if this ran only a task.
-    local ran task_first_text=""
+    local ran task_first_text="" task_first_reason
     # True if this script failed, its output shows that this machine lacks a program or a JDK,
     # and no Gradle task failed in place of the script.
     local missing_software=false
@@ -9293,6 +9408,18 @@ made in an earlier step) by \`./gradlew\`,"
       task_first_count=$((task_first_count + 1))
       # This did not rerun the step.
       skipped_steps_jobs+="$(jq -r '.jobs // [] | .[]' <<< "$step_json")"$'\n'
+      task_first_reason="The task failed with the error that CI reported, so \`fix-ci\` did \
+not run the step's script, which can take much longer"
+      if [ -n "$named_program_lacked" ]; then
+        task_first_reason="A test that failed in CI failed in that task, so \`fix-ci\` did not \
+run the step's script, which can take much longer.  This machine lacks a program that the \
+script, or a repository script that it names, contains the path of, $named_program_lacked, \
+so the script would probably fail on this machine for lack of that program.  The test might \
+also have failed here only for lack of that program, as when the script starts a display \
+server that the test needs.  So before you change any code, compare the test's error in the \
+task's output with its error in the CI job's log.  If they differ, then the test's failure \
+here is not evidence that the CI failure recurs on HEAD"
+      fi
       task_first_text="Failed step \"$step\" of these CI jobs ran a Gradle task that failed:  $jobs.  \
 \`fix-ci\` ran only that task, in an environment that holds $step_env_description, to which it \
 added the variables that the step's script, or a repository script that it names, sets, and the \
@@ -9302,8 +9429,7 @@ Gradle properties that the CI configuration sets for it:
 
 $failed_task_environment_text$failed_task_undetermined_note
 
-The task failed with the error that CI reported, so \`fix-ci\` did not run the step's script, \
-which can take much longer:
+$task_first_reason.  The script was:
 
 $(< "$script_file")
 
@@ -9675,7 +9801,7 @@ lack of software might not have run that task on HEAD."
     local task_first_note=""
     if [ "$task_first_count" -gt 0 ]; then
       task_first_note="  That includes $task_first_count of them that \`fix-ci\` did not run, \
-because the Gradle task that failed in CI fails on HEAD with the same error."
+because the Gradle task that failed in CI fails on HEAD with the same error or in the same test."
     fi
     failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
