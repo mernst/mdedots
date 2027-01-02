@@ -370,6 +370,18 @@
 #    not run the script if the task fails and its output reports that one of those tests
 #    failed.  The test might fail only because this machine lacks the program, so this tells
 #    Claude Code to compare the test's error with the error in the CI job's log.
+#  * In CI, each job starts with a fresh checkout, but here the scripts share the working
+#    copy, so a file that one script makes can make a later script fail, as when one script
+#    builds a manual and another script searches every file for forbidden text.  So before
+#    it runs each script, this moves each ignored file that an earlier script made out of
+#    the working copy, and after the last script, it moves the files back.  This does not
+#    move a file in a directory that holds no tracked file, such as `build/` or `.venv/`,
+#    because a test report there might be needed later and because rebuilding takes time.
+#    This prints the name of each file that it moves.  It also records the names in file
+#    `fix-ci-ignored-files` in the git directory, and later runs of this command hide those
+#    files from every script, even the first.  If this recorded a file that the scripts need,
+#    such as a `local.properties` that you created while the scripts ran, delete that file of
+#    names.  If a script fails, this tells Claude Code which files the script did not see.
 #  * If a script changes the working copy, HEAD, the branch that HEAD names, or the
 #    repository's configuration file, this leaves the change in place and exits with a
 #    failure status, without running Claude Code, so that you can inspect the change.
@@ -6532,6 +6544,76 @@ repository_state() {
     done | sha256sum
 }
 
+# The top-level directory of the working copy from which set_aside_ignored_files moved files,
+# or the empty string if it has moved none since restore_ignored_files last ran.
+set_aside_toplevel=""
+
+# Prints the path of each ignored file in the working copy whose top-level directory is $1,
+# relative to $1 and followed by a null character, such as "docs/manual.html".  Omits each
+# file in an ignored directory, such as "build/".
+ignored_files() {
+  git -C "$1" ls-files -z --others --ignored --exclude-standard --directory \
+    | LC_ALL=C sed -z '/\/$/d'
+}
+
+# Prints the absolute path of the file that lists the files that set_aside_ignored_files has
+# moved, in this run of this command or an earlier one, from the working copy whose top-level
+# directory is $1.  That file has the format of the output of ignored_files, and it does not
+# exist if set_aside_ignored_files has moved no file.
+ignored_files_record() {
+  git -C "$1" rev-parse --path-format=absolute --git-path fix-ci-ignored-files
+}
+
+# Moves each file that ignored_files prints for the working copy whose top-level directory is
+# $1, and that file $2 does not list, to directory $tmp_dir/ignored-files, adds its path to
+# the file that ignored_files_record names, and prints its path to standard error.  File $2
+# has the format of the output of ignored_files.  Does not move a file whose directory holds
+# no tracked file, such as ".venv/pyvenv.cfg":  a virtual environment's own `.gitignore`
+# ignores its files rather than its directory, and moving only some of them would break it.
+set_aside_ignored_files() {
+  local file record moved=()
+  record=$(ignored_files_record "$1")
+  while IFS= read -r -d '' file; do
+    if [ -z "$(git -C "$1" --literal-pathspecs ls-files -- "$(dirname "$file")" | head -n 1)" ]; then
+      continue
+    fi
+    set_aside_toplevel=$1
+    if mkdir -p "$(dirname "$tmp_dir/ignored-files/$file")" \
+      && mv -f -- "$1/$file" "$tmp_dir/ignored-files/$file"; then
+      moved+=("$file")
+      if ! grep -s -z -q -x -F -e "$file" "$record"; then
+        printf '%s\0' "$file" >> "$record"
+      fi
+    fi
+  done < <(LC_ALL=C comm -z -13 <(LC_ALL=C sort -z "$2") <(ignored_files "$1" | LC_ALL=C sort -z))
+  if [ "${#moved[@]}" -gt 0 ]; then
+    echo "$PROGRAM: this moved these ignored files out of the working copy, and will move them back after the last script:" >&2
+    printf '  %s\n' "${moved[@]}" >&2
+  fi
+}
+
+# Prints the path of each file that is now in directory $tmp_dir/ignored-files, relative to
+# that directory and one per line, such as "docs/manual.html".
+set_aside_files() {
+  if [ -d "$tmp_dir/ignored-files" ]; then
+    find "$tmp_dir/ignored-files" ! -type d -printf '%P\n' | LC_ALL=C sort
+  fi
+}
+
+# Moves each file that set_aside_ignored_files moved back to the working copy, unless a file
+# of the same name now exists there.
+restore_ignored_files() {
+  [ -n "$set_aside_toplevel" ] || return 0
+  local file
+  while IFS= read -r -d '' file; do
+    if [ ! -e "$set_aside_toplevel/$file" ]; then
+      mkdir -p "$(dirname "$set_aside_toplevel/$file")" \
+        && mv -- "$tmp_dir/ignored-files/$file" "$set_aside_toplevel/$file"
+    fi
+  done < <(find "$tmp_dir/ignored-files" ! -type d -printf '%P\0')
+  set_aside_toplevel=""
+}
+
 # The files that restore_hook_changes restored to HEAD, one per line, each preceded by two
 # spaces, as in "  docs/README.md", or the empty string if it restored none.
 restored_files=""
@@ -9562,11 +9644,19 @@ If no failure recurs, change no code."
   local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
   remove_jtreg_work_directories
   state_before=$(repository_state)
+  # The ignored files that this leaves in place, which the scripts might need.  This omits each
+  # file that an earlier run of this command moved, because a script made it.
+  ignored_files "$toplevel" | LC_ALL=C sort -z \
+    | LC_ALL=C comm -z -23 - <(LC_ALL=C sort -z -u "$(ignored_files_record "$toplevel")" 2> /dev/null) \
+      > "$tmp_dir/ignored-files.txt"
   while IFS= read -r step_json; do
     local kind jobs step shell script_file step_output_file command=() status
     local script_note="" timeout_note="" hook_note="" hook job start_seconds
     local tmpdir_note="" macos_tmpdir lint_diff_note missing_line
     local failure_output_file artifact_line artifact_note=""
+    # The file that lists the ignored files that this hid from the script, and text for Claude
+    # Code about them, or the empty string if this hid none.
+    local hidden_files_file hidden_files_note=""
     # The file that holds the output of the command that writes diagnostics, or the empty
     # string if substitute_lint_diff_scripts did not substitute the script; and true if
     # the script succeeded although Gradle failed before it ran any task of that command.
@@ -9585,6 +9675,22 @@ If no failure recurs, change no code."
       continue
     fi
     n=$((n + 1))
+    set_aside_ignored_files "$toplevel" "$tmp_dir/ignored-files.txt"
+    hidden_files_file=$tmp_dir/step-$n-hidden-files.txt
+    set_aside_files > "$hidden_files_file"
+    if [ -s "$hidden_files_file" ]; then
+      hidden_files_note="
+
+While that ran, \`fix-ci\` hid these ignored files (this shows at most 20, and file \
+$hidden_files_file lists them all), because a script that \`fix-ci\` ran earlier made them, and \
+a fresh checkout in CI does not contain them:
+
+$(head -n 20 "$hidden_files_file" | sed 's/^/  /')
+
+\`fix-ci\` has since moved them back, and they might make the same command fail although it \
+succeeds in CI.  So before you run that command again, move them out of the working copy, and \
+move them back afterward."
+    fi
     if [ "$kind" = task ]; then
       formatting_tasks_ran=true
     fi
@@ -9717,6 +9823,9 @@ still tells whether that command succeeds on HEAD."
         fi
       fi
     fi
+    # Do this now, rather than only before the next script, so that this records the files that
+    # the last script made, or that a script made before the code below exits.
+    set_aside_ignored_files "$toplevel" "$tmp_dir/ignored-files.txt"
     if [ "$hook" = true ]; then
       while IFS= read -r job; do
         reran_hook_jobs+="$job"$'\n'
@@ -9819,7 +9928,7 @@ failed although its exit status is 0."
       failure_texts+=("$task_first_text
 
 The task's exit status was $status$timeout_note.  File $step_output_file holds its \
-output.$(load_warning_text "$failure_output_file")")
+output.${hidden_files_note}$(load_warning_text "$failure_output_file")")
       continue
     fi
     if artifact_line=$(unresolved_local_artifact "$failure_output_file" "$tmp_dir/m2-repository"); then
@@ -9843,8 +9952,9 @@ script, in an environment that holds $step_env_description${properties_note}${tm
 $(< "$script_file")
 
 It failed with exit status $status$timeout_note.${hook_note:-  }File $step_output_file \
-holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}$(load_warning_text "$failure_output_file")")
+holds its output.${missing_program_note}${missing_jdk_note}${artifact_note}${hidden_files_note}$(load_warning_text "$failure_output_file")")
   done < "$distinct_steps_file"
+  restore_ignored_files
   local failure_count=${#failure_texts[@]}
   if [ "$failure_count" -gt 0 ] && [ "$task_succeeded_count" -eq "$failure_count" ] \
     && [ -z "$pull_upstream_context" ] && ! report_is_incomplete \
@@ -12267,6 +12377,7 @@ cleanup() {
   remove_reformat_worktree
   remove_lint_worktree
   remove_test_worktree
+  restore_ignored_files
   rm -rf "$tmp_dir"
   if [ -n "$lock_dir" ]; then
     working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"

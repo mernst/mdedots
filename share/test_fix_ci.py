@@ -6293,6 +6293,151 @@ class LoadWarningTextTest(unittest.TestCase):
         self.assertIn("Of the 2 test failures that Gradle reports in that file, 1 have", output)
 
 
+class SetAsideIgnoredFilesTest(unittest.TestCase):
+    """Tests of how rerun_failed_steps hides the ignored files of a script from later scripts."""
+
+    def rerun_failed_steps(
+        self, *scripts: str, runs: int = 1, expected_status: int = 0
+    ) -> tuple[str, dict[str, str]]:
+        """Run rerun_failed_steps for a job that has one failed step for each script.
+
+        The repository ignores directory "build" and every HTML file.  Before the scripts run, it
+        contains the ignored file "docs/old.html", which holds the line "old".
+
+        Args:
+            scripts: the scripts
+            runs: the number of times to run the function, each time with the same scripts
+            expected_status: the exit status that `run_rerun_failed_steps` must return for each
+                run, which is 0 if every script succeeds
+
+        Returns:
+            everything that the last run of the function prints, and the text of each ignored
+            file of the repository after that run exits, indexed by the file's path
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            toplevel = directory / "repo"
+            write_files(
+                toplevel,
+                {
+                    ".gitignore": "build/\n*.html\n",
+                    "docs/manual.tex": "manual",
+                    "docs/old.html": "old",
+                    # JSON is a subset of YAML.
+                    GITHUB_WORKFLOW: json.dumps(
+                        {"jobs": {"build": {"steps": [{"run": script} for script in scripts]}}}
+                    ),
+                },
+            )
+            for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "Commit")):
+                subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+            steps = [
+                {
+                    "job": "build",
+                    "url": "https://github.com/ORG/REPO/actions/runs/123/job/4",
+                    "step": f"Run {i}",
+                    "shell": "bash -e {0}",
+                    "script": script,
+                }
+                for i, script in enumerate(scripts)
+            ]
+            output = ""
+            for run in range(runs):
+                run_directory = directory / f"run-{run}"
+                run_directory.mkdir()
+                # Undo each change that a script of the previous run made to a tracked file.
+                subprocess.run(
+                    ["git", "restore", ":/"],
+                    check=True,
+                    cwd=toplevel,
+                    env=environment_for_other_repository(),
+                )
+                status, output = run_rerun_failed_steps(
+                    run_directory,
+                    toplevel,
+                    steps,
+                    "  build: not transient",
+                    # The EXIT trap of fix-ci also calls restore_ignored_files.
+                    "gh() { return 1; }\ntrap restore_ignored_files EXIT\n",
+                )
+                self.assertEqual(expected_status, status, output)
+            ignored = [*toplevel.glob("docs/*.html"), *toplevel.glob("build/*")]
+            return output, {
+                str(file.relative_to(toplevel)): file.read_text(encoding="utf-8")
+                for file in ignored
+            }
+
+    def test_later_script(self) -> None:
+        """A script does not see an ignored file that an earlier script made."""
+        make = (
+            "mkdir build env && echo 1 > build/report && echo 1 > 'docs/a manual.html'\n"
+            # A virtual environment ignores its own files.
+            "echo '*' > env/.gitignore && echo 1 > env/pyvenv.cfg"
+        )
+        check = (
+            "test ! -e 'docs/a manual.html' && test -e docs/old.html && test -e build/report\n"
+            "test -e env/pyvenv.cfg"
+        )
+        # The third script checks a file that the second script made.
+        output, files = self.rerun_failed_steps(
+            make, f"{check}\necho 2 > docs/b.html", f"{check}\n! ls docs/b.html"
+        )
+        self.assertIn("and each succeeded", output)
+        self.assertEqual(
+            {
+                "build/report": "1\n",
+                "docs/a manual.html": "1\n",
+                "docs/b.html": "2\n",
+                "docs/old.html": "old\n",
+            },
+            files,
+        )
+
+    def test_file_made_twice(self) -> None:
+        """If two scripts make the same ignored file, the later script's file remains."""
+        _, files = self.rerun_failed_steps("echo 1 > docs/a.html", "echo 2 > docs/a.html")
+        self.assertEqual({"docs/a.html": "2\n", "docs/old.html": "old\n"}, files)
+
+    def test_later_run(self) -> None:
+        """No script sees an ignored file that a script made in an earlier run of fix-ci."""
+        # The only script of a run is also its last script.
+        script = "test ! -e docs/a.html && test -e docs/old.html && echo 1 > docs/a.html"
+        output, files = self.rerun_failed_steps(script, runs=3)
+        self.assertIn("and each succeeded", output)
+        self.assertEqual({"docs/a.html": "1\n", "docs/old.html": "old\n"}, files)
+
+    def test_later_run_after_early_exit(self) -> None:
+        """A later run hides an ignored file even if the script that made it changed a file."""
+        script = (
+            "if test -e docs/a.html; then echo saw a.html; fi\n"
+            "echo 1 > docs/a.html && echo changed > docs/manual.tex"
+        )
+        output, files = self.rerun_failed_steps(script, runs=2, expected_status=1)
+        self.assertIn("changed the working copy", output)
+        self.assertNotIn("\nsaw a.html", output)
+        self.assertEqual({"docs/a.html": "1\n", "docs/old.html": "old\n"}, files)
+
+    def test_messages(self) -> None:
+        """The output names each moved file, and a failure's text names each hidden file."""
+        output, _ = self.rerun_failed_steps(
+            "echo 1 > docs/a.html", "echo 2 > docs/b.html; exit 1", expected_status=9
+        )
+        self.assertIn("after the last script:\n  docs/a.html\n", output)
+        self.assertIn("after the last script:\n  docs/b.html\n", output)
+        # The second script made docs/b.html, so docs/b.html was not hidden from it.
+        self.assertIn("does not contain them:\n\n  docs/a.html\n\n", output)
+
+    def test_no_hidden_file(self) -> None:
+        """A failure's text does not mention hidden files if there were none."""
+        output, _ = self.rerun_failed_steps("echo 1 > docs/a.html; exit 1", expected_status=9)
+        self.assertNotIn("hid these ignored files", output)
+
+
 class RunFailedTaskFirstTest(unittest.TestCase):
     """Tests of run_failed_task_first and of how rerun_failed_steps uses it."""
 
