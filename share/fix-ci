@@ -8454,19 +8454,22 @@ $failed_task_environment_text$failed_task_undetermined_note"
 # Prints, for each job of $1, a failed step as for failed_task_command, the error that
 # `rerun-failed-ci` reports for the job, and returns status 0, if it reports for each of
 # those jobs an error of a compiler or a type-checker and no other kind of failure than a
-# failed Gradle task.  The output for a job is a line that holds the error's file, without its
-# directory, a tab, and the start of the error's message, as in "A.java<TAB>error:
-# [interning:not.interned] attempting to use a non-@Interned comparison operand" for the
-# line "  build: not transient; error: src/A.java:12: error: [interning:not.interned]
-# attempting to use a non-@Interned comparison operand; Gradle task :checkInterning failed:
-# ...".  Each distinct line appears once.  Returns 1 if, for some job, `rerun-failed-ci`
-# reports no such error, or reports a failed test, a failed formatting check or hook, or an
-# error that `ci-lint-diff` reported, or says that the job ran longer than its time limit.
+# failed Gradle task, a crash of the Checker Framework, or an artifact that Gradle did not
+# find.  The output for a job is a line that holds the error's file, a tab, and the start of
+# the error's message, as in "src/A.java<TAB>error: [interning:not.interned] attempting to use
+# a non-@Interned comparison operand" for the line "  build: not transient; error:
+# src/A.java:12: error: [interning:not.interned] attempting to use a non-@Interned comparison
+# operand; Gradle task :checkInterning failed: ...".  If the file's path is absolute, as in
+# "/root/guava/src/A.java", then the output omits the file's directory, as in "A.java",
+# because the working copy is in another directory on this machine.  Each distinct line
+# appears once.  Returns 1 if, for some job, `rerun-failed-ci` reports no such error, or
+# reports a failed test, a failed formatting check or hook, or an error that `ci-lint-diff`
+# reported, or says that the job ran longer than its time limit.
 # The position of an error is a line, or a line and a column, as javac prints it in
 # "A.java:12: error: ..." and as Maven prints it in "[ERROR] /src/A.java:[12,5] error: ...".
 compiler_errors_of_step() {
   # rerun_output is set by the code that runs `rerun-failed-ci`.
-  local job line job_errors errors=""
+  local job line job_errors directory errors=""
   # The message ends before a semicolon, which can start the next part of the line.
   local error_re='^not transient; error: ([^:;]*/)?([^/:;]+):([0-9]+:([0-9]+:)?|\[[0-9]+,[0-9]+\]) ([^;]+)'
   while IFS= read -r job; do
@@ -8479,8 +8482,13 @@ compiler_errors_of_step() {
         || [[ $line == *"; ci-lint-diff reported it"* ]]; then
         return 1
       fi
+      # Omit text that precedes the path, such as "[ERROR] ".
+      directory=${BASH_REMATCH[1]##*[[:space:]]}
+      if [[ $directory == /* ]]; then
+        directory=""
+      fi
       # `rerun-failed-ci` truncates a long message.
-      job_errors+="${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[5]:0:80}"$'\n'
+      job_errors+="$directory${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[5]:0:80}"$'\n'
     done <<< "$rerun_output"
     if [ -z "$job_errors" ]; then
       return 1
@@ -8492,11 +8500,12 @@ compiler_errors_of_step() {
 
 # Returns 0 if some line of file $1, the output of a compiler or a type-checker, reports one
 # of the errors $2, which are in the format that compiler_errors_of_step prints.  The line
-# number does not matter, because a merge can change it.
+# number does not matter, because a merge can change it.  The path in the file's line can have
+# more leading directories than the path in $2.
 output_has_error() {
   local file message
   while IFS=$'\t' read -r file message; do
-    if grep -F -e "$message" -- "$1" | grep -q -E -e "(^|/)$(ere_escape "$file"):\[?[0-9]"; then
+    if grep -F -e "$message" -- "$1" | grep -q -E -e "(^|[/[:space:]])$(ere_escape "$file"):\[?[0-9]"; then
       return 0
     fi
   done <<< "$2"
@@ -8508,13 +8517,24 @@ output_has_error() {
 # failure.  $1 is the step, as for failed_task_command; each other argument is a file that
 # holds the output of a command that failed on HEAD.  That is, this returns 0 if
 # compiler_errors_of_step and each_job_has_one_failed_step return 0 for the step (because
-# `rerun-failed-ci` reports the error of a job, not of a step), and some of the files reports
-# each error that compiler_errors_of_step prints.  Returns 1 otherwise.
+# `rerun-failed-ci` reports the error of a job, not of a step), `rerun-failed-ci` reports for
+# those jobs neither a crash of the Checker Framework nor an artifact that Gradle did not find,
+# and some of the files reports each error that compiler_errors_of_step prints.  Returns 1
+# otherwise.  `rerun-failed-ci` reports only the first error of each job, so a job can have
+# other errors, which this does not compare.
 step_errors_recurred() {
-  local step_json=$1 errors error output_file
+  local step_json=$1 errors error output_file job line
   shift
   errors=$(compiler_errors_of_step "$step_json") || return 1
   each_job_has_one_failed_step "$step_json" || return 1
+  while IFS= read -r job; do
+    while IFS= read -r line; do
+      if [[ $line == "  $job: "* ]] \
+        && [[ $line == *"; Checker Framework crashed: "* || $line == *"; Gradle did not find "* ]]; then
+        return 1
+      fi
+    done <<< "$rerun_output"
+  done < <(jq -r '.jobs // [] | .[]' <<< "$step_json")
   while IFS= read -r error; do
     for output_file in "$@"; do
       if output_has_error "$output_file" "$error"; then
@@ -9732,10 +9752,11 @@ because the Gradle task that failed in CI fails on HEAD with the same error."
       rerun_steps_text+=" (except the steps that are listed below as not rerun)"
       others+="
 
-\`fix-ci\` did not rerun the scripts of these failed steps, because the errors that CI \
-reported for their jobs recur on HEAD in the output above of other scripts.  Another command \
-of such a script can fail too.  Determine from the CI log of each of these jobs whether one \
-failed in CI.$recurred_steps"
+\`fix-ci\` did not rerun the scripts of these failed steps, because the first error that CI \
+reported for each of their jobs recurs on HEAD in the output above of another script.  \
+\`fix-ci\` compared only that first error.  The same command can report other errors, and \
+another command of such a script can fail too.  Determine from the CI log of each of these \
+jobs whether CI reported any other error.$recurred_steps"
     fi
     failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
 top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \

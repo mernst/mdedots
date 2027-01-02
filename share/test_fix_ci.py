@@ -6604,6 +6604,7 @@ class SameErrorTest(unittest.TestCase):
         for error, output_line in (
             (self.JAVAC, f"/home/me/src/A.java:15: {self.MESSAGE}"),
             (self.MAVEN, f"[ERROR] /home/me/src/A.java:[15,7] {self.MESSAGE}"),
+            (f"[ERROR] {self.JAVAC}", f"[ERROR] src/A.java:15: {self.MESSAGE}"),
         ):
             with self.subTest(error=error):
                 report = f"not transient; error: {error}"
@@ -6615,6 +6616,7 @@ class SameErrorTest(unittest.TestCase):
                 self.assertNotIn("ran-0-two\n", output)
                 self.assertIn('not rerunning failed step "Run" of part2, because', output)
                 self.assertIn("Of the 1 distinct scripts, 1 failed.", output)
+                self.assertIn("compared only that first error", output)
                 # Claude Code receives the script that did not run.
                 self.assertIn('Step "Run" of part2:\n\necho ran-$((0))-two\n', output)
 
@@ -6625,8 +6627,15 @@ class SameErrorTest(unittest.TestCase):
         two = self.script("two", self.JAVAC)
         for description, first, second_report in (
             ("other file", one, report.replace("A.java", "B.java")),
+            ("other directory", one, report.replace("src/A.java", "checker/src/A.java")),
             ("other message", one, report.replace("value:", "index:")),
             ("failed test", one, f"{report}; failed tests: ATest.x"),
+            (
+                "crash",
+                one,
+                f"{report}; Checker Framework crashed: Compilation unit: /src/D.java",
+            ),
+            ("missing artifact", one, f"{report}; Gradle did not find org.example:lib:1.0"),
             ("no error", one, "not transient"),
             (
                 "the first script reports another error",
