@@ -72,6 +72,21 @@ gh() {
 It applies the `--jq` filter to the JSON that an environment variable holds.
 """
 
+WRAPPER_PROPERTIES = "gradle/wrapper/gradle-wrapper.properties"
+"""The path of the Gradle wrapper's configuration, relative to the top-level directory."""
+
+
+def wrapper_properties(version: str) -> str:
+    """Return the contents of a Gradle wrapper's configuration file.
+
+    Args:
+        version: the version of Gradle that the wrapper runs, such as "9.9.4"
+
+    Returns:
+        the line that sets the property "distributionUrl"
+    """
+    return f"distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-bin.zip"
+
 
 def function_definition(name: str) -> str:
     """Return the definition of a shell function in fix-ci.
@@ -3289,6 +3304,7 @@ class NarrowedGradleCommandTest(unittest.TestCase):
             program = shell_assignment("named_files_init_gradle")
             program += function_definition("named_files_init_script")
             program += function_definition("strip_ansi")
+            program += function_definition("gradle_option_might_take_value")
             program += function_definition("narrowed_gradle_command")
             program += 'narrowed_gradle_command "$@" || true'
             lines = run_bash(program, command, selected, directory, str(init_script), *output_files)
@@ -3459,6 +3475,87 @@ class NarrowedGradleCommandTest(unittest.TestCase):
                 lines, _ = self.narrowed(self.COMMAND, ["a/b/src/A.java"], [output])
                 self.assertEqual(lines, [self.FASTER])
 
+    def test_rerun(self):
+        """The command has `--rerun` after the task of each project if it had it after a task."""
+        command = self.COMMAND.replace("checkNullness", "checkNullness --rerun")
+        lines, _ = self.narrowed(command, ["a/b/src/A.java", "c/src/C.java"])
+        self.assertEqual(
+            lines,
+            [
+                self.FASTER.replace(
+                    ":a:b:checkNullness", ":a:b:checkNullness --rerun :c:checkNullness --rerun"
+                )
+            ],
+        )
+
+
+class RerunGradleTasksTest(unittest.TestCase):
+    """Tests of rerun_gradle_tasks, which adds the option `--rerun` to a Gradle command."""
+
+    def rerun(self, command: str, version: str | None = "9.9.4") -> str:
+        """Return the output of rerun_gradle_tasks.
+
+        Args:
+            command: a command that writes a file of diagnostics
+            version: the version of Gradle that the working copy's Gradle wrapper runs, or None if
+                the working copy has no Gradle wrapper
+
+        Returns:
+            the command that rerun_gradle_tasks prints
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            if version is not None:
+                write_files(Path(directory), {WRAPPER_PROPERTIES: wrapper_properties(version)})
+            program = function_definition("gradle_option_might_take_value")
+            program += function_definition("gradle_supports_rerun")
+            program += function_definition("rerun_gradle_tasks")
+            program += 'rerun_gradle_tasks "$@"'
+            (line,) = run_bash(program, command, directory)
+            return line
+
+    def test_added(self):
+        """The option follows each task, and the rest of the command does not change."""
+        for command, expected in (
+            (
+                "(./gradlew compileJava -PcfNullness --info > /tmp/w.txt 2>&1) || true",
+                "(./gradlew compileJava --rerun -PcfNullness --info > /tmp/w.txt 2>&1) || true",
+            ),
+            (
+                "./gradlew --info :a:javadoc javadocPrivate > /tmp/w.txt",
+                "./gradlew --info :a:javadoc --rerun javadocPrivate --rerun > /tmp/w.txt",
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.rerun(command), expected)
+
+    def test_unchanged(self):
+        """The command does not change if it is not clear where the option belongs."""
+        for command in (
+            "make javadoc > /tmp/w.txt 2>&1",
+            "./gradlew javadoc --rerun > /tmp/w.txt",
+            "./gradlew --rerun-tasks javadoc > /tmp/w.txt",
+            "./gradlew javadoc --rerun-tasks > /tmp/w.txt",
+            # "test" is the value of an option, not a task to run.
+            "./gradlew build -x test > /tmp/w.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.rerun(command), command)
+
+    def test_gradle_version(self):
+        """The command changes only if Gradle is known to support the option."""
+        command = "./gradlew javadoc > /tmp/w.txt"
+        for version, supported in (
+            ("10.0", True),
+            ("9.8.0-rc-1", True),
+            ("7.6", True),
+            ("7.5.1", False),
+            ("6.9", False),
+            (None, False),
+        ):
+            with self.subTest(version=version):
+                expected = command.replace("javadoc", "javadoc --rerun") if supported else command
+                self.assertEqual(self.rerun(command, version), expected)
+
 
 class LintDiffScriptTest(unittest.TestCase):
     """Tests of the script that rerun_failed_steps runs if only `ci-lint-diff` reported an error."""
@@ -3494,6 +3591,7 @@ class LintDiffScriptTest(unittest.TestCase):
         redirection: str = "2>&1",
         other_commands: str = "",
         formatting_job: bool = False,
+        up_to_date: bool = False,
     ) -> tuple[int, str]:
         """Run rerun_failed_steps for a job that failed only because of `ci-lint-diff`.
 
@@ -3508,6 +3606,8 @@ class LintDiffScriptTest(unittest.TestCase):
                 spotlessCheck` succeeds
             formatting_job: true if another job failed because of its formatting check, whose Gradle
                 task succeeds on HEAD
+            up_to_date: true if the task `javadoc` is up to date, so that `gradlew` prints
+                `gradle_output` only if it has the option `--rerun`
 
         Returns:
             the exit status, which is 0 if the function exits because every script succeeded and 9
@@ -3519,9 +3619,18 @@ class LintDiffScriptTest(unittest.TestCase):
             toplevel = directory / "repo"
             gradle_output = gradle_output.replace("$REPOSITORY", str(directory / "m2-repository"))
             stream = "" if redirection else ">&2"
+            up_to_date_check = (
+                'case " $* " in\n'
+                '  *" --rerun "*) ;;\n'
+                '  *) echo "> Task :javadoc UP-TO-DATE"; exit 0 ;;\n'
+                "esac\n"
+                if up_to_date
+                else ""
+            )
             write_files(
                 toplevel,
                 {
+                    WRAPPER_PROPERTIES: wrapper_properties("9.9.4"),
                     "test.sh": (
                         f"(./gradlew javadoc > {self.DIAGNOSTICS} {redirection}) {clause}\n"
                         f"{other_commands}"
@@ -3534,6 +3643,7 @@ class LintDiffScriptTest(unittest.TestCase):
                         "  :b:spotlessCheck) echo 'format violations'; exit 1 ;;\n"
                         "  :a:spotlessJavaCheck) exit 0 ;;\n"
                         "esac\n"
+                        f"{up_to_date_check}"
                         f"cat {stream} <<'EOF'\n{gradle_output}EOF\nexit 1"
                     ),
                 },
@@ -3708,6 +3818,15 @@ class LintDiffScriptTest(unittest.TestCase):
         status, output = self.rerun_failed_steps("> Task :javadoc\nA.java:1: warning: x\n")
         self.assertEqual(9, status, output)
         self.assertNotIn("Gradle failed before", output)
+
+    def test_task_up_to_date(self) -> None:
+        """The script finds a diagnostic of a task that is up to date, by rerunning the task."""
+        status, output = self.rerun_failed_steps(
+            "> Task :javadoc\nA.java:1: warning: x\n", up_to_date=True
+        )
+        self.assertEqual(9, status, output)
+        self.assertIn("A.java:1: warning: x", output)
+        self.assertIn("added Gradle's option `--rerun`", output)
 
 
 class AppendNarrowedGradleCommandTest(unittest.TestCase):
