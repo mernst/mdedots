@@ -954,9 +954,10 @@
 # finds no JDK of that version in a directory such as /usr/lib/jvm/java-27-openjdk-amd64, then
 # this looks for the JDK through a variable such as JAVA27_HOME and in a directory such as
 # ~/java/jdk27.  If this finds the JDK, this tells Claude Code how to make Gradle use the JDK,
-# because Gradle does not look there by default.  Otherwise, this tells Claude Code not to check
-# the fix in that job's configuration unless Claude Code finds such a JDK elsewhere, and to
-# report which jobs it did not check.
+# because Gradle does not look there by default; the option that this gives to Claude Code
+# includes the JDKs that a `gradle.properties` file names, if any.  Otherwise, this tells
+# Claude Code not to check the fix in that job's configuration unless Claude Code finds such a
+# JDK elsewhere, and to report which jobs it did not check.
 #
 # This also tells Claude Code which other open pull requests of the base repository have
 # a branch that contains some of the pull request's own commits, as when one pull request
@@ -12337,6 +12338,79 @@ jdk_outside_usr_lib_jvm() {
   return 1
 }
 
+# Prints the value of the Gradle property org.gradle.java.installations.paths that one of the
+# files whose names are the arguments sets; the files have the format of `gradle.properties`.
+# If several of the files set the property, an earlier argument takes precedence.  Disregards a
+# file that does not exist and a value that names no directory.  Removes the whitespace around
+# each directory in the value.  Exits with status 3 if no file sets the property, and with
+# another nonzero status if this cannot read a file.
+# shellcheck disable=SC2016 # The backticks are in a Python program.
+installations_paths_py='
+import re
+import sys
+
+ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+
+
+def logical_lines(text):
+    """Yield each line of `text` that is not blank or a comment, joined to its continuation lines."""
+    logical = None
+    for line in re.split(r"\r\n|\r|\n", text):
+        line = line.lstrip(" \t\f")
+        if logical is None:
+            if not line or line[0] in "#!":
+                continue
+            logical = ""
+        # A line continues on the next line if it ends with an odd number of backslashes.
+        if (len(line) - len(line.rstrip("\\"))) % 2 == 1:
+            logical += line[:-1]
+        else:
+            yield logical + line
+            logical = None
+    if logical is not None:
+        yield logical
+
+
+def unescape(text):
+    """Return `text` with each escape sequence, such as "\\:", replaced by what it represents."""
+    return re.sub(
+        r"\\(?:u([0-9a-fA-F]{4})|(.))",
+        lambda m: chr(int(m[1], 16)) if m[1] else ESCAPES.get(m[2], m[2]),
+        text,
+    )
+
+
+for file in sys.argv[1:]:
+    try:
+        # Java reads a properties file as ISO 8859-1.
+        with open(file, encoding="iso-8859-1", newline="") as f:
+            text = f.read()
+    except FileNotFoundError:
+        continue
+    value = ""
+    for line in logical_lines(text):
+        # The separator of a key and its value is "=", ":", or whitespace.
+        m = re.fullmatch(r"((?:\\.|[^\\=: \t\f])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line, re.DOTALL)
+        if m and unescape(m[1]) == "org.gradle.java.installations.paths":
+            # If a file sets a property more than once, the last setting is in effect.
+            value = unescape(m[2])
+    directories = [d.strip() for d in value.split(",") if d.strip()]
+    if directories:
+        print(",".join(directories))
+        sys.exit(0)
+sys.exit(3)
+'
+
+# Prints the value of the Gradle property org.gradle.java.installations.paths, such as
+# "/opt/jdk28,/opt/jdk29", that one of the `gradle.properties` files $1, $2, ... sets.  An
+# earlier file takes precedence over a later one.  Prints nothing and returns status 3 if no
+# file sets the property.  Prints nothing and returns another nonzero status if this cannot
+# determine the value, as when a file is not readable or `python3` cannot run.
+# This prints no other line of the files, because they can contain credentials.
+gradle_installations_paths() {
+  python3 -I -c "$installations_paths_py" "$@" 2> /dev/null
+}
+
 # Prints the version of each JDK that jdk_in_usr_lib_jvm does not find on this machine and
 # that the name of a CI job that did not run contains, one per line and each once, such as
 # "27" for the job "systemTest-jdk27".  $1 is a file that holds the output of
@@ -12578,13 +12652,42 @@ for a non-transient reason; ignore a line that names only jobs that were cancell
       fi
     done < <(other_jdks_of_jobs_not_run "$output_file")
     if [ -n "$other_jdks" ]; then
+      # As in Gradle, the file in the Gradle user home directory takes precedence over the one in
+      # the root directory of the project.
+      user_properties="${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      project_properties="$(git rev-parse --show-toplevel)/gradle.properties"
+      # The option replaces the value that a `gradle.properties` file sets, so include that value.
+      configured_jdks=$(gradle_installations_paths "$user_properties" "$project_properties")
+      case $? in
+        0)
+          configured_jdks_note="The option includes $configured_jdks, which a \
+\`gradle.properties\` file sets, because the option replaces that value."
+          ;;
+        3)
+          configured_jdks_note="\`fix-ci\` found no setting of that property in \
+$user_properties or $project_properties, so you do not need to read those files.  If the root \
+directory of the Gradle project is not the top-level directory of this repository, and the \
+\`gradle.properties\` file in that root directory sets the property, then include its value in \
+the option too, because the option replaces the value."
+          ;;
+        *)
+          configured_jdks_note="\`fix-ci\` could not determine whether $user_properties or \
+$project_properties sets that property.  If one of them does, then include its value in the \
+option too, because the option replaces the value."
+          ;;
+      esac
+      installations_option="-Porg.gradle.java.installations.paths=$other_jdks${configured_jdks:+,$configured_jdks}"
+      # Quote the option for the shell if it contains a special character, such as a space in the
+      # name of a directory.
+      if ! [[ $installations_option =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]]; then
+        installations_option=$(printf '%q' "$installations_option")
+      fi
       not_run_context+="  The names of some of those jobs contain the version of a JDK that is on \
 this machine, but in a directory where Gradle does not look for JDKs by default:  \
 ${other_jdks//,/, }.  When you check the fix on such a JDK, add the option \
-\`-Porg.gradle.java.installations.paths=$other_jdks\` to the \`./gradlew\` command.  Without it, \
-Gradle fails with a message such as \"Cannot find a Java installation on your machine\".  If a \
-\`gradle.properties\` file, in this repository or in the Gradle user home directory, already sets \
-that property, then include its value in the option too, because the option replaces the value."
+\`$installations_option\` to the \`./gradlew\` command.  Without it, \
+Gradle fails with a message such as \"Cannot find a Java installation on your machine\".  \
+$configured_jdks_note"
     fi
     if [ -n "$missing_jdks" ]; then
       echo "$PROGRAM: did not find these JDK versions, which CI jobs that did not run use:  $missing_jdks." >&2

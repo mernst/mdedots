@@ -4464,6 +4464,7 @@ class UpstreamMergeTest(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "t@example.com",
         }
         self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        self.environment.pop("GRADLE_USER_HOME", None)
         self.environment.pop("CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", None)
         self.git("init", "-q", "--bare", "-b", "main", "remote", cwd=self.directory)
         self.git("init", "-q", "-b", "main", "repo", cwd=self.directory)
@@ -5658,7 +5659,7 @@ class UpstreamMergeTest(unittest.TestCase):
             f"`-Porg.gradle.java.installations.paths={home}/java/jdk9926,{home}/java/jdk-9927`",
             output,
         )
-        self.assertIn("include its value in the option too", output)
+        self.assertIn("found no setting of that property", output)
         self.assertIn("did not find these JDK versions on this machine:  9925.", output)
 
     def test_not_run_job_with_jdk_variable(self):
@@ -5675,6 +5676,102 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("CLAUDE RUNS", output)
         self.assertIn("`-Porg.gradle.java.installations.paths=/a/jdk26,/b/jdk27`", output)
         self.assertNotIn("did not find these JDK versions", output)
+
+    def run_with_gradle_properties(self, repository: str, user_home: str) -> str:
+        """Run fix-ci when a CI job that did not run uses a JDK that Gradle does not find.
+
+        Args:
+            repository: the contents of the repository's `gradle.properties`
+            user_home: the contents of `gradle.properties` in the Gradle user home directory
+
+        Returns:
+            everything that fix-ci prints
+        """
+        gradle_user_home = self.directory / "gradle-user-home"
+        gradle_user_home.mkdir()
+        (gradle_user_home / "gradle.properties").write_text(user_home, encoding="utf-8")
+        self.environment |= {
+            "JAVA9926_HOME": "/a/jdk26",
+            "GRADLE_USER_HOME": str(gradle_user_home),
+        }
+        return self.run_fix_ci(
+            base={"gradle.properties": repository},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE + "  Not run, because build did not succeed: a-jdk9926\n",
+        )
+
+    def test_not_run_job_with_installations_paths_in_repository(self):
+        """The option for Gradle includes the JDKs that the repository's properties name."""
+        output = self.run_with_gradle_properties(
+            "org.gradle.java.installations.paths=/r/jdk8\n", "token=SECRET\n"
+        )
+        self.assertIn("`-Porg.gradle.java.installations.paths=/a/jdk26,/r/jdk8`", output)
+        self.assertNotIn("SECRET", output)
+
+    def test_not_run_job_with_installations_paths_in_user_home(self):
+        """The properties in the Gradle user home take precedence over the repository's."""
+        output = self.run_with_gradle_properties(
+            "org.gradle.java.installations.paths=/r/jdk8\n",
+            "token=SECRET\n org.gradle.java.installations.paths = /u/jdk9,/u/jdk11\n",
+        )
+        self.assertIn("`-Porg.gradle.java.installations.paths=/a/jdk26,/u/jdk9,/u/jdk11`", output)
+        self.assertIn("The option includes /u/jdk9,/u/jdk11, which a", output)
+        self.assertNotIn("/r/jdk8", output)
+        self.assertNotIn("SECRET", output)
+
+    def test_not_run_job_with_continued_installations_paths(self):
+        """The option for Gradle includes each JDK of a value that several lines contain."""
+        output = self.run_with_gradle_properties(
+            "",
+            "org.gradle.java.installations.paths=/u/jdk8,\\\n    /u/jdk9,\\\r\n\t/u/jdk11\n"
+            "token=SECRET\n",
+        )
+        self.assertIn(
+            "`-Porg.gradle.java.installations.paths=/a/jdk26,/u/jdk8,/u/jdk9,/u/jdk11`", output
+        )
+        self.assertNotIn("SECRET", output)
+
+    def test_not_run_job_with_whitespace_before_installations_paths(self):
+        """Whitespace can separate the property from its value, and a comment sets no property."""
+        output = self.run_with_gradle_properties(
+            "",
+            "org.gradle.java.installations.paths /u/jdk11\n"
+            "# A comment does not continue on the next line. \\\n"
+            "#org.gradle.java.installations.paths=/u/jdk12\n",
+        )
+        self.assertIn("`-Porg.gradle.java.installations.paths=/a/jdk26,/u/jdk11`", output)
+
+    def test_not_run_job_with_spaces_in_installations_paths(self):
+        """The option omits spaces around a comma and quotes a space in a directory's name."""
+        output = self.run_with_gradle_properties(
+            "", "org.gradle.java.installations.paths=/u/jdk9 , /u/my jdk11 \n"
+        )
+        options = re.findall(r"add the option `([^`]*)`", output)
+        self.assertEqual(
+            [["-Porg.gradle.java.installations.paths=/a/jdk26,/u/jdk9,/u/my jdk11"]],
+            [shlex.split(option) for option in options],
+        )
+
+    def test_not_run_job_with_unreadable_gradle_properties(self):
+        """The prompt does not say that no file sets the property if fix-ci cannot read a file."""
+        # Reading a directory fails even if the user who runs the test is root.
+        (self.directory / "gradle-user-home/gradle.properties").mkdir(parents=True)
+        self.environment |= {
+            "JAVA9926_HOME": "/a/jdk26",
+            "GRADLE_USER_HOME": str(self.directory / "gradle-user-home"),
+        }
+        output = self.run_fix_ci(
+            base={},
+            feature={"a.py": "ugly"},
+            upstream={},
+            ci_diff_files="",
+            rerun_output=self.BUILD_LINE + "  Not run, because build did not succeed: a-jdk9926\n",
+        )
+        self.assertIn("`-Porg.gradle.java.installations.paths=/a/jdk26`", output)
+        self.assertIn("could not determine whether", output)
+        self.assertNotIn("found no setting of that property", output)
 
     def test_not_run_job_without_missing_jdk(self):
         """The prompt names no JDK if this machine has the JDK of each job that did not run."""
