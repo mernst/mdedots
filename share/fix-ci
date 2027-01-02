@@ -480,9 +480,10 @@
 # although it succeeded in CI, as when a merge makes the tests not compile, and CI did not
 # run the ones that follow a failure.  So after the shorter script, this also runs those of
 # them that are quick, as another script, even if the shorter script fails.  A quick command
-# is a line that runs only `./gradlew` with literal arguments, whose tasks are all among
-# `assemble`, `classes`, `testClasses`, `compileJava`, `compileTestJava`, `javadoc`, and
-# `spotlessCheck`; quick_gradle_commands says which lines qualify.
+# is a line that runs only `./gradlew`, or a wrapper of it such as `gradlew-retry` or a shell
+# function `gradle_retry`, with literal arguments, whose tasks are all among `assemble`,
+# `classes`, `testClasses`, `compileJava`, `compileTestJava`, `javadoc`, and `spotlessCheck`;
+# quick_gradle_commands says which lines qualify.  This runs `./gradlew` in place of a wrapper.
 # CI ignores the exit status of a command that "|| true" follows, and so does the shorter
 # script:  Gradle can fail because of diagnostics on lines that the pull request does not
 # change.  But if Gradle fails before it runs any task of the command, as when a build
@@ -4655,9 +4656,13 @@ as \`fix-ci\` defines one:  $writer_text"
 
 # Prints each command in shell script $1 that runs only quick Gradle tasks, such as
 # "./gradlew assemble", once, in the order of the script.  Such a command is a whole line
-# that consists of "./gradlew" and its arguments, each of which contains only characters
-# that are not special to the shell.  Each argument is an option, which starts with "-", or
-# is one of the tasks `assemble`, `classes`, `testClasses`, `compileJava`,
+# that consists of `./gradlew` or a wrapper of it, and arguments, each of which contains
+# only characters that are not special to the shell.  A wrapper is `gradlew-retry`, possibly
+# with a directory, as in `"$PLUME_SCRIPTS"/gradlew-retry`, or a shell function whose name
+# starts with "gradle", such as `gradle_retry`.  This assumes that the wrapper passes its
+# arguments to `./gradlew`, and prints "./gradlew" in place of the wrapper, because a shell
+# function is not defined outside the script.  Each argument is an option, which starts with
+# "-", or is one of the tasks `assemble`, `classes`, `testClasses`, `compileJava`,
 # `compileTestJava`, `javadoc`, and `spotlessCheck`, possibly of one project, as in
 # ":framework:javadoc".  A clause that assigns to a shell variable can follow the command,
 # as in "|| failures+=("javadoc")"; this omits the clause from what it prints, so that the
@@ -4672,6 +4677,7 @@ quick_gradle_commands() {
       sub(/^[ \t]+/, "")
       sub(/[ \t]*\|\|[ \t]*[A-Za-z_][A-Za-z0-9_]*\+?=.*$/, "")
       sub(/[ \t]+$/, "")
+      sub(/^(([A-Za-z0-9_.\/${}"-]*\/)?gradlew-retry"?|gradle[A-Za-z0-9_]+)[ \t]+/, "./gradlew ")
       if ($0 !~ "^\\./gradlew([ \t]+[A-Za-z0-9_./:=,+@%-]+)+$") { next }
       tasks = 0
       for (i = 2; i <= NF; i++) {
@@ -9252,12 +9258,16 @@ exit \"\$quick_status\"
 "
       quick_note="The script that \`fix-ci\` ran in place of the step's own script, to get the \
 diagnostics in \`$path\`, omits the other commands of $writer_file.  So \`fix-ci\` also ran a \
-script that runs the quick Gradle commands of $writer_file, each even if another one fails.  A \
+script that runs the quick Gradle commands of $writer_file, each even if another one fails, \
+and each by \`./gradlew\` even if $writer_file uses a wrapper such as \`gradle_retry\`.  A \
 failure of this script is not the CI failure:  it is a failure that CI did not reach, that a \
 commit since then caused, or that occurs only on this machine.  Fix a failure of this script, \
 even though it is not a recurrence of the CI failure, unless it occurs only on this machine.  \
 \`fix-ci\` did not determine whether CI executes each command, such as one in an \`if\` \
-statement."
+statement.  The script does not set the variables that $writer_file, or a script that it \
+sources, exports, such as \`JAVA_HOME\` or \`ORG_GRADLE_PROJECT_useJdk21Compiler\`, so a \
+command can run on a different JDK than in CI.  Before you fix a failure, rerun the failing \
+command with the values that those variables have in CI."
       echo "$PROGRAM: this also runs the quick Gradle commands of $writer_file, which that script omits." >&2
     fi
     substitutions=$(jq -c --arg job "$job" --arg script "$script" --arg note "$note" \

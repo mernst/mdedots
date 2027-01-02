@@ -3668,6 +3668,58 @@ class LintDiffScriptTest(unittest.TestCase):
         self.assertEqual(9, status, output)
         self.assertIn("2 distinct scripts, 2 failed", output)
 
+    def quick_gradle_commands(self, script: str) -> list[str]:
+        """Return the commands that quick_gradle_commands prints.
+
+        Args:
+            script: the text of a shell script
+
+        Returns:
+            the lines that the function prints for `script`
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.sh"
+            path.write_text(script, encoding="utf-8")
+            program = (
+                function_definition("quick_gradle_commands") + '\nquick_gradle_commands "$1"\n'
+            )
+            return run_bash(program, path)
+
+    def test_quick_gradle_commands_of_wrappers(self) -> None:
+        """A command that runs Gradle via a wrapper is selected, as a run of `./gradlew`."""
+        script = r"""
+            gradle_retry() {
+              gradle_retry_with_delays "60 300 0" "$@"
+            }
+              gradle_retry spotlessCheck --warning-mode=all
+            gradle_retry javadoc --warning-mode=all || failures+=("gradlew javadoc")
+            gradle_retry_once buildSrc:javadoc
+            gradlew-retry assemble
+            "$PLUME_SCRIPTS"/gradlew-retry classes
+            "${PLUME_SCRIPTS}/gradlew-retry" testClasses
+            /tmp/$USER/plume-scripts/gradlew-retry compileJava
+            ./gradlew assemble
+            gradle_retry assemble
+            gradle_retry manual
+            gradle_retry 3 compileTestJava
+            gradle_retry compileTestJava || true
+            gradle compileTestJava
+            ci-gradlew-retry compileTestJava
+            echo gradle_retry compileTestJava
+            """
+        self.assertEqual(
+            [
+                "./gradlew spotlessCheck --warning-mode=all",
+                "./gradlew javadoc --warning-mode=all",
+                "./gradlew buildSrc:javadoc",
+                "./gradlew assemble",
+                "./gradlew classes",
+                "./gradlew testClasses",
+                "./gradlew compileJava",
+            ],
+            self.quick_gradle_commands(script),
+        )
+
     def test_quick_gradle_commands(self) -> None:
         """Only a whole command whose tasks are all quick is selected, and only once."""
         script = r"""
@@ -3688,20 +3740,14 @@ class LintDiffScriptTest(unittest.TestCase):
             ./gradlew classes \
               --info
             """
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "test.sh"
-            path.write_text(script, encoding="utf-8")
-            program = (
-                function_definition("quick_gradle_commands") + '\nquick_gradle_commands "$1"\n'
-            )
-            self.assertEqual(
-                [
-                    "./gradlew assemble",
-                    "./gradlew :framework:javadoc --console=plain",
-                    "./gradlew spotlessCheck",
-                ],
-                run_bash(program, path),
-            )
+        self.assertEqual(
+            [
+                "./gradlew assemble",
+                "./gradlew :framework:javadoc --console=plain",
+                "./gradlew spotlessCheck",
+            ],
+            self.quick_gradle_commands(script),
+        )
 
     def test_diagnostic_on_changed_line(self) -> None:
         """The script fails if `lint-diff.py` selects a diagnostic."""
