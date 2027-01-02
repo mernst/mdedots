@@ -104,6 +104,31 @@
 # Code to abort that merge, unless Claude Code has already resolved some of its conflicts,
 # and to merge the remote branch's head instead.
 #
+# A CI job can clone a companion of the pull request's branch:  the branch of the same name
+# in another repository of the same owner, such as branch "feature" of me/jdk for a pull
+# request from branch "feature" of me/checker-framework.  `git-clone-related`, from
+# https://github.com/plume-lib/git-scripts , does so.  If a companion lags behind its own
+# upstream repository, then a job can fail because the companion lacks a change that a test
+# in the pull request's base branch needs.  So, before this runs `git-pull-upstream` in the
+# working copy (described below), this runs `git-pull-upstream --nocompile --noformat` in
+# the working copy of each companion that the "cloned: " lines of `rerun-failed-ci` name,
+# which merges the companion's upstream repository into it and pushes the result.  Then the
+# CI run that a push to the pull request's branch starts uses the updated companion.  It
+# does not compile the companion, because the pull request's own steps, which this reruns,
+# use the companion, and because a companion such as a JDK can need a configuration that
+# this machine lacks.  It looks for the companion's working copy, which has the companion's
+# branch checked out, beside the working copy and beside the directory to which a symbolic
+# link such as ../jdk leads, under the names that `git-checkout-branch` and
+# `git-new-branch` use, such as jdk-fork-me-branch-feature.  This says so and leaves the
+# companion unchanged if there is no such working copy, if an AI agent is or might be working
+# in it, if the companion's pushed branch cannot be read, or if the working copy has a commit
+# that is not pushed, because `git-pull-upstream` would push that commit too.  This tells
+# Claude Code which companions it changed, which ones it could not update, and which ones are
+# now at a different commit than the one that a failed CI job cloned.  The pull request's own
+# repository is not a companion, even if a CI job cloned it.  This does none of this under the
+# conditions, listed below, for which it does not run `git-pull-upstream` because the pull
+# request is blocked or cannot be read or because `git-pull-upstream` is not on the PATH.
+#
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
 # case a change in the upstream repository fixes the failure.  If the pull request's
@@ -5549,6 +5574,169 @@ such as one that uses a JDK that this machine lacks, passed on the files of that
 the merge by \`git-pull-upstream\` did not fix a failure that is not transient.  The result \
 might not apply to a later commit, such as one in which \`fix-ci\` reformatted the code."
   fi
+}
+
+# Prints the GitHub slug of each companion of the pull request's branch that the "cloned: "
+# lines of $1, the output of `rerun-failed-ci`, name, such as "me/jdk", one per line and
+# each once.  Such a line is like "    cloned: plume-lib/plume-util at 31627429c, me/jdk
+# (branch feature)".  A cloned repository is a companion if its owner is the owner of $2,
+# the GitHub slug of the pull request's head repository, such as "me/checker-framework", and
+# it is not $2 itself.
+companion_slugs() {
+  sed -n 's/^    cloned: //p' <<< "$1" \
+    | sed 's/, /\n/g' \
+    | awk -v head="${2,,}" -v owner="${2%%/*}" '
+        index(tolower($1), tolower(owner) "/") == 1 && tolower($1) != head \
+          && !seen[tolower($1)]++ { print $1 }'
+}
+
+# Prints each abbreviated commit hash, such as "6ddee177d", at which a "cloned: " line of $1,
+# the output of `rerun-failed-ci`, says that a job cloned the repository whose GitHub slug is
+# $2, such as "me/jdk", one per line and each once.  Prints nothing if no such line gives a
+# commit, as in "    cloned: me/jdk (branch feature)".
+cloned_commits() {
+  sed -n 's/^    cloned: //p' <<< "$1" \
+    | sed 's/, /\n/g' \
+    | awk -v slug="${2,,}" 'tolower($1) == slug && $2 == "at" && !seen[$3]++ { print $3 }'
+}
+
+# Prints the GitHub slug, such as "me/jdk", of the repository to which `git push` pushes
+# branch $2 of the working copy in directory $1, in lower case.  Prints nothing if that
+# repository is not on GitHub.
+push_slug() {
+  local remote url
+  remote=$(git -C "$1" for-each-ref --format='%(push:remotename)' "refs/heads/$2")
+  # Not `git remote get-url`, which rewrites the URL as url.BASE.insteadOf says.
+  url=$(git -C "$1" config "remote.$remote.pushurl" \
+    || git -C "$1" config "remote.$remote.url") || return 0
+  sed -n -E 's#^(https://|ssh://git@|git@)github\.com[:/]([^/]+/[^/]+)$#\2#p' <<< "${url%.git}" \
+    | tr '[:upper:]' '[:lower:]'
+}
+
+# Prints the top-level directory of the working copy that has branch $2 of GitHub
+# repository $1, such as "me/jdk", checked out, and returns 0; or returns 1 if it finds
+# none.  It looks for a directory with one of the names that `git-checkout-branch` and
+# `git-new-branch` use, or with the repository's own name, beside $3, the top-level
+# directory of a working copy, and beside the directory to which a symbolic link there with
+# the repository's own name leads, such as ../jdk.
+companion_working_copy() {
+  local slug=$1 branch=$2 beside=${3%/*} owner=${1%%/*} name=${1#*/}
+  local parent candidate parents=("$beside")
+  if [ -L "$beside/$name" ]; then
+    parent=$(realpath "$beside/$name")
+    parents+=("${parent%/*}")
+  fi
+  for parent in "${parents[@]}"; do
+    for candidate in "$parent/$name-fork-$owner-branch-${branch//\//-}" \
+      "$parent/$name-branch-${branch//\//-}" "$parent/$name-fork-$owner" "$parent/$name"; do
+      if [ "$(git -C "$candidate" symbolic-ref -q HEAD 2> /dev/null)" = "refs/heads/$branch" ] \
+        && [ "$(push_slug "$candidate" "$branch")" = "${slug,,}" ]; then
+        (cd "$candidate" && git rev-parse --show-toplevel)
+        return
+      fi
+    done
+  done
+  return 1
+}
+
+# Text for Claude Code that says which companions of the pull request's branch
+# merge_companion_upstreams changed or could not update, and which ones are at a different
+# commit than the one that a failed CI job cloned, or the empty string if there are none.
+companion_context=""
+
+# Merges the upstream repository of each companion of the pull request's branch into it,
+# and sets companion_context, as the header comment of this file describes.
+merge_companion_upstreams() {
+  # blocked_context and rerun_output are set by the code that runs `rerun-failed-ci`.
+  if [ -n "$blocked_context" ] || ! command -v git-pull-upstream > /dev/null; then
+    return 0
+  fi
+  local head_slug branch toplevel slug directory remote before after output_file status agents_status
+  local commit cloned other_commits cloned_text
+  read -r head_slug branch < <(gh pr view --json headRefName,headRepository,headRepositoryOwner \
+    --jq '"\(.headRepositoryOwner.login)/\(.headRepository.name) \(.headRefName)"' 2> /dev/null)
+  if [ -z "$branch" ] || ! toplevel=$(git rev-parse --show-toplevel); then
+    return 0
+  fi
+  while IFS= read -r slug; do
+    if ! directory=$(companion_working_copy "$slug" "$branch" "$toplevel"); then
+      echo "$PROGRAM: found no working copy of branch $branch of $slug, which a failed CI job cloned, so this did not merge its upstream repository into it." >&2
+      continue
+    fi
+    if command -v is-agent-working > /dev/null; then
+      is-agent-working "$directory" > /dev/null
+      agents_status=$?
+      if [ "$agents_status" -eq 0 ] || [ "$agents_status" -eq 2 ]; then
+        echo "$PROGRAM: an AI agent is or might be working in $directory, so this did not run git-pull-upstream there." >&2
+        continue
+      fi
+    fi
+    remote=$(git -C "$directory" for-each-ref --format='%(push:remotename)' "refs/heads/$branch")
+    before=$(cd "$directory" && remote_branch_commit "$remote" "$branch")
+    if [ -z "$before" ]; then
+      echo "$PROGRAM: branch $branch in remote $remote of $directory could not be read, so this did not run git-pull-upstream there." >&2
+      continue
+    fi
+    # `git-pull-upstream` pushes every commit of the branch, even if there is nothing to merge.
+    # If `git rev-list` fails, then this does not know whether there is such a commit.
+    if ! commit=$(git -C "$directory" rev-list -n 1 HEAD --not --remotes="$remote") \
+      || [ -n "$commit" ]; then
+      echo "$PROGRAM: $directory has or might have commits that are not pushed to $slug, so this did not run git-pull-upstream there, which would push them." >&2
+      continue
+    fi
+    echo "$PROGRAM: running git-pull-upstream in $directory, because a failed CI job cloned branch $branch of $slug." >&2
+    output_file=$tmp_dir/git-pull-upstream-${slug//\//-}.out
+    (cd "$directory" && git-pull-upstream --nocompile --noformat) 2>&1 | tee "$output_file" >&2
+    status=${PIPESTATUS[0]}
+    after=$(cd "$directory" && remote_branch_commit "$remote" "$branch")
+    if [ "$status" -ne 0 ]; then
+      echo "$PROGRAM: git-pull-upstream failed in $directory (exit status $status)." >&2
+      companion_context+="
+
+Before you started, \`fix-ci\` ran \`git-pull-upstream --nocompile --noformat\` in $directory, \
+the working copy of branch $branch of $slug, which a failed CI job cloned, and it failed with \
+exit status $status.  The end of its output (at most 50 lines) was:
+
+$(tail -n 50 "$output_file")
+
+If \`git-pull-upstream\` left a merge unfinished in $directory, either in progress or \
+committed but not pushed, and the CI failure occurs because $slug lacks changes of its \
+upstream repository, then finish that merge and push it.  Otherwise, do not merge the \
+upstream repository's default branch into that branch."
+    elif [ -n "$after" ] && [ "$after" != "$before" ]; then
+      echo "$PROGRAM: branch $branch of $slug changed from ${before:0:12} to ${after:0:12}." >&2
+      companion_context+="
+
+Before you started, \`fix-ci\` merged the upstream repository of $slug into its branch \
+$branch, in $directory, and pushed the result, so that branch changed from commit \
+${before:0:12} to commit ${after:0:12}."
+    fi
+    if [ -z "$after" ]; then
+      continue
+    fi
+    # The commits other than $after that failed CI jobs cloned, separated by ", ".
+    other_commits=""
+    cloned=$(cloned_commits "$rerun_output" "$slug")
+    while IFS= read -r commit; do
+      if [ -n "$commit" ] && [[ $after != "$commit"* ]]; then
+        other_commits+="${other_commits:+, }$commit"
+      fi
+    done <<< "$cloned"
+    if [ -n "$other_commits" ]; then
+      cloned_text="A failed CI job cloned $slug at a different commit ($other_commits)"
+    elif [ -z "$cloned" ] && [ "$after" != "$before" ]; then
+      cloned_text="The CI logs do not show at which commit a failed CI job cloned $slug, but it \
+was probably ${before:0:12} or an earlier commit"
+    else
+      continue
+    fi
+    companion_context+="
+
+Branch $branch of $slug, whose working copy is $directory, is now at commit ${after:0:12}.  \
+$cloned_text.  A new CI run clones commit ${after:0:12}, which might fix the failure.  Test \
+each fix with that commit.  If that commit is the whole fix and no CI run has started since \
+the branch changed to it, rerun the failed jobs as described above."
+  done < <(companion_slugs "$rerun_output" "$head_slug")
 }
 
 # Runs `git-pull-upstream`, which merges the upstream repository's default branch into
@@ -13495,6 +13683,7 @@ $fix_push_output"
 }
 
 fast_forward_to_pr_branch
+merge_companion_upstreams
 pull_upstream
 stop_if_only_default_branch_failures
 update_coverage_goals_from_ci
@@ -13730,7 +13919,7 @@ tool under test use much more memory or time.  To tell which, rerun the \
 test while no other build runs on this machine (\`ps\` shows other builds).  If the \
 test then passes, ignore that failure.  If it fails again with the same warning, treat \
 the failure as one to fix.${rerun_context}${logs_context}${lint_diff_context}\
-${fast_forward_context}${diverged_commits_context}${pull_upstream_context}\
+${fast_forward_context}${diverged_commits_context}${companion_context}${pull_upstream_context}\
 ${rerun_steps_context}${failing_commit_context}\
 ${late_commits_context}\
 ${failed_hooks_context}${rewrap_context}${hook_change_context}${covgoals_push_context}${reformat_context}\

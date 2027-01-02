@@ -5347,6 +5347,222 @@ class UpstreamMergeTest(unittest.TestCase):
         self.assertIn("Some CI jobs did not run", output)
         self.assertNotIn("jdkTestVersion", output)
 
+    CLONED_LINE = "    cloned: org/other at 31627429c, me/lib at 6ddee177d\n"
+    """The line of `rerun-failed-ci` that names the companion that make_companion creates."""
+
+    def make_companion(self) -> None:
+        """Create a companion of the pull request's branch that lacks an upstream commit.
+
+        The pull request's branch is "feature" of me/repo, and CI cloned branch "feature" of me/lib.
+        """
+        self.prepend_to_program(
+            "gh",
+            """
+            if [[ "$*" == "pr view --json headRefName,headRepository,headRepositoryOwner "* ]]; then
+              echo "me/repo feature"
+              exit
+            fi
+            """,
+        )
+        self.lib_remote = self.directory / "lib-remote"
+        self.git("init", "-q", "--bare", "-b", "main", "lib-remote", cwd=self.directory)
+        # The companion is beside the directory to which the symbolic link ../lib leads.
+        libraries = self.directory / "libraries"
+        self.lib = libraries / "lib-fork-me-branch-feature"
+        (libraries / "lib").mkdir(parents=True)
+        (self.directory / "lib").symlink_to(libraries / "lib")
+        self.git("init", "-q", "-b", "main", str(self.lib), cwd=self.directory)
+        self.git(
+            "config", f"url.{self.lib_remote}.insteadOf", "git@github.com:me/lib.git", cwd=self.lib
+        )
+        self.git("remote", "add", "origin", "git@github.com:me/lib.git", cwd=self.lib)
+        for command in (
+            "commit -q --allow-empty -m Start",
+            "push -q -u origin main",
+            "checkout -q -b feature",
+            "commit -q --allow-empty -m Feature",
+            "push -q -u origin feature",
+            "checkout -q main",
+            "commit -q --allow-empty -m Upstream",
+            "push -q origin main",
+            "checkout -q feature",
+        ):
+            self.git(*command.split(), cwd=self.lib)
+
+    def run_with_companion(self, cloned_line: str = CLONED_LINE) -> str:
+        """Run fix-ci on a pull request whose job "build" failed.
+
+        Args:
+            cloned_line: the line of `rerun-failed-ci` that names the repositories that the job
+                cloned, or the empty string if the job cloned none
+
+        Returns:
+            everything that fix-ci prints
+        """
+        return self.run_fix_ci({}, {"d.py": "pretty"}, {}, "", self.BUILD_LINE + cloned_line)
+
+    def lib_has_upstream(self) -> bool:
+        """Test whether the companion's pushed branch contains the upstream commit.
+
+        Returns:
+            True if the branch contains the commit
+        """
+        return "Upstream" in self.git("log", "--format=%s", "feature", cwd=self.lib_remote)
+
+    def test_companion_merged(self) -> None:
+        """The upstream commits are pushed to the companion, and Claude Code learns of it."""
+        self.make_companion()
+        output = self.run_with_companion()
+        self.assertTrue(self.lib_has_upstream(), output)
+        self.assertIn(f"running git-pull-upstream in {self.lib}", output)
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertIn("merged the upstream repository of me/lib into its branch feature", prompt)
+        self.assertNotIn("org/other", output[output.index("running git-pull-upstream") :][:300])
+
+    def test_companion_merged_commits(self) -> None:
+        """Claude Code learns which commit CI cloned, or that the logs do not show it."""
+        for cloned_line, message in (
+            (self.CLONED_LINE, "cloned me/lib at a different commit (6ddee177d)."),
+            ("    cloned: me/lib (branch feature)\n", "do not show at which commit"),
+        ):
+            with self.subTest(cloned_line):
+                self.doCleanups()
+                self.setUp()
+                self.make_companion()
+                output = self.run_with_companion(cloned_line)
+                self.assertIn(message, output[output.index("CLAUDE RUNS") :])
+
+    def test_companion_up_to_date(self) -> None:
+        """An up-to-date companion is mentioned only if CI cloned another commit."""
+        for ci_cloned_head in (True, False):
+            with self.subTest(ci_cloned_head=ci_cloned_head):
+                self.doCleanups()
+                self.setUp()
+                self.make_companion()
+                old = self.git("rev-parse", "HEAD", cwd=self.lib).strip()[:9]
+                self.git("merge", "-q", "--no-edit", "main", cwd=self.lib)
+                self.git("push", "-q", "origin", "feature", cwd=self.lib)
+                head = self.git("rev-parse", "HEAD", cwd=self.lib).strip()
+                cloned = head[:9] if ci_cloned_head else old
+                output = self.run_with_companion(f"    cloned: me/lib at {cloned}\n")
+                self.assertIn(f"running git-pull-upstream in {self.lib}", output)
+                self.assertNotIn("merged the upstream repository of me/lib", output)
+                prompt = output[output.index("CLAUDE RUNS") :]
+                if ci_cloned_head:
+                    self.assertNotIn("Branch feature of me/lib", prompt)
+                else:
+                    self.assertIn(f"is now at commit {head[:12]}", prompt)
+                    self.assertIn(f"cloned me/lib at a different commit ({old}).", prompt)
+
+    def test_companion_unpushed_commit(self) -> None:
+        """A companion is unchanged if its working copy has a commit that is not pushed."""
+        self.make_companion()
+        self.git("commit", "-q", "--allow-empty", "-m", "Unfinished", cwd=self.lib)
+        output = self.run_with_companion()
+        self.assertIn(f"{self.lib} has or might have commits that are not pushed", output)
+        self.assertNotIn(f"running git-pull-upstream in {self.lib}", output)
+        self.assertNotIn(
+            "Unfinished", self.git("log", "--format=%s", "feature", cwd=self.lib_remote)
+        )
+
+    def test_companion_unreadable_remote(self) -> None:
+        """A companion is unchanged if its pushed branch cannot be read."""
+        self.make_companion()
+        self.git("branch", "-q", "-D", "feature", cwd=self.lib_remote)
+        output = self.run_with_companion()
+        self.assertIn(f"branch feature in remote origin of {self.lib} could not be read", output)
+        self.assertNotIn(f"running git-pull-upstream in {self.lib}", output)
+
+    def test_companion_failed(self) -> None:
+        """Claude Code sees the output of a merge that failed."""
+        self.make_companion()
+        self.prepend_to_program(
+            "git-pull-upstream",
+            """
+            if [[ $PWD == */lib-fork-me-branch-feature ]]; then
+              echo "CONFLICT in lib"
+              exit 3
+            fi
+            """,
+        )
+        output = self.run_with_companion()
+        prompt = output[output.index("CLAUDE RUNS") :]
+        self.assertIn("failed with exit status 3", prompt)
+        self.assertIn("CONFLICT in lib", prompt)
+        self.assertIn(f"left a merge unfinished in {self.lib}", prompt)
+        self.assertIn("Otherwise, do not merge", prompt)
+        self.assertFalse(self.lib_has_upstream(), output)
+
+    def test_companion_not_merged(self) -> None:
+        """A companion is unchanged if CI did not clone it or if no suitable directory exists."""
+        cases = [
+            ("the job cloned no companion", "", None, ""),
+            (
+                "another branch is checked out",
+                self.CLONED_LINE,
+                ["checkout", "-q", "main"],
+                "found no working copy of branch feature of me/lib",
+            ),
+            (
+                "the directory pushes to another repository",
+                self.CLONED_LINE,
+                ["config", "remote.origin.pushurl", "git@github.com:other/lib.git"],
+                "found no working copy of branch feature of me/lib",
+            ),
+        ]
+        for description, cloned_line, command, message in cases:
+            with self.subTest(description):
+                self.doCleanups()
+                self.setUp()
+                self.make_companion()
+                if command is not None:
+                    self.git(*command, cwd=self.lib)
+                output = self.run_with_companion(cloned_line)
+                self.assertIn(message, output)
+                self.assertNotIn(f"running git-pull-upstream in {self.lib}", output)
+                self.assertFalse(self.lib_has_upstream(), output)
+
+    def test_companion_agent_working(self) -> None:
+        """A companion is unchanged if an AI agent is working in its working copy."""
+        self.make_companion()
+        agent = self.programs / "is-agent-working"
+        agent.write_text(
+            '#!/bin/sh\ncase "$1" in */lib-fork-me-*) exit 0 ;; *) exit 1 ;; esac\n',
+            encoding="utf-8",
+        )
+        agent.chmod(0o755)
+        output = self.run_with_companion()
+        self.assertIn(f"an AI agent is or might be working in {self.lib}", output)
+        self.assertFalse(self.lib_has_upstream(), output)
+
+
+class CompanionSlugsTest(unittest.TestCase):
+    """Tests of companion_slugs."""
+
+    def test_slugs(self) -> None:
+        """Only the other repositories of the pull request's owner are companions, each once."""
+        program = function_definition("companion_slugs") + 'companion_slugs "$1" me/repo'
+        report = (
+            "  build: not transient\n"
+            "    cloned: org/other at 31627429c, Me/jdk at 6ddee177d, me/lib (branch b)\n"
+            "    Me/jdk at 6ddee177d lacks 2 commits of typetools/jdk's default branch, master\n"
+            "  test: not transient\n"
+            "    cloned: mernst/jdk at 31627429c, me/JDK at 6ddee177d, Me/Repo at 123456789\n"
+        )
+        self.assertEqual(run_bash(program, report), ["Me/jdk", "me/lib"])
+        self.assertEqual(run_bash(program, "  build: not transient\n"), [])
+
+    def test_cloned_commits(self) -> None:
+        """cloned_commits prints each commit of only the named repository, each once."""
+        program = function_definition("cloned_commits") + 'cloned_commits "$1" me/jdk'
+        report = (
+            "    cloned: org/jdk at 31627429c, Me/jdk at 6ddee177d\n"
+            "    cloned: me/jdk at 6ddee177d, me/lib at 123456789\n"
+            "    cloned: me/jdk at abcdef012\n"
+        )
+        self.assertEqual(run_bash(program, report), ["6ddee177d", "abcdef012"])
+        self.assertEqual(run_bash(program, "    cloned: me/jdk (branch feature)\n"), [])
+
 
 class CommaSeparatedTest(unittest.TestCase):
     """Tests of comma_separated."""
