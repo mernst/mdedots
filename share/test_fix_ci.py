@@ -5633,6 +5633,17 @@ class SiblingsWorktreeTest(unittest.TestCase):
             r"`/.*/fix-ci-siblings-\w+/lib` is a temporary worktree of /.*/lib-fork-me at commit",
         )
         self.assertNotIn("in the top-level directory of the working copy", output)
+        self.assertIn("lacked whatever an earlier, successful step", output)
+
+    def test_untracked_file(self) -> None:
+        """The script does not use an untracked file of the companion's working copy."""
+        same_directory = 'rm -r "$tmp_dir/lib"; ln -s "$tmp_dir/lib-fork-me" "$tmp_dir/lib"\n'
+        status, output = self.rerun(
+            setup=same_directory + 'touch "$tmp_dir/lib-fork-me/extra"',
+            scripts=("test -e ../lib/extra",),
+        )
+        self.assertEqual(status, 9, output)
+        self.assertRegex(output, r"`/.*/fix-ci-siblings-\w+/lib` is a temporary worktree of")
 
     def test_pushed_commit(self) -> None:
         """The script uses the companion's pushed commit, not the files of its working copy."""
@@ -10386,6 +10397,7 @@ class FailingCommitContextTest(unittest.TestCase):
             find_failing_commit_seconds=60
             max_failed_test_scripts=3
             test_worktree=""
+            siblings_directory=""
             failing_commit_context=""
             test_script_properties=()
             declare -A rerun_failure_properties=()
@@ -10458,6 +10470,28 @@ class FailingCommitContextTest(unittest.TestCase):
                 for i, commit in enumerate(hashes):
                     if i != bad:
                         self.assertNotIn(f"{commit} commit {i}", text)
+
+    def test_siblings_directory(self):
+        """A test script runs beside what CI clones, if the failed steps did."""
+        test_script = '#!/bin/sh\n[ "$(cat ../lib/version)" = old ] || [ "$(cat state)" = good ]\n'
+        self.git("checkout", "-q", "main")
+        self.commit("test", {"tests/test-a.sh": test_script})
+        self.git("checkout", "-q", "-B", "feature", "main")
+        bad = self.commit("break", {"state": "bad\n"})
+        siblings_directory = self.directory / "fix-ci-siblings-1"
+        for parent, version in ((self.directory, "old"), (siblings_directory, "new")):
+            (parent / "lib").mkdir(parents=True)
+            (parent / "lib" / "version").write_text(version, encoding="utf-8")
+        result = self.run_functions(
+            f"""
+            siblings_directory={siblings_directory}
+            set_failing_commit_context "$1"
+            printf "%s" "$failing_commit_context"
+            """,
+            "FAILED: test-a.sh\n",
+        )
+        self.assertIn(f"`tests/test-a.sh` fails at commit {bad} break\n", result.stdout)
+        self.assertEqual([file.name for file in siblings_directory.iterdir()], ["lib"])
 
     def test_gradle_properties(self):
         """A test script runs with the Gradle properties of the step that reported its failure."""

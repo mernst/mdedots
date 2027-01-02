@@ -133,21 +133,25 @@
 # `git-clone-related` clones in CI but leaves on its current branch if it exists, as it does
 # on this machine.  If that directory does not hold what CI clones, then a rerun in the
 # working copy can hide a CI failure or show one that CI does not have.  So, unless each
-# companion's sibling directory is a working copy of the companion that is at the head commit
-# of the companion's pushed branch and has no uncommitted changes, this reruns the failed
-# steps (described below) in a temporary worktree at HEAD, in a temporary directory beside
-# the working copy.  That directory also contains, under the name of each companion's
-# repository, such as "jdk", the head commit of the companion's pushed branch:  a temporary
-# worktree of the companion's working copy, or a clone if this found no working copy.  So a
-# script neither uses nor changes the files of the companion's working copy, in which a person
-# or an AI agent might be working.  As in CI, a script that needs another sibling directory
-# clones it there.  If a script changes the temporary worktree of the pull request, this
-# restores the worktree to HEAD before it runs the next script.  This still reruns in the
-# working copy the hooks of prek or pre-commit, the Gradle formatting tasks, and each script
-# for which it substitutes the command that writes the diagnostics that `ci-lint-diff` reads.
-# It reruns every script in the working copy if the repository has submodules, which a
-# worktree would lack, or if it cannot make one of the worktrees or clones.  It removes the
-# temporary directory when it exits.
+# companion's sibling directory is a working copy of the companion that is at the head
+# commit of the companion's pushed branch and has no uncommitted changes and no untracked
+# files (other than ignored files), this reruns the failed steps (described below) in a
+# temporary worktree at HEAD, in a temporary directory beside the working copy.  That
+# directory also contains, under the name of each companion's repository, such as "jdk", the
+# head commit of the companion's pushed branch:  a temporary worktree of the companion's
+# working copy, or a clone if this found no working copy.  So a script neither uses nor
+# changes the files of the companion's working copy, in which a person or an AI agent might
+# be working.  The temporary directory contains no other repository, not even one that an
+# earlier step of the CI job cloned, so a script that needs another sibling directory fails
+# there unless the script clones it.  The temporary worktree has no build output before the
+# first rerun.  This tells Claude Code about both of these differences from CI.  If a script
+# changes the temporary worktree of the pull request, this restores the worktree to HEAD
+# before it runs the next script.  This still reruns in the working copy the hooks of prek
+# or pre-commit, the Gradle formatting tasks, and each script for which it substitutes the
+# command that writes the diagnostics that `ci-lint-diff` reads.  It reruns every script in
+# the working copy if the repository has submodules, which a worktree would lack, or if it
+# cannot make one of the worktrees or clones.  It removes the temporary directory when it
+# exits.
 #
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
@@ -511,20 +515,21 @@
 # For each such test script that the pull request's base branch also has, this runs the
 # script by itself, in the environment of the rerun of the failed step that reported the
 # failure, including its Gradle properties, in a temporary linked worktree beside the
-# working copy, at HEAD and then at the head of the base branch.  If it fails at HEAD but not on the base branch, this runs it at the commit at
-# which the pull request starts and then does a binary search among the pull request's
-# own commits, including its merge commits, for a commit at which the script fails but
-# at whose first parent it does not.  This tells Claude Code which commit that is, or
+# working copy (or in the temporary directory that contains the head commit of each
+# companion's pushed branch, if this reran the failed steps there), at HEAD and then at the
+# head of the base branch.  If it fails at HEAD but not on the base branch, this runs it at
+# the commit at which the pull request starts and then does a binary search among the pull
+# request's own commits, including its merge commits, for a commit at which the script fails
+# but at whose first parent it does not.  This tells Claude Code which commit that is, or
 # that the script also fails on the base branch, or that it succeeds at HEAD when run by
-# itself.  This runs at most 3 test scripts, each for at most 10 minutes at each commit,
-# and once 30 minutes have passed, it starts no other test script and continues no
-# search among the pull request's commits.  It does not run a script at a commit where
-# the script contains a command, such as `sudo` or `git push`, for which this refuses to
-# rerun a failed step.  It does none of this if `timeout` is not on the PATH, if a
-# rebase is in progress, or if the head of the base branch cannot be read.  If a script
-# changes the working copy, HEAD, the branch that HEAD names, or the repository's
-# configuration file, this leaves the change in place and exits with a failure status,
-# without running Claude Code.
+# itself.  This runs at most 3 test scripts, each for at most 10 minutes at each commit, and
+# once 30 minutes have passed, it starts no other test script and continues no search among
+# the pull request's commits.  It does not run a script at a commit where the script
+# contains a command, such as `sudo` or `git push`, for which this refuses to rerun a failed
+# step.  It does none of this if `timeout` is not on the PATH, if a rebase is in progress,
+# or if the head of the base branch cannot be read.  If a script changes the working copy,
+# HEAD, the branch that HEAD names, or the repository's configuration file, this leaves the
+# change in place and exits with a failure status, without running Claude Code.
 #
 # Running the failed hooks:  If `rerun-failed-ci` reports that hooks of prek or
 # pre-commit failed in a job that a rerun does not fix (with a line that contains
@@ -1476,7 +1481,8 @@ reformat_branch=""
 lint_worktree=""
 
 # The directory of the temporary linked worktree in which set_failing_commit_context runs
-# test scripts, such as /home/me/src/fix-ci-test-AbC123, or the empty string if there is
+# test scripts, such as /home/me/src/fix-ci-test-AbC123 or
+# /home/me/src/fix-ci-siblings-AbC123/fix-ci-test-AbC123, or the empty string if there is
 # none.  The directory exists as soon as this is set, but it becomes a worktree only when
 # `git worktree add` succeeds.  The EXIT trap removes it.
 test_worktree=""
@@ -5755,7 +5761,7 @@ make_siblings_worktree() {
       fi
       if [ "$(realpath -m "${toplevel%/*}/${slug#*/}")" != "$(realpath -m "$directory")" ] \
         || [ "$(git -C "$directory" rev-parse HEAD)" != "$commit" ] \
-        || [ -n "$(git -C "$directory" status --porcelain --untracked-files=no)" ]; then
+        || [ -n "$(git -C "$directory" status --porcelain)" ]; then
         differs=true
       fi
     fi
@@ -5796,10 +5802,13 @@ formatting check or that reads diagnostics, in $siblings_worktree, a temporary w
 because CI clones a branch with the same name as the pull request's branch beside the \
 repository:  $checkouts.  The directory of the same name beside the working copy might not \
 be what CI clones, so a command that uses it can have a different result in the working copy \
-than in CI.  None of these temporary directories follows your commits or shows your \
-uncommitted changes; to test a commit in one of them, run \`git -C DIRECTORY checkout \
---detach COMMIT\`.  \`fix-ci\` removes them after you finish, so edit the working copies \
-instead."
+than in CI.  \`fix-ci\` ran only the failed steps there, so these temporary directories \
+lacked whatever an earlier, successful step of the CI job made, such as build output or a \
+clone of another repository beside the worktree.  If a script failed only for lack of such a \
+file or directory, that failure tells nothing about the CI failure.  None of these temporary \
+directories follows your commits or shows your uncommitted changes; to test a commit in one \
+of them, run \`git -C DIRECTORY checkout --detach COMMIT\`.  \`fix-ci\` removes them after \
+you finish, so edit the working copies instead."
 }
 
 # Restores $siblings_worktree to commit $1, if it exists and a script changed it:  checks out
@@ -10583,8 +10592,10 @@ set_failing_commit_context() {
   fi
   toplevel=$(git rev-parse --show-toplevel) || return 0
   # The directory is beside the working copy, and its name does not start with ".", for the
-  # reasons that run_lint_diff_writers gives.
-  if ! test_worktree=$(mktemp -d "${toplevel%/*}/fix-ci-test-XXXXXX"); then
+  # reasons that run_lint_diff_writers gives.  But if $siblings_directory exists, the
+  # directory is in it, so that a test script uses the same sibling directories as the rerun
+  # of the failed steps did.
+  if ! test_worktree=$(mktemp -d "${siblings_directory:-${toplevel%/*}}/fix-ci-test-XXXXXX"); then
     test_worktree=""
     echo "$PROGRAM: could not make a temporary directory, so this does not look for the commit that makes a test fail." >&2
     return 0
