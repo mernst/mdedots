@@ -3311,7 +3311,10 @@ class NarrowedGradleCommandTest(unittest.TestCase):
             dependencies { implementation files("old.jar") }
             def checkerArgs = [
               plain: [],
-              conservative: ["-AuseConservativeDefaultsForUncheckedCode=source"],
+              source: ["-AuseConservativeDefaultsForUncheckedCode=source"],
+              both: ["-AuseConservativeDefaultsForUncheckedCode=source,bytecode"],
+              // A GString, which is not equal to any String.
+              gstring: ["-AuseConservativeDefaultsForUncheckedCode=${"source"}"],
             ]
             checkerArgs.each { name, args ->
               tasks.register(name, JavaCompile) {
@@ -3325,7 +3328,8 @@ class NarrowedGradleCommandTest(unittest.TestCase):
               doLast {
                 checkerArgs.keySet().each {
                   def task = tasks.getByName(it)
-                  println "$it: ${task.source.files*.name.sort()} ${task.classpath.files*.name}"
+                  println "$it: ${task.source.files*.name.sort()} ${task.classpath.files*.name}" +
+                    " incremental=${task.options.incremental}"
                 }
               }
             }
@@ -3358,8 +3362,12 @@ class NarrowedGradleCommandTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # The project's output is two directories, each named "main":  the class files and the
         # resources.
-        self.assertIn("plain: [A.java] [main, main, old.jar]\n", result.stdout)
-        self.assertIn("conservative: [A.java, B.java] [old.jar]\n", result.stdout)
+        self.assertIn("plain: [A.java] [main, main, old.jar] incremental=false\n", result.stdout)
+        for name in ("source", "both", "gstring"):
+            with self.subTest(name=name):
+                self.assertIn(
+                    f"{name}: [A.java, B.java] [old.jar] incremental=true\n", result.stdout
+                )
 
     def test_no_faster_version(self):
         """narrowed_gradle_command writes no script if it prints no command."""
