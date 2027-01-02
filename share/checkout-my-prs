@@ -1,0 +1,222 @@
+#!/bin/sh
+
+# Usage: checkout-my-prs [--dry-run] [-C DIR]
+# Create a working copy directory for each open pull request that you authored
+# or that is assigned to you, if the pull request has no working copy directory
+# yet.  "You" are the user that `gh` is logged in as.
+#
+# Run it in the directory that holds the working copy directories, which is
+# where `pr-status` runs, or pass that directory with "-C".  The script examines
+# the pull requests of each repository that `pr-status` reports on in that
+# directory, which `pr-status --print-config` lists.
+#
+# For each pull request that lacks a working copy directory, the script runs
+# `git-checkout-branch OWNER:BRANCH` in the repository's clone that
+# `pr-status --print-config` names.  `git-checkout-branch` creates the working
+# copy directory, and also the clone of OWNER's fork, if it does not exist.
+# `git-checkout-branch` first pulls in the clone that OWNER selects; for each
+# later branch of the same OWNER and repository, the script passes `--no-pull`,
+# because the first pull fetched that branch too.
+# A failure for one repository or branch does not stop the others.  If any
+# branch got a working copy, the script runs
+# `pr-status --previous-arguments --no-change-report`, so that the PR status
+# documents include the new working copies.
+#
+# The script skips, with a message, a pull request whose head repository has
+# been deleted, because no working copy of its branch can be made.
+#
+# OWNER's fork can have a different name than the upstream repository, as
+# cpovirk/typetoolsjdk is a fork of typetools/jdk.  `git-checkout-branch` cannot
+# clone such a fork, because it assumes that the names are the same.  If there is
+# no clone of the fork, such as jdk-fork-cpovirk, then the script skips the pull
+# request, with a message that says which clone to make by hand.
+#
+# The script exits with status 1 if it could not list the pull requests of a
+# repository, if it skipped a pull request whose fork you must clone by hand, or
+# if any branch or the run of `pr-status` failed.
+#
+# With --dry-run, the script prints the `git-checkout-branch` commands that it
+# would run, but does not run them, and it does not regenerate the documents.
+#
+# See also `checkout-conflicting-prs`, which creates only the working copies
+# that are needed to resolve merge conflicts, no matter whose they are.
+
+set -e
+
+SCRIPT_NAME=$(basename "$0")
+
+dry_run=false
+directory=.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run)
+      dry_run=true
+      shift
+      ;;
+    -C)
+      if [ $# -lt 2 ]; then
+        echo "${SCRIPT_NAME}: -C requires a directory" >&2
+        exit 2
+      fi
+      directory="$2"
+      shift 2
+      ;;
+    *)
+      echo "Usage: ${SCRIPT_NAME} [--dry-run] [-C DIR]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+cd "${directory}"
+
+tab=$(printf '\t')
+
+# Print the GitHub slug and the current branch of each working copy directory in
+# the current directory, one per line, separated by a tab, as in
+# "mernst/daikon<tab>fix-typo".  The slug is that of the remote "origin", in
+# lowercase.  Omit a directory that is not a working copy or has a detached HEAD.
+working_copies() {
+  for dir in */; do
+    url=$(git -C "${dir}" remote get-url origin 2> /dev/null) || continue
+    current=$(git -C "${dir}" branch --show-current 2> /dev/null) || continue
+    if [ -n "${current}" ]; then
+      slug=$(printf '%s\n' "${url}" \
+        | sed -E 's|^.*github\.com[:/]+||; s|/+$||; s|\.git$||' | tr '[:upper:]' '[:lower:]')
+      printf '%s\t%s\n' "${slug}" "${current}"
+    fi
+  done
+}
+
+# A jq program whose input is the JSON that `gh pr list` prints for the
+# repository $gh, such as "codespecs/daikon".  For each pull request that $me
+# authored or is assigned to and that has no working copy in $copies, which is
+# the output of `working_copies`, it prints these fields, separated by tabs:
+#  * the pull request's number
+#  * the owner of its head repository, or "-" if that repository has been deleted
+#  * the GitHub slug of its head repository, such as "cpovirk/typetoolsjdk", if
+#    that repository's name differs from the name of $gh, or "-" if not
+#  * its head branch
+#
+# As in `pr-status`, the working copy's origin can be the pull request's head
+# repository or the upstream repository.  A branch of the upstream repository
+# that has the same name as the pull request's base branch, such as "master", is
+# not the pull request's branch.
+#
+# If several pull requests have the same head branch, it prints only one.
+# shellcheck disable=SC2016 # jq, not the shell, expands the variables.
+missing_prs='
+  ($gh | ascii_downcase) as $upstream
+  | ($upstream | split("/")[1]) as $name
+  | ($copies | split("\n")) as $copies
+  | map(select(.author.login == $me or any(.assignees[]; .login == $me))
+      | {number, branch: .headRefName, base: .baseRefName,
+         owner: (.headRepositoryOwner.login // "" | ascii_downcase),
+         name: (.headRepository.name // $name | ascii_downcase)}
+      | select(
+          ([.owner + "/" + .name] + (if .branch == .base then [] else [$upstream] end)) as $slugs
+          | .branch as $branch
+          | any($slugs[]; . + "\t" + $branch | IN($copies[])) | not))
+  | unique_by([.owner, .branch])
+  | sort_by(.number)[]
+  | [.number,
+     (if .owner == "" then "-" else .owner end),
+     (if .name == $name then "-" else .owner + "/" + .name end),
+     .branch]
+  | @tsv'
+
+me=$(gh api user --jq .login)
+config=$(pr-status --print-config)
+repos=$(printf '%s\n' "${config}" | jq -r '.order[] as $key | .repos[$key] | [.gh, .clone] | @tsv')
+copies=$(working_copies)
+
+status=0
+# The missing branches, one per line:  a clone and OWNER:BRANCH, separated by a
+# tab, as in "/home/me/daikon<tab>mernst:fix-typo".
+branches=""
+# Read from a here-document rather than a pipe, so that the loop runs in this
+# shell and its assignments to "branches" and "status" persist.
+while IFS="${tab}" read -r gh clone; do
+  if [ -z "${gh}" ]; then
+    continue
+  fi
+  if ! prs=$(gh pr list -R "${gh}" --state open --limit 1000 \
+    --json number,author,assignees,headRefName,baseRefName,headRepository,headRepositoryOwner \
+    < /dev/null); then
+    echo "${SCRIPT_NAME}: cannot list the pull requests of ${gh}" >&2
+    status=1
+    continue
+  fi
+  missing=$(printf '%s\n' "${prs}" \
+    | jq -r --arg gh "${gh}" --arg me "${me}" --arg copies "${copies}" "${missing_prs}")
+  while IFS="${tab}" read -r number owner renamed_fork branch; do
+    if [ -z "${number}" ]; then
+      continue
+    fi
+    if [ "${owner}" = "-" ]; then
+      echo "${SCRIPT_NAME}: skipping ${gh}#${number}, whose head repository has been deleted" >&2
+      continue
+    fi
+    fork_clone="${gh#*/}-fork-${owner}"
+    if [ "${renamed_fork}" != "-" ] && [ ! -d "${fork_clone}" ]; then
+      echo "${SCRIPT_NAME}: skipping ${gh}#${number}; first clone its head repository, ${renamed_fork}, into $(pwd)/${fork_clone}" >&2
+      status=1
+      continue
+    fi
+    branches="${branches}${clone}${tab}${owner}:${branch}
+"
+  done << EOF
+${missing}
+EOF
+done << EOF
+${repos}
+EOF
+
+if [ -z "${branches}" ]; then
+  if [ "${status}" -eq 0 ]; then
+    echo "No pull request of ${me} needs a new working copy."
+  fi
+  exit "${status}"
+fi
+
+failed=""
+checked_out=false
+# The clones and owners for which `git-checkout-branch` has pulled, each
+# surrounded by tabs, as in "<tab>/home/me/daikon<tab>mernst<tab>".
+pulled=""
+while IFS="${tab}" read -r clone branch; do
+  key="${tab}${clone}${tab}${branch%%:*}${tab}"
+  case "${pulled}" in
+    *"${key}"*) set -- --no-pull "${branch}" ;;
+    *)
+      set -- "${branch}"
+      pulled="${pulled}${key}"
+      ;;
+  esac
+  echo "cd ${clone} && git-checkout-branch $*"
+  if [ "${dry_run}" = true ]; then
+    continue
+  fi
+  # Redirect the input, so that `git-checkout-branch` cannot consume the rest
+  # of the branches.
+  if (cd "${clone}" && git-checkout-branch "$@" < /dev/null); then
+    checked_out=true
+  else
+    echo "${SCRIPT_NAME}: git-checkout-branch ${branch} failed in ${clone}" >&2
+    failed="${failed} ${branch}"
+  fi
+done << EOF
+${branches%?}
+EOF
+
+if [ "${checked_out}" = true ] && ! pr-status --previous-arguments --no-change-report; then
+  echo "${SCRIPT_NAME}: pr-status --previous-arguments --no-change-report failed in $(pwd), after the checkouts" >&2
+  status=1
+fi
+
+if [ -n "${failed}" ]; then
+  echo "${SCRIPT_NAME}: failed for:${failed}" >&2
+  status=1
+fi
+
+exit "${status}"
