@@ -1069,10 +1069,12 @@
 # that fetches BASE from the pull request's base repository.  If this cannot read BASE,
 # it tells Claude Code to fetch the pull request's base branch from that repository with
 # `git fetch URL BRANCH` and to diff with `git diff --merge-base FETCH_HEAD`.  It tells
-# Claude Code not to run the command while another build runs in any directory.  In the
-# same directory, the two builds can write the same outputs, as `./gradlew compileJava
-# -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.  In another
-# directory, the load of one build can make a test of the other build time out.
+# Claude Code not to run the command while another build runs in the same directory,
+# because the two builds can write the same outputs, as `./gradlew compileJava
+# -PcfNullness` rewrites the compiled classes that `./gradlew test` uses.  It permits
+# Claude Code to run the command, under `build-slot`, while a build runs in another
+# directory, except while Claude Code itself runs tests there, because the load of the
+# command can make a test time out.
 #
 # So that Claude Code learns the diagnostics on changed lines without running the
 # command that writes FILE, this runs that command on HEAD before it runs Claude Code.
@@ -4055,11 +4057,13 @@ https://github.com/plume-lib/plume-scripts , which prints only the diagnostics o
 changed lines.  If the command runs a Gradle task for every subproject, as \
 \`./gradlew checkNullness\` does, run it only for the subproject that holds the source \
 file of each reported error, as in \`./gradlew :framework:checkNullness\`, which takes \
-less time.  Do not run the command while another build runs in any directory, such as a \
-Gradle task that reproduces another failure.  In the same directory, the command can \
-write the same build outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the \
-compiled classes that \`./gradlew test\` uses, and then either build can fail.  In \
-another directory, the load of the command can make a test of the other build time out."
+less time.  Do not run the command while another build runs in the same directory, such \
+as a Gradle task that reproduces another failure.  The command can write the same build \
+outputs, as \`./gradlew compileJava -PcfNullness\` rewrites the compiled classes that \
+\`./gradlew test\` uses, and then either build can fail.  You can run the command while a \
+build runs in another directory, if you run the command as \`build-slot COMMAND\`.  But \
+do not run the command while you are running tests in another directory, because its load \
+can make a test time out."
   if [ "$base_status" -eq 0 ]; then
     run_lint_diff_writers "$pr_base_oid"
   else
