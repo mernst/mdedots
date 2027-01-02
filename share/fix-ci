@@ -129,6 +129,30 @@
 # conditions, listed below, for which it does not run `git-pull-upstream` because the pull
 # request is blocked or cannot be read or because `git-pull-upstream` is not on the PATH.
 #
+# A script can use a sibling directory of the working copy, such as ../jdk, which
+# `git-clone-related` clones in CI but leaves on its current branch if it exists, as it does
+# on this machine.  If that directory does not hold what CI clones, then a rerun in the
+# working copy can hide a CI failure or show one that CI does not have.  So, unless each
+# companion's sibling directory is a working copy of the companion that is at the head
+# commit of the companion's pushed branch and has no uncommitted changes and no untracked
+# files (other than ignored files), this reruns the failed steps (described below) in a
+# temporary worktree at HEAD, in a temporary directory beside the working copy.  That
+# directory also contains, under the name of each companion's repository, such as "jdk", the
+# head commit of the companion's pushed branch:  a temporary worktree of the companion's
+# working copy, or a clone if this found no working copy.  So a script neither uses nor
+# changes the files of the companion's working copy, in which a person or an AI agent might
+# be working.  The temporary directory contains no other repository, not even one that an
+# earlier step of the CI job cloned, so a script that needs another sibling directory fails
+# there unless the script clones it.  The temporary worktree has no build output before the
+# first rerun.  This tells Claude Code about both of these differences from CI.  If a script
+# changes the temporary worktree of the pull request, this restores the worktree to HEAD
+# before it runs the next script.  This still reruns in the working copy the hooks of prek
+# or pre-commit, the Gradle formatting tasks, and each script for which it substitutes the
+# command that writes the diagnostics that `ci-lint-diff` reads.  It reruns every script in
+# the working copy if the repository has submodules, which a worktree would lack, or if it
+# cannot make one of the worktrees or clones.  It removes the temporary directory when it
+# exits.
+#
 # Before it runs Claude Code, this runs `git-pull-upstream`, which merges the upstream
 # repository's default branch into the current branch, builds, and pushes the result, in
 # case a change in the upstream repository fixes the failure.  If the pull request's
@@ -499,20 +523,21 @@
 # For each such test script that the pull request's base branch also has, this runs the
 # script by itself, in the environment of the rerun of the failed step that reported the
 # failure, including its Gradle properties, in a temporary linked worktree beside the
-# working copy, at HEAD and then at the head of the base branch.  If it fails at HEAD but not on the base branch, this runs it at the commit at
-# which the pull request starts and then does a binary search among the pull request's
-# own commits, including its merge commits, for a commit at which the script fails but
-# at whose first parent it does not.  This tells Claude Code which commit that is, or
+# working copy (or in the temporary directory that contains the head commit of each
+# companion's pushed branch, if this reran the failed steps there), at HEAD and then at the
+# head of the base branch.  If it fails at HEAD but not on the base branch, this runs it at
+# the commit at which the pull request starts and then does a binary search among the pull
+# request's own commits, including its merge commits, for a commit at which the script fails
+# but at whose first parent it does not.  This tells Claude Code which commit that is, or
 # that the script also fails on the base branch, or that it succeeds at HEAD when run by
-# itself.  This runs at most 3 test scripts, each for at most 10 minutes at each commit,
-# and once 30 minutes have passed, it starts no other test script and continues no
-# search among the pull request's commits.  It does not run a script at a commit where
-# the script contains a command, such as `sudo` or `git push`, for which this refuses to
-# rerun a failed step.  It does none of this if `timeout` is not on the PATH, if a
-# rebase is in progress, or if the head of the base branch cannot be read.  If a script
-# changes the working copy, HEAD, the branch that HEAD names, or the repository's
-# configuration file, this leaves the change in place and exits with a failure status,
-# without running Claude Code.
+# itself.  This runs at most 3 test scripts, each for at most 10 minutes at each commit, and
+# once 30 minutes have passed, it starts no other test script and continues no search among
+# the pull request's commits.  It does not run a script at a commit where the script
+# contains a command, such as `sudo` or `git push`, for which this refuses to rerun a failed
+# step.  It does none of this if `timeout` is not on the PATH, if a rebase is in progress,
+# or if the head of the base branch cannot be read.  If a script changes the working copy,
+# HEAD, the branch that HEAD names, or the repository's configuration file, this leaves the
+# change in place and exits with a failure status, without running Claude Code.
 #
 # Running the failed hooks:  If `rerun-failed-ci` reports that hooks of prek or
 # pre-commit failed in a job that a rerun does not fix (with a line that contains
@@ -1465,7 +1490,8 @@ reformat_branch=""
 lint_worktree=""
 
 # The directory of the temporary linked worktree in which set_failing_commit_context runs
-# test scripts, such as /home/me/src/fix-ci-test-AbC123, or the empty string if there is
+# test scripts, such as /home/me/src/fix-ci-test-AbC123 or
+# /home/me/src/fix-ci-siblings-AbC123/fix-ci-test-AbC123, or the empty string if there is
 # none.  The directory exists as soon as this is set, but it becomes a worktree only when
 # `git worktree add` succeeds.  The EXIT trap removes it.
 test_worktree=""
@@ -1524,6 +1550,37 @@ remove_lint_worktree() {
   if [ -n "$lint_worktree" ]; then
     remove_worktree_directory "$lint_worktree"
     lint_worktree=""
+  fi
+}
+
+# The temporary directory, beside the working copy, that holds the worktree in which
+# rerun_failed_steps reruns scripts and a worktree or clone of each companion of the pull
+# request's branch, such as /home/me/src/fix-ci-siblings-AbC123, or the empty string if there
+# is none.  The EXIT trap removes it.
+siblings_directory=""
+
+# The worktree in $siblings_directory, such as
+# /home/me/src/fix-ci-siblings-AbC123/checker-framework, or the empty string if there is
+# none.
+siblings_worktree=""
+
+# Removes the directory $siblings_directory, if there is one, and makes git forget each
+# worktree in it.  Sets siblings_directory and siblings_worktree to the empty string.
+remove_siblings_directory() {
+  local companion slug branch directory remote
+  if [ -n "$siblings_worktree" ]; then
+    remove_worktree_directory "$siblings_worktree"
+    siblings_worktree=""
+  fi
+  if [ -n "$siblings_directory" ]; then
+    for companion in "${companions[@]}"; do
+      IFS=$'\t' read -r slug branch directory remote <<< "$companion"
+      if [ -n "$directory" ] && [ -e "$siblings_directory/${slug#*/}" ]; then
+        (cd "$directory" && remove_worktree_directory "$siblings_directory/${slug#*/}")
+      fi
+    done
+    rm -rf "$siblings_directory"
+    siblings_directory=""
   fi
 }
 
@@ -4427,8 +4484,10 @@ $(head -n 50 <<< "$lint_diff_selected")"
 # `lint-diff.py` selected, or says that it selected none or that it failed.  If the
 # rerun wrote none of the files, appends to lint_diff_run_context a sentence that says
 # so.  For a file of lint_diff_step_files, this uses instead the file to which the rerun
-# wrote its diagnostics.  A relative path in lint_diff_paths is relative to the top-level
-# directory of the working copy, where the rerun ran.  If the rerun wrote the file at its
+# wrote its diagnostics.  A relative path in lint_diff_paths is relative to the directory
+# where the rerun ran, which is $siblings_worktree, or the top-level directory of the working
+# copy if siblings_worktree is empty.  In the copy, this rewrites each path in
+# $siblings_worktree to the same path in the working copy.  If the rerun wrote the file at its
 # own path, and the copy's diagnostics name only files outside the working copy, as the
 # header comment of this file describes, this disregards the file, and appends to
 # lint_diff_run_context that another build probably wrote it.  (No other build writes a
@@ -4450,7 +4509,7 @@ report_rerun_lint_diff_files() {
     original_path=$path
     written=${lint_diff_step_files[$path]:-}
     if [[ $path != /* ]]; then
-      path=$toplevel/$path
+      path=${siblings_worktree:-$toplevel}/$path
     fi
     if [ -z "$written" ]; then
       written=$path
@@ -4462,6 +4521,10 @@ report_rerun_lint_diff_files() {
     copy=$tmp_dir/lint-diff-rerun-$n.txt
     errors_file=$tmp_dir/lint-diff-rerun-$n.errors
     cp "$written" "$copy" || continue
+    if [ -n "$siblings_worktree" ]; then
+      perl -pi -e 'BEGIN { ($from, $to) = splice(@ARGV, 0, 2) } s/\Q$from\E/$to/g' \
+        "$siblings_worktree/" "$toplevel/" "$copy"
+    fi
     if [ "$written" = "$path" ] && foreign=$(foreign_diagnostic_path "$copy" "$toplevel"); then
       echo "$PROGRAM: $path names only files outside the working copy, such as $foreign, so another build probably wrote it; this disregards it." >&2
       lint_diff_run_context+="
@@ -5779,8 +5842,132 @@ companion_working_copy() {
 # commit than the one that a failed CI job cloned, or the empty string if there are none.
 companion_context=""
 
+# Each companion of the pull request's branch that merge_companion_upstreams found:  its
+# GitHub slug, its branch, the top-level directory of its working copy, and the remote to
+# which `git push` pushes the branch there, separated by tabs, such as
+# "me/jdk<TAB>feature<TAB>/home/me/src/jdk-fork-me-branch-feature<TAB>origin".  The last two
+# are empty if merge_companion_upstreams found no working copy.
+companions=()
+
+# Creates directory $5 to hold the head commit of branch $2 of the GitHub repository whose
+# slug is $1, such as "me/jdk".  If $3, the top-level directory of a working copy of that
+# repository, is nonempty, directory $5 is a worktree of that working copy at commit $4, the
+# head commit of the branch in remote $6.  If $3 is empty, directory $5 is a clone.  Does not
+# change the files, the branches, or the remote-tracking branches of the working copy.
+# Returns a nonzero status if git fails.
+make_companion_checkout() {
+  local slug=$1 branch=$2 directory=$3 commit=$4 destination=$5 remote=$6
+  if [ -z "$directory" ]; then
+    GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 --single-branch \
+      --branch "$branch" "https://github.com/$slug.git" "$destination"
+    return
+  fi
+  if ! git -C "$directory" cat-file -e "$commit^{commit}" 2> /dev/null; then
+    GIT_ASKPASS='' GIT_TERMINAL_PROMPT=0 git -C "$directory" fetch -q --no-write-fetch-head \
+      --refmap= "$remote" "refs/heads/$branch" || return
+  fi
+  git -C "$directory" worktree add -q --detach "$destination" "$commit"
+}
+
+# Creates siblings_directory and siblings_worktree, for a worktree at HEAD of the working
+# copy whose top-level directory is $1, as the header comment of this file describes, and
+# sets siblings_note to text for Claude Code about them.  Creates nothing, and sets
+# siblings_note to the empty string, if there are no companions, if the working copy's
+# sibling directories already hold what CI clones, if the repository has submodules, if the
+# head commit of a companion's branch cannot be read, or if a worktree or clone cannot be made.
+siblings_note=""
+make_siblings_worktree() {
+  local toplevel=$1 companion slug branch directory remote commit destination
+  local differs=false commits=() i checkouts=""
+  siblings_note=""
+  if [ "${#companions[@]}" -eq 0 ] || [ -e "$toplevel/.gitmodules" ]; then
+    return 0
+  fi
+  for companion in "${companions[@]}"; do
+    IFS=$'\t' read -r slug branch directory remote <<< "$companion"
+    commit=""
+    if [ -z "$directory" ]; then
+      differs=true
+    else
+      commit=$(cd "$directory" && remote_branch_commit "$remote" "$branch")
+      if [ -z "$commit" ]; then
+        echo "$PROGRAM: could not read branch $branch of $slug, so this reruns the failed steps in the working copy, beside which might not be what CI clones." >&2
+        return 0
+      fi
+      if [ "$(realpath -m "${toplevel%/*}/${slug#*/}")" != "$(realpath -m "$directory")" ] \
+        || [ "$(git -C "$directory" rev-parse HEAD)" != "$commit" ] \
+        || [ -n "$(git -C "$directory" status --porcelain)" ]; then
+        differs=true
+      fi
+    fi
+    commits+=("$commit")
+  done
+  if [ "$differs" = false ]; then
+    return 0
+  fi
+  if ! siblings_directory=$(mktemp -d "${toplevel%/*}/fix-ci-siblings-XXXXXX"); then
+    siblings_directory=""
+    return 0
+  fi
+  siblings_worktree=$siblings_directory/${toplevel##*/}
+  if ! git worktree add -q --detach "$siblings_worktree" HEAD; then
+    remove_siblings_directory
+    return 0
+  fi
+  for i in "${!companions[@]}"; do
+    IFS=$'\t' read -r slug branch directory remote <<< "${companions[i]}"
+    destination=$siblings_directory/${slug#*/}
+    if ! make_companion_checkout "$slug" "$branch" "$directory" "${commits[i]}" \
+      "$destination" "$remote"; then
+      echo "$PROGRAM: could not check out branch $branch of $slug in a temporary directory, so this reruns the failed steps in the working copy, beside which might not be what CI clones." >&2
+      remove_siblings_directory
+      return 0
+    fi
+    if [ -n "$directory" ]; then
+      checkouts+="${checkouts:+, and }\`$destination\` is a temporary worktree of $directory \
+at commit ${commits[i]:0:12}, the head of the pushed branch $branch of $slug"
+    else
+      checkouts+="${checkouts:+, and }\`$destination\` is a temporary clone of branch \
+$branch of $slug"
+    fi
+  done
+  echo "$PROGRAM: this reruns the failed steps in $siblings_worktree, a temporary worktree at HEAD, beside which are the repositories that CI clones." >&2
+  siblings_note="  \`fix-ci\` ran each script, other than one that runs git hooks or a \
+formatting check or that reads diagnostics, in $siblings_worktree, a temporary worktree at HEAD, \
+because CI clones a branch with the same name as the pull request's branch beside the \
+repository:  $checkouts.  The directory of the same name beside the working copy might not \
+be what CI clones, so a command that uses it can have a different result in the working copy \
+than in CI.  \`fix-ci\` ran only the failed steps there, so these temporary directories \
+lacked whatever an earlier, successful step of the CI job made, such as build output or a \
+clone of another repository beside the worktree.  If a script failed only for lack of such a \
+file or directory, that failure tells nothing about the CI failure.  None of these temporary \
+directories follows your commits or shows your uncommitted changes; to test a commit in one \
+of them, run \`git -C DIRECTORY checkout --detach COMMIT\`.  \`fix-ci\` removes them after \
+you finish, so edit the working copies instead."
+}
+
+# Restores $siblings_worktree to commit $1, if it exists and a script changed it:  checks out
+# the commit, undoes each change to a tracked file, and deletes each untracked file that git
+# does not ignore.  Build output, which git ignores, remains.  $2 describes the script, for
+# the diagnostic that this prints.  Exits with status 1 if git cannot restore the worktree.
+restore_siblings_worktree() {
+  local commit=$1 script_description=$2
+  if [ -z "$siblings_worktree" ] \
+    || { [ "$(git -C "$siblings_worktree" rev-parse HEAD)" = "$commit" ] \
+      && [ -z "$(git -C "$siblings_worktree" status --porcelain)" ]; }; then
+    return 0
+  fi
+  echo "$PROGRAM: $script_description changed the temporary worktree $siblings_worktree, which this restores to ${commit:0:12}:" >&2
+  git -C "$siblings_worktree" status --short --branch >&2
+  if ! git -C "$siblings_worktree" checkout -q --force --detach "$commit" \
+    || ! git -C "$siblings_worktree" clean -ffdq; then
+    echo "$PROGRAM: could not restore the temporary worktree." >&2
+    exit 1
+  fi
+}
+
 # Merges the upstream repository of each companion of the pull request's branch into it,
-# and sets companion_context, as the header comment of this file describes.
+# and sets companion_context and companions, as the header comment of this file describes.
 merge_companion_upstreams() {
   # blocked_context and rerun_output are set by the code that runs `rerun-failed-ci`.
   if [ -n "$blocked_context" ] || ! command -v git-pull-upstream > /dev/null; then
@@ -5794,7 +5981,12 @@ merge_companion_upstreams() {
     return 0
   fi
   while IFS= read -r slug; do
-    if ! directory=$(companion_working_copy "$slug" "$branch" "$toplevel"); then
+    remote=""
+    if directory=$(companion_working_copy "$slug" "$branch" "$toplevel"); then
+      remote=$(git -C "$directory" for-each-ref --format='%(push:remotename)' "refs/heads/$branch")
+    fi
+    companions+=("$slug"$'\t'"$branch"$'\t'"$directory"$'\t'"$remote")
+    if [ -z "$directory" ]; then
       echo "$PROGRAM: found no working copy of branch $branch of $slug, which a failed CI job cloned, so this did not merge its upstream repository into it." >&2
       continue
     fi
@@ -5806,7 +5998,6 @@ merge_companion_upstreams() {
         continue
       fi
     fi
-    remote=$(git -C "$directory" for-each-ref --format='%(push:remotename)' "refs/heads/$branch")
     before=$(cd "$directory" && remote_branch_commit "$remote" "$branch")
     if [ -z "$before" ]; then
       echo "$PROGRAM: branch $branch in remote $remote of $directory could not be read, so this did not run git-pull-upstream there." >&2
@@ -9679,8 +9870,11 @@ If no failure recurs, change no code."
   # status 1)', and the known URLs of the CI jobs that ran it, separated by spaces.
   local failure_texts=() failure_output_files=() failure_summaries=() failure_steps=() failure_job_urls=()
   remove_jtreg_work_directories
+  make_siblings_worktree "$toplevel"
   state_before=$(repository_state)
   while IFS= read -r step_json; do
+    # The directory in which this runs the script.
+    local step_directory=$toplevel
     local kind jobs step shell script_file step_output_file command=() status
     local script_note="" timeout_note="" hook_note="" hook job start_seconds
     local tmpdir_note="" macos_tmpdir lint_diff_note missing_line
@@ -9724,6 +9918,10 @@ If no failure recurs, change no code."
     shell=$(jq -r '.shell' <<< "$step_json")
     lint_diff_note=$(jq -r '.lint_diff_note // ""' <<< "$step_json")
     lint_diff_output=$(jq -r '.lint_diff_output // ""' <<< "$step_json")
+    if [ -n "$siblings_worktree" ] && [ "$kind" != task ] && [ "$hook" != true ] \
+      && [ -z "$lint_diff_note" ]; then
+      step_directory=$siblings_worktree
+    fi
     script_file=$tmp_dir/step-$n.sh
     step_output_file=$tmp_dir/step-$n.out
     jq -j '.script' <<< "$step_json" > "$script_file.ci"
@@ -9746,7 +9944,7 @@ made in an earlier step) by \`./gradlew\`,"
     start_seconds=$SECONDS
     if [ "$kind" != task ] && [ "$kind" != formatting ] && [ "$hook" != true ] \
       && [ -z "$lint_diff_note" ] \
-      && run_failed_task_first "$step_json" "$toplevel" "$tmp_dir/step-$n-first-task.out"; then
+      && run_failed_task_first "$step_json" "$step_directory" "$tmp_dir/step-$n-first-task.out"; then
       status=$failed_task_status
       step_output_file=$tmp_dir/step-$n-first-task.out
       ran="\`$failed_task_text\`, which failed in CI in step \"$step\" of $jobs,"
@@ -9824,12 +10022,12 @@ which it sets"
           touch "$rerun_steps_marker"
         fi
       fi
-      run_step "$step_output_file" "$toplevel" "${step_runner[@]}" "${step_env[@]}" \
+      run_step "$step_output_file" "$step_directory" "${step_runner[@]}" "${step_env[@]}" \
         "${properties[@]}" "${command[@]}"
       status=$?
       if [ "$status" -ne 0 ] && [ "$kind" != task ] && [ "$hook" != true ]; then
         if missing_line=$(missing_program_line "$step_output_file"); then
-          run_failed_task_instead "$step_json" "$missing_line" "$toplevel" \
+          run_failed_task_instead "$step_json" "$missing_line" "$step_directory" \
             "$tmp_dir/step-$n-task.out"
         elif missing_line=$(missing_jdk_line "$step_output_file"); then
           echo "$PROGRAM: each Gradle build of the script that failed did so because this machine lacks a JDK that the build needs:" >&2
@@ -9868,6 +10066,7 @@ $restored_files
 
 "
     fi
+    restore_siblings_worktree "$branch_commit" "$ran (exit status $status)"
     if [ "$(repository_state)" != "$state_before" ] || [ -n "$(git status --porcelain)" ]; then
       echo "$PROGRAM: $ran (exit status $status) changed the working copy, HEAD, the branch that HEAD names, or the repository's configuration file:" >&2
       git status --short --branch >&2
@@ -10114,9 +10313,12 @@ lack of software might not have run that task on HEAD."
       task_first_note="  That includes $task_first_count of them that \`fix-ci\` did not run, \
 because the Gradle task that failed in CI fails on HEAD with the same error or in the same test."
     fi
-    failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text, in the \
-top-level directory of the working copy.  Of the $n distinct scripts, $failure_count \
-failed.${task_first_note}${failures}${others}
+    local where_text=", in the top-level directory of the working copy"
+    if [ -n "$siblings_note" ]; then
+      where_text=""
+    fi
+    failure="  Then \`fix-ci\` reran on HEAD $rerun_steps_text${where_text}.  Of the $n distinct scripts, $failure_count \
+failed.${siblings_note}${task_first_note}${failures}${others}
 
 A script can depend on the CI service's environment, such as an environment variable or \
 a file that an earlier step of the CI job made, so it can fail on this machine even if \
@@ -10486,8 +10688,10 @@ set_failing_commit_context() {
   fi
   toplevel=$(git rev-parse --show-toplevel) || return 0
   # The directory is beside the working copy, and its name does not start with ".", for the
-  # reasons that run_lint_diff_writers gives.
-  if ! test_worktree=$(mktemp -d "${toplevel%/*}/fix-ci-test-XXXXXX"); then
+  # reasons that run_lint_diff_writers gives.  But if $siblings_directory exists, the
+  # directory is in it, so that a test script uses the same sibling directories as the rerun
+  # of the failed steps did.
+  if ! test_worktree=$(mktemp -d "${siblings_directory:-${toplevel%/*}}/fix-ci-test-XXXXXX"); then
     test_worktree=""
     echo "$PROGRAM: could not make a temporary directory, so this does not look for the commit that makes a test fail." >&2
     return 0
@@ -12436,6 +12640,7 @@ cleanup() {
   remove_reformat_worktree
   remove_lint_worktree
   remove_test_worktree
+  remove_siblings_directory
   rm -rf "$tmp_dir"
   if [ -n "$lock_dir" ]; then
     working-tree-lock unlock "$$" "${0##*/}" "$lock_dir"
