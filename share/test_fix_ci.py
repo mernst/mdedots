@@ -3033,6 +3033,16 @@ class DistinctStepsTest(unittest.TestCase):
         ).stdout
         return [json.loads(line) for line in output.splitlines()]
 
+    def test_formatting_last(self):
+        """The scripts that only jobs whose formatting check failed ran are last, in order."""
+        steps = [
+            {"job": job, "url": job, "step": "Run", "shell": "sh {0}", "script": f"./{job}.sh"}
+            | {"hook": None, "properties": [], "undetermined": [], "formatting": formatting}
+            for job, formatting in (("a", "failed"), ("b", None), ("c", "failed"), ("d", None))
+        ]
+        jobs = [step["jobs"] for step in self.distinct_steps(steps)]
+        self.assertEqual([["b"], ["d"], ["a"], ["c"]], jobs)
+
     def test_simple_scripts(self):
         """Every shell runs a simple command in the same way, even after exports."""
         for script in (
@@ -6442,42 +6452,6 @@ make: *** [Makefile:22: a.html] Error 1
             with self.subTest(output=output):
                 self.assertEqual([], self.missing_line("missing_jdk_line", output))
 
-    def test_ends_with_missing_software(self) -> None:
-        """The output must end with the failure that the missing software caused."""
-        names = (
-            "ends_with_missing_software",
-            "gradle_missing_program_line",
-            "missing_jdk_line",
-        )
-        program = "".join(
-            [
-                variable_assignment("missing_program_re"),
-                variable_assignment("missing_jdk_re"),
-                variable_assignment("after_failure_re"),
-                *(function_definition(name) for name in names),
-                'ends_with_missing_software "$1" && echo yes || echo no',
-            ]
-        )
-        make_error = "make[1]: *** [Makefile:22: a] Error 127\nmake: Leaving directory '/r'\n"
-        jdk = gradle_failure(MISSING_JDK_CAUSE)
-        gradle_program = gradle_failure(self.PROCESS_CAUSE, self.TASK_OUTPUT)
-        for output, expected in (
-            (f"start\n{self.MISSING_PROGRAM}\n\n", "yes"),
-            (f"{self.MISSING_PROGRAM}\n{make_error}", "yes"),
-            (jdk, "yes"),
-            (jdk + make_error, "yes"),
-            (gradle_program, "yes"),
-            (f"{self.MISSING_PROGRAM}\nLaTeX Error\n", "no"),
-            (f"{jdk}FAILED: test-foo.sh\n", "no"),
-            (f"{gradle_program}FAILED: test-foo.sh\n", "no"),
-            (gradle_failure("> Compilation failed; see the compiler output below."), "no"),
-            ("", "no"),
-        ):
-            with self.subTest(output=output), tempfile.TemporaryDirectory() as directory:
-                file = Path(directory) / "output.txt"
-                file.write_text(output, encoding="utf-8")
-                self.assertEqual([expected], run_bash(program, file))
-
 
 def failed_checker_test(name: str, *diagnostics: str, found: int = 2) -> str:
     """Return Gradle's report of a failed test of the Checker Framework.
@@ -6979,27 +6953,20 @@ class RunFailedTaskFirstTest(unittest.TestCase):
 
     def test_formatting_fixed(self) -> None:
         """Claude Code does not run if HEAD fixes the only failures, those of formatting checks."""
-        for test_sh in (self.MISSING_JDK_SCRIPT, self.MISSING_PROGRAM_SCRIPT):
-            for reports in ([self.FORMATTING_REPORT], [self.FORMATTING_REPORT] * 2):
-                with self.subTest(test_sh=test_sh, jobs=len(reports)):
-                    output = self.rerun_failed_steps(
-                        "exit 0",
-                        *reports,
-                        test_sh=test_sh,
-                        ci_log=self.FORMATTING_CI_LOG,
-                        expected_status=0,
-                    )
-                    self.assertIn("gradlew :a:spotlessJavaCheck", output)
-                    self.assertIn("the script ran\n", output)
-                    self.assertIn("so this does not run Claude", output)
+        for reports in ([self.FORMATTING_REPORT], [self.FORMATTING_REPORT] * 2):
+            with self.subTest(jobs=len(reports)):
+                output = self.rerun_failed_steps(
+                    "exit 0", *reports, ci_log=self.FORMATTING_CI_LOG, expected_status=0
+                )
+                self.assertIn("gradlew :a:spotlessJavaCheck", output)
+                self.assertNotIn("the script ran\n", output)
+                self.assertIn("does not run Claude:\njob0: Run\n", output)
 
     def test_formatting_not_fixed(self) -> None:
         """Claude Code runs if another failure might recur on HEAD."""
         for gradlew, test_sh, reports in (
             # The formatting check fails on HEAD.
             ("exit 1", self.MISSING_JDK_SCRIPT, [self.FORMATTING_REPORT]),
-            # The script fails for a reason other than missing software.
-            ("exit 0", "exit 1", [self.FORMATTING_REPORT]),
             # Another job failed for another reason.
             ("exit 0", self.MISSING_JDK_SCRIPT, [self.FORMATTING_REPORT, "not transient"]),
             ("exit 0", self.MISSING_JDK_SCRIPT, ["not transient"]),
@@ -7092,21 +7059,8 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                 )
                 self.assertNotIn("does not run Claude", output)
 
-    def test_formatting_fixed_but_error_after_missing_software(self) -> None:
-        """Claude Code runs if the script went on after the missing software made a command fail."""
-        error = "echo 'src/A.java:12: error: cannot find symbol'; exit 1"
-        for test_sh in (self.MISSING_JDK_SCRIPT, self.MISSING_PROGRAM_SCRIPT):
-            with self.subTest(test_sh=test_sh):
-                output = self.rerun_failed_steps(
-                    "exit 0",
-                    self.FORMATTING_REPORT,
-                    test_sh=f"{test_sh.removesuffix('exit 1')}{error}",
-                    ci_log=self.FORMATTING_CI_LOG,
-                )
-                self.assertNotIn("does not run Claude", output)
-
     def test_formatting_fixed_but_other_failure_in_ci_log(self) -> None:
-        """Claude Code runs unless the CI log shows failures only of the tasks that succeeded."""
+        """The script runs unless the CI log shows failures only of the tasks that succeeded."""
         log = self.FORMATTING_CI_LOG
         for ci_log in (
             # `gh` cannot read the log.
@@ -7132,6 +7086,7 @@ class RunFailedTaskFirstTest(unittest.TestCase):
                     test_sh=self.MISSING_JDK_SCRIPT,
                     ci_log=ci_log,
                 )
+                self.assertIn("the script ran\n", output)
                 self.assertNotIn("does not run Claude", output)
 
     def test_formatting_fixed_but_other_failure(self) -> None:
@@ -7259,11 +7214,11 @@ class RunFailedTaskFirstTest(unittest.TestCase):
         self.assertNotIn("Gradle searched for that artifact", output)
 
 
-class ContinuedScriptTest(unittest.TestCase):
-    """Tests of how rerun_failed_steps treats a script that goes on after a JDK is missing.
+class FormattingFixedTest(unittest.TestCase):
+    """Tests of how rerun_failed_steps treats jobs whose formatting failures HEAD fixes.
 
     In CI, jobs "jdk25" and "jdk27" run the same script with different Gradle properties, and only
-    their formatting checks fail.  HEAD fixes the formatting, and this machine lacks JDK 27.
+    their formatting checks fail.
     """
 
     UNFORMATTED = "throw new Error( );"
@@ -7281,17 +7236,9 @@ class ContinuedScriptTest(unittest.TestCase):
     CI_LOG = RunFailedTaskFirstTest.FORMATTING_CI_LOG
     """The CI log of each job."""
 
-    # The script goes on after Gradle fails, and lists the failed builds at its end.
-    JDK_27_COMMANDS = (
-        f"cat <<'EOF'\n{gradle_failure(MISSING_JDK_CAUSE)}EOF\necho 'Failures: javadoc'"
-    )
-    """The commands that the script runs, before it exits with status 1, on JDK 27."""
-
     def rerun_failed_steps(
         self,
-        jdk_27_commands: str = JDK_27_COMMANDS,
-        jdk_25_commands: str = "exit 0",
-        jdks: tuple[str, ...] = ("25", "27"),
+        commands: str = "exit 0",
         circleci_log: str = CI_LOG,
         prs: tuple[str, ...] = (),
         head_contents: str = UNFORMATTED,
@@ -7301,10 +7248,7 @@ class ContinuedScriptTest(unittest.TestCase):
         """Run rerun_failed_steps for GitHub Actions jobs and for a CircleCI job "jdk27".
 
         Args:
-            jdk_27_commands: the commands that the script runs, before it exits with status 1, if
-                it tests on JDK 27
-            jdk_25_commands: the commands that the script runs if it tests on JDK 25
-            jdks: the version of the JDK on which each GitHub Actions job tests
+            commands: the commands of the script that follow the one that prints "the script ran"
             circleci_log: the log of the CircleCI job, or the empty string if CircleCI does not
                 provide it
             prs: the contents of file a/src/A.java in each other open pull request, whose numbers
@@ -7347,6 +7291,7 @@ class ContinuedScriptTest(unittest.TestCase):
                 # Returns the configuration of the job that tests on this version of the JDK.
                 return {"steps": [{"run": "./test.sh", "env": {PROPERTY: version}}]}
 
+            jdks = ("25", "27")
             write_files(
                 toplevel,
                 {
@@ -7363,9 +7308,7 @@ class ContinuedScriptTest(unittest.TestCase):
                         }
                     ),
                     "gradlew": "#!/bin/sh\nexit 0",
-                    "test.sh": "#!/bin/sh\n"
-                    f'if [ "${PROPERTY}" = 27 ]; then\n{jdk_27_commands}\nexit 1\nfi\n'
-                    f"{jdk_25_commands}",
+                    "test.sh": f"#!/bin/sh\necho 'the script ran'\n{commands}",
                 },
             )
             for program in ("test.sh", "gradlew"):
@@ -7436,54 +7379,31 @@ class ContinuedScriptTest(unittest.TestCase):
             self.assertEqual(expected_status, status, output)
             return output
 
-    def test_other_jdk_succeeds(self) -> None:
-        """Claude Code does not run if the same script succeeds on HEAD with another JDK."""
-        for jdks in (("25", "27"), ("27", "25")):
-            with self.subTest(jdks=jdks):
-                output = self.rerun_failed_steps(jdks=jdks)
-                self.assertIn("so this does not run Claude", output)
-
-    def test_no_success_with_other_jdk(self) -> None:
-        """Claude Code runs unless the same script succeeds on HEAD with another JDK."""
-        for jdks, jdk_25_commands in ((("27",), "exit 0"), (("25", "27"), "exit 1")):
-            with self.subTest(jdks=jdks, jdk_25_commands=jdk_25_commands):
-                output = self.rerun_failed_steps(
-                    jdks=jdks, jdk_25_commands=jdk_25_commands, expected_status=9
-                )
-                self.assertNotIn("does not run Claude", output)
-
-    def test_other_failure_on_head(self) -> None:
-        """Claude Code runs if the script's output shows a failure other than the missing JDK's."""
-        error = "src/A.java:12: error: cannot find symbol"
-        other = gradle_failure("> Compilation failed; see the compiler output below.")
-        unterminated = re.sub(r"(?m)^BUILD FAILED in .*\n", "", self.JDK_27_COMMANDS)
-        self.assertNotEqual(self.JDK_27_COMMANDS, unterminated)
-        for commands in (
-            f"{self.JDK_27_COMMANDS}\necho '{error}'",
-            f"echo '{error}'\n{self.JDK_27_COMMANDS}",
-            f"{self.JDK_27_COMMANDS}\ncat <<'EOF'\n{other}EOF",
-            # The report of the missing JDK lacks its last line, "BUILD FAILED in ...".
-            f"{unterminated}\necho '{error}'",
-            f"{unterminated}\necho '{error}'\n{self.JDK_27_COMMANDS}",
-        ):
-            with self.subTest(commands=commands):
-                output = self.rerun_failed_steps(commands, expected_status=9)
-                self.assertNotIn("does not run Claude", output)
+    def test_scripts_do_not_run(self) -> None:
+        """The scripts do not run, and Claude Code does not run."""
+        output = self.rerun_failed_steps("exit 1")
+        self.assertNotIn("the script ran\n", output)
+        self.assertIn("does not run Claude:\njdk25: Run\njdk27: Run\njdk27: Run\n", output)
 
     def test_circleci_log(self) -> None:
-        """Claude Code runs if the CircleCI log is unavailable or shows another failure."""
+        """The scripts run if the CircleCI log is unavailable or shows another failure."""
         for circleci_log in ("", f"FAILED: test-foo.sh\n{self.CI_LOG}"):
             with self.subTest(circleci_log=circleci_log):
-                output = self.rerun_failed_steps(circleci_log=circleci_log, expected_status=9)
+                output = self.rerun_failed_steps(
+                    "exit 1", circleci_log=circleci_log, expected_status=9
+                )
+                for job in ("jdk25", "jdk27"):
+                    self.assertIn(f'rerunning failed step "Run" of {job}:', output)
                 self.assertNotIn("does not run Claude", output)
 
     def test_unformatted_prs(self) -> None:
         """The function names each pull request that has the contents that failed the check."""
         prs = (self.UNFORMATTED, "throw new Error();", "other", self.UNFORMATTED)
-        # The second case is that every script succeeds.
-        for jdk_27_commands in (self.JDK_27_COMMANDS, "exit 0"):
-            with self.subTest(jdk_27_commands=jdk_27_commands):
-                output = self.rerun_failed_steps(jdk_27_commands, prs=prs)
+        # In the second case, the scripts run and succeed.
+        for circleci_log in (self.CI_LOG, ""):
+            with self.subTest(circleci_log=circleci_log):
+                output = self.rerun_failed_steps(circleci_log=circleci_log, prs=prs)
+                self.assertEqual(circleci_log == "", "the script ran\n" in output, output)
                 self.assertIn("need the fix too:\n  a/src/A.java: #1, #4\n", output)
 
     def test_no_unformatted_prs(self) -> None:
